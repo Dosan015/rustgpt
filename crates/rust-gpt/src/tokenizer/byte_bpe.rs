@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::bpe::{apply_merges, learn_merges, pretokenize, TokenTable};
+use super::bpe::{apply_merges, count_pieces, encode_pieces, learn_merges, TokenTable};
 use super::Tokenizer;
 use crate::{Error, Result};
 
@@ -66,10 +66,7 @@ impl ByteBpeTokenizer {
         if vocab_size < 256 {
             return Err(Error::Config(format!("byte-level BPE needs vocab_size >= 256, got {vocab_size}")));
         }
-        let mut words: HashMap<Vec<usize>, usize> = HashMap::new();
-        for piece in pretokenize(text) {
-            *words.entry(piece.bytes().map(usize::from).collect()).or_default() += 1;
-        }
+        let words = count_pieces(text).into_iter().map(|(piece, n)| (byte_ids(piece), n)).collect();
         let mut table = ByteTable::with_bytes();
         let merges = learn_merges(words, &mut table, vocab_size);
         Ok(Self::assemble(table.tokens, merges))
@@ -109,13 +106,13 @@ impl ByteBpeTokenizer {
     }
 }
 
+fn byte_ids(piece: &str) -> Vec<usize> {
+    piece.bytes().map(usize::from).collect()
+}
+
 impl Tokenizer for ByteBpeTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<usize>> {
-        let mut ids = Vec::new();
-        for piece in pretokenize(text) {
-            ids.extend(apply_merges(piece.bytes().map(usize::from).collect(), &self.ranks, &self.merges));
-        }
-        Ok(ids)
+        encode_pieces(text, |piece| Ok(apply_merges(byte_ids(piece), &self.ranks, &self.merges)))
     }
 
     /// Decodes to text; byte sequences that are not valid UTF-8 (e.g. a single token that

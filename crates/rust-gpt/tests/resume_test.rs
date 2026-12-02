@@ -1,0 +1,216 @@
+//! Interrupted training must continue bit-identically.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use rust_gpt::checkpoint::{
+    has_training, load, load_training, save, save_training, weights_to_bytes, DataFingerprint,
+};
+use rust_gpt::cli::{parse, run, Command};
+use rust_gpt::dataset::TokenDataset;
+use rust_gpt::model::{Gpt, GptConfig};
+use rust_gpt::tokenizer::{AnyTokenizer, CharTokenizer};
+use rust_gpt::trainer::{train, train_resumable, StepLog, TrainConfig, TrainState};
+use rust_gpt::Error;
+use rust_math::{Float, RngState};
+
+const STEPS: usize = 12;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("rustgpt-resume-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn tokenizer() -> AnyTokenizer {
+    AnyTokenizer::Char(CharTokenizer::from_text("abcdefg"))
+}
+
+fn model<T: Float>() -> Gpt<T> {
+    // dropout on: its generators are part of the state
+    Gpt::new(GptConfig { dropout: 0.2, ..GptConfig::tiny(7, 8) }).unwrap()
+}
+
+fn sets() -> (TokenDataset, TokenDataset) {
+    TokenDataset::new((0..400).map(|i| (i * i + i / 3) % 7).collect()).split(0.8).unwrap()
+}
+
+fn config() -> TrainConfig {
+    TrainConfig { steps: STEPS, batch_size: 4, warmup_steps: 3, eval_interval: 4, eval_batches: 2, save_interval: Some(5), ..TrainConfig::default() }
+}
+
+fn print() -> DataFingerprint {
+    DataFingerprint::new(&[1, 2, 3])
+}
+
+/// Saves at step 5, then fails like a crash would.
+fn interrupted<T: Float>(dir: &PathBuf, config: &TrainConfig) -> Vec<StepLog> {
+    let (tr, val) = sets();
+    let gpt = model::<T>();
+    let logs = RefCell::new(Vec::new());
+    let result = train_resumable(&gpt, &tr, Some(&val), config, None, |l| logs.borrow_mut().push(l.clone()), |s| {
+        save_training(dir, &gpt, &tokenizer(), config, print(), s)?;
+        Err(Error::Io("power cut".into()))
+    });
+    assert_eq!(result, Err(Error::Io("power cut".into())));
+    logs.into_inner()
+}
+
+fn check_exact<T: Float>(name: &str, config: &TrainConfig) {
+    let (tr, val) = sets();
+    let reference = model::<T>();
+    let full = train(&reference, &tr, Some(&val), config, |_| {}).unwrap();
+
+    let dir = temp_dir(name);
+    let mut logs = interrupted::<T>(&dir, config);
+    assert_eq!(logs.len(), 5);
+    let run = load_training::<T>(&dir).unwrap();
+    assert_eq!((&run.config, run.data, run.state.step), (config, print(), 5));
+    assert_eq!(run.tokenizer, tokenizer());
+    // the plain checkpoint holds the same weights
+    let (plain, _) = load::<T>(&dir).unwrap();
+    assert_eq!(weights_to_bytes(&plain), weights_to_bytes(&run.gpt));
+
+    let mut saves = Vec::new();
+    let rest = train_resumable(&run.gpt, &tr, Some(&val), &run.config, Some(run.state), |_| {}, |s| {
+        saves.push(s.step);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(saves, [10]);
+    logs.extend(rest);
+    assert_eq!(logs, full, "losses, learning rates and norms are bit-identical");
+    assert_eq!(weights_to_bytes(&run.gpt), weights_to_bytes(&reference));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn resumed_runs_are_bit_identical() {
+    check_exact::<f32>("f32", &config());
+    check_exact::<f64>("f64", &TrainConfig { grad_clip: None, ..config() });
+}
+
+#[test]
+fn train_state_is_validated() {
+    let dir = temp_dir("validate");
+    let c = config();
+    interrupted::<f32>(&dir, &c);
+    let (tr, _) = sets();
+    let run = load_training::<f32>(&dir).unwrap();
+    let before = weights_to_bytes(&run.gpt);
+    let go = |state: TrainState<f32>| train_resumable(&run.gpt, &tr, None, &c, Some(state), |_| {}, |_| Ok(()));
+    let complete = TrainState { step: STEPS, ..run.state.clone() };
+    assert!(matches!(go(complete), Err(Error::Config(_))));
+    let dropout = TrainState { dropout: Vec::new(), ..run.state.clone() };
+    assert!(matches!(go(dropout), Err(Error::Config(_))));
+    let stuck = TrainState { rng: RngState { words: [0; 4], spare_normal: None }, ..run.state.clone() };
+    assert!(matches!(go(stuck), Err(Error::Math(_))));
+    let mut opt = run.state.clone();
+    opt.optimizer.moments.pop();
+    assert!(matches!(go(opt), Err(Error::Math(_))));
+    assert_eq!(weights_to_bytes(&run.gpt), before);
+    assert!(matches!(TrainConfig { save_interval: Some(0), ..c }.validate(), Err(Error::Config(_))));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn corrupt_state_files_are_rejected() {
+    let dir = temp_dir("corrupt");
+    assert!(matches!(load_training::<f32>(&dir), Err(Error::Io(_))));
+    interrupted::<f32>(&dir, &config());
+    let path = dir.join("train_state.bin");
+    let good = std::fs::read(&path).unwrap();
+    assert!(matches!(load_training::<f64>(&dir), Err(Error::Format(_))), "element type");
+    let mut cases = vec![Vec::new(), good[..20].to_vec(), good[..good.len() - 1].to_vec(), [good.as_slice(), &[0]].concat()];
+    for at in [0, 4, 8, 12, 40, good.len() / 2, good.len() - 1] {
+        let mut bad = good.clone();
+        bad[at] ^= 0x55;
+        cases.push(bad);
+    }
+    for (i, bad) in cases.iter().enumerate() {
+        std::fs::write(&path, bad).unwrap();
+        assert!(matches!(load_training::<f32>(&dir), Err(Error::Format(_))), "case {i}");
+    }
+    // a final save ends the run
+    std::fs::write(&path, &good).unwrap();
+    assert!(has_training(&dir));
+    save(&dir, &model::<f32>(), &tokenizer()).unwrap();
+    assert!(!has_training(&dir));
+    assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "tmp")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A log sink that fails nothing but copies the model directory once a save has happened.
+struct Snapshot {
+    from: PathBuf,
+    to: PathBuf,
+}
+
+impl std::io::Write for Snapshot {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if has_training(&self.from) && !self.to.exists() {
+            std::fs::create_dir_all(&self.to)?;
+            for f in std::fs::read_dir(&self.from)? {
+                let f = f?;
+                std::fs::copy(f.path(), self.to.join(f.file_name()))?;
+            }
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn args(s: &str) -> Vec<String> {
+    s.split_whitespace().map(String::from).collect()
+}
+
+#[test]
+fn cli_resume_end_to_end() {
+    let dir = temp_dir("cli");
+    let corpus = dir.join("c.txt");
+    std::fs::write(&corpus, "abcdefgh".repeat(40)).unwrap();
+    let (model, copy) = (dir.join("model"), dir.join("copy"));
+    let train_line = format!(
+        "train --data {} --out {} --steps 9 --batch 2 --block 8 --layers 1 --heads 2 --embd 16 --warmup 2 --eval-interval 3 --log 1 --save-interval 4",
+        corpus.display(),
+        model.display()
+    );
+    run(parse(&args(&train_line)).unwrap(), &mut Snapshot { from: model.clone(), to: copy.clone() }).unwrap();
+    assert!(!has_training(&model) && has_training(&copy));
+
+    // an unfinished run is not overwritten by accident
+    let mut out = Vec::new();
+    let again = train_line.replace(&model.display().to_string(), &copy.display().to_string());
+    assert!(matches!(run(parse(&args(&again)).unwrap(), &mut out), Err(Error::Config(_))));
+    // nor continued on other data
+    let other = dir.join("other.txt");
+    std::fs::write(&other, "hgfedcba".repeat(40)).unwrap();
+    let resume = |data: &PathBuf| parse(&args(&format!("train --resume {} --data {} --log 1 --save-interval 0", copy.display(), data.display()))).unwrap();
+    assert!(matches!(run(resume(&other), &mut out), Err(Error::Data(_))));
+
+    out.clear();
+    run(resume(&corpus), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("resuming at step 4 of 9") && text.contains("step     4") && text.contains("saved to"), "{text}");
+    let weights = |d: &PathBuf| std::fs::read(d.join("weights.bin")).unwrap();
+    assert_eq!(weights(&model), weights(&copy));
+    assert!(matches!(run(resume(&corpus), &mut Vec::new()), Err(Error::Io(_))), "the run is complete");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn parse_resume_flags() {
+    let Command::Resume(r) = parse(&args("train --resume m --data c.csv --key k --save-interval 7 --log 3")).unwrap() else { panic!() };
+    assert_eq!((r.dir, r.data, r.key.as_str()), (PathBuf::from("m"), PathBuf::from("c.csv"), "k"));
+    assert_eq!((r.save_interval, r.log_interval), (Some(7), 3));
+    for (line, expected) in [("", Some(500)), (" --save-interval 20", Some(20)), (" --save-interval 0", None)] {
+        let Command::Train(t) = parse(&args(&format!("train --data c.txt{line}"))).unwrap() else { panic!() };
+        assert_eq!(t.train.save_interval, expected);
+    }
+    for bad in ["train --resume m", "train --resume m --data c --lr 1", "train --resume m --data c --out x", "train --data c --save-interval x"] {
+        assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
+    }
+}

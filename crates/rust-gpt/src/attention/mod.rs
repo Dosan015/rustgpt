@@ -84,6 +84,10 @@ impl<T: Float> CausalSelfAttention<T> {
         self.attn_dropout.set_training(training);
         self.resid_dropout.set_training(training);
     }
+
+    pub(crate) fn dropouts(&self) -> [&Dropout<T>; 2] {
+        [&self.attn_dropout, &self.resid_dropout]
+    }
 }
 
 /// Keys and values of the positions seen so far by one attention layer,

@@ -90,7 +90,7 @@ pub use error::{MathError, Result};
 pub use matrix::Matrix;
 pub use memory::{Buffer, Layout};
 pub use numeric::{Float, Numeric};
-pub use random::Rng;
+pub use random::{Rng, RngState};
 pub use scalar::Scalar;
 pub use shape::Shape;
 pub use tensor::Tensor;

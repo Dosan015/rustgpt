@@ -49,6 +49,10 @@ impl<T: Float> FeedForward<T> {
 }
 
 impl<T: Float> FeedForward<T> {
+    pub(crate) fn dropout(&self) -> &Dropout<T> {
+        &self.dropout
+    }
+
     /// The `(expand, project)` layers.
     pub(crate) fn parts(&self) -> (&Linear<T>, &Linear<T>) {
         (&self.fc, &self.proj)

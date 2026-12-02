@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 
-use rust_math::{Float, Result, Rng};
+use rust_math::{Float, Result, Rng, RngState};
 
 use super::{functional, Module};
 use crate::var::Var;
@@ -31,6 +31,20 @@ impl<T: Float> Dropout<T> {
     /// Returns `true` in training mode.
     pub fn is_training(&self) -> bool {
         self.training.get()
+    }
+
+    /// Snapshot of the layer's random generator.
+    pub fn rng_state(&self) -> RngState {
+        self.rng.borrow().state()
+    }
+
+    /// Restores a snapshot taken with [`Dropout::rng_state`].
+    ///
+    /// # Errors
+    /// [`MathError::InvalidArgument`](rust_math::MathError::InvalidArgument) for an invalid state.
+    pub fn set_rng_state(&self, state: RngState) -> Result<()> {
+        *self.rng.borrow_mut() = Rng::from_state(state)?;
+        Ok(())
     }
 
     /// Applies dropout in training mode; returns `x` unchanged in evaluation mode.

@@ -130,3 +130,45 @@ fn clip_grad_norm_scales_globally() -> Result<(), MathError> {
     assert!(matches!(clip_grad_norm(&[a], -1.0), Err(MathError::InvalidArgument { .. })));
     Ok(())
 }
+
+#[test]
+fn adamw_state_roundtrip_continues_exactly() -> Result<(), MathError> {
+    use rust_grad::optim::AdamWState;
+    let (a, unused) = (param(&[3.0, -4.0]), param(&[1.0]));
+    let mut opt = AdamW::new(vec![a.clone(), unused.clone()], 0.1)?;
+    for _ in 0..3 {
+        grad_is_value(&a);
+        opt.step()?;
+        opt.zero_grad();
+    }
+    let state = opt.state();
+    assert_eq!(state.steps, 3);
+    assert!(state.moments[0].is_some() && state.moments[1].is_none());
+
+    let b = param(a.value().as_slice());
+    let mut resumed = AdamW::new(vec![b.clone(), param(&[1.0])], 0.1)?;
+    resumed.load_state(state.clone())?;
+    for _ in 0..3 {
+        for (p, o) in [(&a, &mut opt), (&b, &mut resumed)] {
+            grad_is_value(p);
+            o.step()?;
+            o.zero_grad();
+        }
+        assert_eq!(a.value().as_slice(), b.value().as_slice());
+    }
+
+    let before = resumed.state();
+    assert!(matches!(
+        resumed.load_state(AdamWState { steps: -1, ..state.clone() }),
+        Err(MathError::InvalidArgument { .. })
+    ));
+    assert_eq!(
+        resumed.load_state(AdamWState { moments: vec![None], ..state.clone() }),
+        Err(MathError::DimensionMismatch { expected: 2, found: 1 })
+    );
+    let mut wrong = state;
+    wrong.moments.swap(0, 1);
+    assert!(matches!(resumed.load_state(wrong), Err(MathError::ShapeMismatch { .. })));
+    assert_eq!(resumed.state(), before, "errors change nothing");
+    Ok(())
+}

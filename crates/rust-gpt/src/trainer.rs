@@ -1,8 +1,8 @@
 //! The training loop (stage 16).
 
 use rust_grad::nn::Module;
-use rust_grad::optim::{clip_grad_norm, AdamW, Optimizer};
-use rust_math::{Float, Rng};
+use rust_grad::optim::{clip_grad_norm, AdamW, AdamWState, Optimizer};
+use rust_math::{Float, Rng, RngState};
 
 use crate::dataset::TokenDataset;
 use crate::model::Gpt;
@@ -31,6 +31,8 @@ pub struct TrainConfig {
     pub eval_batches: usize,
     /// Seed for batch sampling.
     pub seed: u64,
+    /// Hand out a [`TrainState`] every this many steps (see [`train_resumable`]).
+    pub save_interval: Option<usize>,
 }
 
 impl Default for TrainConfig {
@@ -46,6 +48,7 @@ impl Default for TrainConfig {
             eval_interval: 100,
             eval_batches: 8,
             seed: 0,
+            save_interval: None,
         }
     }
 }
@@ -58,6 +61,9 @@ impl TrainConfig {
     pub fn validate(&self) -> Result<()> {
         if self.steps == 0 || self.batch_size == 0 || self.eval_interval == 0 || self.eval_batches == 0 {
             return Err(Error::Config("steps, batch_size, eval_interval and eval_batches must be > 0".into()));
+        }
+        if self.save_interval == Some(0) {
+            return Err(Error::Config("save_interval must be > 0".into()));
         }
         let rates = [self.learning_rate, self.min_learning_rate, self.weight_decay];
         if rates.iter().any(|r| !(r.is_finite() && *r >= 0.0)) || self.min_learning_rate > self.learning_rate {
@@ -80,6 +86,20 @@ impl TrainConfig {
         let cosine = 0.5 * (1.0 + (std::f64::consts::PI * progress).cos());
         self.min_learning_rate + (self.learning_rate - self.min_learning_rate) * cosine
     }
+}
+
+/// Everything besides the weights, [`TrainConfig`] and data that the rest of a training
+/// run depends on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrainState<T: Float> {
+    /// Completed steps (the index of the next step).
+    pub step: usize,
+    /// Generator for batch sampling.
+    pub rng: RngState,
+    /// Optimiser step count and moments.
+    pub optimizer: AdamWState<T>,
+    /// Generators of the model's dropout layers.
+    pub dropout: Vec<RngState>,
 }
 
 /// What happened in one training step.
@@ -127,17 +147,55 @@ pub fn train<T: Float>(
     train: &TokenDataset,
     val: Option<&TokenDataset>,
     config: &TrainConfig,
+    on_step: impl FnMut(&StepLog),
+) -> Result<Vec<StepLog>> {
+    train_resumable(gpt, train, val, config, None, on_step, |_| Ok(()))
+}
+
+/// Like [`train`], but can stop and continue: every `config.save_interval` steps (except
+/// after the last one) `on_save` receives the current [`TrainState`], to be stored together
+/// with the weights. Passing it back as `resume`, with a model holding those weights and
+/// the same configuration and data, continues **bit-identically** to an uninterrupted run.
+/// Returns the logs of the steps run by this call.
+///
+/// # Errors
+/// * [`Error::Config`] for an invalid configuration, or a `resume` state that is already
+///   complete or does not fit the model.
+/// * Dataset and model errors, and any error returned by `on_save`.
+pub fn train_resumable<T: Float>(
+    gpt: &Gpt<T>,
+    train: &TokenDataset,
+    val: Option<&TokenDataset>,
+    config: &TrainConfig,
+    resume: Option<TrainState<T>>,
     mut on_step: impl FnMut(&StepLog),
+    mut on_save: impl FnMut(&TrainState<T>) -> Result<()>,
 ) -> Result<Vec<StepLog>> {
     config.validate()?;
     let params = gpt.parameters();
     let mut opt = AdamW::new(params.clone(), T::from_f64(config.learning_rate))?
         .with_weight_decay(T::from_f64(config.weight_decay))?;
     let mut rng = Rng::new(config.seed);
+    let mut first = 0;
+    if let Some(state) = resume {
+        if state.step >= config.steps {
+            return Err(Error::Config(format!("training is already complete ({} of {} steps)", state.step, config.steps)));
+        }
+        let dropouts = gpt.dropouts();
+        if state.dropout.len() != dropouts.len() {
+            return Err(Error::Config("the training state does not fit the model".into()));
+        }
+        first = state.step;
+        rng = Rng::from_state(state.rng)?;
+        opt.load_state(state.optimizer)?;
+        for (d, s) in dropouts.into_iter().zip(state.dropout) {
+            d.set_rng_state(s)?;
+        }
+    }
     let block = gpt.config().block_size;
-    let mut logs = Vec::with_capacity(config.steps);
+    let mut logs = Vec::with_capacity(config.steps - first);
     gpt.set_training(true);
-    for step in 0..config.steps {
+    for step in first..config.steps {
         let lr = config.learning_rate_at(step);
         opt.set_learning_rate(T::from_f64(lr))?;
         let batch = train.random_batch(config.batch_size, block, &mut rng)?;
@@ -159,6 +217,14 @@ pub fn train<T: Float>(
         let log = StepLog { step, train_loss: loss.item()?.to_f64(), val_loss, learning_rate: lr, grad_norm };
         on_step(&log);
         logs.push(log);
+        if !last && config.save_interval.is_some_and(|n| (step + 1) % n == 0) {
+            on_save(&TrainState {
+                step: step + 1,
+                rng: rng.state(),
+                optimizer: opt.state(),
+                dropout: gpt.dropouts().into_iter().map(|d| d.rng_state()).collect(),
+            })?;
+        }
     }
     Ok(logs)
 }

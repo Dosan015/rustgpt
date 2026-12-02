@@ -1,4 +1,4 @@
-use rust_grad::nn::{LayerNorm, Module};
+use rust_grad::nn::{Dropout, LayerNorm, Module};
 use rust_grad::Var;
 use rust_math::{Float, Rng};
 
@@ -92,6 +92,11 @@ impl<T: Float> Block<T> {
 }
 
 impl<T: Float> Block<T> {
+    pub(crate) fn dropouts(&self) -> [&Dropout<T>; 3] {
+        let [attn, resid] = self.attn.dropouts();
+        [attn, resid, self.mlp.dropout()]
+    }
+
     /// `(ln1, attention, ln2, mlp, norm position)`.
     pub(crate) fn parts(&self) -> (&LayerNorm<T>, &CausalSelfAttention<T>, &LayerNorm<T>, &FeedForward<T>, NormPosition) {
         (&self.ln1, &self.attn, &self.ln2, &self.mlp, self.norm)

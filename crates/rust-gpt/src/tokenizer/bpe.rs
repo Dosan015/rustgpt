@@ -1,7 +1,12 @@
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::Range;
 
 use super::{Tokenizer, Vocab};
 use crate::{Error, Result};
+
+/// Two adjacent token ids.
+type Pair = (usize, usize);
 
 /// Byte-pair encoding over characters.
 ///
@@ -34,10 +39,10 @@ impl BpeTokenizer {
                 vocab.len()
             )));
         }
-        let mut words: HashMap<Vec<usize>, usize> = HashMap::new();
-        for piece in pretokenize(text) {
-            *words.entry(base.encode(piece)?).or_default() += 1;
-        }
+        let words = count_pieces(text)
+            .into_iter()
+            .map(|(piece, n)| Ok((base.encode(piece)?, n)))
+            .collect::<Result<_>>()?;
         let merges = learn_merges(words, &mut vocab, vocab_size);
         let ranks = merges.iter().enumerate().map(|(rank, &(pair, _))| (pair, rank)).collect();
         Ok(Self { vocab, merges, ranks })
@@ -104,33 +109,99 @@ impl TokenTable for Vocab {
 /// BPE training on id sequences with counts: repeatedly merges the most frequent
 /// adjacent pair (ties → smallest pair) until `table` has `target` tokens or no pair
 /// occurs at least twice. Returns the merges in order.
+///
+/// Pair counts are kept up to date incrementally: a merge only visits the words that
+/// contain its pair. The result equals recounting everything after each merge.
 pub(crate) fn learn_merges(
-    mut words: HashMap<Vec<usize>, usize>,
+    words: Vec<(Vec<usize>, usize)>,
     table: &mut impl TokenTable,
     target: usize,
-) -> Vec<((usize, usize), usize)> {
+) -> Vec<(Pair, usize)> {
+    let mut words = words;
+    let mut counts: HashMap<Pair, usize> = HashMap::new();
+    // Words that contain a pair, or contained it once (a superset, possibly repeated).
+    let mut places: HashMap<Pair, Vec<usize>> = HashMap::new();
+    for (w, (word, n)) in words.iter().enumerate() {
+        for pair in pairs(word) {
+            *counts.entry(pair).or_default() += n;
+            places.entry(pair).or_default().push(w);
+        }
+    }
+    // Every current count is in the heap; entries that no longer match `counts` are stale.
+    let mut heap: BinaryHeap<(usize, Reverse<Pair>)> = counts.iter().map(|(&p, &n)| (n, Reverse(p))).collect();
     let mut merges = Vec::new();
     while table.size() < target {
-        let mut counts: HashMap<(usize, usize), usize> = HashMap::new();
-        for (word, &n) in &words {
-            for pair in word.windows(2) {
-                *counts.entry((pair[0], pair[1])).or_default() += n;
-            }
+        let Some((count, Reverse(pair))) = heap.pop() else { break };
+        if counts.get(&pair) != Some(&count) {
+            continue;
         }
-        let Some((&pair, &count)) = counts.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))) else {
-            break;
-        };
         if count < 2 {
             break;
         }
         let id = table.add_merged(pair.0, pair.1);
         merges.push((pair, id));
-        words = words.into_iter().fold(HashMap::new(), |mut acc, (w, n)| {
-            *acc.entry(merge(&w, pair, id)).or_default() += n;
-            acc
-        });
+        let mut affected = places.remove(&pair).unwrap_or_default();
+        affected.sort_unstable();
+        affected.dedup();
+        let mut changed = HashSet::new();
+        for w in affected {
+            let (word, n) = &mut words[w];
+            let merged = merge(word, pair, id);
+            if merged.len() == word.len() {
+                continue; // an earlier merge removed the pair from this word
+            }
+            for p in pairs(word) {
+                *counts.get_mut(&p).expect("the pairs of every word are counted") -= *n;
+                changed.insert(p);
+            }
+            for p in pairs(&merged) {
+                *counts.entry(p).or_default() += *n;
+                changed.insert(p);
+                if p.0 == id || p.1 == id {
+                    places.entry(p).or_default().push(w);
+                }
+            }
+            *word = merged;
+        }
+        for p in changed {
+            match counts[&p] {
+                0 => {
+                    counts.remove(&p);
+                }
+                n => heap.push((n, Reverse(p))),
+            }
+        }
     }
     merges
+}
+
+fn pairs(word: &[usize]) -> impl Iterator<Item = Pair> + '_ {
+    word.windows(2).map(|w| (w[0], w[1]))
+}
+
+/// Distinct pieces of `text` (see [`pretokenize`]) with their number of occurrences.
+pub(crate) fn count_pieces(text: &str) -> HashMap<&str, usize> {
+    let mut counts = HashMap::new();
+    for piece in pretokenize(text) {
+        *counts.entry(piece).or_default() += 1;
+    }
+    counts
+}
+
+/// Encodes `text` piece by piece, calling `encode_piece` once per distinct piece.
+pub(crate) fn encode_pieces(text: &str, encode_piece: impl Fn(&str) -> Result<Vec<usize>>) -> Result<Vec<usize>> {
+    let mut ids = Vec::new();
+    let mut seen: HashMap<&str, Range<usize>> = HashMap::new();
+    for piece in pretokenize(text) {
+        if let Some(range) = seen.get(piece) {
+            ids.extend_from_within(range.clone());
+        } else {
+            let start = ids.len();
+            ids.extend(encode_piece(piece)?);
+            seen.insert(piece, start..ids.len());
+        }
+    }
+    Ok(ids)
 }
 
 /// Applies learned merges to `ids`: the earliest-learned merge present first, until
@@ -186,11 +257,7 @@ pub(crate) fn pretokenize(text: &str) -> Vec<&str> {
 
 impl Tokenizer for BpeTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<usize>> {
-        let mut ids = Vec::new();
-        for piece in pretokenize(text) {
-            ids.extend(self.encode_piece(piece)?);
-        }
-        Ok(ids)
+        encode_pieces(text, |piece| self.encode_piece(piece))
     }
 
     fn decode(&self, ids: &[usize]) -> Result<String> {
@@ -205,6 +272,61 @@ impl Tokenizer for BpeTokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_math::Rng;
+
+    /// The definition: recount all pairs after every merge.
+    fn learn_merges_reference(
+        mut words: HashMap<Vec<usize>, usize>,
+        table: &mut impl TokenTable,
+        target: usize,
+    ) -> Vec<((usize, usize), usize)> {
+        let mut merges = Vec::new();
+        while table.size() < target {
+            let mut counts: HashMap<(usize, usize), usize> = HashMap::new();
+            for (word, &n) in &words {
+                for pair in word.windows(2) {
+                    *counts.entry((pair[0], pair[1])).or_default() += n;
+                }
+            }
+            let Some((&pair, &count)) = counts.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))) else {
+                break;
+            };
+            if count < 2 {
+                break;
+            }
+            let id = table.add_merged(pair.0, pair.1);
+            merges.push((pair, id));
+            words = words.into_iter().fold(HashMap::new(), |mut acc, (w, n)| {
+                *acc.entry(merge(&w, pair, id)).or_default() += n;
+                acc
+            });
+        }
+        merges
+    }
+
+    #[test]
+    fn incremental_training_matches_the_reference() {
+        let mut rng = Rng::new(1);
+        // few letters, so overlaps ("aaa"), ties and re-created tokens are common
+        for case in 0..300 {
+            let letters = 1 + case % 4;
+            let text: String = (0..rng.gen_range(400).unwrap())
+                .map(|_| if rng.gen_range(6).unwrap() == 0 { ' ' } else { (b'a' + rng.gen_range(letters).unwrap() as u8) as char })
+                .collect();
+            let base = super::super::CharTokenizer::from_text(&text);
+            let words: Vec<_> = count_pieces(&text).into_iter().map(|(p, n)| (base.encode(p).unwrap(), n)).collect();
+            for target in [8, 40, 1000] {
+                let (mut a, mut b) = (base.vocab().clone(), base.vocab().clone());
+                let fast = learn_merges(words.clone(), &mut a, target);
+                let slow = learn_merges_reference(words.iter().cloned().collect(), &mut b, target);
+                assert_eq!(fast, slow, "case {case}, target {target}: {text:?}");
+                assert_eq!(a, b);
+            }
+            let bpe = BpeTokenizer::train(&text, 40).unwrap();
+            let plain: Vec<usize> = pretokenize(&text).into_iter().flat_map(|p| bpe.encode_piece(p).unwrap()).collect();
+            assert_eq!(bpe.encode(&text).unwrap(), plain);
+        }
+    }
 
     #[test]
     fn pretokenize_keeps_leading_space() {

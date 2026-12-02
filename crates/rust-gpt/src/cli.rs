@@ -10,12 +10,13 @@ use std::time::Instant;
 use rust_grad::nn::Module;
 use rust_math::Rng;
 
+use crate::checkpoint::DataFingerprint;
 use crate::dataset::{load_corpus, TokenDataset};
 use crate::inference::{generate_naive, generate_with};
 use crate::model::{Gpt, GptConfig, NormPosition};
 use crate::sampling::Sampler;
 use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, CharTokenizer, Tokenizer, Utf8Stream};
-use crate::trainer::{train, TrainConfig};
+use crate::trainer::{train_resumable, TrainConfig, TrainState};
 use crate::{checkpoint, Error, Result};
 
 /// Help text.
@@ -24,6 +25,7 @@ rustgpt — a GPT written from scratch in Rust
 
 USAGE:
   rustgpt train     --data FILE [options]   train a model and save it
+  rustgpt train     --resume DIR --data FILE [--key --save-interval --log]   continue a stopped run
   rustgpt generate  --model DIR --prompt TEXT [options]
   rustgpt tokenize  (--model DIR | --data FILE) --text TEXT
   rustgpt benchmark [model options]
@@ -34,7 +36,7 @@ TOKENIZER: --tokenizer char|bpe|byte-bpe (default char)  --vocab-size N (bpe: 25
 MODEL:     --block N (64) --layers N (2) --heads N (4) --embd N (64) --dropout F (0.1) --norm pre|post
 TRAINING:  --steps N (1000) --batch N (16) --lr F (3e-3) --min-lr F (3e-4) --warmup N (100)
            --weight-decay F (0.01) --clip F (1.0, 0 = off) --eval-interval N (100) --log N (50)
-           --seed N (42) --out DIR (model)
+           --seed N (42) --out DIR (model) --save-interval N (500, 0 = only at the end)
 GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
 BENCHMARK: model options plus --batch N (4) --iters N (5)
 ALL:       --threads N (default 1; 0 = auto: all cores if that measurably helps)";
@@ -65,6 +67,21 @@ pub struct TrainArgs {
     pub model: GptConfig,
     /// Training hyper-parameters.
     pub train: TrainConfig,
+    /// Print a log line every this many steps.
+    pub log_interval: usize,
+}
+
+/// Arguments of `rustgpt train --resume`. Everything else comes from the saved run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumeArgs {
+    /// Checkpoint directory of the unfinished run.
+    pub dir: PathBuf,
+    /// The corpus file the run was started on.
+    pub data: PathBuf,
+    /// JSONL field / CSV column.
+    pub key: String,
+    /// Replaces the stored save interval (0 = only at the end).
+    pub save_interval: Option<usize>,
     /// Print a log line every this many steps.
     pub log_interval: usize,
 }
@@ -134,6 +151,8 @@ pub struct Invocation {
 pub enum Command {
     /// `rustgpt train`
     Train(TrainArgs),
+    /// `rustgpt train --resume`
+    Resume(ResumeArgs),
     /// `rustgpt generate`
     Generate(GenerateArgs),
     /// `rustgpt tokenize`
@@ -261,8 +280,22 @@ pub fn parse(args: &[String]) -> Result<Command> {
         "train" => {
             let train_flags: &[&str] = &[
                 "steps", "batch", "lr", "min-lr", "warmup", "weight-decay", "clip", "eval-interval", "log", "out",
+                "save-interval", "resume",
             ];
             let f = Flags::parse("train", rest, &[MODEL_FLAGS, DATA_FLAGS, train_flags])?;
+            if let Some(dir) = f.values.get("resume") {
+                let allowed = ["resume", "data", "key", "save-interval", "log"];
+                if let Some(k) = f.values.keys().filter(|k| !allowed.contains(&k.as_str())).min() {
+                    return Err(Error::Config(format!("train: --{k} cannot be changed with --resume")));
+                }
+                return Ok(Command::Resume(ResumeArgs {
+                    dir: dir.into(),
+                    data: f.required("data")?.into(),
+                    key: f.get("key", "text".to_string())?,
+                    save_interval: f.opt("save-interval")?,
+                    log_interval: f.get::<usize>("log", 50)?.max(1),
+                }));
+            }
             let clip: f64 = f.get("clip", 1.0)?;
             let defaults = TrainConfig::default();
             let train = TrainConfig {
@@ -276,6 +309,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 eval_interval: f.get("eval-interval", defaults.eval_interval)?,
                 eval_batches: defaults.eval_batches,
                 seed: f.get("seed", 42)?,
+                save_interval: Some(f.get("save-interval", 500)?).filter(|&n| n > 0),
             };
             train.validate()?;
             Ok(Command::Train(TrainArgs {
@@ -358,6 +392,7 @@ pub fn run(command: Command, out: &mut dyn Write) -> Result<()> {
     match command {
         Command::Help => writeln!(out, "{USAGE}")?,
         Command::Train(a) => run_train(a, out)?,
+        Command::Resume(a) => run_resume(a, out)?,
         Command::Generate(a) => run_generate(a, out)?,
         Command::Tokenize(a) => run_tokenize(a, out)?,
         Command::Benchmark(a) => run_benchmark(a, out)?,
@@ -366,10 +401,15 @@ pub fn run(command: Command, out: &mut dyn Write) -> Result<()> {
 }
 
 fn run_train(a: TrainArgs, out: &mut dyn Write) -> Result<()> {
+    if checkpoint::has_training(&a.out) {
+        return Err(Error::Config(format!(
+            "{0} holds an unfinished run: continue it with --resume {0}, or choose another --out",
+            a.out.display()
+        )));
+    }
     let text = load_corpus(&a.data, &a.key)?;
     let tokenizer = build_tokenizer(&text, a.tokenizer)?;
     let data = TokenDataset::new(tokenizer.encode(&text)?);
-    let (train_set, val_set) = data.split(0.9)?;
     let config = GptConfig { vocab_size: tokenizer.vocab_size(), ..a.model };
     let gpt = Gpt::<f32>::new(config)?;
     writeln!(
@@ -380,34 +420,71 @@ fn run_train(a: TrainArgs, out: &mut dyn Write) -> Result<()> {
         tokenizer.vocab_size(),
         gpt.num_parameters()
     )?;
-    let start = Instant::now();
-    let mut write_err = None;
-    let logs = train(&gpt, &train_set, Some(&val_set), &a.train, |log| {
-        if log.step % a.log_interval == 0 || log.val_loss.is_some() {
-            let val = log.val_loss.map_or(String::new(), |v| format!("  val {v:.4}"));
-            if let Err(e) = writeln!(
-                out,
-                "step {:>5}  loss {:.4}{val}  lr {:.2e}  |g| {:.3}",
-                log.step, log.train_loss, log.learning_rate, log.grad_norm
-            ) {
-                write_err.get_or_insert(e);
-            }
-        }
-    })?;
-    if let Some(e) = write_err {
-        return Err(e.into());
+    let job = TrainJob { gpt, tokenizer, data, config: a.train, dir: a.out, log_interval: a.log_interval };
+    job.run(None, out)
+}
+
+fn run_resume(a: ResumeArgs, out: &mut dyn Write) -> Result<()> {
+    let run = checkpoint::load_training::<f32>(&a.dir)?;
+    let data = TokenDataset::new(run.tokenizer.encode(&load_corpus(&a.data, &a.key)?)?);
+    if DataFingerprint::new(data.tokens()) != run.data {
+        return Err(Error::Data(format!("{} is not the corpus this run was started on", a.data.display())));
     }
-    checkpoint::save(&a.out, &gpt, &tokenizer)?;
-    let last = logs.last().expect("at least one step");
-    writeln!(
-        out,
-        "done in {:.1?}: final loss {:.4}{}; saved to {}",
-        start.elapsed(),
-        last.train_loss,
-        last.val_loss.map_or(String::new(), |v| format!(", val {v:.4}")),
-        a.out.display()
-    )?;
-    Ok(())
+    let mut config = run.config;
+    if let Some(n) = a.save_interval {
+        config.save_interval = Some(n).filter(|&n| n > 0);
+    }
+    writeln!(out, "resuming at step {} of {}, model: {} parameters", run.state.step, config.steps, run.gpt.num_parameters())?;
+    let job = TrainJob { gpt: run.gpt, tokenizer: run.tokenizer, data, config, dir: a.dir, log_interval: a.log_interval };
+    job.run(Some(run.state), out)
+}
+
+/// A training run, fresh or resumed.
+struct TrainJob {
+    gpt: Gpt<f32>,
+    tokenizer: AnyTokenizer,
+    data: TokenDataset,
+    config: TrainConfig,
+    dir: PathBuf,
+    log_interval: usize,
+}
+
+impl TrainJob {
+    fn run(&self, resume: Option<TrainState<f32>>, out: &mut dyn Write) -> Result<()> {
+        let (train_set, val_set) = self.data.split(0.9)?;
+        let fingerprint = DataFingerprint::new(self.data.tokens());
+        let start = Instant::now();
+        let mut write_err = None;
+        let on_save = |state: &TrainState<f32>| {
+            checkpoint::save_training(&self.dir, &self.gpt, &self.tokenizer, &self.config, fingerprint, state)
+        };
+        let logs = train_resumable(&self.gpt, &train_set, Some(&val_set), &self.config, resume, |log| {
+            if log.step % self.log_interval == 0 || log.val_loss.is_some() {
+                let val = log.val_loss.map_or(String::new(), |v| format!("  val {v:.4}"));
+                if let Err(e) = writeln!(
+                    out,
+                    "step {:>5}  loss {:.4}{val}  lr {:.2e}  |g| {:.3}",
+                    log.step, log.train_loss, log.learning_rate, log.grad_norm
+                ) {
+                    write_err.get_or_insert(e);
+                }
+            }
+        }, on_save)?;
+        if let Some(e) = write_err {
+            return Err(e.into());
+        }
+        checkpoint::save(&self.dir, &self.gpt, &self.tokenizer)?;
+        let last = logs.last().expect("at least one step");
+        writeln!(
+            out,
+            "done in {:.1?}: final loss {:.4}{}; saved to {}",
+            start.elapsed(),
+            last.train_loss,
+            last.val_loss.map_or(String::new(), |v| format!(", val {v:.4}")),
+            self.dir.display()
+        )?;
+        Ok(())
+    }
 }
 
 fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {

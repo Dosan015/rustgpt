@@ -15,18 +15,38 @@
 //! per tensor:  rank u32 | dims u64 × rank | elements (f32 or f64) × Π dims
 //! ```
 
+//!
+//! While a run is in progress, [`save_training`] adds `train_state.bin`, which holds
+//! everything needed to continue it (including its own copy of the other files, so one
+//! atomic rename publishes a consistent state). [`save`] removes it: the run is complete.
+//!
+//! ```text
+//! magic "RGTS" | version u32 = 1 | dtype u8
+//! config.json, vocab.json, weights.bin   (u64 length + bytes, each)
+//! TrainConfig | data length, fingerprint u64 | step u64 | batch RNG
+//! dropout RNG count u32, RNGs | AdamW steps u32
+//! per parameter: present u8 | m elements | v elements
+//! FNV-1a u64 checksum of everything above
+//! ```
+
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use rust_grad::nn::Module;
-use rust_math::{DType, Float, Tensor};
+use rust_grad::optim::AdamWState;
+use rust_math::{DType, Float, RngState, Tensor};
 
 use crate::model::{Gpt, GptConfig};
 use crate::tokenizer::AnyTokenizer;
+use crate::trainer::{TrainConfig, TrainState};
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 4] = b"RGPT";
 const VERSION: u32 = 1;
+const STATE_MAGIC: &[u8; 4] = b"RGTS";
+const STATE_VERSION: u32 = 1;
+const STATE_FILE: &str = "train_state.bin";
 
 /// Serialises all parameters of `gpt` into the `weights.bin` format.
 pub fn weights_to_bytes<T: Float>(gpt: &Gpt<T>) -> Vec<u8> {
@@ -44,15 +64,19 @@ pub fn weights_to_bytes<T: Float>(gpt: &Gpt<T>) -> Vec<u8> {
         for d in dims {
             out.extend_from_slice(&(d as u64).to_le_bytes());
         }
-        for &x in value.iter() {
-            if f64_file {
-                out.extend_from_slice(&x.to_f64().to_le_bytes());
-            } else {
-                out.extend_from_slice(&(x.to_f64() as f32).to_le_bytes());
-            }
-        }
+        put_elements(&mut out, &value);
     }
     out
+}
+
+fn put_elements<T: Float>(out: &mut Vec<u8>, t: &Tensor<T>) {
+    for &x in t.iter() {
+        if T::DTYPE == DType::F64 {
+            out.extend_from_slice(&x.to_f64().to_le_bytes());
+        } else {
+            out.extend_from_slice(&(x.to_f64() as f32).to_le_bytes());
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -62,7 +86,7 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.bytes.len() < n {
-            return Err(Error::Format("weights.bin is truncated".into()));
+            return Err(Error::Format("file is truncated".into()));
         }
         let (head, rest) = self.bytes.split_at(n);
         self.bytes = rest;
@@ -75,6 +99,49 @@ impl<'a> Reader<'a> {
 
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+    }
+
+    fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+
+    fn flag(&mut self) -> Result<bool> {
+        match self.take(1)?[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            b => Err(Error::Format(format!("invalid flag byte {b}"))),
+        }
+    }
+
+    fn blob(&mut self) -> Result<&'a [u8]> {
+        let n = usize::try_from(self.u64()?).map_err(|_| Error::Format("file is truncated".into()))?;
+        self.take(n)
+    }
+
+    fn text(&mut self) -> Result<&'a str> {
+        std::str::from_utf8(self.blob()?).map_err(|_| Error::Format("embedded text is not UTF-8".into()))
+    }
+
+    fn rng(&mut self) -> Result<RngState> {
+        let words = [self.u64()?, self.u64()?, self.u64()?, self.u64()?];
+        let pending = self.flag()?;
+        let z = self.f64()?;
+        Ok(RngState { words, spare_normal: pending.then_some(z) })
+    }
+
+    fn elements<T: Float>(&mut self, n: usize, f64_file: bool) -> Result<Vec<T>> {
+        let width = if f64_file { 8 } else { 4 };
+        Ok(self
+            .take(n * width)?
+            .chunks_exact(width)
+            .map(|c| {
+                T::from_f64(if f64_file {
+                    f64::from_le_bytes(c.try_into().expect("8 bytes"))
+                } else {
+                    f32::from_le_bytes(c.try_into().expect("4 bytes")) as f64
+                })
+            })
+            .collect())
     }
 }
 
@@ -112,18 +179,7 @@ pub fn load_weights_from_bytes<T: Float>(gpt: &Gpt<T>, bytes: &[u8]) -> Result<(
             return Err(Error::Format(format!("tensor {i} has shape {dims:?}, model expects {expected:?}")));
         }
         let n: usize = dims.iter().product();
-        let width = if f64_file { 8 } else { 4 };
-        let raw = r.take(n * width)?;
-        let data: Vec<T> = raw
-            .chunks_exact(width)
-            .map(|c| {
-                T::from_f64(if f64_file {
-                    f64::from_le_bytes(c.try_into().expect("8 bytes"))
-                } else {
-                    f32::from_le_bytes(c.try_into().expect("4 bytes")) as f64
-                })
-            })
-            .collect();
+        let data = r.elements(n, f64_file)?;
         tensors.push(Tensor::new(dims, data)?);
     }
     if !r.bytes.is_empty() {
@@ -135,12 +191,32 @@ pub fn load_weights_from_bytes<T: Float>(gpt: &Gpt<T>, bytes: &[u8]) -> Result<(
     Ok(())
 }
 
-/// Writes `config.json`, `vocab.json` and `weights.bin` into `dir` (created if needed).
+/// Writes `config.json`, `vocab.json` and `weights.bin` into `dir` (created if needed),
+/// and removes the `train_state.bin` of an unfinished run.
 ///
 /// # Errors
 /// [`Error::Io`] on write failure; [`Error::Config`] if the config cannot be stored
 /// or the tokenizer's vocabulary size differs from the model's.
 pub fn save<T: Float>(dir: impl AsRef<Path>, gpt: &Gpt<T>, tokenizer: &AnyTokenizer) -> Result<()> {
+    write_model(dir.as_ref(), gpt, tokenizer)?;
+    match fs::remove_file(dir.as_ref().join(STATE_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Writes `bytes` to a temporary file and renames it, so that a crash leaves either the
+/// old or the new contents.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn check_vocab<T: Float>(gpt: &Gpt<T>, tokenizer: &AnyTokenizer) -> Result<()> {
     use crate::tokenizer::Tokenizer;
     if tokenizer.vocab_size() != gpt.config().vocab_size {
         return Err(Error::Config(format!(
@@ -149,12 +225,200 @@ pub fn save<T: Float>(dir: impl AsRef<Path>, gpt: &Gpt<T>, tokenizer: &AnyTokeni
             gpt.config().vocab_size
         )));
     }
+    Ok(())
+}
+
+fn write_model<T: Float>(dir: &Path, gpt: &Gpt<T>, tokenizer: &AnyTokenizer) -> Result<()> {
+    check_vocab(gpt, tokenizer)?;
+    let config = gpt.config().to_json()?;
+    fs::create_dir_all(dir)?;
+    write_atomic(&dir.join("config.json"), config.as_bytes())?;
+    write_atomic(&dir.join("vocab.json"), tokenizer.to_json().as_bytes())?;
+    write_atomic(&dir.join("weights.bin"), &weights_to_bytes(gpt))
+}
+
+/// Identifies a training corpus, so that a run is not continued on different data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataFingerprint {
+    /// Number of tokens.
+    pub len: u64,
+    /// FNV-1a hash of the token ids.
+    pub hash: u64,
+}
+
+impl DataFingerprint {
+    /// Fingerprint of a token sequence.
+    pub fn new(tokens: &[usize]) -> Self {
+        let hash = tokens.iter().fold(FNV_OFFSET, |h, &t| fnv1a(h, &(t as u64).to_le_bytes()));
+        Self { len: tokens.len() as u64, hash }
+    }
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv1a(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// An unfinished training run, as restored by [`load_training`].
+#[derive(Debug)]
+pub struct TrainingRun<T: Float> {
+    /// The model with the weights at [`TrainState::step`].
+    pub gpt: Gpt<T>,
+    /// The tokenizer the corpus was encoded with.
+    pub tokenizer: AnyTokenizer,
+    /// Training hyper-parameters.
+    pub config: TrainConfig,
+    /// The corpus the run was started on.
+    pub data: DataFingerprint,
+    /// Optimiser and generators.
+    pub state: TrainState<T>,
+}
+
+/// Returns `true` if `dir` holds an unfinished training run.
+pub fn has_training(dir: impl AsRef<Path>) -> bool {
+    dir.as_ref().join(STATE_FILE).exists()
+}
+
+fn put_blob(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_u64(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn put_u64(out: &mut Vec<u8>, x: u64) {
+    out.extend_from_slice(&x.to_le_bytes());
+}
+
+fn put_rng(out: &mut Vec<u8>, s: &RngState) {
+    for w in s.words {
+        put_u64(out, w);
+    }
+    out.push(u8::from(s.spare_normal.is_some()));
+    put_u64(out, s.spare_normal.unwrap_or(0.0).to_bits());
+}
+
+/// Saves an unfinished run: `train_state.bin` first, then the files of [`save`] so that
+/// the current weights can already be used for generation.
+///
+/// # Errors
+/// As [`save`].
+pub fn save_training<T: Float>(
+    dir: impl AsRef<Path>,
+    gpt: &Gpt<T>,
+    tokenizer: &AnyTokenizer,
+    config: &TrainConfig,
+    data: DataFingerprint,
+    state: &TrainState<T>,
+) -> Result<()> {
+    check_vocab(gpt, tokenizer)?;
+    let mut out = Vec::new();
+    out.extend_from_slice(STATE_MAGIC);
+    out.extend_from_slice(&STATE_VERSION.to_le_bytes());
+    out.push(u8::from(T::DTYPE == DType::F64));
+    put_blob(&mut out, gpt.config().to_json()?.as_bytes());
+    put_blob(&mut out, tokenizer.to_json().as_bytes());
+    put_blob(&mut out, &weights_to_bytes(gpt));
+    for n in [config.steps, config.batch_size, config.warmup_steps, config.eval_interval, config.eval_batches] {
+        put_u64(&mut out, n as u64);
+    }
+    put_u64(&mut out, config.save_interval.unwrap_or(0) as u64);
+    put_u64(&mut out, config.seed);
+    // 0 stands for "no clipping"; `validate` rejects it as a real threshold
+    for x in [config.learning_rate, config.min_learning_rate, config.weight_decay, config.grad_clip.unwrap_or(0.0)] {
+        put_u64(&mut out, x.to_bits());
+    }
+    put_u64(&mut out, data.len);
+    put_u64(&mut out, data.hash);
+    put_u64(&mut out, state.step as u64);
+    put_rng(&mut out, &state.rng);
+    out.extend_from_slice(&(state.dropout.len() as u32).to_le_bytes());
+    for s in &state.dropout {
+        put_rng(&mut out, s);
+    }
+    out.extend_from_slice(&(state.optimizer.steps as u32).to_le_bytes());
+    for moments in &state.optimizer.moments {
+        out.push(u8::from(moments.is_some()));
+        if let Some((m, v)) = moments {
+            put_elements(&mut out, m);
+            put_elements(&mut out, v);
+        }
+    }
+    let sum = fnv1a(FNV_OFFSET, &out);
+    put_u64(&mut out, sum);
     let dir = dir.as_ref();
     fs::create_dir_all(dir)?;
-    fs::write(dir.join("config.json"), gpt.config().to_json()?)?;
-    fs::write(dir.join("vocab.json"), tokenizer.to_json())?;
-    fs::write(dir.join("weights.bin"), weights_to_bytes(gpt))?;
-    Ok(())
+    write_atomic(&dir.join(STATE_FILE), &out)?;
+    write_model(dir, gpt, tokenizer)
+}
+
+/// Restores a run saved by [`save_training`]. Only `train_state.bin` is read.
+///
+/// # Errors
+/// [`Error::Io`] if the file cannot be read, [`Error::Format`] if it is corrupt or of a
+/// different element type, [`Error::Config`] for invalid stored hyper-parameters.
+pub fn load_training<T: Float>(dir: impl AsRef<Path>) -> Result<TrainingRun<T>> {
+    let bytes = fs::read(dir.as_ref().join(STATE_FILE))?;
+    let Some((body, sum)) = bytes.split_last_chunk::<8>() else {
+        return Err(Error::Format("file is truncated".into()));
+    };
+    let mut r = Reader { bytes: body };
+    if r.take(4)? != STATE_MAGIC {
+        return Err(Error::Format("not a train_state.bin file (bad magic)".into()));
+    }
+    let version = r.u32()?;
+    if version != STATE_VERSION {
+        return Err(Error::Format(format!("unsupported train_state.bin version {version}")));
+    }
+    if fnv1a(FNV_OFFSET, body) != u64::from_le_bytes(*sum) {
+        return Err(Error::Format("train_state.bin is corrupt (checksum mismatch)".into()));
+    }
+    let f64_file = r.flag()?;
+    if f64_file != (T::DTYPE == DType::F64) {
+        return Err(Error::Format("train_state.bin has a different element type".into()));
+    }
+    let gpt = Gpt::new(GptConfig::from_json(r.text()?)?)?;
+    let tokenizer = AnyTokenizer::from_json(r.text()?)?;
+    check_vocab(&gpt, &tokenizer)?;
+    load_weights_from_bytes(&gpt, r.blob()?)?;
+    let mut size = || r.u64().map(|n| n as usize);
+    let (steps, batch_size, warmup_steps, eval_interval, eval_batches) = (size()?, size()?, size()?, size()?, size()?);
+    let save_interval = Some(size()?).filter(|&n| n > 0);
+    let config = TrainConfig {
+        steps,
+        batch_size,
+        warmup_steps,
+        eval_interval,
+        eval_batches,
+        save_interval,
+        seed: r.u64()?,
+        learning_rate: r.f64()?,
+        min_learning_rate: r.f64()?,
+        weight_decay: r.f64()?,
+        grad_clip: Some(r.f64()?).filter(|&c| c != 0.0),
+    };
+    config.validate()?;
+    let data = DataFingerprint { len: r.u64()?, hash: r.u64()? };
+    let step = r.u64()? as usize;
+    let rng = r.rng()?;
+    let dropout = (0..r.u32()?).map(|_| r.rng()).collect::<Result<Vec<_>>>()?;
+    let opt_steps = r.u32()? as i32;
+    let mut moments = Vec::new();
+    for p in gpt.parameters() {
+        if !r.flag()? {
+            moments.push(None);
+            continue;
+        }
+        let dims = p.shape().dims();
+        let n = dims.iter().product();
+        let m = Tensor::new(dims.clone(), r.elements(n, f64_file)?)?;
+        let v = Tensor::new(dims, r.elements(n, f64_file)?)?;
+        moments.push(Some((m, v)));
+    }
+    if !r.bytes.is_empty() {
+        return Err(Error::Format(format!("{} unexpected trailing bytes", r.bytes.len())));
+    }
+    let optimizer = AdamWState { steps: opt_steps, moments };
+    Ok(TrainingRun { gpt, tokenizer, config, data, state: TrainState { step, rng, optimizer, dropout } })
 }
 
 /// Loads a checkpoint written by [`save`].

@@ -175,3 +175,22 @@ fn seeded_init_is_reproducible() {
     let b = Matrix::<f32>::xavier_uniform(16, 16, &mut Rng::new(99)).unwrap();
     assert_eq!(a, b);
 }
+
+#[test]
+fn state_roundtrip_continues_the_stream() {
+    use rust_math::RngState;
+    let mut a = Rng::new(7);
+    let _ = a.normal(0.0f64, 1.0).unwrap(); // leaves a spare sample pending
+    assert!(a.state().spare_normal.is_some());
+    let mut b = Rng::from_state(a.state()).unwrap();
+    for _ in 0..3 {
+        assert_eq!(a.normal(0.0f64, 1.0), b.normal(0.0f64, 1.0));
+        assert_eq!(a.next_u64(), b.next_u64());
+    }
+    for bad in [
+        RngState { words: [0; 4], spare_normal: None },
+        RngState { words: [1; 4], spare_normal: Some(f64::NAN) },
+    ] {
+        assert!(matches!(Rng::from_state(bad), Err(MathError::InvalidArgument { .. })));
+    }
+}

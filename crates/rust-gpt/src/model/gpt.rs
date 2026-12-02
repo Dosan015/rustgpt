@@ -134,6 +134,11 @@ pub(crate) struct Parts<'a, T: Float> {
 }
 
 impl<T: Float> Gpt<T> {
+    /// Every dropout layer, in a fixed order.
+    pub(crate) fn dropouts(&self) -> Vec<&Dropout<T>> {
+        std::iter::once(&self.dropout).chain(self.blocks.iter().flat_map(Block::dropouts)).collect()
+    }
+
     pub(crate) fn parts(&self) -> Parts<'_, T> {
         Parts {
             token_embedding: &self.token_embedding,

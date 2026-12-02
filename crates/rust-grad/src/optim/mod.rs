@@ -3,7 +3,7 @@
 mod adamw;
 mod sgd;
 
-pub use adamw::AdamW;
+pub use adamw::{AdamW, AdamWState, Moments};
 pub use sgd::Sgd;
 
 use rust_math::{Float, MathError, Result};

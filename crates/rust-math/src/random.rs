@@ -14,6 +14,15 @@ pub struct Rng {
     spare_normal: Option<f64>,
 }
 
+/// A snapshot of an [`Rng`], for saving and restoring its position in the stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RngState {
+    /// The xoshiro256** state words (not all zero).
+    pub words: [u64; 4],
+    /// The second Box–Muller sample, if one is pending.
+    pub spare_normal: Option<f64>,
+}
+
 impl Default for Rng {
     /// Creates a generator with seed 42.
     fn default() -> Self {
@@ -33,6 +42,23 @@ impl Rng {
             z ^ (z >> 31)
         };
         Self { state: [next(), next(), next(), next()], spare_normal: None }
+    }
+
+    /// Returns a snapshot from which [`Rng::from_state`] continues the same stream.
+    pub fn state(&self) -> RngState {
+        RngState { words: self.state, spare_normal: self.spare_normal }
+    }
+
+    /// Creates a generator that continues the stream at `state`.
+    ///
+    /// # Errors
+    /// [`MathError::InvalidArgument`] if all words are zero (the generator would be stuck)
+    /// or the pending sample is not finite.
+    pub fn from_state(state: RngState) -> Result<Self> {
+        if state.words == [0; 4] || state.spare_normal.is_some_and(|z| !z.is_finite()) {
+            return Err(invalid("invalid random generator state".into()));
+        }
+        Ok(Self { state: state.words, spare_normal: state.spare_normal })
     }
 
     /// Returns the next 64 random bits.

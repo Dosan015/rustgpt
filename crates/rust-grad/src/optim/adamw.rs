@@ -1,4 +1,4 @@
-use rust_math::{Float, Result, Tensor};
+use rust_math::{Float, MathError, Result, Tensor};
 
 use super::{check_non_negative, check_unit, zero_all, Optimizer};
 use crate::var::Var;
@@ -22,7 +22,19 @@ pub struct AdamW<T: Float> {
     eps: T,
     weight_decay: T,
     t: i32,
-    moments: Vec<Option<(Tensor<T>, Tensor<T>)>>,
+    moments: Vec<Option<Moments<T>>>,
+}
+
+/// First and second moment `(m, v)` of one parameter.
+pub type Moments<T> = (Tensor<T>, Tensor<T>);
+
+/// The part of [`AdamW`] that changes during training, for saving and restoring.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdamWState<T: Float> {
+    /// Number of steps taken.
+    pub steps: i32,
+    /// Moments per parameter; `None` if the parameter never had a gradient.
+    pub moments: Vec<Option<Moments<T>>>,
 }
 
 impl<T: Float> AdamW<T> {
@@ -74,6 +86,37 @@ impl<T: Float> AdamW<T> {
         check_non_negative("weight_decay", weight_decay)?;
         self.weight_decay = weight_decay;
         Ok(self)
+    }
+
+    /// Snapshot of the step count and moments (hyper-parameters are not included).
+    pub fn state(&self) -> AdamWState<T> {
+        AdamWState { steps: self.t, moments: self.moments.clone() }
+    }
+
+    /// Restores a snapshot taken with [`AdamW::state`]. Nothing changes on error.
+    ///
+    /// # Errors
+    /// * [`MathError::InvalidArgument`] if the step count is negative.
+    /// * [`MathError::DimensionMismatch`] if the number of parameters differs.
+    /// * [`MathError::ShapeMismatch`] if a moment does not have its parameter's shape.
+    pub fn load_state(&mut self, state: AdamWState<T>) -> Result<()> {
+        if state.steps < 0 {
+            return Err(MathError::InvalidArgument { reason: format!("step count must be >= 0, got {}", state.steps) });
+        }
+        if state.moments.len() != self.params.len() {
+            return Err(MathError::DimensionMismatch { expected: self.params.len(), found: state.moments.len() });
+        }
+        for (p, moments) in self.params.iter().zip(&state.moments) {
+            let Some((m, v)) = moments else { continue };
+            for t in [m, v] {
+                if *t.shape() != p.shape() {
+                    return Err(MathError::ShapeMismatch { expected: p.shape(), found: t.shape().clone() });
+                }
+            }
+        }
+        self.t = state.steps;
+        self.moments = state.moments;
+        Ok(())
     }
 
     /// Number of steps taken so far.

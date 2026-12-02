@@ -20,14 +20,14 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.14.0 is done (v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.15.0 is done (v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
   dot/matmul (including batched), transpose/permute/reshape/broadcast_to, the `Float` trait,
   reductions, exp/ln/sqrt/powf/tanh/abs, a deterministic `Rng` with initialisers, and
   concat/stack/narrow/split/chunk.
-- `rust-grad` v0.9.0 is done (v0.9.0: one-product weight gradients; v0.8.0: GELU/softmax on `exp_slice`, `gelu_slice`; v0.7.0 adds `gelu_scalar` and `LayerNorm::eps`) (stages 2–5, plus `set_grad`, `clip_grad_norm`, `no_grad`, fused
+- `rust-grad` v0.10.0 is done (v0.10.0: `AdamW`/`Dropout` state; v0.9.0: one-product weight gradients; v0.8.0: GELU/softmax on `exp_slice`, `gelu_slice`; v0.7.0 adds `gelu_scalar` and `LayerNorm::eps`) (stages 2–5, plus `set_grad`, `clip_grad_norm`, `no_grad`, fused
   softmax/log_softmax/`layer_norm`, an exp-based GELU, `matmul_nt`, and a transpose-free
   matmul backward): autograd `Var` + `gradcheck`; nn (`Module`,
   `Linear`, `Embedding`, `LayerNorm`, `Dropout`, `Activation`, `causal_mask`,
@@ -50,8 +50,11 @@ v0.1.0 deliberately had no arithmetic.
   `tests/decoder_test.rs` checks this.
 - A 2.2M-parameter model was trained on Kazakh Wikipedia on Fedora (val 2.98, SPEC §5b).
   `data/` and `models/` are git-ignored and exist only on that machine.
-- The proposed next work is mid-run checkpoint/resume (`train` saves only at the end) and
-  faster BPE training (SPEC §5b).
+- `rust-gpt` v0.5.0 (with `rust-math` v0.15.0 `RngState`, `rust-grad` v0.10.0 `AdamWState`):
+  mid-run checkpoints and `train --resume`.
+- `rust-gpt` v0.5.1: incremental BPE training (≈50×) and cached encoding. Merges must stay
+  identical to `learn_merges_reference` in `bpe.rs`: saved vocabularies depend on it.
+- The proposed next work is a larger model on the Kazakh corpus (SPEC §5b).
   Confirm the direction with the user before starting.
 
 ## Commands
@@ -149,6 +152,9 @@ The user works on two machines.
 - `weights.bin` is versioned (`RGPT`, v1). Changing the layout or the
   `Module::parameters()` order breaks saved models: bump the version and keep a loader
   for v1. Loading validates everything before touching the model.
+- Resumed training must stay **bit-identical** to an uninterrupted run
+  (`tests/resume_test.rs`). Any new training state (a generator, an optimiser buffer, a
+  `TrainConfig` field) must go into `TrainState`/`train_state.bin`, with a version bump.
 - CLI parsing is pure (`cli::parse`) and is tested in `tests/cli_test.rs`, including an
   end-to-end train → generate run. Every new flag needs a parse test.
 - Reserved keyword: `gen` cannot be used as an identifier (edition 2024).
@@ -208,7 +214,7 @@ The user works on two machines.
 - `rustgpt benchmark` on glibc is dominated by page faults (heap trimmed on every graph
   drop), and changes of allocation pattern move it either way. Compare real `train` runs
   (user time), or set `MALLOC_TRIM_THRESHOLD_` and `MALLOC_MMAP_THRESHOLD_` very high.
-- The phone has not yet run v0.13.0/v0.14.0 (`cargo test`, `profile_ops`): do that first there.
+- The phone has not yet run v0.13.0–v0.15.0 (`cargo test`, `profile_ops`): do that first there.
 
 ## Known open items
 

@@ -3,6 +3,10 @@
 RustGPT-тың тензор деңгейіндегі autograd жүйесі (reverse-mode). Ол `rust-math` үстіне құрылған.
 **Тек Rust Standard Library** қолданылады.
 
+## v0.10.0 — оқыту күйін сақтау
+
+- `AdamW::state`/`load_state` (`AdamWState`), `Dropout::rng_state`/`set_rng_state`.
+
 ## v0.9.0 — оқытуды жылдамдату
 
 - `matmul` backward-ы: ортақ салмақтың градиенті бір көбейтіндімен (`matmul_tn_sum`) есептеледі, batch сайынғы аралық матрицалар жоқ.
