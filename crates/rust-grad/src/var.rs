@@ -42,6 +42,29 @@ impl<T: Float> Drop for Node<T> {
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static GRAD_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Runs `f` without recording a graph: every operation inside returns a constant,
+/// saving the memory and time of autograd bookkeeping (use it for inference). The
+/// previous mode is restored afterwards, also if `f` panics. Per thread; nests.
+pub fn no_grad<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GRAD_ENABLED.with(|g| g.set(self.0));
+        }
+    }
+    let _restore = Restore(GRAD_ENABLED.with(|g| g.replace(false)));
+    f()
+}
+
+/// Returns `false` inside [`no_grad`].
+pub fn is_grad_enabled() -> bool {
+    GRAD_ENABLED.with(|g| g.get())
+}
+
 /// A tensor that records the operations producing it, so gradients can flow back.
 ///
 /// Cloning a `Var` is cheap and yields a handle to the **same** node.
@@ -72,13 +95,14 @@ impl<T: Float> Var<T> {
     }
 
     /// Creates the result of an operation. A graph edge is recorded only if some
-    /// parent requires a gradient; otherwise the result is a constant leaf.
+    /// parent requires a gradient and we are not inside [`no_grad`]; otherwise the
+    /// result is a constant leaf.
     pub(crate) fn from_op(
         value: Tensor<T>,
         parents: Vec<Var<T>>,
         backward: impl Fn(&Tensor<T>, &[&Tensor<T>], &Tensor<T>) -> Result<Vec<Tensor<T>>> + 'static,
     ) -> Self {
-        if !parents.iter().any(Var::requires_grad) {
+        if !is_grad_enabled() || !parents.iter().any(Var::requires_grad) {
             return Self::constant(value);
         }
         Self(Rc::new(Node {
@@ -136,6 +160,21 @@ impl<T: Float> Var<T> {
     /// Clears the accumulated gradient.
     pub fn zero_grad(&self) {
         *self.0.grad.borrow_mut() = None;
+    }
+
+    /// Replaces the accumulated gradient (e.g. after clipping). `None` clears it.
+    ///
+    /// # Errors
+    /// [`MathError::ShapeMismatch`] if the gradient's shape differs from the value's.
+    pub fn set_grad(&self, grad: Option<Tensor<T>>) -> Result<()> {
+        if let Some(g) = &grad {
+            let shape = self.shape();
+            if g.shape() != &shape {
+                return Err(MathError::ShapeMismatch { expected: shape, found: g.shape().clone() });
+            }
+        }
+        *self.0.grad.borrow_mut() = grad;
+        Ok(())
     }
 
     /// Replaces a leaf's value, e.g. for an optimiser update.

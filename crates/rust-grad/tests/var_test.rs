@@ -148,3 +148,38 @@ fn works_with_f32() {
     x.tanh().gelu().relu().sum().unwrap().backward().unwrap();
     assert_eq!(x.grad().unwrap().len(), 2);
 }
+
+#[test]
+fn set_grad_checks_shape() {
+    let x = Var::param(v(&[1.0, 2.0]));
+    x.set_grad(Some(v(&[5.0, 6.0]))).unwrap();
+    assert_eq!(x.grad().unwrap().as_slice(), &[5.0, 6.0]);
+    assert_eq!(
+        x.set_grad(Some(v(&[1.0]))),
+        Err(MathError::ShapeMismatch { expected: Shape::Vector(2), found: Shape::Vector(1) })
+    );
+    x.set_grad(None).unwrap();
+    assert!(x.grad().is_none());
+}
+
+#[test]
+fn no_grad_records_nothing_and_restores() {
+    use rust_grad::{is_grad_enabled, no_grad};
+    let x = Var::param(v(&[2.0]));
+    assert!(is_grad_enabled());
+    let y = no_grad(|| {
+        assert!(!is_grad_enabled());
+        let inner = no_grad(|| x.mul(&x).unwrap()); // nesting
+        assert!(!is_grad_enabled(), "inner no_grad does not re-enable");
+        inner.exp()
+    });
+    assert!(is_grad_enabled());
+    assert!(!y.requires_grad() && y.is_leaf());
+    assert_eq!(y.value().as_slice(), &[4f64.exp()]);
+    assert!(x.mul(&x).unwrap().requires_grad(), "recording resumes");
+
+    // restored even when the closure panics
+    let r = std::panic::catch_unwind(|| no_grad(|| panic!("boom")));
+    assert!(r.is_err());
+    assert!(is_grad_enabled());
+}

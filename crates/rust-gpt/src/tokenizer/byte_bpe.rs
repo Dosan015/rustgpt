@@ -1,0 +1,189 @@
+use std::collections::HashMap;
+
+use super::bpe::{apply_merges, learn_merges, pretokenize, TokenTable};
+use super::Tokenizer;
+use crate::{Error, Result};
+
+/// Byte-level byte-pair encoding (as in GPT-2).
+///
+/// The base vocabulary is all 256 byte values, so **any** text can be encoded, including
+/// characters never seen in training. Merged tokens are byte sequences; a token may
+/// therefore end in the middle of a multi-byte UTF-8 character (decode the whole
+/// sequence, or stream with [`Utf8Stream`]).
+///
+/// Ids `0..256` are the bytes `0x00..=0xFF`; learned merges follow.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ByteBpeTokenizer {
+    tokens: Vec<Vec<u8>>,
+    merges: Vec<((usize, usize), usize)>,
+    ranks: HashMap<(usize, usize), usize>,
+}
+
+#[derive(Default)]
+struct ByteTable {
+    tokens: Vec<Vec<u8>>,
+    index: HashMap<Vec<u8>, usize>,
+}
+
+impl ByteTable {
+    fn with_bytes() -> Self {
+        let mut t = Self::default();
+        for b in 0..=255u8 {
+            t.push(vec![b]);
+        }
+        t
+    }
+
+    fn push(&mut self, token: Vec<u8>) -> usize {
+        if let Some(&id) = self.index.get(&token) {
+            return id;
+        }
+        let id = self.tokens.len();
+        self.index.insert(token.clone(), id);
+        self.tokens.push(token);
+        id
+    }
+}
+
+impl TokenTable for ByteTable {
+    fn size(&self) -> usize {
+        self.tokens.len()
+    }
+
+    fn add_merged(&mut self, a: usize, b: usize) -> usize {
+        let token = [self.tokens[a].as_slice(), &self.tokens[b]].concat();
+        self.push(token)
+    }
+}
+
+impl ByteBpeTokenizer {
+    /// Learns merges from `text` until there are `vocab_size` tokens (or no pair occurs
+    /// twice). Deterministic.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `vocab_size < 256`.
+    pub fn train(text: &str, vocab_size: usize) -> Result<Self> {
+        if vocab_size < 256 {
+            return Err(Error::Config(format!("byte-level BPE needs vocab_size >= 256, got {vocab_size}")));
+        }
+        let mut words: HashMap<Vec<usize>, usize> = HashMap::new();
+        for piece in pretokenize(text) {
+            *words.entry(piece.bytes().map(usize::from).collect()).or_default() += 1;
+        }
+        let mut table = ByteTable::with_bytes();
+        let merges = learn_merges(words, &mut table, vocab_size);
+        Ok(Self::assemble(table.tokens, merges))
+    }
+
+    /// Rebuilds a tokenizer from its merge list (the 256 byte tokens are implicit).
+    ///
+    /// # Errors
+    /// [`Error::Format`] if a merge refers to an unknown id or produces an id that is
+    /// neither the next new id nor an existing identical token.
+    pub fn from_merges(merges: Vec<((usize, usize), usize)>) -> Result<Self> {
+        let mut table = ByteTable::with_bytes();
+        for &((a, b), id) in &merges {
+            if a >= table.size() || b >= table.size() {
+                return Err(Error::Format(format!("merge ({a}, {b}) uses an unknown id")));
+            }
+            if table.add_merged(a, b) != id {
+                return Err(Error::Format(format!("merge ({a}, {b}) → {id} is inconsistent")));
+            }
+        }
+        Ok(Self::assemble(table.tokens, merges))
+    }
+
+    fn assemble(tokens: Vec<Vec<u8>>, merges: Vec<((usize, usize), usize)>) -> Self {
+        let ranks = merges.iter().enumerate().map(|(rank, &(pair, _))| (pair, rank)).collect();
+        Self { tokens, merges, ranks }
+    }
+
+    /// The learned merges, in order.
+    pub fn merges(&self) -> &[((usize, usize), usize)] {
+        &self.merges
+    }
+
+    /// The bytes of token `id`.
+    pub fn token_bytes(&self, id: usize) -> Option<&[u8]> {
+        self.tokens.get(id).map(Vec::as_slice)
+    }
+}
+
+impl Tokenizer for ByteBpeTokenizer {
+    fn encode(&self, text: &str) -> Result<Vec<usize>> {
+        let mut ids = Vec::new();
+        for piece in pretokenize(text) {
+            ids.extend(apply_merges(piece.bytes().map(usize::from).collect(), &self.ranks, &self.merges));
+        }
+        Ok(ids)
+    }
+
+    /// Decodes to text; byte sequences that are not valid UTF-8 (e.g. a single token that
+    /// splits a character) become `U+FFFD`. Use [`Tokenizer::decode_bytes`] for the raw bytes.
+    fn decode(&self, ids: &[usize]) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.decode_bytes(ids)?).into_owned())
+    }
+
+    fn decode_bytes(&self, ids: &[usize]) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        for &id in ids {
+            out.extend_from_slice(self.token_bytes(id).ok_or(Error::UnknownId(id))?);
+        }
+        Ok(out)
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.tokens.len()
+    }
+}
+
+/// Turns a stream of byte chunks (e.g. one token at a time) into text, holding back an
+/// incomplete UTF-8 character until its remaining bytes arrive.
+#[derive(Debug, Default)]
+pub struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    /// An empty stream.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds bytes and returns all text that is complete so far. Invalid bytes become `U+FFFD`.
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    return out;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    out.push_str(std::str::from_utf8(&self.pending[..valid]).expect("valid prefix"));
+                    match e.error_len() {
+                        // incomplete character at the end: keep it for the next push
+                        None => {
+                            self.pending.drain(..valid);
+                            return out;
+                        }
+                        Some(bad) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..valid + bad);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns whatever is left (an incomplete character becomes `U+FFFD`).
+    pub fn finish(&mut self) -> String {
+        let rest = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        rest
+    }
+}

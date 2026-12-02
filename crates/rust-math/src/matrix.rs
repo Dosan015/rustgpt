@@ -225,7 +225,7 @@ impl<T: Numeric> Matrix<T> {
             return Err(MathError::DimensionMismatch { expected: self.cols, found: other.rows });
         }
         let mut out = vec![T::ZERO; self.rows * other.cols];
-        kernels::gemm_acc(self.as_slice(), other.as_slice(), &mut out, self.rows, self.cols, other.cols);
+        crate::parallel::batched_gemm(self.as_slice(), other.as_slice(), &mut out, &[(0, 0)], self.rows, self.cols, other.cols);
         Ok(Self::from_buffer(self.rows, other.cols, out.into()))
     }
 

@@ -1,0 +1,146 @@
+use std::path::PathBuf;
+
+use rust_gpt::cli::{parse, parse_invocation, run, run_invocation, Command, TokenizerKind, TokenizerSource, USAGE};
+use rust_gpt::model::NormPosition;
+use rust_gpt::Error;
+
+fn args(s: &str) -> Vec<String> {
+    s.split_whitespace().map(String::from).collect()
+}
+
+fn output(cmd: Command) -> String {
+    let mut out = Vec::new();
+    run(cmd, &mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn parse_commands() {
+    assert_eq!(parse(&[]).unwrap(), Command::Help);
+    assert_eq!(parse(&args("--help")).unwrap(), Command::Help);
+    assert!(output(Command::Help).contains("rustgpt train"));
+    assert!(USAGE.contains("--top-p"));
+
+    let Command::Train(t) = parse(&args(
+        "train --data c.jsonl --key body --tokenizer bpe --vocab-size 100 --layers 3 --heads 2 --embd 16 \
+         --block 32 --dropout 0 --norm post --steps 10 --batch 4 --lr 0.01 --min-lr 0.001 --warmup 2 \
+         --weight-decay 0 --clip 0 --eval-interval 5 --log 1 --seed 9 --out m",
+    ))
+    .unwrap() else { panic!() };
+    assert_eq!((t.data, t.key, t.out), (PathBuf::from("c.jsonl"), "body".to_string(), PathBuf::from("m")));
+    assert_eq!(t.tokenizer, TokenizerKind::Bpe(100));
+    let Command::Train(b) = parse(&args("train --data c.txt --tokenizer byte-bpe")).unwrap() else { panic!() };
+    assert_eq!(b.tokenizer, TokenizerKind::ByteBpe(512));
+    assert_eq!((t.model.n_layer, t.model.n_head, t.model.n_embd, t.model.block_size), (3, 2, 16, 32));
+    assert_eq!((t.model.norm, t.model.seed), (NormPosition::Post, 9));
+    assert_eq!((t.train.steps, t.train.batch_size, t.train.grad_clip, t.train.seed), (10, 4, None, 9));
+    assert_eq!(t.log_interval, 1);
+
+    let Command::Generate(g) = parse(&args("generate --model m --prompt hi --tokens 5 --temperature 0 --top-k 3 --top-p 0.9")).unwrap() else { panic!() };
+    assert_eq!((g.prompt.as_str(), g.tokens, g.sampler.temperature, g.sampler.top_k, g.sampler.top_p), ("hi", 5, 0.0, Some(3), Some(0.9)));
+
+    let Command::Tokenize(k) = parse(&args("tokenize --data x.txt --text abc")).unwrap() else { panic!() };
+    assert_eq!(k.source, TokenizerSource::Data { path: "x.txt".into(), key: "text".into(), kind: TokenizerKind::Char });
+    let Command::Tokenize(k) = parse(&args("tokenize --model m --text abc")).unwrap() else { panic!() };
+    assert_eq!(k.source, TokenizerSource::Model("m".into()));
+
+    let Command::Benchmark(b) = parse(&args("benchmark --layers 1 --batch 2 --iters 1")).unwrap() else { panic!() };
+    assert_eq!((b.model.n_layer, b.batch_size, b.iters), (1, 2, 1));
+}
+
+#[test]
+fn parse_errors() {
+    for bad in [
+        "fly",
+        "train",
+        "train --data",
+        "train --data a.txt --data b.txt",
+        "train --data a.txt --colour red",
+        "train --data a.txt extra",
+        "train --data a.txt --steps many",
+        "train --data a.txt --heads 3",
+        "train --data a.txt --norm sideways",
+        "train --data a.txt --tokenizer words",
+        "train --data a.txt --steps 0",
+        "generate --model m",
+        "generate --prompt x",
+        "generate --model m --prompt x --top-p 2",
+        "tokenize --text x",
+        "tokenize --model m --data d --text x",
+        "tokenize --model m",
+        "benchmark --iters 0",
+        "benchmark --data x",
+    ] {
+        assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad:?} should be rejected");
+    }
+}
+
+#[test]
+fn train_generate_tokenize_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("rustgpt-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "abcdefgh".repeat(40)).unwrap();
+    let model = dir.join("model");
+
+    let train = output(
+        parse(&args(&format!(
+            "train --data {} --out {} --steps 40 --batch 4 --block 8 --layers 1 --heads 2 --embd 16 \
+             --dropout 0 --warmup 4 --lr 0.02 --log 10 --eval-interval 20",
+            corpus.display(),
+            model.display()
+        )))
+        .unwrap(),
+    );
+    assert!(train.contains("parameters") && train.contains("step     0") && train.contains("val"), "{train}");
+    assert!(train.contains("saved to"), "{train}");
+
+    let generated = output(parse(&args(&format!("generate --model {} --prompt abc --tokens 8 --temperature 0", model.display()))).unwrap());
+    assert_eq!(generated.trim_end(), "abcdefghabc", "the cyclic pattern was learned");
+
+    let tok = output(parse(&args(&format!("tokenize --model {} --text cab", model.display()))).unwrap());
+    assert!(tok.contains("ids:     [2, 0, 1]") && tok.contains("decoded: cab"), "{tok}");
+    let bpe = output(parse(&args(&format!("tokenize --data {} --tokenizer bpe --vocab-size 12 --text abcd", corpus.display()))).unwrap());
+    assert!(bpe.contains("vocab:   12"), "{bpe}");
+    let byte = output(parse(&args(&format!("tokenize --data {} --tokenizer byte-bpe --vocab-size 260 --text zә", corpus.display()))).unwrap());
+    assert!(byte.contains("vocab:   260") && byte.contains("decoded: zә"), "unseen characters encode: {byte}");
+
+    // a byte-level model streams split characters correctly
+    let byte_model = dir.join("byte-model");
+    output(parse(&args(&format!(
+        "train --data {} --out {} --tokenizer byte-bpe --vocab-size 258 --steps 2 --batch 2 --block 8 --layers 1 --heads 2 --embd 16",
+        corpus.display(),
+        byte_model.display()
+    )))
+    .unwrap());
+    let streamed = output(parse(&args(&format!("generate --model {} --prompt ә --tokens 5 --temperature 0", byte_model.display()))).unwrap());
+    assert!(streamed.starts_with('ә'), "{streamed:?}");
+
+    let bench = output(parse(&args("benchmark --layers 1 --heads 2 --embd 16 --block 8 --batch 2 --iters 1")).unwrap());
+    assert!(bench.contains("forward+backward") && bench.contains("tokens/s"), "{bench}");
+
+    // runtime errors surface as Err
+    let mut sink = Vec::new();
+    assert!(matches!(run(parse(&args("generate --model /nonexistent --prompt a")).unwrap(), &mut sink), Err(Error::Io(_))));
+    assert!(matches!(
+        run(parse(&args(&format!("generate --model {} --prompt xyz", model.display()))).unwrap(), &mut sink),
+        Err(Error::UnknownToken(_))
+    ));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn threads_option() {
+    let inv = parse_invocation(&args("benchmark --threads 1 --layers 1")).unwrap();
+    assert_eq!(inv.threads, Some(1));
+    assert!(matches!(inv.command, Command::Benchmark(_)));
+    assert_eq!(parse_invocation(&args("benchmark")).unwrap().threads, None);
+    for bad in ["benchmark --threads", "benchmark --threads x", "benchmark --threads 1 --threads 2", "--threads 2"] {
+        assert!(matches!(parse_invocation(&args(bad)), Err(Error::Config(_))), "{bad}");
+    }
+    let mut out = Vec::new();
+    run_invocation(parse_invocation(&args("benchmark --threads 1 --layers 1 --heads 2 --embd 16 --block 8 --batch 1 --iters 1")).unwrap(), &mut out).unwrap();
+    rust_math::parallel::set_num_threads(rust_math::parallel::DEFAULT_THREADS);
+    assert!(String::from_utf8(out).unwrap().contains("matmul threads: 1"));
+}

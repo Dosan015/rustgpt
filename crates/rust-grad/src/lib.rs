@@ -1,4 +1,4 @@
-//! # rust-grad — v0.2.0 Autograd, layers, losses, optimisers
+//! # rust-grad — v0.4.0 Autograd, layers, losses, optimisers
 //!
 //! Tensor-level reverse-mode automatic differentiation on top of `rust-math`,
 //! written with the standard library only.
@@ -31,13 +31,14 @@
 //!   [`LayerNorm`](nn::LayerNorm), [`Dropout`](nn::Dropout), [`Activation`](nn::Activation),
 //!   the [`Module`](nn::Module) trait and functional forms in [`nn::functional`];
 //! * [`loss`]: [`cross_entropy`](loss::cross_entropy), [`mse`](loss::mse);
-//! * [`optim`]: [`Sgd`](optim::Sgd) (momentum, weight decay) and [`AdamW`](optim::AdamW);
+//! * [`optim`]: [`Sgd`](optim::Sgd) (momentum, weight decay), [`AdamW`](optim::AdamW)
+//!   and [`clip_grad_norm`](optim::clip_grad_norm) (v0.3.0, with [`Var::set_grad`]);
 //! * ops `log_softmax`, `softmax`, `index_select`, `pick`, `masked_fill`.
 //!
 //! ## Semantics
 //!
 //! * Results of operations require a gradient iff any input does; otherwise no
-//!   graph is recorded.
+//!   graph is recorded. Inside [`no_grad`] nothing is recorded at all (v0.4.0).
 //! * Gradients accumulate in leaves across `backward` calls; call
 //!   [`Var::zero_grad`] between optimisation steps. Intermediate gradients are
 //!   not retained.
@@ -57,4 +58,4 @@ mod ops;
 mod var;
 
 pub use gradcheck::gradcheck;
-pub use var::Var;
+pub use var::{is_grad_enabled, no_grad, Var};

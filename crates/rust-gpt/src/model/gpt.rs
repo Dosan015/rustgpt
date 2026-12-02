@@ -1,0 +1,217 @@
+use rust_grad::loss::cross_entropy;
+use rust_grad::nn::{Dropout, Embedding, LayerNorm, Linear, Module};
+use rust_grad::Var;
+use rust_math::{Float, Rng};
+
+use super::{GptConfig, NormPosition};
+use crate::attention::LayerCache;
+use crate::transformer::Block;
+use crate::{Error, Result};
+
+/// A decoder-only transformer language model.
+///
+/// ```text
+/// ids [B·T] → token embedding [B, T, D] + position embedding [T, D]
+///           → Dropout → Block × n_layer → (final LayerNorm, pre-norm only)
+///           → Linear(D, vocab) → logits [B, T, vocab]
+/// ```
+#[derive(Debug)]
+pub struct Gpt<T: Float> {
+    config: GptConfig,
+    token_embedding: Embedding<T>,
+    position_embedding: Embedding<T>,
+    dropout: Dropout<T>,
+    blocks: Vec<Block<T>>,
+    ln_f: Option<LayerNorm<T>>,
+    lm_head: Linear<T>,
+}
+
+impl<T: Float> Gpt<T> {
+    /// Builds a randomly initialised model (seeded by `config.seed`).
+    ///
+    /// # Errors
+    /// [`Error::Config`] for an invalid configuration.
+    pub fn new(config: GptConfig) -> Result<Self> {
+        config.validate()?;
+        let mut rng = Rng::new(config.seed);
+        let d = config.n_embd;
+        let blocks = (0..config.n_layer).map(|_| Block::new(&config, &mut rng)).collect::<Result<_>>()?;
+        Ok(Self {
+            token_embedding: Embedding::new(config.vocab_size, d, &mut rng)?,
+            position_embedding: Embedding::new(config.block_size, d, &mut rng)?,
+            dropout: Dropout::new(T::from_f64(config.dropout), rng.next_u64())?,
+            blocks,
+            ln_f: match config.norm {
+                NormPosition::Pre => Some(LayerNorm::new(d)?),
+                NormPosition::Post => None,
+            },
+            lm_head: Linear::new(d, config.vocab_size, false, &mut rng)?,
+            config,
+        })
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &GptConfig {
+        &self.config
+    }
+
+    /// Computes next-token logits `[batch_size, T, vocab]` for `ids`, which holds
+    /// `batch_size` sequences of equal length `T` back to back.
+    ///
+    /// # Errors
+    /// * [`Error::Config`] if `batch_size` is 0, does not divide `ids.len()`, or
+    ///   `T` is 0 or exceeds `block_size`.
+    /// * [`Error::Math`] with `OutOfBounds` for an id `>= vocab_size`.
+    pub fn forward(&self, ids: &[usize], batch_size: usize) -> Result<Var<T>> {
+        let t = self.sequence_length(ids.len(), batch_size)?;
+        let d = self.config.n_embd;
+        let tokens = self.token_embedding.forward(ids)?.reshape([batch_size, t, d])?;
+        let positions: Vec<usize> = (0..t).collect();
+        let pos = self.position_embedding.forward(&positions)?; // [T, D] broadcasts over the batch
+        let mut x = self.dropout.forward(&tokens.add(&pos)?)?;
+        for block in &self.blocks {
+            x = block.forward(&x)?;
+        }
+        if let Some(ln) = &self.ln_f {
+            x = ln.forward(&x)?;
+        }
+        Ok(self.lm_head.forward(&x)?)
+    }
+
+    /// Mean cross-entropy of predicting `targets` (same layout as `ids`).
+    ///
+    /// # Errors
+    /// As [`Gpt::forward`]; [`Error::Config`] if `targets.len() != ids.len()`;
+    /// [`Error::Math`] for a target `>= vocab_size`.
+    pub fn loss(&self, ids: &[usize], targets: &[usize], batch_size: usize) -> Result<Var<T>> {
+        if targets.len() != ids.len() {
+            return Err(Error::Config(format!(
+                "{} targets for {} inputs",
+                targets.len(),
+                ids.len()
+            )));
+        }
+        let logits = self.forward(ids, batch_size)?;
+        let flat = logits.reshape([ids.len(), self.config.vocab_size])?;
+        Ok(cross_entropy(&flat, targets)?)
+    }
+
+    fn sequence_length(&self, len: usize, batch_size: usize) -> Result<usize> {
+        if batch_size == 0 || !len.is_multiple_of(batch_size) {
+            return Err(Error::Config(format!("{len} ids cannot form {batch_size} equal sequences")));
+        }
+        let t = len / batch_size;
+        if t == 0 || t > self.config.block_size {
+            return Err(Error::Config(format!(
+                "sequence length {t} must be in 1..={}",
+                self.config.block_size
+            )));
+        }
+        Ok(t)
+    }
+
+    /// Returns `true` in training mode (dropout active). New models start in training mode.
+    pub fn is_training(&self) -> bool {
+        self.dropout.is_training()
+    }
+
+    /// Switches every dropout layer between training and evaluation mode.
+    pub fn set_training(&self, training: bool) {
+        self.dropout.set_training(training);
+        for b in &self.blocks {
+            b.set_training(training);
+        }
+    }
+}
+
+/// Per-layer key/value cache for incremental decoding with [`Gpt::forward_cached`].
+#[derive(Debug, Clone)]
+pub struct KvCache<T: Float> {
+    layers: Vec<LayerCache<T>>,
+    capacity: usize,
+}
+
+impl<T: Float> KvCache<T> {
+    /// An empty cache for a model with `config`.
+    pub fn new(config: &GptConfig) -> Self {
+        Self { layers: vec![LayerCache::default(); config.n_layer], capacity: config.block_size }
+    }
+
+    /// Number of cached positions.
+    pub fn len(&self) -> usize {
+        self.layers.first().map_or(0, LayerCache::len)
+    }
+
+    /// Returns `true` if nothing is cached.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Maximum number of positions (the model's `block_size`).
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Forgets all cached positions.
+    pub fn clear(&mut self) {
+        self.layers.iter_mut().for_each(LayerCache::clear);
+    }
+}
+
+impl<T: Float> Gpt<T> {
+    /// Incremental forward for generation: `ids` holds `batch_size` sequences of `t`
+    /// new tokens that continue the `cache.len()` positions already cached. Returns
+    /// logits `[batch_size, t, vocab]` for the new positions only, equal to the
+    /// corresponding rows of [`Gpt::forward`] on the whole sequence. Runs without
+    /// recording a graph and without dropout. On error the cache is cleared.
+    ///
+    /// # Errors
+    /// * [`Error::Config`] as in [`Gpt::forward`], or if `cache.len() + t > block_size`
+    ///   or the cache belongs to a different model.
+    /// * [`Error::Math`] for an id `>= vocab_size` or a batch size different from the cached one.
+    pub fn forward_cached(&self, ids: &[usize], batch_size: usize, cache: &mut KvCache<T>) -> Result<Var<T>> {
+        let t = self.sequence_length(ids.len(), batch_size)?;
+        if cache.layers.len() != self.blocks.len() || cache.capacity != self.config.block_size {
+            return Err(Error::Config("KV cache was created for a different model".into()));
+        }
+        let past = cache.len();
+        if past + t > self.config.block_size {
+            return Err(Error::Config(format!(
+                "{past} cached + {t} new positions exceed block_size {}",
+                self.config.block_size
+            )));
+        }
+        let result = rust_grad::no_grad(|| -> Result<Var<T>> {
+            let d = self.config.n_embd;
+            let tokens = self.token_embedding.forward(ids)?.reshape([batch_size, t, d])?;
+            let positions: Vec<usize> = (past..past + t).collect();
+            let mut x = tokens.add(&self.position_embedding.forward(&positions)?)?;
+            for (block, layer) in self.blocks.iter().zip(&mut cache.layers) {
+                x = block.forward_cached(&x, layer)?;
+            }
+            if let Some(ln) = &self.ln_f {
+                x = ln.forward(&x)?;
+            }
+            Ok(self.lm_head.forward(&x)?)
+        });
+        if result.is_err() {
+            cache.clear();
+        }
+        result
+    }
+}
+
+impl<T: Float> Module<T> for Gpt<T> {
+    fn parameters(&self) -> Vec<Var<T>> {
+        let mut p = self.token_embedding.parameters();
+        p.extend(self.position_embedding.parameters());
+        for b in &self.blocks {
+            p.extend(b.parameters());
+        }
+        if let Some(ln) = &self.ln_f {
+            p.extend(ln.parameters());
+        }
+        p.extend(self.lm_head.parameters());
+        p
+    }
+}

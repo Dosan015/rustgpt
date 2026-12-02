@@ -1,0 +1,91 @@
+# rust-gpt
+
+GPT нөлден жазылған. Ол `rust-math` пен `rust-grad` үстіне құрылған және **тек Rust Standard Library** қолданады.
+
+## v0.3.0 — KV cache, Byte-level BPE, `--threads`
+
+**KV cache.** `Gpt::forward_cached(ids, batch, &mut KvCache)` тек жаңа позицияларды есептейді. Әр қабат өткен позициялардың K және V мәндерін
+`KvCache` ішінде сақтайды. `generate` енді cache қолданады, ал бұрынғы нұсқасы `generate_naive` деген атпен эталон ретінде қалды.
+
+| Модель (телефонда) | cache-сіз | KV cache | Жылдамдау |
+|---|---|---|---|
+| 2 қабат, D=64, T=64 | 136 токен/с | 1529 токен/с | 11× |
+| 4 қабат, D=128, T=128 | 25 токен/с | 412 токен/с | 16× |
+
+- Нәтижесі толық forward-пен бірдей (тестте дәлдік < 1e-10): Pre/Post, бір-бірлеп немесе бөліктермен беру, batch.
+- `block_size` ішінде генерация `generate_naive`-пен токенге дейін бірдей.
+- Cache толса, ол соңғы `block_size / 2` токеннен қайта құрылады.
+
+**Byte-level BPE** (`ByteBpeTokenizer`, `--tokenizer byte-bpe`). Негізгі сөздік — 256 байт, сондықтан кез келген мәтінді кодтауға болады
+(`你好 👋` та кодталады, `UnknownToken` қатесі болмайды). `Tokenizer::decode_bytes` бар, ал `Utf8Stream` генерацияны шыққан бойда шығарғанда бөлініп кеткен
+UTF-8 таңбаларды қайта жинайды. `vocab.json` форматы: `{"type":"byte_bpe","merges":[…]}`.
+
+**`--threads N`** параметрі барлық командада бар (`rust-math` v0.5.0, әдепкі 1).
+
+## v0.2.0 — Training, Inference, Sampling, Save/Load, CLI (16–20-этаптар)
+
+| Модуль | Мазмұны |
+|---|---|
+| `trainer` | `TrainConfig` (warmup + cosine LR, `grad_clip`, `weight_decay`, `eval_interval`), `train(gpt, train, val, cfg, on_step)` → `Vec<StepLog>`, `evaluate` |
+| `sampling` | `Sampler { temperature, top_k, top_p }`: `greedy()`, `temperature(t)`, `top_k(k, t)`, `top_p(p, t)`. Бұлар бір-бірімен біріктіріле алады. `temperature = 0` болса, greedy режимі қолданылады. |
+| `inference` | `generate` / `generate_with` (әр токенді шыққан бойда береді). Контекст терезесі `block_size`, eval режимі, KV cache жоқ. |
+| `checkpoint` | `save(dir, gpt, tokenizer)` / `load::<T>(dir)` → `config.json` + `vocab.json` + `weights.bin` (`RGPT` бинарлық форматы, f32/f64) |
+| `cli` | `rustgpt train / generate / tokenize / benchmark / help` |
+
+```sh
+cargo build --release -p rust-gpt
+./target/release/rustgpt train --data corpus.txt --out model --steps 2000 --block 64 --layers 4 --embd 128
+./target/release/rustgpt generate --model model --prompt "Бір күні " --tokens 300 --temperature 0.8 --top-k 40
+./target/release/rustgpt tokenize --model model --text "Сәлем, GPT!"
+./target/release/rustgpt benchmark --layers 2 --embd 64 --block 64
+./target/release/rustgpt help
+```
+
+Корпус `.txt`, `.jsonl` (`--key text`) немесе `.csv` (`--key <баған>`) форматында болуы мүмкін.
+Токенизатор: `--tokenizer char` (әдепкі), `--tokenizer bpe --vocab-size 512` немесе `--tokenizer byte-bpe --vocab-size 512` (кез келген мәтінді кодтай алады).
+
+Телефондағы өлшеулер (release режимі, бір ағын, 2 қабат, D=64, T=64): forward + backward шамамен 2000 токен/с, генерация шамамен 350 токен/с.
+
+## v0.1.0 — Tokenizer, Dataset, Model (6–15-этаптар)
+
+| Модуль | Мазмұны |
+|---|---|
+| `tokenizer` | `Tokenizer` trait-і (`encode`, `decode`, `vocab_size`), `Vocab`, `CharTokenizer`, `BpeTokenizer::train(text, vocab_size)` |
+| `dataset` | `load_txt`, `load_jsonl(path, field)`, `load_csv(path, column)`, `load_corpus` (кеңейтуі бойынша таңдайды). Өз JSON және CSV парсерлері бар. `TokenDataset`: `split`, `random_batch`, `epoch` (араластыру мүмкіндігімен) |
+| `attention` | `CausalSelfAttention`: бөлек Q/K/V проекциялары, бастарға бөлу, `QKᵀ/√d`, causal mask, softmax, `·V`, бастарды біріктіру, шығыс проекциясы |
+| `transformer` | `FeedForward` (Linear → GELU → Linear), `Block` (residual + LayerNorm) |
+| `model` | `GptConfig` (`tiny(vocab, block)`, `validate`), `NormPosition::{Pre, Post}`, `Gpt` (`forward → [B, T, V]`, `loss`, `set_training`) |
+
+```rust
+let tok = CharTokenizer::from_text(&text);
+let data = TokenDataset::new(tok.encode(&text)?);
+let gpt = Gpt::<f32>::new(GptConfig::tiny(tok.vocab_size(), 32))?;
+let mut opt = AdamW::new(gpt.parameters(), 3e-3)?;
+
+let b = data.random_batch(16, 32, &mut rng)?;
+let loss = gpt.loss(&b.inputs, &b.targets, b.batch_size)?;
+loss.backward()?;
+opt.step()?;
+opt.zero_grad();
+```
+
+### Шешімдер
+
+- **Pre-norm әдепкі бойынша қолданылады** (GPT-2 сияқты): `x + Attn(LN(x))`, соңында қосымша LayerNorm бар. SPEC-тегі
+  post-norm нұсқасы да бар: `NormPosition::Post`.
+- **Q, K, V — бөлек Linear қабаттары.** SPEC бойынша олар `query`/`key`/`value` болып бөлінген. Біріктірілген QKV проекциясы жоқ, себебі `Var`-да әлі `split` операциясы жоқ.
+- **BPE** таңбалар деңгейінде жұмыс істейді. Мәтін алдымен GPT-2 сияқты бос орын шекаралары бойынша бөліктерге бөлінеді (`" cat"`), сондықтан біріктірулер сөз шекарасынан аспайды. Тең жиіліктер болса, ең кіші id-ге басымдық беріледі, сондықтан оқыту детерминирленген.
+
+### Тексерілгені
+
+- **Causality:** кейінгі токен өзгергенде, оған дейінгі позициялардың logits-і өзгермейді (Pre және Post нұсқаларында да).
+- **Градиенттер:** әр параметрдің градиенті сандық айырымдармен тексерілген (Pre/Post, f64, қате < 1e-5).
+- **Batch тәуелсіздігі:** batch ішіндегі тізбектер бір-біріне әсер етпейді.
+- **Overfit:** шағын GPT бір мәтінді толық жаттап алады. «hello » мәтінін greedy түрде дұрыс жалғастырады.
+
+```sh
+cargo test -p rust-gpt
+cargo run -p rust-gpt --release --example tiny_gpt [corpus.txt|.jsonl|.csv]
+cargo run -p rust-gpt --release --bin rustgpt -- help
+cargo bench -p rust-gpt
+```

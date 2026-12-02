@@ -1,0 +1,79 @@
+use rust_math::parallel::{num_threads, set_num_threads, DEFAULT_THREADS};
+use rust_math::{Matrix, Rng, Tensor};
+
+/// The thread setting is process-wide and tests run concurrently: serialise them.
+static SETTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    SETTING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs `f` with 1 thread and with `n` threads and checks bitwise equality.
+fn same_for_threads<R: PartialEq + std::fmt::Debug>(n: usize, f: impl Fn() -> R) {
+    set_num_threads(1);
+    let serial = f();
+    set_num_threads(n);
+    let parallel = f();
+    set_num_threads(DEFAULT_THREADS);
+    assert_eq!(serial, parallel);
+}
+
+#[test]
+fn thread_count_setting() {
+    let _guard = lock();
+    use rust_math::parallel::{effective_threads, threading_helps};
+    assert_eq!(DEFAULT_THREADS, 1);
+    set_num_threads(3);
+    assert_eq!((num_threads(), effective_threads()), (3, 3), "explicit setting is honoured");
+    set_num_threads(1);
+    assert_eq!(effective_threads(), 1);
+    set_num_threads(0);
+    assert!(num_threads() >= 1);
+    // automatic mode follows the one-off measurement
+    let auto = effective_threads();
+    assert_eq!(auto == 1, !threading_helps() || num_threads() == 1, "auto = {auto}");
+    set_num_threads(DEFAULT_THREADS);
+}
+
+#[test]
+fn matrix_matmul_is_bit_identical() {
+    let _guard = lock();
+    let mut rng = Rng::new(1);
+    // large enough to be split by rows; odd sizes leave a ragged last chunk
+    let a = Matrix::<f32>::randn(97, 131, 0.0, 1.0, &mut rng).unwrap();
+    let b = Matrix::<f32>::randn(131, 83, 0.0, 1.0, &mut rng).unwrap();
+    for threads in [2, 3, 7, 200] {
+        same_for_threads(threads, || a.matmul(&b).unwrap());
+    }
+}
+
+#[test]
+fn batched_matmul_is_bit_identical() {
+    let _guard = lock();
+    let mut rng = Rng::new(2);
+    // many blocks (split by block) …
+    let q = Tensor::<f64>::randn([2, 8, 64, 16], 0.0, 1.0, &mut rng).unwrap();
+    let k = Tensor::<f64>::randn([2, 8, 16, 64], 0.0, 1.0, &mut rng).unwrap();
+    for threads in [2, 5, 16, 64] {
+        same_for_threads(threads, || q.matmul(&k).unwrap());
+    }
+    // … few large blocks with a broadcast weight (split by rows)
+    let x = Tensor::<f32>::randn([2, 128, 96], 0.0, 1.0, &mut rng).unwrap();
+    let w = Tensor::<f32>::randn([96, 80], 0.0, 1.0, &mut rng).unwrap();
+    for threads in [3, 4] {
+        same_for_threads(threads, || x.matmul(&w).unwrap());
+    }
+}
+
+#[test]
+fn small_products_stay_correct() {
+    let _guard = lock();
+    // below the parallel threshold, and a single-row case
+    set_num_threads(8);
+    let a = Matrix::<f32>::ones(1, 3).unwrap();
+    let b = Matrix::<f32>::ones(3, 2).unwrap();
+    assert_eq!(a.matmul(&b).unwrap().as_slice(), &[3.0, 3.0]);
+    let big_row = Matrix::<f32>::ones(1, 1024).unwrap().matmul(&Matrix::ones(1024, 256).unwrap()).unwrap();
+    assert!(big_row.iter().all(|&v| v == 1024.0));
+    set_num_threads(DEFAULT_THREADS);
+}

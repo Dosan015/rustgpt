@@ -1,0 +1,492 @@
+//! The `rustgpt` command line (stage 20). Parsing and execution live in the library
+//! so they can be tested; `src/bin/rustgpt.rs` only forwards `std::env::args`.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Instant;
+
+use rust_grad::nn::Module;
+use rust_math::Rng;
+
+use crate::dataset::{load_corpus, TokenDataset};
+use crate::inference::{generate_naive, generate_with};
+use crate::model::{Gpt, GptConfig, NormPosition};
+use crate::sampling::Sampler;
+use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, CharTokenizer, Tokenizer, Utf8Stream};
+use crate::trainer::{train, TrainConfig};
+use crate::{checkpoint, Error, Result};
+
+/// Help text.
+pub const USAGE: &str = "\
+rustgpt — a GPT written from scratch in Rust
+
+USAGE:
+  rustgpt train     --data FILE [options]   train a model and save it
+  rustgpt generate  --model DIR --prompt TEXT [options]
+  rustgpt tokenize  (--model DIR | --data FILE) --text TEXT
+  rustgpt benchmark [model options]
+  rustgpt help
+
+DATA:      --data FILE (.txt | .jsonl | .csv)   --key NAME (jsonl field / csv column, default text)
+TOKENIZER: --tokenizer char|bpe|byte-bpe (default char)  --vocab-size N (bpe: 256, byte-bpe: 512)
+MODEL:     --block N (64) --layers N (2) --heads N (4) --embd N (64) --dropout F (0.1) --norm pre|post
+TRAINING:  --steps N (1000) --batch N (16) --lr F (3e-3) --min-lr F (3e-4) --warmup N (100)
+           --weight-decay F (0.01) --clip F (1.0, 0 = off) --eval-interval N (100) --log N (50)
+           --seed N (42) --out DIR (model)
+GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
+BENCHMARK: model options plus --batch N (4) --iters N (5)
+ALL:       --threads N (default 1; 0 = auto: all cores if that measurably helps)";
+
+/// Which tokenizer `train`/`tokenize` should build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenizerKind {
+    /// [`CharTokenizer`].
+    Char,
+    /// [`BpeTokenizer`] (character-level) with the given vocabulary size.
+    Bpe(usize),
+    /// [`ByteBpeTokenizer`] with the given vocabulary size (≥ 256).
+    ByteBpe(usize),
+}
+
+/// Arguments of `rustgpt train`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrainArgs {
+    /// Corpus file.
+    pub data: PathBuf,
+    /// JSONL field / CSV column.
+    pub key: String,
+    /// Checkpoint directory.
+    pub out: PathBuf,
+    /// Tokenizer to build from the corpus.
+    pub tokenizer: TokenizerKind,
+    /// Model hyper-parameters (`vocab_size` is filled in from the tokenizer).
+    pub model: GptConfig,
+    /// Training hyper-parameters.
+    pub train: TrainConfig,
+    /// Print a log line every this many steps.
+    pub log_interval: usize,
+}
+
+/// Arguments of `rustgpt generate`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenerateArgs {
+    /// Checkpoint directory.
+    pub model: PathBuf,
+    /// Text to continue.
+    pub prompt: String,
+    /// Number of tokens to generate.
+    pub tokens: usize,
+    /// Decoding strategy.
+    pub sampler: Sampler,
+    /// Sampling seed.
+    pub seed: u64,
+}
+
+/// Where `rustgpt tokenize` gets its tokenizer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenizerSource {
+    /// From a checkpoint's `vocab.json`.
+    Model(PathBuf),
+    /// Trained on a corpus file.
+    Data {
+        /// Corpus file.
+        path: PathBuf,
+        /// JSONL field / CSV column.
+        key: String,
+        /// Tokenizer type.
+        kind: TokenizerKind,
+    },
+}
+
+/// Arguments of `rustgpt tokenize`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenizeArgs {
+    /// Tokenizer source.
+    pub source: TokenizerSource,
+    /// Text to tokenize.
+    pub text: String,
+}
+
+/// Arguments of `rustgpt benchmark`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchmarkArgs {
+    /// Model to time (random weights).
+    pub model: GptConfig,
+    /// Sequences per batch.
+    pub batch_size: usize,
+    /// Timed iterations per measurement.
+    pub iters: usize,
+}
+
+/// A parsed command line: the command and the `--threads` setting (`None` = not given).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invocation {
+    /// What to do.
+    pub command: Command,
+    /// Matmul threads (see [`rust_math::parallel::set_num_threads`]).
+    pub threads: Option<usize>,
+}
+
+/// A parsed command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// `rustgpt train`
+    Train(TrainArgs),
+    /// `rustgpt generate`
+    Generate(GenerateArgs),
+    /// `rustgpt tokenize`
+    Tokenize(TokenizeArgs),
+    /// `rustgpt benchmark`
+    Benchmark(BenchmarkArgs),
+    /// `rustgpt help` (or no arguments)
+    Help,
+}
+
+const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "seed"];
+const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size"];
+
+struct Flags {
+    command: &'static str,
+    values: HashMap<String, String>,
+}
+
+impl Flags {
+    fn parse(command: &'static str, args: &[String], allowed: &[&[&str]]) -> Result<Self> {
+        let mut values = HashMap::new();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let key = arg
+                .strip_prefix("--")
+                .ok_or_else(|| Error::Config(format!("{command}: expected an option, found {arg:?}")))?;
+            if !allowed.iter().any(|group| group.contains(&key)) {
+                return Err(Error::Config(format!("{command}: unknown option --{key}")));
+            }
+            let value = it.next().ok_or_else(|| Error::Config(format!("{command}: --{key} needs a value")))?;
+            if values.insert(key.to_string(), value.clone()).is_some() {
+                return Err(Error::Config(format!("{command}: --{key} given twice")));
+            }
+        }
+        Ok(Self { command, values })
+    }
+
+    fn opt<T: FromStr>(&self, key: &str) -> Result<Option<T>> {
+        self.values
+            .get(key)
+            .map(|v| {
+                v.parse()
+                    .map_err(|_| Error::Config(format!("{}: invalid value {v:?} for --{key}", self.command)))
+            })
+            .transpose()
+    }
+
+    fn get<T: FromStr>(&self, key: &str, default: T) -> Result<T> {
+        Ok(self.opt(key)?.unwrap_or(default))
+    }
+
+    fn required(&self, key: &str) -> Result<String> {
+        self.values
+            .get(key)
+            .cloned()
+            .ok_or_else(|| Error::Config(format!("{}: --{key} is required", self.command)))
+    }
+
+    fn model(&self) -> Result<GptConfig> {
+        let norm = match self.values.get("norm").map(String::as_str) {
+            None | Some("pre") => NormPosition::Pre,
+            Some("post") => NormPosition::Post,
+            Some(other) => return Err(Error::Config(format!("{}: --norm must be pre or post, got {other:?}", self.command))),
+        };
+        let config = GptConfig {
+            vocab_size: 1, // replaced once the tokenizer exists
+            block_size: self.get("block", 64)?,
+            n_layer: self.get("layers", 2)?,
+            n_head: self.get("heads", 4)?,
+            n_embd: self.get("embd", 64)?,
+            dropout: self.get("dropout", 0.1)?,
+            norm,
+            seed: self.get("seed", 42)?,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn tokenizer(&self) -> Result<TokenizerKind> {
+        match self.values.get("tokenizer").map(String::as_str) {
+            None | Some("char") => Ok(TokenizerKind::Char),
+            Some("bpe") => Ok(TokenizerKind::Bpe(self.get("vocab-size", 256)?)),
+            Some("byte-bpe") => Ok(TokenizerKind::ByteBpe(self.get("vocab-size", 512)?)),
+            Some(other) => Err(Error::Config(format!("{}: --tokenizer must be char, bpe or byte-bpe, got {other:?}", self.command))),
+        }
+    }
+}
+
+/// Parses command-line arguments (without the program name), including `--threads`.
+///
+/// # Errors
+/// As [`parse`].
+pub fn parse_invocation(args: &[String]) -> Result<Invocation> {
+    let mut threads = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--threads" {
+            let v = it.next().ok_or_else(|| Error::Config("--threads needs a value".into()))?;
+            let n = v.parse().map_err(|_| Error::Config(format!("invalid value {v:?} for --threads")))?;
+            if threads.replace(n).is_some() {
+                return Err(Error::Config("--threads given twice".into()));
+            }
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let command = parse(&rest)?;
+    if threads.is_some() && command == Command::Help {
+        return Err(Error::Config("--threads needs a command".into()));
+    }
+    Ok(Invocation { command, threads })
+}
+
+/// Parses command-line arguments (without the program name and without `--threads`;
+/// see [`parse_invocation`]).
+///
+/// # Errors
+/// [`Error::Config`] for an unknown command or option, a missing or malformed value,
+/// or an invalid configuration.
+pub fn parse(args: &[String]) -> Result<Command> {
+    let Some((command, rest)) = args.split_first() else { return Ok(Command::Help) };
+    match command.as_str() {
+        "help" | "--help" | "-h" => Ok(Command::Help),
+        "train" => {
+            let train_flags: &[&str] = &[
+                "steps", "batch", "lr", "min-lr", "warmup", "weight-decay", "clip", "eval-interval", "log", "out",
+            ];
+            let f = Flags::parse("train", rest, &[MODEL_FLAGS, DATA_FLAGS, train_flags])?;
+            let clip: f64 = f.get("clip", 1.0)?;
+            let defaults = TrainConfig::default();
+            let train = TrainConfig {
+                steps: f.get("steps", defaults.steps)?,
+                batch_size: f.get("batch", defaults.batch_size)?,
+                learning_rate: f.get("lr", defaults.learning_rate)?,
+                min_learning_rate: f.get("min-lr", defaults.min_learning_rate)?,
+                warmup_steps: f.get("warmup", defaults.warmup_steps)?,
+                weight_decay: f.get("weight-decay", defaults.weight_decay)?,
+                grad_clip: (clip > 0.0).then_some(clip),
+                eval_interval: f.get("eval-interval", defaults.eval_interval)?,
+                eval_batches: defaults.eval_batches,
+                seed: f.get("seed", 42)?,
+            };
+            train.validate()?;
+            Ok(Command::Train(TrainArgs {
+                data: f.required("data")?.into(),
+                key: f.get("key", "text".to_string())?,
+                out: f.get("out", "model".to_string())?.into(),
+                tokenizer: f.tokenizer()?,
+                model: f.model()?,
+                train,
+                log_interval: f.get::<usize>("log", 50)?.max(1),
+            }))
+        }
+        "generate" => {
+            let f = Flags::parse("generate", rest, &[&["model", "prompt", "tokens", "temperature", "top-k", "top-p", "seed"]])?;
+            let sampler = Sampler {
+                temperature: f.get("temperature", 0.8)?,
+                top_k: f.opt("top-k")?,
+                top_p: f.opt("top-p")?,
+            };
+            sampler.validate()?;
+            Ok(Command::Generate(GenerateArgs {
+                model: f.required("model")?.into(),
+                prompt: f.required("prompt")?,
+                tokens: f.get("tokens", 200)?,
+                sampler,
+                seed: f.get("seed", 42)?,
+            }))
+        }
+        "tokenize" => {
+            let f = Flags::parse("tokenize", rest, &[DATA_FLAGS, &["model", "text"]])?;
+            let source = match (f.values.get("model"), f.values.get("data")) {
+                (Some(m), None) => TokenizerSource::Model(m.into()),
+                (None, Some(d)) => TokenizerSource::Data {
+                    path: d.into(),
+                    key: f.get("key", "text".to_string())?,
+                    kind: f.tokenizer()?,
+                },
+                _ => return Err(Error::Config("tokenize: give exactly one of --model or --data".into())),
+            };
+            Ok(Command::Tokenize(TokenizeArgs { source, text: f.required("text")? }))
+        }
+        "benchmark" => {
+            let f = Flags::parse("benchmark", rest, &[MODEL_FLAGS, &["batch", "iters"]])?;
+            let model = GptConfig { vocab_size: 256, ..f.model()? };
+            let batch_size = f.get("batch", 4)?;
+            let iters = f.get("iters", 5)?;
+            if batch_size == 0 || iters == 0 {
+                return Err(Error::Config("benchmark: --batch and --iters must be > 0".into()));
+            }
+            Ok(Command::Benchmark(BenchmarkArgs { model, batch_size, iters }))
+        }
+        other => Err(Error::Config(format!("unknown command {other:?}"))),
+    }
+}
+
+fn build_tokenizer(text: &str, kind: TokenizerKind) -> Result<AnyTokenizer> {
+    Ok(match kind {
+        TokenizerKind::Char => AnyTokenizer::Char(CharTokenizer::from_text(text)),
+        TokenizerKind::Bpe(n) => AnyTokenizer::Bpe(BpeTokenizer::train(text, n)?),
+        TokenizerKind::ByteBpe(n) => AnyTokenizer::ByteBpe(ByteBpeTokenizer::train(text, n)?),
+    })
+}
+
+/// Applies the thread setting, then runs the command.
+///
+/// # Errors
+/// As [`run`].
+pub fn run_invocation(invocation: Invocation, out: &mut dyn Write) -> Result<()> {
+    if let Some(n) = invocation.threads {
+        rust_math::parallel::set_num_threads(n);
+    }
+    run(invocation.command, out)
+}
+
+/// Executes a command, writing human-readable output to `out`.
+///
+/// # Errors
+/// Any error of the underlying operation (I/O, data, model, …).
+pub fn run(command: Command, out: &mut dyn Write) -> Result<()> {
+    match command {
+        Command::Help => writeln!(out, "{USAGE}")?,
+        Command::Train(a) => run_train(a, out)?,
+        Command::Generate(a) => run_generate(a, out)?,
+        Command::Tokenize(a) => run_tokenize(a, out)?,
+        Command::Benchmark(a) => run_benchmark(a, out)?,
+    }
+    Ok(())
+}
+
+fn run_train(a: TrainArgs, out: &mut dyn Write) -> Result<()> {
+    let text = load_corpus(&a.data, &a.key)?;
+    let tokenizer = build_tokenizer(&text, a.tokenizer)?;
+    let data = TokenDataset::new(tokenizer.encode(&text)?);
+    let (train_set, val_set) = data.split(0.9)?;
+    let config = GptConfig { vocab_size: tokenizer.vocab_size(), ..a.model };
+    let gpt = Gpt::<f32>::new(config)?;
+    writeln!(
+        out,
+        "corpus: {} chars → {} tokens (vocab {}), model: {} parameters",
+        text.chars().count(),
+        data.len(),
+        tokenizer.vocab_size(),
+        gpt.num_parameters()
+    )?;
+    let start = Instant::now();
+    let mut write_err = None;
+    let logs = train(&gpt, &train_set, Some(&val_set), &a.train, |log| {
+        if log.step % a.log_interval == 0 || log.val_loss.is_some() {
+            let val = log.val_loss.map_or(String::new(), |v| format!("  val {v:.4}"));
+            if let Err(e) = writeln!(
+                out,
+                "step {:>5}  loss {:.4}{val}  lr {:.2e}  |g| {:.3}",
+                log.step, log.train_loss, log.learning_rate, log.grad_norm
+            ) {
+                write_err.get_or_insert(e);
+            }
+        }
+    })?;
+    if let Some(e) = write_err {
+        return Err(e.into());
+    }
+    checkpoint::save(&a.out, &gpt, &tokenizer)?;
+    let last = logs.last().expect("at least one step");
+    writeln!(
+        out,
+        "done in {:.1?}: final loss {:.4}{}; saved to {}",
+        start.elapsed(),
+        last.train_loss,
+        last.val_loss.map_or(String::new(), |v| format!(", val {v:.4}")),
+        a.out.display()
+    )?;
+    Ok(())
+}
+
+fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {
+    let (gpt, tokenizer) = checkpoint::load::<f32>(&a.model)?;
+    let prompt = tokenizer.encode(&a.prompt)?;
+    write!(out, "{}", a.prompt)?;
+    let mut rng = Rng::new(a.seed);
+    let mut write_err = None;
+    let mut stream = Utf8Stream::new();
+    generate_with(&gpt, &prompt, a.tokens, &a.sampler, &mut rng, |id| {
+        let text = stream.push(&tokenizer.decode_bytes(&[id]).unwrap_or_default());
+        if let Err(e) = write!(out, "{text}").and_then(|()| out.flush()) {
+            write_err.get_or_insert(e);
+        }
+    })?;
+    if let Some(e) = write_err {
+        return Err(e.into());
+    }
+    writeln!(out, "{}", stream.finish())?;
+    Ok(())
+}
+
+fn run_tokenize(a: TokenizeArgs, out: &mut dyn Write) -> Result<()> {
+    let tokenizer = match a.source {
+        TokenizerSource::Model(dir) => {
+            AnyTokenizer::from_json(&std::fs::read_to_string(dir.join("vocab.json"))?)?
+        }
+        TokenizerSource::Data { path, key, kind } => build_tokenizer(&load_corpus(path, &key)?, kind)?,
+    };
+    let ids = tokenizer.encode(&a.text)?;
+    let pieces = ids
+        .iter()
+        .map(|&id| tokenizer.decode_bytes(&[id]).map(|b| String::from_utf8_lossy(&b).into_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    writeln!(out, "vocab:   {}", tokenizer.vocab_size())?;
+    writeln!(out, "tokens:  {} (from {} chars)", ids.len(), a.text.chars().count())?;
+    writeln!(out, "ids:     {ids:?}")?;
+    writeln!(out, "pieces:  {pieces:?}")?;
+    writeln!(out, "decoded: {}", tokenizer.decode(&ids)?)?;
+    Ok(())
+}
+
+fn run_benchmark(a: BenchmarkArgs, out: &mut dyn Write) -> Result<()> {
+    let config = a.model.clone();
+    let gpt = Gpt::<f32>::new(config.clone())?;
+    let (b, t, v) = (a.batch_size, config.block_size, config.vocab_size);
+    let ids: Vec<usize> = (0..b * t).map(|i| (i * 7) % v).collect();
+    let targets: Vec<usize> = ids.iter().map(|i| (i + 1) % v).collect();
+    writeln!(
+        out,
+        "model: {} layers, {} heads, width {}, context {} → {} parameters; matmul threads: {}",
+        config.n_layer,
+        config.n_head,
+        config.n_embd,
+        t,
+        gpt.num_parameters(),
+        rust_math::parallel::effective_threads()
+    )?;
+    let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
+        f()?; // warm-up
+        let start = Instant::now();
+        for _ in 0..a.iters {
+            f()?;
+        }
+        Ok(start.elapsed().as_secs_f64() / a.iters as f64)
+    };
+    let fwd = time(&mut || gpt.forward(&ids, b).map(|_| ()))?;
+    let train_step = time(&mut || {
+        gpt.loss(&ids, &targets, b)?.backward()?;
+        gpt.zero_grad();
+        Ok(())
+    })?;
+    let mut rng = Rng::new(0);
+    let gen_tokens = t.clamp(1, 64);
+    let generation = time(&mut || generate_with(&gpt, &[0], gen_tokens, &Sampler::greedy(), &mut rng, |_| {}).map(|_| ()))?;
+    writeln!(out, "forward          [B={b}, T={t}]: {:>9.2} ms  ({:.0} tokens/s)", fwd * 1e3, (b * t) as f64 / fwd)?;
+    writeln!(out, "forward+backward [B={b}, T={t}]: {:>9.2} ms  ({:.0} tokens/s)", train_step * 1e3, (b * t) as f64 / train_step)?;
+    let naive = time(&mut || generate_naive(&gpt, &[0], gen_tokens, &Sampler::greedy(), &mut rng).map(|_| ()))?;
+    writeln!(out, "generate {gen_tokens} tokens (KV cache):  {:>9.2} ms  ({:.1} tokens/s)", generation * 1e3, gen_tokens as f64 / generation)?;
+    writeln!(out, "generate {gen_tokens} tokens (no cache):  {:>9.2} ms  ({:.1} tokens/s)", naive * 1e3, gen_tokens as f64 / naive)?;
+    Ok(())
+}

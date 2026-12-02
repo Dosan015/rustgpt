@@ -13,24 +13,36 @@ the roadmap and the design rules. This file covers how to work here.
 
 RustGPT: a GPT written from scratch in Rust, **std only**. Never add ML or math crates
 (`ndarray`, `nalgebra`, `tch`, `burn`, `candle`, …) and never add any external dependency,
-including `criterion`. Cargo workspace layout: `crates/rust-math` and `crates/rust-grad` exist;
-`rust-gpt` comes later. Each crate has its own version. The work proceeds in milestones that the user defines. Implement
+including `criterion`. Cargo workspace layout: `crates/rust-math`, `crates/rust-grad` and
+`crates/rust-gpt`. Each crate has its own version. The work proceeds in milestones that the user defines. Implement
 what the current milestone asks for and nothing from later milestones. For example,
 v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.4.0 is done: the data model, element-wise ops with broadcasting,
+- `rust-math` v0.5.0 is done (v0.5.0 adds the multi-threaded `parallel` module,
+  single-threaded by default): the data model, element-wise ops with broadcasting,
   dot/matmul (including batched), transpose/permute/reshape/broadcast_to, the `Float` trait,
   reductions, exp/ln/sqrt/powf/tanh/abs, a deterministic `Rng` with initialisers, and
   concat/stack/narrow/split/chunk.
-- `rust-grad` v0.2.0 is done (stages 2–5): autograd `Var` + `gradcheck`; nn (`Module`,
+- `rust-grad` v0.4.0 is done (stages 2–5, plus `set_grad`, `clip_grad_norm` and `no_grad`): autograd `Var` + `gradcheck`; nn (`Module`,
   `Linear`, `Embedding`, `LayerNorm`, `Dropout`, `Activation`, `causal_mask`,
   `nn::functional`); loss (`cross_entropy`, `mse`); optim (`Sgd`, `AdamW`); and the ops
   log_softmax/softmax/index_select/pick/masked_fill. The `bigram` example trains a
   character-level LM.
-- The proposed next step is stage 6 onward in a new `crates/rust-gpt` (tokenizer, dataset,
-  attention, transformer, GPT). Confirm the scope with the user before starting.
+- `rust-gpt` v0.1.0 is done (stages 6–15): Char/BPE tokenizers, txt/jsonl/csv loading
+  (hand-written JSON/CSV parsers), `TokenDataset` batches, `CausalSelfAttention`,
+  `FeedForward`, `Block`, `GptConfig`/`NormPosition`, and `Gpt` (forward, loss). The
+  `tiny_gpt` example trains a char-level GPT and samples from it.
+- `rust-gpt` v0.2.0 is done (stages 16–20): `trainer` (warm-up + cosine, clipping,
+  validation), `sampling::Sampler` (greedy/temperature/top-k/top-p), `inference::generate`,
+  `checkpoint` (config.json + vocab.json + weights.bin), and the `rustgpt` CLI
+  (`cli` module + `src/bin/rustgpt.rs`). **All 20 SPEC stages are complete.**
+- `rust-gpt` v0.3.0 adds a KV cache (`KvCache`, `Gpt::forward_cached`; `generate` uses
+  it, and `generate_naive` is the reference), `ByteBpeTokenizer` + `Utf8Stream`, and a
+  `--threads` option.
+- The proposed next work is fused ops, a SIMD gemm, and measuring `--threads 0` on Fedora
+  (SPEC §5b). Confirm the direction with the user before starting.
 
 ## Commands
 
@@ -40,6 +52,8 @@ cargo clippy --all-targets -- -D warnings    # must be clean
 cargo doc --no-deps                          # must produce 0 warnings
 cargo run -p rust-math --example tensor      # also: vector, matrix
 cargo run -p rust-grad --example xor          # also: --release --example bigram
+cargo run -p rust-gpt --release --example tiny_gpt
+cargo run -p rust-gpt --release --bin rustgpt -- help   # train / generate / tokenize / benchmark
 cargo bench -p rust-math                     # std-only bench, prints timings (also -p rust-grad)
 ```
 
@@ -100,9 +114,47 @@ The user works on two machines.
 - Optimisers validate hyper-parameters (`InvalidArgument`), skip parameters without a
   gradient, and update through `Var::set_value`.
 
+## Code conventions (rust-gpt)
+
+- Errors are `rust_gpt::Error`. `MathError` converts with `?`. Use `Config` for bad
+  arguments or configurations, `Data` for "not enough data", and `Parse { line }` for
+  malformed files.
+- Every component takes `&GptConfig` and calls `validate()`. Components own their
+  `Dropout`s and expose `set_training`.
+- Model tests must keep the causality test and the finite-difference parameter-gradient
+  test (`tests/model_test.rs`) passing for both `NormPosition`s.
+- `weights.bin` is versioned (`RGPT`, v1). Changing the layout or the
+  `Module::parameters()` order breaks saved models: bump the version and keep a loader
+  for v1. Loading validates everything before touching the model.
+- CLI parsing is pure (`cli::parse`) and is tested in `tests/cli_test.rs`, including an
+  end-to-end train → generate run. Every new flag needs a parse test.
+- Reserved keyword: `gen` cannot be used as an identifier (edition 2024).
+- `[profile.test] opt-level = 2` is set in the workspace, because training tests are slow
+  without it.
+
+## Performance notes (measure, don't assume)
+
+- On this Android/proot phone, threads make the model **slower** even when isolated
+  matmuls get faster. Spawning a thread costs about 0.5 ms, and every syscall is
+  ptrace-trapped. `available_parallelism()` is cached for this reason. Keep
+  `DEFAULT_THREADS = 1` unless an end-to-end model benchmark (`rustgpt benchmark`)
+  shows a real gain.
+- The phone swaps under memory pressure, which makes timings drift between runs. Compare
+  A/B **within one process** (or in back-to-back runs), never against numbers from earlier.
+- A failed link from out-of-memory can leave a corrupt test binary that segfaults even
+  on `--list`. Delete it under `target/debug/deps` and rebuild. If release links run out
+  of memory, use
+  `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`.
+- Tests that change `parallel::set_num_threads` must hold the file's `SETTING` mutex
+  and restore `DEFAULT_THREADS`.
+
 ## Known open items
 
 - `Matrix::transpose` costs about 10 ns per element on the phone even though it is tiled.
   The cause has not been investigated.
+- Performance: on the phone, a 4-layer D=64 GPT forward + backward pass at B=4, T=32
+  takes about 100 ms. Through `rustgpt benchmark`, a 2-layer model with D=64 and T=64
+  reaches about 2000 tokens/s for training and about 350 tokens/s for generation. Single-threaded gemm and the per-op tensor allocations dominate.
+  Single-threaded by default; see the performance notes.
 - `kernels::dot`/`gemm_acc` accumulate in `T`, while the reductions accumulate in `f64`.
   This is fine for now; revisit it if long `f32` dot products turn out to be inaccurate.

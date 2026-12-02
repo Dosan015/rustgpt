@@ -5,7 +5,6 @@ use std::fmt;
 use crate::broadcast;
 use crate::dtype::DType;
 use crate::error::{MathError, Result};
-use crate::kernels;
 use crate::matrix::Matrix;
 use crate::memory::{Buffer, Layout};
 use crate::numeric::Numeric;
@@ -349,13 +348,10 @@ impl<T: Numeric> Tensor<T> {
         // Strides in units of whole matrices: one step = one m×k (or k×n) block.
         let sa = broadcast::broadcast_strides(a_batch, &batch);
         let sb = broadcast::broadcast_strides(b_batch, &batch);
-        let (a, b) = (self.as_slice(), other.as_slice());
-        let mut out = vec![T::ZERO; batch.iter().product::<usize>() * m * n];
-        let mut blocks = out.chunks_exact_mut(m * n);
-        broadcast::walk(&batch, [&sa, &sb], |[i, j]| {
-            let block = blocks.next().expect("one output block per batch index");
-            kernels::gemm_acc(&a[i * m * k..(i + 1) * m * k], &b[j * k * n..(j + 1) * k * n], block, m, k, n);
-        });
+        let mut pairs = Vec::with_capacity(batch.iter().product());
+        broadcast::walk(&batch, [&sa, &sb], |[i, j]| pairs.push((i, j)));
+        let mut out = vec![T::ZERO; pairs.len() * m * n];
+        crate::parallel::batched_gemm(self.as_slice(), other.as_slice(), &mut out, &pairs, m, k, n);
         let mut dims = batch;
         dims.extend([m, n]);
         Ok(Self::from_parts(&Shape::from(dims), out))

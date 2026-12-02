@@ -1,0 +1,170 @@
+use rust_grad::nn::Module;
+use rust_grad::Var;
+use rust_gpt::attention::CausalSelfAttention;
+use rust_gpt::model::{Gpt, GptConfig, NormPosition};
+use rust_gpt::transformer::{Block, FeedForward};
+use rust_gpt::Error;
+use rust_math::{MathError, Rng, Shape, Tensor};
+
+fn small(norm: NormPosition) -> GptConfig {
+    GptConfig { vocab_size: 7, block_size: 6, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, seed: 1 }
+}
+
+#[test]
+fn config_validation() {
+    assert!(GptConfig::tiny(10, 8).validate().is_ok());
+    assert_eq!(GptConfig::tiny(10, 8).head_dim(), 16);
+    let bad = [
+        GptConfig { vocab_size: 0, ..GptConfig::tiny(10, 8) },
+        GptConfig { block_size: 0, ..GptConfig::tiny(10, 8) },
+        GptConfig { n_layer: 0, ..GptConfig::tiny(10, 8) },
+        GptConfig { n_head: 0, ..GptConfig::tiny(10, 8) },
+        GptConfig { n_embd: 0, ..GptConfig::tiny(10, 8) },
+        GptConfig { n_head: 3, ..GptConfig::tiny(10, 8) },
+        GptConfig { dropout: 1.0, ..GptConfig::tiny(10, 8) },
+        GptConfig { dropout: -0.1, ..GptConfig::tiny(10, 8) },
+    ];
+    for c in bad {
+        assert!(matches!(c.validate(), Err(Error::Config(_))), "{c:?}");
+        assert!(matches!(Gpt::<f32>::new(c.clone()), Err(Error::Config(_))));
+        let mut rng = Rng::new(0);
+        assert!(CausalSelfAttention::<f32>::new(&c, &mut rng).is_err());
+        assert!(FeedForward::<f32>::new(&c, &mut rng).is_err());
+        assert!(Block::<f32>::new(&c, &mut rng).is_err());
+    }
+}
+
+#[test]
+fn parameter_count_matches_formula() {
+    let (v, t, d, l) = (7usize, 6usize, 8usize, 2usize);
+    let per_block = 2 * d + 4 * (d * d + d) + 2 * d + (d * 4 * d + 4 * d) + (4 * d * d + d);
+    let pre = Gpt::<f32>::new(small(NormPosition::Pre)).unwrap();
+    assert_eq!(pre.num_parameters(), v * d + t * d + l * per_block + 2 * d + d * v);
+    let post = Gpt::<f32>::new(small(NormPosition::Post)).unwrap();
+    assert_eq!(post.num_parameters(), v * d + t * d + l * per_block + d * v, "no final LayerNorm");
+    assert_eq!(pre.config(), &small(NormPosition::Pre));
+}
+
+#[test]
+fn forward_shapes_and_batches_are_independent() {
+    let gpt = Gpt::<f64>::new(small(NormPosition::Pre)).unwrap();
+    let a = [1, 2, 3, 4];
+    let b = [5, 6, 0, 1];
+    let both = gpt.forward(&[a, b].concat(), 2).unwrap();
+    assert_eq!(both.shape(), Shape::Tensor(vec![2, 4, 7]));
+    let alone = gpt.forward(&b, 1).unwrap();
+    let both = both.value();
+    let second = &both.as_slice()[4 * 7..];
+    for (x, y) in second.iter().zip(alone.value().iter()) {
+        assert!((x - y).abs() < 1e-12, "sequences in a batch must not interact");
+    }
+}
+
+#[test]
+fn attention_is_causal() {
+    for norm in [NormPosition::Pre, NormPosition::Post] {
+        let gpt = Gpt::<f64>::new(small(norm)).unwrap();
+        let x = gpt.forward(&[1, 2, 3, 4, 5], 1).unwrap().value().clone();
+        let y = gpt.forward(&[1, 2, 3, 6, 0], 1).unwrap().value().clone(); // change positions 3, 4
+        let v = 7;
+        for pos in 0..5 {
+            let same = x.as_slice()[pos * v..(pos + 1) * v]
+                .iter()
+                .zip(&y.as_slice()[pos * v..(pos + 1) * v])
+                .all(|(a, b)| (a - b).abs() < 1e-12);
+            assert_eq!(same, pos < 3, "{norm:?}: position {pos} must {}depend on later tokens", if pos < 3 { "not " } else { "" });
+        }
+    }
+}
+
+#[test]
+fn forward_errors() {
+    let gpt = Gpt::<f32>::new(small(NormPosition::Pre)).unwrap();
+    for (ids, b) in [(vec![1, 2, 3], 0), (vec![1, 2, 3], 2), (vec![1; 7], 1), (vec![], 1)] {
+        assert!(matches!(gpt.forward(&ids, b), Err(Error::Config(_))), "{ids:?} / {b}");
+    }
+    assert!(matches!(gpt.forward(&[7], 1), Err(Error::Math(MathError::OutOfBounds { .. }))));
+    assert!(matches!(gpt.loss(&[1, 2], &[1], 1), Err(Error::Config(_))));
+    assert!(matches!(gpt.loss(&[1, 2], &[1, 9], 1), Err(Error::Math(MathError::OutOfBounds { .. }))));
+}
+
+#[test]
+fn sublayer_shape_errors() {
+    let c = small(NormPosition::Pre);
+    let mut rng = Rng::new(0);
+    let attn = CausalSelfAttention::<f64>::new(&c, &mut rng).unwrap();
+    let rank2 = Var::constant(Tensor::zeros([3, 8]).unwrap());
+    assert_eq!(
+        attn.forward(&rank2).unwrap_err(),
+        Error::Math(MathError::DimensionMismatch { expected: 3, found: 2 })
+    );
+    let wide = Var::constant(Tensor::zeros([1, 3, 9]).unwrap());
+    assert_eq!(
+        attn.forward(&wide).unwrap_err(),
+        Error::Math(MathError::DimensionMismatch { expected: 8, found: 9 })
+    );
+    let ff = FeedForward::<f64>::new(&c, &mut rng).unwrap();
+    assert!(ff.forward(&wide).is_err());
+    assert_eq!(ff.parameters().len(), 4);
+    let block = Block::<f64>::new(&c, &mut rng).unwrap();
+    assert!(block.forward(&wide).is_err());
+    assert_eq!(attn.parameters().len(), 8);
+}
+
+/// Finite-difference check of ∂loss/∂θ for a sample of entries of every parameter.
+fn check_parameter_gradients(norm: NormPosition) {
+    let gpt = Gpt::<f64>::new(small(norm)).unwrap();
+    let (ids, targets) = ([1, 2, 3, 4, 5, 6], [2, 3, 4, 5, 6, 0]);
+    gpt.loss(&ids, &targets, 2).unwrap().backward().unwrap();
+    let eps = 1e-6;
+    let mut worst = 0.0f64;
+    for p in gpt.parameters() {
+        let grad = p.grad().expect("every parameter gets a gradient");
+        let base = p.value().clone();
+        let n = base.len();
+        for j in [0, n / 3, n / 2, n - 1] {
+            let loss_at = |delta: f64| {
+                let mut data = base.as_slice().to_vec();
+                data[j] += delta;
+                p.set_value(Tensor::new(base.shape().clone(), data).unwrap()).unwrap();
+                gpt.loss(&ids, &targets, 2).unwrap().item().unwrap()
+            };
+            let numeric = (loss_at(eps) - loss_at(-eps)) / (2.0 * eps);
+            let analytic = grad.as_slice()[j];
+            worst = worst.max((analytic - numeric).abs() / 1f64.max(analytic.abs()).max(numeric.abs()));
+        }
+        p.set_value(base).unwrap();
+    }
+    assert!(worst < 1e-5, "{norm:?}: worst gradient error {worst}");
+}
+
+#[test]
+fn parameter_gradients_pre_norm() {
+    check_parameter_gradients(NormPosition::Pre);
+}
+
+#[test]
+fn parameter_gradients_post_norm() {
+    check_parameter_gradients(NormPosition::Post);
+}
+
+#[test]
+fn dropout_train_and_eval() {
+    let config = GptConfig { dropout: 0.5, ..small(NormPosition::Pre) };
+    let gpt = Gpt::<f64>::new(config).unwrap();
+    let ids = [1, 2, 3];
+    let a = gpt.forward(&ids, 1).unwrap().value().clone();
+    let b = gpt.forward(&ids, 1).unwrap().value().clone();
+    assert_ne!(a, b, "training mode: fresh dropout masks");
+    gpt.set_training(false);
+    let c = gpt.forward(&ids, 1).unwrap().value().clone();
+    let d = gpt.forward(&ids, 1).unwrap().value().clone();
+    assert_eq!(c, d, "evaluation mode is deterministic");
+}
+
+#[test]
+fn same_seed_same_model() {
+    let a = Gpt::<f32>::new(small(NormPosition::Pre)).unwrap();
+    let b = Gpt::<f32>::new(small(NormPosition::Pre)).unwrap();
+    assert_eq!(*a.forward(&[1, 2], 1).unwrap().value(), *b.forward(&[1, 2], 1).unwrap().value());
+}

@@ -1,0 +1,87 @@
+use rust_gpt::dataset::TokenDataset;
+use rust_gpt::model::{Gpt, GptConfig};
+use rust_gpt::trainer::{evaluate, train, TrainConfig};
+use rust_gpt::Error;
+use rust_math::Rng;
+
+#[test]
+fn learning_rate_schedule() {
+    let c = TrainConfig { steps: 110, warmup_steps: 10, learning_rate: 1.0, min_learning_rate: 0.1, ..TrainConfig::default() };
+    assert!((c.learning_rate_at(0) - 0.1).abs() < 1e-12, "warm-up starts at lr/warmup");
+    assert!((c.learning_rate_at(9) - 1.0).abs() < 1e-12, "peak at the end of warm-up");
+    assert!((c.learning_rate_at(10) - 1.0).abs() < 1e-12);
+    assert!((c.learning_rate_at(60) - 0.55).abs() < 1e-12, "halfway: midpoint");
+    assert!((c.learning_rate_at(110) - 0.1).abs() < 1e-12, "ends at min");
+    assert!((c.learning_rate_at(500) - 0.1).abs() < 1e-12, "clamped after the end");
+    let lrs: Vec<f64> = (10..110).map(|s| c.learning_rate_at(s)).collect();
+    assert!(lrs.windows(2).all(|w| w[1] <= w[0]), "monotone decay");
+    let no_warmup = TrainConfig { warmup_steps: 0, steps: 1, ..c };
+    assert!((no_warmup.learning_rate_at(0) - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn config_validation() {
+    let ok = TrainConfig::default();
+    assert!(ok.validate().is_ok());
+    for bad in [
+        TrainConfig { steps: 0, ..ok.clone() },
+        TrainConfig { batch_size: 0, ..ok.clone() },
+        TrainConfig { eval_interval: 0, ..ok.clone() },
+        TrainConfig { eval_batches: 0, ..ok.clone() },
+        TrainConfig { learning_rate: -1.0, ..ok.clone() },
+        TrainConfig { min_learning_rate: 1.0, learning_rate: 0.1, ..ok.clone() },
+        TrainConfig { weight_decay: f64::NAN, ..ok.clone() },
+        TrainConfig { grad_clip: Some(0.0), ..ok.clone() },
+    ] {
+        assert!(matches!(bad.validate(), Err(Error::Config(_))), "{bad:?}");
+    }
+}
+
+#[test]
+fn training_reduces_loss_with_logs() {
+    // a cyclic sequence: every next token is determined by the current one
+    let data = TokenDataset::new((0..400).map(|i| i % 7).collect());
+    let (tr, val) = data.split(0.8).unwrap();
+    let gpt = Gpt::<f32>::new(GptConfig { dropout: 0.1, ..GptConfig::tiny(7, 8) }).unwrap();
+    let config = TrainConfig {
+        steps: 60,
+        batch_size: 8,
+        learning_rate: 1e-2,
+        min_learning_rate: 1e-3,
+        warmup_steps: 5,
+        eval_interval: 20,
+        eval_batches: 2,
+        grad_clip: Some(1.0),
+        ..TrainConfig::default()
+    };
+    let mut seen = 0;
+    let logs = train(&gpt, &tr, Some(&val), &config, |_| seen += 1).unwrap();
+    assert_eq!((logs.len(), seen), (60, 60));
+    let evals: Vec<usize> = logs.iter().filter(|l| l.val_loss.is_some()).map(|l| l.step).collect();
+    assert_eq!(evals, [19, 39, 59]);
+    assert!(logs.iter().all(|l| l.grad_norm.is_finite() && l.grad_norm > 0.0));
+    assert!((logs[0].learning_rate - config.learning_rate_at(0)).abs() < 1e-12);
+    let (first, last) = (logs[0].train_loss, logs[59].train_loss);
+    assert!(last < first / 4.0, "loss {first} → {last}");
+    assert!(logs[59].val_loss.unwrap() < 0.5);
+    assert!(gpt.is_training());
+
+    // without clipping or validation
+    let no_clip = TrainConfig { grad_clip: None, steps: 3, ..config };
+    let logs = train(&gpt, &tr, None, &no_clip, |_| {}).unwrap();
+    assert!(logs.iter().all(|l| l.val_loss.is_none() && l.grad_norm > 0.0));
+}
+
+#[test]
+fn evaluate_restores_mode_and_reports_errors() {
+    let gpt = Gpt::<f32>::new(GptConfig::tiny(5, 4)).unwrap();
+    let data = TokenDataset::new((0..50).map(|i| i % 5).collect());
+    let loss = evaluate(&gpt, &data, 2, 3, &mut Rng::new(0)).unwrap();
+    assert!(loss > 0.0 && loss.is_finite());
+    assert!(gpt.is_training());
+    let short = TokenDataset::new(vec![1, 2]);
+    assert!(matches!(evaluate(&gpt, &short, 2, 1, &mut Rng::new(0)), Err(Error::Data(_))));
+    assert!(gpt.is_training());
+    assert!(matches!(train(&gpt, &short, None, &TrainConfig::default(), |_| {}), Err(Error::Data(_))));
+    assert!(matches!(train(&gpt, &data, None, &TrainConfig { steps: 0, ..TrainConfig::default() }, |_| {}), Err(Error::Config(_))));
+}

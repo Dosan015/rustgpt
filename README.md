@@ -10,26 +10,26 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 
 | Crate | Мазмұны | Күйі |
 |---|---|---|
-| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | 🔨 v0.4.0 |
-| `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW) | ✅ v0.2.0 (2–5-этаптар) |
-| `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, train, inference, CLI | ⏳ 6–20-этаптар |
+| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.5.0 (+ көп ағынды matmul) |
+| `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW, `clip_grad_norm`) | ✅ v0.4.0 (2–5-этаптар, `no_grad`) |
+| `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.3.0 (6–20-этаптар, KV cache, byte-level BPE) |
 
 ## Жол картасы
 
-- [ ] 1. Математикалық негіз (`rust-math`): v0.1.0 деректер моделі ✅, v0.2.0 операциялар ✅, v0.3.0 редукциялар ✅, v0.4.0 RNG + layout ✅
+- [x] 1. Математикалық негіз (`rust-math`): v0.1.0 деректер моделі ✅, v0.2.0 операциялар ✅, v0.3.0 редукциялар ✅, v0.4.0 RNG + layout ✅
 - [x] 2. Autograd (`+ - * / pow exp log tanh relu gelu`, `loss.backward()`): `rust-grad` v0.1.0
 - [x] 3. NN ядросы: Linear, Activation, Dropout, Embedding, LayerNorm
 - [x] 4. Loss: CrossEntropy, MSE
 - [x] 5. Optimizer: SGD → AdamW
-- [ ] 6. Tokenizer: Character → BPE
-- [ ] 7. Dataset: txt / jsonl / csv, batch, shuffle
-- [ ] 8–9. Token + Position Embedding
-- [ ] 10–11. Attention → Multi-Head Attention
-- [ ] 12–14. FeedForward, Residual, Transformer Block
-- [ ] 15. GPT моделі
-- [ ] 16–18. Training, Inference, Sampling (Greedy / Temperature / Top-K / Top-P)
-- [ ] 19. Save/Load (`weights.bin`, `config.json`, `vocab.json`)
-- [ ] 20. CLI: `rustgpt train | generate | tokenize | benchmark`
+- [x] 6. Tokenizer: Character → BPE
+- [x] 7. Dataset: txt / jsonl / csv, batch, shuffle
+- [x] 8–9. Token + Position Embedding
+- [x] 10–11. Attention → Multi-Head Attention
+- [x] 12–14. FeedForward, Residual, Transformer Block
+- [x] 15. GPT моделі
+- [x] 16–18. Training, Inference, Sampling (Greedy / Temperature / Top-K / Top-P)
+- [x] 19. Save/Load (`weights.bin`, `config.json`, `vocab.json`)
+- [x] 20. CLI: `rustgpt train | generate | tokenize | benchmark`
 
 ## rust-math
 
@@ -38,6 +38,16 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 ## rust-grad
 
 Толығырақ: [`crates/rust-grad/README.md`](crates/rust-grad/README.md).
+
+## rust-gpt
+
+Толығырақ: [`crates/rust-gpt/README.md`](crates/rust-gpt/README.md).
+
+```sh
+cargo build --release -p rust-gpt
+./target/release/rustgpt train --data corpus.txt --out model --steps 2000
+./target/release/rustgpt generate --model model --prompt "Бір күні " --tokens 300
+```
 
 ## Іске қосу
 

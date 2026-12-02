@@ -32,6 +32,32 @@ pub trait Optimizer<T: Float> {
     fn set_learning_rate(&mut self, lr: T) -> Result<()>;
 }
 
+/// Scales all gradients so their global L2 norm is at most `max_norm`, and returns
+/// the norm **before** clipping. Parameters without a gradient are ignored.
+/// Prevents a single bad batch from blowing up training.
+///
+/// # Errors
+/// [`MathError::InvalidArgument`] if `max_norm` is negative or not finite.
+pub fn clip_grad_norm<T: Float>(params: &[Var<T>], max_norm: T) -> Result<T> {
+    check_non_negative("max_norm", max_norm)?;
+    let total: f64 = params
+        .iter()
+        .filter_map(Var::grad)
+        .map(|g| g.iter().map(|&x| x.to_f64() * x.to_f64()).sum::<f64>())
+        .sum::<f64>()
+        .sqrt();
+    let max = max_norm.to_f64();
+    if total > max {
+        let scale = T::from_f64(max / (total + 1e-12));
+        for p in params {
+            if let Some(g) = p.grad() {
+                p.set_grad(Some(g.scale(scale)))?;
+            }
+        }
+    }
+    Ok(T::from_f64(total))
+}
+
 fn zero_all<T: Float>(params: &[Var<T>]) {
     for p in params {
         p.zero_grad();

@@ -107,3 +107,26 @@ fn hyperparameter_validation() {
     s.set_learning_rate(0.2).unwrap();
     assert_eq!(s.learning_rate(), 0.2);
 }
+
+#[test]
+fn clip_grad_norm_scales_globally() -> Result<(), MathError> {
+    use rust_grad::optim::clip_grad_norm;
+    // grads [3, 4] and [12] → global norm 13
+    let a = param(&[3.0, 4.0]);
+    let b = param(&[12.0]);
+    grad_is_value(&a);
+    grad_is_value(&b);
+    let untouched = param(&[1.0]); // no gradient
+    let norm = clip_grad_norm(&[a.clone(), b.clone(), untouched.clone()], 6.5)?;
+    assert!((norm - 13.0).abs() < 1e-12);
+    let ga = a.grad().unwrap();
+    assert!((ga.as_slice()[0] - 1.5).abs() < 1e-9 && (ga.as_slice()[1] - 2.0).abs() < 1e-9);
+    assert!((b.grad().unwrap().as_slice()[0] - 6.0).abs() < 1e-9);
+    assert!(untouched.grad().is_none());
+    // below the threshold: unchanged
+    let n2 = clip_grad_norm(std::slice::from_ref(&a), 100.0)?;
+    assert!((n2 - 2.5).abs() < 1e-9);
+    assert!((a.grad().unwrap().as_slice()[1] - 2.0).abs() < 1e-9);
+    assert!(matches!(clip_grad_norm(&[a], -1.0), Err(MathError::InvalidArgument { .. })));
+    Ok(())
+}

@@ -31,7 +31,7 @@ rustgpt/
 └── crates/
     ├── rust-math/        математика: деректер моделі және операциялар
     ├── rust-grad/        autograd, nn, loss, optimizer ✅
-    └── rust-gpt/         tokenizer, dataset, transformer, train, CLI    (әлі жоқ)
+    └── rust-gpt/         tokenizer, dataset, model, trainer, inference, CLI ✅
 ```
 
 Тәуелділік бағыты: `rust-gpt` → `rust-grad` → `rust-math`.
@@ -52,26 +52,26 @@ Corpus → Tokenizer → Vocabulary → Token Embedding + Position Embedding
 
 | # | Этап | Crate | Күйі |
 |---|---|---|---|
-| 1 | Математикалық негіз | rust-math | ✅ v0.1.0, ✅ v0.2.0, ✅ v0.3.0, ✅ v0.4.0 |
+| 1 | Математикалық негіз | rust-math | ✅ v0.1.0 – v0.5.0 |
 | 2 | Autograd: `+ - * / pow exp log tanh relu gelu`, `loss.backward()` | rust-grad | ✅ v0.1.0 |
 | 3 | NN ядросы: Linear, Activation, Dropout, Embedding, LayerNorm | rust-grad | ✅ v0.2.0 |
 | 4 | Loss: CrossEntropy, MSE | rust-grad | ✅ v0.2.0 |
 | 5 | Optimizer: SGD, сосын AdamW | rust-grad | ✅ v0.2.0 |
-| 6 | Tokenizer: алдымен Character, сосын BPE | rust-gpt | ⏳ |
-| 7 | Dataset: txt / jsonl / csv, batch, shuffle | rust-gpt | ⏳ |
-| 8 | Token Embedding: `vocab × hidden` (мысалы, 5000 × 128) | rust-gpt | ⏳ |
-| 9 | Positional Encoding/Embedding | rust-gpt | ⏳ |
-| 10 | Attention: Q, K, V → `Q·Kᵀ` → scale → mask → softmax → `·V` | rust-gpt | ⏳ |
-| 11 | Multi-Head Attention: heads → concat → linear | rust-gpt | ⏳ |
-| 12 | Feed Forward: Linear → GELU → Linear | rust-gpt | ⏳ |
-| 13 | Residual | rust-gpt | ⏳ |
-| 14 | Transformer Block | rust-gpt | ⏳ |
-| 15 | GPT моделі | rust-gpt | ⏳ |
-| 16 | Training loop | rust-gpt | ⏳ |
-| 17 | Inference | rust-gpt | ⏳ |
-| 18 | Sampling: Greedy, Temperature, Top-K, Top-P | rust-gpt | ⏳ |
-| 19 | Save/Load: `weights.bin`, `config.json`, `vocab.json` | rust-gpt | ⏳ |
-| 20 | CLI: `rustgpt train / generate / tokenize / benchmark` | rust-gpt | ⏳ |
+| 6 | Tokenizer: алдымен Character, сосын BPE | rust-gpt | ✅ v0.1.0 |
+| 7 | Dataset: txt / jsonl / csv, batch, shuffle | rust-gpt | ✅ v0.1.0 |
+| 8 | Token Embedding: `vocab × hidden` (мысалы, 5000 × 128) | rust-gpt | ✅ v0.1.0 |
+| 9 | Positional Encoding/Embedding | rust-gpt | ✅ v0.1.0 |
+| 10 | Attention: Q, K, V → `Q·Kᵀ` → scale → mask → softmax → `·V` | rust-gpt | ✅ v0.1.0 |
+| 11 | Multi-Head Attention: heads → concat → linear | rust-gpt | ✅ v0.1.0 |
+| 12 | Feed Forward: Linear → GELU → Linear | rust-gpt | ✅ v0.1.0 |
+| 13 | Residual | rust-gpt | ✅ v0.1.0 |
+| 14 | Transformer Block | rust-gpt | ✅ v0.1.0 |
+| 15 | GPT моделі | rust-gpt | ✅ v0.1.0 |
+| 16 | Training loop | rust-gpt | ✅ v0.2.0 |
+| 17 | Inference | rust-gpt | ✅ v0.2.0 |
+| 18 | Sampling: Greedy, Temperature, Top-K, Top-P | rust-gpt | ✅ v0.2.0 |
+| 19 | Save/Load: `weights.bin`, `config.json`, `vocab.json` | rust-gpt | ✅ v0.2.0 |
+| 20 | CLI: `rustgpt train / generate / tokenize / benchmark` | rust-gpt | ✅ v0.2.0 |
 
 ---
 
@@ -169,12 +169,60 @@ Corpus → Tokenizer → Vocabulary → Token Embedding + Position Embedding
     `wd = 0` болса, бұл қарапайым Adam болады, сондықтан бөлек `adam.rs` жоқ.
 - Барлық гиперпараметр тексеріледі, дұрыс болмаса `InvalidArgument` қайтарылады.
 
-### Келесі: 6-этап — `rust-gpt`
-Жаңа `crates/rust-gpt` crate-і:
-- tokenizer (алдымен Character, сосын BPE);
-- dataset;
-- token және position embedding;
-- causal self-attention, multi-head attention, Transformer block, GPT моделі.
+## 5b. rust-gpt
+
+### v0.1.0 — Tokenizer, Dataset, Model ✅ (6–15-этаптар)
+
+- **Қателер:** `Error { Math, UnknownToken, UnknownId, Io, Parse { line }, Data, Config }`. `MathError` пен `io::Error` типтерінен `From` арқылы түрленеді.
+- **tokenizer:**
+  - `Tokenizer` trait-і, `Vocab`, `CharTokenizer` (сұрыпталған бірегей таңбалар).
+  - `BpeTokenizer::train(text, vocab_size)`: таңбалар деңгейінде, мәтін бос орын бойынша бөліктерге бөлінеді (`" word"`). Тең жиіліктерде ең кіші жұпқа басымдық беріледі. Ешбір жұп кемінде 2 рет кездеспесе, оқыту тоқтайды. Encode біріктірулерді үйренілген ретімен қайталайды.
+- **dataset:**
+  - std негізіндегі JSON (RFC 8259) және CSV (RFC 4180) парсерлері.
+  - `load_txt`, `load_jsonl`, `load_csv`, `load_corpus` (кеңейтуі бойынша таңдайды).
+  - `TokenDataset`: `split`, `random_batch`, `epoch` (араластыру мүмкіндігімен).
+- **attention:** `CausalSelfAttention`: бөлек Q/K/V Linear қабаттары, `[B,T,D] → [B,H,T,d]`, масштабтау `1/√d`, `masked_fill(-inf)`, softmax, екі dropout, шығыс проекциясы.
+- **transformer:** `FeedForward` (`D → 4D → GELU → D`), `Block`.
+- **model:**
+  - `GptConfig` (`validate`, `tiny`), `NormPosition::{Pre (әдепкі), Post}`.
+  - `Gpt`: token embedding + position embedding, блоктар, соңғы LayerNorm (тек Pre-де), bias-сыз `lm_head`.
+  - `forward(ids, batch) → [B,T,V]`, `loss`, `set_training`, `Module`.
+- **Ауытқу:** SPEC-те post-norm сипатталған. GPT-2 сияқты Pre-norm әдепкі етіп таңдалды, ал Post-norm конфигурация арқылы қолжетімді.
+- `[profile.test] opt-level = 2`: оқыту тесттері шамамен 20 есе жылдамырақ жүреді.
+
+### v0.2.0 — Training, Inference, Sampling, Save/Load, CLI ✅ (16–20-этаптар)
+
+- **trainer:**
+  - `TrainConfig`, оның әдепкі мәндері: 1000 қадам, batch 16, lr 3e-3 → 3e-4, warmup 100, wd 0.01, clip 1.0.
+  - `learning_rate_at`: сызықтық warmup, сосын cosine кестесі.
+  - `train`: AdamW + `clip_grad_norm`, validation, әр қадамнан кейін callback, нәтиже `StepLog` түрінде. Сонымен қатар `evaluate` бар.
+- **sampling:** `Sampler { temperature, top_k, top_p }`.
+  - Сүзгілер мына ретпен қолданылады: temperature → top-k → top-p → таңдау.
+  - Тең logit-тер болса, кіші id-ге басымдық беріледі.
+  - `probabilities()` арқылы таңдау жасалатын үлестірімді көруге болады.
+- **inference:** `generate` және `generate_with(on_token)`.
+  - Контекст терезесі `block_size`. Генерация eval режимінде жүреді, кейін модельдің алдыңғы режимі қайта қалпына келтіріледі.
+  - KV cache жоқ.
+- **checkpoint:**
+  - `config.json`, `vocab.json` (`AnyTokenizer::to_json`), `weights.bin`.
+  - `weights.bin` форматы: `RGPT` | v1 | dtype | count | әр тензор үшін: rank, dims, LE деректер.
+  - Жүктегенде бәрі толық тексеріледі. Файл бүлінген болса, модель өзгермейді.
+- **cli:** `rustgpt train | generate | tokenize | benchmark | help`. Аргументтер мен орындау `cli` модулінде, ал `src/bin/rustgpt.rs` тек оларды шақырады.
+- **rust-grad v0.3.0:** `Var::set_grad`, `optim::clip_grad_norm`.
+- **JSON writer:** `Json` үшін `Display` іске асырылған, ол ықшам форматта жазады.
+
+### Өнімділік және сапа ✅
+
+| Қадам | Нұсқа | Нәтиже |
+|---|---|---|
+| Көп ағынды matmul | rust-math v0.5.0 | `parallel`: жұмыс динамикалық кезекпен бөлінеді, нәтиже бит-бітімен бірдей. Әдепкі — 1 ағын, ал `0` калибровкамен авто режимді қосады. Android/proot ортасында жылдамдық бермейді (`rust-math/README`). |
+| KV cache | rust-grad v0.4.0, rust-gpt v0.3.0 | `no_grad`, `KvCache`, `forward_cached`. Генерация 11–16 есе жылдамдады, нәтижесі толық forward-пен бірдей. |
+| Byte-level BPE | rust-gpt v0.3.0 | `ByteBpeTokenizer`, `Utf8Stream`, `decode_bytes`. Кез келген мәтін кодталады. |
+
+### Келесі (ұсыныс)
+- **Fused `layer_norm`/`softmax` және аралық тензорларды азайту.** Қазіргі уақыттың едәуір бөлігі аллокацияларға жұмсалады.
+- **SIMD (NEON/AVX) gemm ядросы.** Мысалы, ішкі циклді қолмен ашу (unroll) және блоктау.
+- **Тексеру:** Fedora-да `--threads 0` режимінде көп ағынның жылдамдық беретін-бермейтінін өлшеу.
 
 ## 6. Дизайн қағидалары (міндетті)
 

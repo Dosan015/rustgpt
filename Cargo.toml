@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rust-math", "crates/rust-grad"]
+members = ["crates/rust-math", "crates/rust-grad", "crates/rust-gpt"]
 
 # Each crate carries its own version.
 [workspace.package]
@@ -12,3 +12,7 @@ license = "MIT"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# Training tests run real optimisation loops; unoptimised builds make them ~30× slower.
+[profile.test]
+opt-level = 2

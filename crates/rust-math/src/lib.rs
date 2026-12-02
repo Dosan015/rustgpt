@@ -1,4 +1,4 @@
-//! # rust-math — v0.4.0 Random & Layout ops
+//! # rust-math — v0.5.0 Multi-threaded matmul
 //!
 //! Data model for the RustGPT math stack, written with the Rust standard library only
 //! (no `ndarray`, `nalgebra`, `tch`, `burn` or `candle`).
@@ -10,7 +10,8 @@
 //! `min`, `argmax`, whole-container or per axis) and element-wise `exp`, `ln`,
 //! `sqrt`, `powf`, `tanh`, `abs` for [`Float`] element types. v0.4.0 adds a
 //! deterministic [`Rng`] with uniform/normal/Xavier/Kaiming initialisers and
-//! `concat`, `stack`, `split`, `chunk`, `narrow` on tensors.
+//! `concat`, `stack`, `split`, `chunk`, `narrow` on tensors. v0.5.0 runs large
+//! `matmul`s on several threads (see [`parallel`]) with bit-identical results.
 //!
 //! | Type | Purpose |
 //! |---|---|
@@ -60,6 +61,7 @@ mod reduce;
 pub mod matrix;
 pub mod memory;
 pub mod numeric;
+pub mod parallel;
 pub mod random;
 pub mod scalar;
 pub mod shape;
