@@ -6,6 +6,7 @@ use crate::broadcast;
 use crate::dtype::DType;
 use crate::error::{MathError, Result};
 use crate::matrix::Matrix;
+use crate::parallel::{Op, Operands};
 use crate::memory::{Buffer, Layout};
 use crate::numeric::Numeric;
 use crate::scalar::Scalar;
@@ -44,7 +45,7 @@ impl<T: Numeric> Tensor<T> {
                 found: data.len(),
             });
         }
-        Ok(Self { layout: Layout::row_major(&shape), data: Buffer::from_vec(data) })
+        Ok(Self { layout: Layout::from_shape(shape), data: Buffer::from_vec(data) })
     }
 
     /// Creates a tensor with zeros.
@@ -71,7 +72,7 @@ impl<T: Numeric> Tensor<T> {
         let shape = shape.into();
         shape.validate()?;
         let data = Buffer::filled(shape.num_elements(), value);
-        Ok(Self { layout: Layout::row_major(&shape), data })
+        Ok(Self { layout: Layout::from_shape(shape), data })
     }
 
     /// Returns the shape (in canonical form).
@@ -330,6 +331,30 @@ impl<T: Numeric> Tensor<T> {
     ///   (`expected: 2`) or the inner dimensions differ (`expected: k`).
     /// * [`MathError::ShapeMismatch`] if the batch axes cannot be broadcast.
     pub fn matmul(&self, other: &Self) -> Result<Self> {
+        self.matmul_with(other, Op::N, Op::N)
+    }
+
+    /// `self · otherᵀ` over the last two axes, without materialising the transpose:
+    /// `(…, m, k) · (…, n, k)ᵀ → (…, m, n)`. Equal bit for bit to
+    /// `self.matmul(&other.transpose(r-2, r-1)?)`. Attention scores `Q·Kᵀ` use it.
+    ///
+    /// # Errors
+    /// As [`Tensor::matmul`] (`k` is the last axis of both operands).
+    pub fn matmul_nt(&self, other: &Self) -> Result<Self> {
+        self.matmul_with(other, Op::N, Op::T)
+    }
+
+    /// `selfᵀ · other` over the last two axes, without materialising the transpose:
+    /// `(…, k, m)ᵀ · (…, k, n) → (…, m, n)`. Equal bit for bit to
+    /// `self.transpose(r-2, r-1)?.matmul(other)`. Weight gradients `Xᵀ·∂Y` use it.
+    ///
+    /// # Errors
+    /// As [`Tensor::matmul`] (`k` is the second-to-last axis of both operands).
+    pub fn matmul_tn(&self, other: &Self) -> Result<Self> {
+        self.matmul_with(other, Op::T, Op::N)
+    }
+
+    fn matmul_with(&self, other: &Self, ta: Op, tb: Op) -> Result<Self> {
         for t in [self, other] {
             if t.rank() < 2 {
                 return Err(MathError::DimensionMismatch { expected: 2, found: t.rank() });
@@ -337,21 +362,23 @@ impl<T: Numeric> Tensor<T> {
         }
         let (a_batch, a_mat) = self.layout.dims().split_at(self.rank() - 2);
         let (b_batch, b_mat) = other.layout.dims().split_at(other.rank() - 2);
-        let (m, k, n) = (a_mat[0], a_mat[1], b_mat[1]);
-        if b_mat[0] != k {
-            return Err(MathError::DimensionMismatch { expected: k, found: b_mat[0] });
+        let (m, k) = if ta == Op::N { (a_mat[0], a_mat[1]) } else { (a_mat[1], a_mat[0]) };
+        let (kb, n) = if tb == Op::N { (b_mat[0], b_mat[1]) } else { (b_mat[1], b_mat[0]) };
+        if kb != k {
+            return Err(MathError::DimensionMismatch { expected: k, found: kb });
         }
         let batch = broadcast::broadcast_dims(a_batch, b_batch).ok_or_else(|| MathError::ShapeMismatch {
             expected: Shape::from(a_batch),
             found: Shape::from(b_batch),
         })?;
-        // Strides in units of whole matrices: one step = one m×k (or k×n) block.
+        // Strides in units of whole matrices: one step = one stored block.
         let sa = broadcast::broadcast_strides(a_batch, &batch);
         let sb = broadcast::broadcast_strides(b_batch, &batch);
         let mut pairs = Vec::with_capacity(batch.iter().product());
         broadcast::walk(&batch, [&sa, &sb], |[i, j]| pairs.push((i, j)));
         let mut out = vec![T::ZERO; pairs.len() * m * n];
-        crate::parallel::batched_gemm(self.as_slice(), other.as_slice(), &mut out, &pairs, m, k, n);
+        let ops = Operands { a: self.as_slice(), b: other.as_slice(), ta, tb, m, k, n };
+        crate::parallel::batched_gemm(ops, &mut out, &pairs);
         let mut dims = batch;
         dims.extend([m, n]);
         Ok(Self::from_parts(&Shape::from(dims), out))

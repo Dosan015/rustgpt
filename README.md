@@ -1,6 +1,6 @@
 # RustGPT
 
-GPT архитектурасын Rust тілінде **нөлден** жазу жобасы. PyTorch, TensorFlow, Burn, Candle
+GPT архитектурасын Rust тілінде **нөлден** жазу жобасы. `unsafe` код тек `rust-math/src/simd.rs` файлында бар (NEON matmul ядросы). PyTorch, TensorFlow, Burn, Candle
 сияқты дайын ML фреймворктары қолданылмайды: математика, autograd, attention,
 optimizer және tokenizer — бәрі өзіміз жазған код.
 
@@ -10,9 +10,9 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 
 | Crate | Мазмұны | Күйі |
 |---|---|---|
-| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.5.0 (+ көп ағынды matmul) |
-| `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW, `clip_grad_norm`) | ✅ v0.4.0 (2–5-этаптар, `no_grad`) |
-| `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.3.0 (6–20-этаптар, KV cache, byte-level BPE) |
+| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.10.0 (+ NEON FMA matmul/GEMV, slice BLAS) |
+| `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW, `clip_grad_norm`) | ✅ v0.7.0 (2–5-этаптар, `no_grad`, fused операциялар) |
+| `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.4.0 (6–20-этаптар, `Decoder`, byte-level BPE) |
 
 ## Жол картасы
 

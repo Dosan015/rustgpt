@@ -91,6 +91,13 @@ impl<T: Float> Block<T> {
     }
 }
 
+impl<T: Float> Block<T> {
+    /// `(ln1, attention, ln2, mlp, norm position)`.
+    pub(crate) fn parts(&self) -> (&LayerNorm<T>, &CausalSelfAttention<T>, &LayerNorm<T>, &FeedForward<T>, NormPosition) {
+        (&self.ln1, &self.attn, &self.ln2, &self.mlp, self.norm)
+    }
+}
+
 impl<T: Float> Module<T> for Block<T> {
     fn parameters(&self) -> Vec<Var<T>> {
         let mut p = self.ln1.parameters();

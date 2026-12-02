@@ -48,6 +48,13 @@ impl<T: Float> FeedForward<T> {
     }
 }
 
+impl<T: Float> FeedForward<T> {
+    /// The `(expand, project)` layers.
+    pub(crate) fn parts(&self) -> (&Linear<T>, &Linear<T>) {
+        (&self.fc, &self.proj)
+    }
+}
+
 impl<T: Float> Module<T> for FeedForward<T> {
     fn parameters(&self) -> Vec<Var<T>> {
         self.fc.parameters().into_iter().chain(self.proj.parameters()).collect()

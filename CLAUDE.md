@@ -20,12 +20,16 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.5.0 is done (v0.5.0 adds the multi-threaded `parallel` module,
-  single-threaded by default): the data model, element-wise ops with broadcasting,
+- `rust-math` v0.10.0 is done (v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+  helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
+  v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
+  through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
   dot/matmul (including batched), transpose/permute/reshape/broadcast_to, the `Float` trait,
   reductions, exp/ln/sqrt/powf/tanh/abs, a deterministic `Rng` with initialisers, and
   concat/stack/narrow/split/chunk.
-- `rust-grad` v0.4.0 is done (stages 2–5, plus `set_grad`, `clip_grad_norm` and `no_grad`): autograd `Var` + `gradcheck`; nn (`Module`,
+- `rust-grad` v0.7.0 is done (adds `gelu_scalar` and `LayerNorm::eps`) (stages 2–5, plus `set_grad`, `clip_grad_norm`, `no_grad`, fused
+  softmax/log_softmax/`layer_norm`, an exp-based GELU, `matmul_nt`, and a transpose-free
+  matmul backward): autograd `Var` + `gradcheck`; nn (`Module`,
   `Linear`, `Embedding`, `LayerNorm`, `Dropout`, `Activation`, `causal_mask`,
   `nn::functional`); loss (`cross_entropy`, `mse`); optim (`Sgd`, `AdamW`); and the ops
   log_softmax/softmax/index_select/pick/masked_fill. The `bigram` example trains a
@@ -41,8 +45,12 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-gpt` v0.3.0 adds a KV cache (`KvCache`, `Gpt::forward_cached`; `generate` uses
   it, and `generate_naive` is the reference), `ByteBpeTokenizer` + `Utf8Stream`, and a
   `--threads` option.
-- The proposed next work is fused ops, a SIMD gemm, and measuring `--threads 0` on Fedora
-  (SPEC §5b). Confirm the direction with the user before starting.
+- `rust-gpt` v0.4.0: `inference::Decoder` is an allocation-free, slice-based generation
+  path, and `generate` uses it. Its logits must match `Gpt::forward` (in f64 to 1e-12);
+  `tests/decoder_test.rs` checks this.
+- The proposed next work is an x86_64 AVX2+FMA kernel (write and test it **on Fedora**),
+  longer training on real corpora, and reducing training-side allocations (SPEC §5b).
+  Confirm the direction with the user before starting.
 
 ## Commands
 
@@ -70,6 +78,19 @@ The user works on two machines.
 - **Fedora, via `claude rc`.** The host target is `x86_64-unknown-linux-gnu`, so
   `.cargo/config.toml` has no effect there. Do not delete it. Rust ≥ 1.87 is needed
   (edition 2024, `is_multiple_of`; declared as `rust-version` in the workspace). If `cargo llvm-cov` is installed, use it to check SPEC's 100 % coverage goal.
+
+## `unsafe` policy
+
+- `unsafe` is allowed **only** in `crates/rust-math/src/simd.rs` (the user approved it on
+  2026-12-02). Every `unsafe` block carries a `// SAFETY:` comment, and all bounds are
+  checked with `assert!` in safe code before entering it.
+- Never add SIMD code for a target you cannot compile and run here. x86_64 (AVX2) must be
+  written and tested on Fedora (`cargo test` with `simd` on, plus `tests/simd_test.rs`).
+- SIMD `f32` results need not be bit-identical to the portable kernel (FMA), but they must
+  be deterministic for any thread count. Thread bands are aligned to `kernels::MR` for
+  this, and `simd_test.rs` checks it. `f64` always uses the portable kernel. Tests that
+  need exact bits use `gemm_view_with(false, …)` or `simd::set_enabled(false)` under the
+  file's mutex.
 
 ## Code conventions (rust-math)
 
@@ -141,12 +162,34 @@ The user works on two machines.
   shows a real gain.
 - The phone swaps under memory pressure, which makes timings drift between runs. Compare
   A/B **within one process** (or in back-to-back runs), never against numbers from earlier.
+- Android's allocator (scudo) is slow, so a `Tensor::new` costs about 1.4 µs for tiny
+  tensors. Avoid needless `Shape::dims()` Vecs in hot paths (use `with_dims`) and
+  needless clones. Profile generation with `--example profile_generation`.
 - A failed link from out-of-memory can leave a corrupt test binary that segfaults even
   on `--list`. Delete it under `target/debug/deps` and rebuild. If release links run out
   of memory, use
   `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`.
+- Profile before optimising: `cargo run -p rust-gpt --release --example profile_ops`.
+  Run one warm-up first, because the first measurements are about 2× slow until the CPU
+  clocks up, which once led to a wrong "no speed-up" conclusion.
+- Benchmark A vs B **interleaved** in one process (A, B, A, B, …; take the best). Sequential
+  "A then B" measurements are skewed by CPU frequency changes, and this once made
+  `matmul_nt` look 30% slower when it was equal.
+- `kernels::edge` keeps a contiguous slice fast path for `b.cs == 1`. One-row products
+  (every generation step) run entirely in `edge`, and losing that path made generation
+  2.7× slower.
+- The **portable** gemm micro-kernel (`rust-math/src/kernels.rs`) must stay bit-identical
+  to the naive `i-p-j` loop (unit test `bit_identical_to_naive_for_all_edge_cases`). Keep
+  the per-element accumulation order when changing it. B panels are always packed
+  (except for one-tile-row products) to avoid L1 conflict misses from power-of-two strides.
+- Fused ops (`softmax`, `log_softmax`, `Var::layer_norm`) are tested against unfused
+  references (the general-axis path, `layer_norm_reference`). Keep those references.
 - Tests that change `parallel::set_num_threads` must hold the file's `SETTING` mutex
   and restore `DEFAULT_THREADS`.
+
+- When the model's maths changes (a new op, a different LayerNorm, a different attention),
+  update `src/decoder.rs` in the same change: it re-implements the forward pass on
+  slices. The decoder tests catch a mismatch.
 
 ## Known open items
 

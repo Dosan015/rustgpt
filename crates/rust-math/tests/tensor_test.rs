@@ -267,3 +267,26 @@ fn matmul_errors() {
         Err(MathError::ShapeMismatch { expected: Shape::Vector(2), found: Shape::Vector(3) })
     );
 }
+
+#[test]
+fn transposed_matmuls_equal_explicit_transposes() -> Result<(), MathError> {
+    let mut rng = rust_math::Rng::new(9);
+    let mut randn = |s: &[usize]| Tensor::<f32>::randn(s, 0.0, 1.0, &mut rng).unwrap();
+    // attention scores Q·Kᵀ: (B, H, T, d) · (B, H, T, d)ᵀ
+    let (q, k) = (randn(&[2, 3, 20, 8]), randn(&[2, 3, 20, 8]));
+    assert_eq!(q.matmul_nt(&k)?, q.matmul(&k.transpose(2, 3)?)?);
+    // weight gradient Xᵀ·G with a batch to broadcast: (B, T, D)ᵀ · (B, T, E)
+    let (x, g) = (randn(&[2, 37, 19]), randn(&[2, 37, 33]));
+    assert_eq!(x.matmul_tn(&g)?, x.transpose(1, 2)?.matmul(&g)?);
+    // a shared operand broadcast over the batch, both orders
+    let w = randn(&[33, 19]);
+    assert_eq!(g.matmul_nt(&randn(&[5, 33]))?.shape(), &Shape::Tensor(vec![2, 37, 5]));
+    assert_eq!(g.matmul(&w)?, g.matmul_nt(&w.transpose(0, 1)?)?);
+    let big = randn(&[300, 40]);
+    assert_eq!(big.matmul_tn(&big)?, big.transpose(0, 1)?.matmul(&big)?);
+    // errors
+    assert_eq!(q.matmul_nt(&randn(&[2, 3, 20, 9])), Err(MathError::DimensionMismatch { expected: 8, found: 9 }));
+    assert_eq!(x.matmul_tn(&randn(&[2, 36, 4])), Err(MathError::DimensionMismatch { expected: 37, found: 36 }));
+    assert!(matches!(randn(&[3]).matmul_nt(&w), Err(MathError::DimensionMismatch { expected: 2, found: 1 })));
+    Ok(())
+}

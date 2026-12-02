@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::kernels::gemm_acc;
+use crate::kernels::{gemm_acc, gemm_view, View};
 use crate::numeric::Numeric;
 
 /// `1` (default): single-threaded. `0`: automatic. `n > 1`: exactly `n` threads.
@@ -78,13 +78,15 @@ pub fn threading_helps() -> bool {
             hidden.iter_mut().for_each(|v| *v = 0.0);
             out.iter_mut().for_each(|v| *v = 0.0);
             if par {
-                dynamic(&x, &w1, &mut hidden, &[(0, 0)], rows, d, h, threads);
+                let ops = Operands { a: &x, b: &w1, ta: Op::N, tb: Op::N, m: rows, k: d, n: h };
+                dynamic(ops, &mut hidden, &[(0, 0)], threads);
             } else {
                 gemm_acc(&x, &w1, &mut hidden, rows, d, h);
             }
             hidden.iter_mut().for_each(|v| *v = v.max(0.0));
             if par {
-                dynamic(&hidden, &w2, &mut out, &[(0, 0)], rows, h, d, threads);
+                let ops = Operands { a: &hidden, b: &w2, ta: Op::N, tb: Op::N, m: rows, k: h, n: d };
+                dynamic(ops, &mut out, &[(0, 0)], threads);
             } else {
                 gemm_acc(&hidden, &w2, &mut out, rows, h, d);
             }
@@ -154,58 +156,78 @@ pub fn num_threads() -> usize {
     }
 }
 
-/// Computes `out[i] = A[pairs[i].0] · B[pairs[i].1]` for a list of `m×k` and `k×n`
-/// blocks, where `out` is zero-initialised and holds `pairs.len()` blocks of `m×n`.
-pub(crate) fn batched_gemm<T: Numeric>(
-    a: &[T],
-    b: &[T],
-    out: &mut [T],
-    pairs: &[(usize, usize)],
-    m: usize,
-    k: usize,
-    n: usize,
-) {
+/// Whether an operand block is stored as is (`N`) or is to be read transposed (`T`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Op {
+    /// Use the stored block.
+    N,
+    /// Use the transpose of the stored block.
+    T,
+}
+
+/// Operand blocks of a batched product: `A` blocks are `m×k` (stored `k×m` if `ta = T`),
+/// `B` blocks are `k×n` (stored `n×k` if `tb = T`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Operands<'a, T> {
+    pub(crate) a: &'a [T],
+    pub(crate) b: &'a [T],
+    pub(crate) ta: Op,
+    pub(crate) tb: Op,
+    pub(crate) m: usize,
+    pub(crate) k: usize,
+    pub(crate) n: usize,
+}
+
+impl<'a, T: Copy> Operands<'a, T> {
+    fn views(&self, (ia, ib): (usize, usize)) -> (View<'a, T>, View<'a, T>) {
+        let (m, k, n) = (self.m, self.k, self.n);
+        let a = match self.ta {
+            Op::N => View::row_major(self.a, ia * m * k, k),
+            Op::T => View::transposed(self.a, ia * m * k, m),
+        };
+        let b = match self.tb {
+            Op::N => View::row_major(self.b, ib * k * n, n),
+            Op::T => View::transposed(self.b, ib * k * n, k),
+        };
+        (a, b)
+    }
+}
+
+/// Computes `out[i] = op(A[pairs[i].0]) · op(B[pairs[i].1])` for a list of block pairs,
+/// where `out` is zero-initialised and holds `pairs.len()` blocks of `m×n`.
+pub(crate) fn batched_gemm<T: Numeric>(ops: Operands<'_, T>, out: &mut [T], pairs: &[(usize, usize)]) {
+    let (m, k, n) = (ops.m, ops.k, ops.n);
     debug_assert_eq!(out.len(), pairs.len() * m * n);
     if out.is_empty() {
         return;
     }
-    let blocks = |(ia, ib): (usize, usize)| (&a[ia * m * k..(ia + 1) * m * k], &b[ib * k * n..(ib + 1) * k * n]);
-    let serial = |out: &mut [T], pairs: &[(usize, usize)]| {
-        for (o, &p) in out.chunks_exact_mut(m * n).zip(pairs) {
-            let (x, y) = blocks(p);
-            gemm_acc(x, y, o, m, k, n);
-        }
-    };
     let threads = num_threads();
     if worth_parallel(pairs.len() * m * k * n, threads) {
-        dynamic(a, b, out, pairs, m, k, n, threads);
+        dynamic(ops, out, pairs, threads);
     } else {
-        serial(out, pairs);
+        for (o, &p) in out.chunks_exact_mut(m * n).zip(pairs) {
+            let (a, b) = ops.views(p);
+            gemm_view(a, b, o, m, k, n);
+        }
     }
 }
 
 /// Splits every block into row bands of a few rows and lets `threads` workers pull
 /// bands from a shared queue. Dynamic scheduling matters on big.LITTLE CPUs: with a
 /// static split the fast cores would idle while the slowest core finishes its share.
-#[allow(clippy::too_many_arguments)]
-fn dynamic<T: Numeric>(
-    a: &[T],
-    b: &[T],
-    out: &mut [T],
-    pairs: &[(usize, usize)],
-    m: usize,
-    k: usize,
-    n: usize,
-    threads: usize,
-) {
+fn dynamic<T: Numeric>(ops: Operands<'_, T>, out: &mut [T], pairs: &[(usize, usize)], threads: usize) {
+    let (m, k, n) = (ops.m, ops.k, ops.n);
     // ~8 bands per thread overall, so the queue can balance uneven cores.
     let bands_per_block = (8 * threads).div_ceil(pairs.len()).clamp(1, m);
-    let rows = m.div_ceil(bands_per_block);
-    let mut tasks: Vec<(&mut [T], &[T], &[T])> = Vec::with_capacity(pairs.len() * bands_per_block);
-    for (o, &(ia, ib)) in out.chunks_exact_mut(m * n).zip(pairs) {
-        let (x, y) = (&a[ia * m * k..(ia + 1) * m * k], &b[ib * k * n..(ib + 1) * k * n]);
-        for (o_rows, x_rows) in o.chunks_mut(rows * n).zip(x.chunks(rows * k)) {
-            tasks.push((o_rows, x_rows, y));
+    // Bands start at multiples of the kernel's tile height, so every row lands in the
+    // same tile-or-edge position as in the serial kernel: identical results for any
+    // thread count, even though SIMD tiles and edges round differently.
+    let rows = m.div_ceil(bands_per_block).next_multiple_of(crate::kernels::MR);
+    let mut tasks = Vec::with_capacity(pairs.len() * bands_per_block);
+    for (o, &p) in out.chunks_exact_mut(m * n).zip(pairs) {
+        let (a, b) = ops.views(p);
+        for (band, o_rows) in o.chunks_mut(rows * n).enumerate() {
+            tasks.push((o_rows, a.skip_rows(band * rows), b));
         }
     }
     let queue = std::sync::Mutex::new(tasks);
@@ -214,8 +236,8 @@ fn dynamic<T: Numeric>(
             s.spawn(|| {
                 loop {
                     let task = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                    let Some((o_rows, x_rows, y)) = task else { break };
-                    gemm_acc(x_rows, y, o_rows, x_rows.len() / k, k, n);
+                    let Some((o_rows, a, b)) = task else { break };
+                    gemm_view(a, b, o_rows, o_rows.len() / n, k, n);
                 }
             });
         }

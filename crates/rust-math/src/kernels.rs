@@ -8,19 +8,382 @@ pub(crate) fn dot<T: Numeric>(a: &[T], b: &[T]) -> T {
     a.iter().zip(b).fold(T::ZERO, |acc, (&x, &y)| acc + x * y)
 }
 
-/// `out += A(m×k) · B(k×n)`, all row-major.
-///
-/// Loop order `i → p → j`: the inner loop walks a row of `B` and a row of `out`
-/// contiguously, which is cache friendly and lets the compiler vectorise it.
+/// Rows per micro-tile.
+pub(crate) const MR: usize = 4;
+/// Columns per micro-tile (a multiple of the SIMD width for both `f32` and `f64`).
+const NR: usize = 16;
+/// Depth of a `k` block: an `KC × NR` panel of `B` (16 KiB in `f32`) stays in L1.
+const KC: usize = 256;
+
+/// A read-only strided matrix view: element `(r, c)` is `data[offset + r·rs + c·cs]`.
+/// Row-major is `rs = cols, cs = 1`; its transpose is the same data with `rs = 1, cs = cols`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct View<'a, T> {
+    pub(crate) data: &'a [T],
+    pub(crate) offset: usize,
+    pub(crate) rs: usize,
+    pub(crate) cs: usize,
+}
+
+impl<'a, T: Copy> View<'a, T> {
+    /// Row-major `rows × cols` matrix starting at `offset`.
+    pub(crate) fn row_major(data: &'a [T], offset: usize, cols: usize) -> Self {
+        Self { data, offset, rs: cols, cs: 1 }
+    }
+
+    /// The transpose of a row-major matrix with `cols` columns, starting at `offset`.
+    pub(crate) fn transposed(data: &'a [T], offset: usize, cols: usize) -> Self {
+        Self { data, offset, rs: 1, cs: cols }
+    }
+
+    /// The view starting at row `r`.
+    pub(crate) fn skip_rows(self, r: usize) -> Self {
+        Self { offset: self.offset + r * self.rs, ..self }
+    }
+
+    #[inline(always)]
+    fn at(&self, r: usize, c: usize) -> T {
+        self.data[self.offset + r * self.rs + c * self.cs]
+    }
+}
+
+/// `out += A(m×k) · B(k×n)`, all row-major. See [`gemm_view`].
 pub(crate) fn gemm_acc<T: Numeric>(a: &[T], b: &[T], out: &mut [T], m: usize, k: usize, n: usize) {
     debug_assert_eq!(a.len(), m * k);
     debug_assert_eq!(b.len(), k * n);
+    gemm_view(View::row_major(a, 0, k), View::row_major(b, 0, n), out, m, k, n);
+}
+
+/// `out += A(m×k) · B(k×n)` for strided views `A` and `B` (so either may be a transposed
+/// matrix, without copying it); `out` is row-major `m×n`.
+///
+/// Register-blocked: an `MR × NR` tile of `out` is accumulated in a local array (kept in
+/// vector registers) while walking `p`, so each row of the `B` panel is reused `MR`
+/// times. Loops run `k`-block → column tile → row tile, keeping the `B` panel in L1. If
+/// `B`'s rows are not contiguous (a transposed operand), each `KC × NR` panel is first
+/// packed into a small buffer, as BLAS libraries do.
+///
+/// Every element is accumulated as `((out + a₀b₀) + a₁b₁) + …` in increasing `p`, exactly
+/// as a naive `i-p-j` loop would: results are bit-identical to it, whatever the strides.
+pub(crate) fn gemm_view<T: Numeric>(a: View<'_, T>, b: View<'_, T>, out: &mut [T], m: usize, k: usize, n: usize) {
+    gemm_view_with(crate::simd::enabled(), a, b, out, m, k, n);
+}
+
+/// [`gemm_view`] with an explicit choice of the SIMD tile kernel (used for `f32` only).
+pub(crate) fn gemm_view_with<T: Numeric>(
+    simd: bool,
+    a: View<'_, T>,
+    b: View<'_, T>,
+    out: &mut [T],
+    m: usize,
+    k: usize,
+    n: usize,
+) {
     debug_assert_eq!(out.len(), m * n);
-    for (a_row, out_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
-        for (&aip, b_row) in a_row.iter().zip(b.chunks_exact(n)) {
-            for (o, &bv) in out_row.iter_mut().zip(b_row) {
-                *o = *o + aip * bv;
+    let simd = simd && crate::simd::as_f32(a.data).is_some();
+    let (m_full, n_full) = (m - m % MR, n - n % NR);
+    // Pack B panels into a contiguous buffer unless they already are (ldb == NR) or the
+    // product is a single tile row (packing would not be reused). For a row-major B with
+    // a large power-of-two row stride, the unpacked panel rows alias the same L1 cache
+    // sets; packing removes those conflict misses.
+    let pack = b.cs != 1 || (b.rs != NR && m >= 2 * MR);
+    let mut panel = if pack { vec![T::ZERO; KC * NR] } else { Vec::new() };
+    for p0 in (0..k).step_by(KC) {
+        let p1 = (p0 + KC).min(k);
+        for j in (0..n_full).step_by(NR) {
+            // (data, index of element (p0, j), row stride) of a contiguous-row B panel
+            let (data, start, ld) = if !pack {
+                (b.data, b.offset + p0 * b.rs + j, b.rs)
+            } else if b.cs == 1 {
+                // row-major B: copy 16-value row segments
+                for (pp, dst) in panel.chunks_exact_mut(NR).take(p1 - p0).enumerate() {
+                    let at = b.offset + (p0 + pp) * b.rs + j;
+                    dst.copy_from_slice(&b.data[at..at + NR]);
+                }
+                (&panel[..], 0, NR)
+            } else {
+                // Column-major walk: for a transposed operand (rs = 1) each column of
+                // the panel is a contiguous run of the stored matrix; the strided
+                // writes land in the small panel, which stays in L1.
+                for c in 0..NR {
+                    for pp in 0..p1 - p0 {
+                        panel[pp * NR + c] = b.at(p0 + pp, j + c);
+                    }
+                }
+                (&panel[..], 0, NR)
+            };
+            for i in (0..m_full).step_by(MR) {
+                if simd {
+                    simd_tile(a, data, start, ld, out, i, j, p0, p1, n);
+                } else {
+                    micro_tile(a, data, start, ld, out, i, j, p0, p1, n);
+                }
+            }
+            if simd {
+                // bottom rows (all of them for a one-row product, e.g. a generation
+                // step): 1×16 SIMD tiles on the same panel
+                for i in m_full..m {
+                    simd_row(a, data, start, ld, out, i, j, p0, p1, n);
+                }
             }
         }
+        // ragged right columns and bottom rows
+        edge(a, b, out, 0..m_full, n_full..n, p0..p1, n);
+        let bottom_cols = if simd { n_full..n } else { 0..n };
+        edge(a, b, out, m_full..m, bottom_cols, p0..p1, n);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn micro_tile<T: Numeric>(
+    a: View<'_, T>,
+    b: &[T],
+    b_start: usize,
+    ldb: usize,
+    out: &mut [T],
+    i: usize,
+    j: usize,
+    p0: usize,
+    p1: usize,
+    n: usize,
+) {
+    let mut acc = [[T::ZERO; NR]; MR];
+    for (r, acc_row) in acc.iter_mut().enumerate() {
+        acc_row.copy_from_slice(&out[(i + r) * n + j..(i + r) * n + j + NR]);
+    }
+    for (pp, p) in (p0..p1).enumerate() {
+        let at = b_start + pp * ldb;
+        let b_row: &[T; NR] = b[at..at + NR].try_into().expect("NR elements");
+        for (r, acc_row) in acc.iter_mut().enumerate() {
+            let av = a.at(i + r, p);
+            for (c, &bv) in acc_row.iter_mut().zip(b_row) {
+                *c = *c + av * bv;
+            }
+        }
+    }
+    for (r, acc_row) in acc.iter().enumerate() {
+        out[(i + r) * n + j..(i + r) * n + j + NR].copy_from_slice(acc_row);
+    }
+}
+
+/// Runs one tile with the SIMD kernel; `T` is known to be `f32`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn simd_tile<T: Numeric>(
+    a: View<'_, T>,
+    b: &[T],
+    b_start: usize,
+    ldb: usize,
+    out: &mut [T],
+    i: usize,
+    j: usize,
+    p0: usize,
+    p1: usize,
+    n: usize,
+) {
+    let (Some(a_data), Some(b_data), Some(out)) =
+        (crate::simd::as_f32(a.data), crate::simd::as_f32(b), crate::simd::as_f32_mut(out))
+    else {
+        unreachable!("simd_tile is only used for f32");
+    };
+    let tile = crate::simd::Tile {
+        a: a_data,
+        a_at: a.offset + i * a.rs + p0 * a.cs,
+        a_rs: a.rs,
+        a_cs: a.cs,
+        b: b_data,
+        b_at: b_start,
+        ldb,
+        o_at: i * n + j,
+        n,
+        depth: p1 - p0,
+    };
+    crate::simd::tile_4x16(&tile, out);
+}
+
+/// Runs a one-row 1×16 tile with the SIMD kernel; `T` is known to be `f32`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn simd_row<T: Numeric>(
+    a: View<'_, T>,
+    b: &[T],
+    b_start: usize,
+    ldb: usize,
+    out: &mut [T],
+    i: usize,
+    j: usize,
+    p0: usize,
+    p1: usize,
+    n: usize,
+) {
+    let (Some(a_data), Some(b_data), Some(out)) =
+        (crate::simd::as_f32(a.data), crate::simd::as_f32(b), crate::simd::as_f32_mut(out))
+    else {
+        unreachable!("simd_row is only used for f32");
+    };
+    let tile = crate::simd::Tile {
+        a: a_data,
+        a_at: a.offset + i * a.rs + p0 * a.cs,
+        a_rs: a.rs,
+        a_cs: a.cs,
+        b: b_data,
+        b_at: b_start,
+        ldb,
+        o_at: i * n + j,
+        n,
+        depth: p1 - p0,
+    };
+    crate::simd::tile_1x16(&tile, out);
+}
+
+/// Plain `i-p-j` loop over a sub-rectangle (same per-element order as the tiles).
+#[allow(clippy::too_many_arguments)]
+fn edge<T: Numeric>(
+    a: View<'_, T>,
+    b: View<'_, T>,
+    out: &mut [T],
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+    ps: std::ops::Range<usize>,
+    n: usize,
+) {
+    if cols.is_empty() {
+        return;
+    }
+    if b.rs == 1 && b.cs != 1 {
+        return edge_transposed(a, b, out, rows, cols, ps, n);
+    }
+    for i in rows {
+        let out_row = &mut out[i * n + cols.start..i * n + cols.end];
+        for p in ps.clone() {
+            let av = a.at(i, p);
+            if b.cs == 1 {
+                // contiguous B row: a vectorisable slice loop (the common case,
+                // e.g. every one-row product during generation)
+                let start = b.offset + p * b.rs + cols.start;
+                for (o, &bv) in out_row.iter_mut().zip(&b.data[start..start + cols.len()]) {
+                    *o = *o + av * bv;
+                }
+            } else {
+                for (o, j) in out_row.iter_mut().zip(cols.clone()) {
+                    *o = *o + av * b.at(p, j);
+                }
+            }
+        }
+    }
+}
+
+/// [`edge`] for a transposed `B` (stored rows run along `p`): loops `i → j → p` so each
+/// stored row is read contiguously. Per element the order is still increasing `p`.
+#[allow(clippy::too_many_arguments)]
+fn edge_transposed<T: Numeric>(
+    a: View<'_, T>,
+    b: View<'_, T>,
+    out: &mut [T],
+    rows: std::ops::Range<usize>,
+    cols: std::ops::Range<usize>,
+    ps: std::ops::Range<usize>,
+    n: usize,
+) {
+    for i in rows {
+        for j in cols.clone() {
+            let row = &b.data[b.offset + j * b.cs + ps.start..b.offset + j * b.cs + ps.end];
+            let mut acc = out[i * n + j];
+            for (p, &bv) in ps.clone().zip(row) {
+                acc = acc + a.at(i, p) * bv;
+            }
+            out[i * n + j] = acc;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The original naive kernel: the reference for bit-exact comparison.
+    fn reference<T: Numeric>(a: &[T], b: &[T], out: &mut [T], k: usize, n: usize) {
+        for (a_row, out_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+            for (&aip, b_row) in a_row.iter().zip(b.chunks_exact(n)) {
+                for (o, &bv) in out_row.iter_mut().zip(b_row) {
+                    *o = *o + aip * bv;
+                }
+            }
+        }
+    }
+
+    fn data(len: usize, seed: u32) -> Vec<f32> {
+        // deterministic, irregular values so rounding differences would show
+        (0..len).map(|i| ((i as u32).wrapping_mul(2654435761).wrapping_add(seed) % 2001) as f32 / 997.0 - 1.0).collect()
+    }
+
+    #[test]
+    fn bit_identical_to_naive_for_all_edge_cases() {
+        for (m, k, n) in [(1, 1, 1), (1, 128, 64), (2, 40, 33), (4, 3, 16), (5, 7, 17), (8, 256, 32), (9, 300, 33), (3, 600, 50), (13, 1, 70), (64, 257, 15)] {
+            let a = data(m * k, 1);
+            let b = data(k * n, 2);
+            let init = data(m * n, 3); // non-zero start: accumulation semantics
+            let mut fast = init.clone();
+            let mut slow = init.clone();
+            let mut simd = init;
+            let (va, vb) = (View::row_major(&a, 0, k), View::row_major(&b, 0, n));
+            gemm_view_with(false, va, vb, &mut fast, m, k, n);
+            reference(&a, &b, &mut slow, k, n);
+            assert!(fast.iter().zip(&slow).all(|(x, y)| x.to_bits() == y.to_bits()), "{m}×{k}×{n}");
+            // SIMD (FMA) rounds differently but must agree closely
+            gemm_view_with(true, va, vb, &mut simd, m, k, n);
+            for (x, y) in simd.iter().zip(&slow) {
+                assert!((x - y).abs() <= 1e-5 * (k as f32).sqrt() * y.abs().max(1.0), "{m}×{k}×{n}: {x} vs {y}");
+            }
+        }
+        // f64 too
+        let a: Vec<f64> = data(6 * 20, 4).into_iter().map(f64::from).collect();
+        let b: Vec<f64> = data(20 * 19, 5).into_iter().map(f64::from).collect();
+        let (mut fast, mut slow) = (vec![0.0; 6 * 19], vec![0.0; 6 * 19]);
+        gemm_acc(&a, &b, &mut fast, 6, 20, 19); // f64: always the portable kernel
+        reference(&a, &b, &mut slow, 20, 19);
+        assert!(fast.iter().zip(&slow).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+
+    fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+        (0..cols * rows).map(|idx| x[(idx % rows) * cols + idx / rows]).collect()
+    }
+
+    #[test]
+    fn transposed_views_equal_materialised_transposes() {
+        for (m, k, n) in [(5, 7, 17), (9, 300, 33), (16, 513, 48), (1, 3, 1), (1, 65, 32), (1, 32, 65), (2, 300, 40)] {
+            let a = data(m * k, 6);
+            let b = data(k * n, 7);
+            let (at, bt) = (transpose(&a, m, k), transpose(&b, k, n)); // k×m, n×k
+            let mut portable = vec![0.0f32; m * n];
+            gemm_view_with(false, View::row_major(&a, 0, k), View::row_major(&b, 0, n), &mut portable, m, k, n);
+            for simd in [false, true] {
+                let mut want = vec![0.0f32; m * n];
+                gemm_view_with(simd, View::row_major(&a, 0, k), View::row_major(&b, 0, n), &mut want, m, k, n);
+                for (va, vb) in [
+                    (View::row_major(&a, 0, k), View::transposed(&bt, 0, k)), // A·(Bᵀ)ᵀ
+                    (View::transposed(&at, 0, m), View::row_major(&b, 0, n)), // (Aᵀ)ᵀ·B
+                    (View::transposed(&at, 0, m), View::transposed(&bt, 0, k)),
+                ] {
+                    let mut got = vec![0.0f32; m * n];
+                    gemm_view_with(simd, va, vb, &mut got, m, k, n);
+                    assert!(got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()), "{m}×{k}×{n} simd={simd}");
+                }
+            }
+            // a view starting at a row offset
+            let mut part = vec![0.0f32; (m - 1) * n];
+            gemm_view_with(false, View::row_major(&a, 0, k).skip_rows(1), View::row_major(&b, 0, n), &mut part, m - 1, k, n);
+            assert!(part.iter().zip(&portable[n..]).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+
+    #[test]
+    fn empty_dimensions() {
+        let mut out: Vec<f32> = vec![];
+        gemm_acc(&[], &[], &mut out, 0, 0, 0);
+        let mut out = vec![1.0f32; 4];
+        gemm_acc(&[], &[], &mut out, 2, 0, 2);
+        assert_eq!(out, [1.0; 4]);
     }
 }

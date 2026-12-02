@@ -1,4 +1,4 @@
-//! # rust-gpt — v0.2.0 Tokenizer, Dataset, Model, Training, Inference, CLI
+//! # rust-gpt — v0.4.0 Tokenizer, Dataset, Model, Training, Inference, CLI
 //!
 //! A GPT written from scratch on top of `rust-math` and `rust-grad`, standard
 //! library only.
@@ -12,7 +12,7 @@
 //! | [`model`] | [`GptConfig`](model::GptConfig) and the [`Gpt`](model::Gpt) model |
 //! | [`trainer`] | Training loop with warm-up + cosine schedule, gradient clipping, validation |
 //! | [`sampling`] | [`Sampler`](sampling::Sampler): greedy, temperature, top-k, top-p |
-//! | [`inference`] | Autoregressive [`generate`](inference::generate) |
+//! | [`inference`] | Autoregressive [`generate`](inference::generate) through the allocation-free [`Decoder`](inference::Decoder) |
 //! | [`checkpoint`] | `config.json` + `vocab.json` + `weights.bin` save/load |
 //! | [`cli`] | The `rustgpt` command line (`train`, `generate`, `tokenize`, `benchmark`) |
 //!
@@ -34,6 +34,7 @@ pub mod attention;
 pub mod checkpoint;
 pub mod cli;
 pub mod dataset;
+mod decoder;
 mod error;
 pub mod inference;
 pub mod model;

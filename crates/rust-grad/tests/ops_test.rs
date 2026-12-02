@@ -95,6 +95,19 @@ fn matmul_2d_and_batched() {
 }
 
 #[test]
+fn matmul_nt_gradients_and_values() -> Result<(), MathError> {
+    // attention-style Q·Kᵀ, a broadcast right operand, and a broadcast left operand
+    check(|v| v[0].matmul_nt(&v[1]), &[randn(&[2, 3, 4, 5], 80), randn(&[2, 3, 6, 5], 81)]);
+    check(|v| v[0].matmul_nt(&v[1]), &[randn(&[2, 3, 4], 82), randn(&[5, 4], 83)]);
+    check(|v| v[0].matmul_nt(&v[1]), &[randn(&[3, 4], 84), randn(&[2, 5, 4], 85)]);
+    let (q, k) = (randn(&[2, 4, 3], 86), randn(&[2, 6, 3], 87));
+    let nt = Var::param(q.clone()).matmul_nt(&Var::param(k.clone()))?;
+    assert_eq!(*nt.value(), q.matmul(&k.transpose(1, 2)?)?);
+    assert!(matches!(Var::param(q).matmul_nt(&Var::param(randn(&[2, 6, 4], 88))), Err(MathError::DimensionMismatch { .. })));
+    Ok(())
+}
+
+#[test]
 fn reductions() {
     let x = randn(&[2, 3, 4], 19);
     check(|v| v[0].sum(), std::slice::from_ref(&x));
@@ -325,5 +338,52 @@ fn masked_fill_causal_softmax() -> Result<(), MathError> {
         scores.masked_fill(&causal_mask(4)?, 0.0),
         Err(MathError::ShapeMismatch { .. })
     ));
+    Ok(())
+}
+
+// ---------- fused kernels ----------
+
+#[test]
+fn fused_softmax_matches_general_path() -> Result<(), MathError> {
+    // last axis (fused) vs. the same data permuted so the axis is not last (general path)
+    let x = randn(&[3, 4, 6], 70);
+    let fused = Var::param(x.clone()).softmax(2)?.value().clone();
+    let general = Var::param(x.transpose(1, 2)?).softmax(1)?.value().transpose(1, 2)?;
+    assert!(fused.iter().zip(general.iter()).all(|(a, b)| (a - b).abs() < 1e-14));
+    let lf = Var::param(x.clone()).log_softmax(2)?.value().clone();
+    let lg = Var::param(x.transpose(1, 2)?).log_softmax(1)?.value().transpose(1, 2)?;
+    assert!(lf.iter().zip(lg.iter()).all(|(a, b)| (a - b).abs() < 1e-14));
+    // -inf entries (masking) and an all -inf row
+    let m = Var::param(Tensor::new([2, 3], vec![0.0, f64::NEG_INFINITY, 1.0, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY])?);
+    let p = m.softmax(1)?;
+    let p = p.value();
+    assert_eq!(p.as_slice()[1], 0.0);
+    assert!((p.as_slice()[0] + p.as_slice()[2] - 1.0).abs() < 1e-15);
+    assert!(p.as_slice()[3..].iter().all(|v| v.is_nan()));
+    Ok(())
+}
+
+#[test]
+fn fused_layer_norm_matches_reference() -> Result<(), MathError> {
+    use rust_grad::nn::functional::{layer_norm, layer_norm_reference};
+    let (x, g, b) = (randn(&[2, 3, 7], 71).scale(4.0), randn(&[7], 72), randn(&[7], 73));
+    let vars = |t: &Tensor<f64>| Var::param(t.clone());
+    let (xf, gf, bf) = (vars(&x), vars(&g), vars(&b));
+    let (xr, gr, br) = (vars(&x), vars(&g), vars(&b));
+    let w = Var::constant(randn(&[2, 3, 7], 74));
+    let yf = layer_norm(&xf, &gf, &bf, 1e-5)?;
+    let yr = layer_norm_reference(&xr, &gr, &br, 1e-5)?;
+    assert!(yf.value().iter().zip(yr.value().iter()).all(|(a, c)| (a - c).abs() < 1e-12));
+    yf.mul(&w)?.sum()?.backward()?;
+    yr.mul(&w)?.sum()?.backward()?;
+    for (a, c) in [(&xf, &xr), (&gf, &gr), (&bf, &br)] {
+        let (ga, gc) = (a.grad().unwrap(), c.grad().unwrap());
+        assert!(ga.iter().zip(gc.iter()).all(|(p, q)| (p - q).abs() < 1e-10));
+    }
+    check(|v| layer_norm(&v[0], &v[1], &v[2], 1e-5)?.mul(&v[3]), &[x, g, b, randn(&[2, 3, 7], 75)]);
+    // shape errors
+    let bad = Var::param(randn(&[6], 76));
+    assert!(matches!(xf.layer_norm(&bad, &bf, 1e-5), Err(MathError::ShapeMismatch { .. })));
+    assert!(matches!(xf.layer_norm(&gf, &bad, 1e-5), Err(MathError::ShapeMismatch { .. })));
     Ok(())
 }

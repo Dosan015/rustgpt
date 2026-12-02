@@ -50,6 +50,24 @@ impl Shape {
         }
     }
 
+    /// Calls `f` with the dimensions as a slice, without allocating (unlike [`Shape::dims`]).
+    pub fn with_dims<R>(&self, f: impl FnOnce(&[usize]) -> R) -> R {
+        match self {
+            Self::Scalar => f(&[]),
+            Self::Vector(n) => f(std::slice::from_ref(n)),
+            Self::Matrix(r, c) => f(&[*r, *c]),
+            Self::Tensor(d) => f(d),
+        }
+    }
+
+    /// Converts into canonical form without copying the dimension list.
+    pub(crate) fn into_canonical(self) -> Shape {
+        match self {
+            Self::Tensor(d) if d.len() <= 2 => Shape::from(d.as_slice()),
+            other => other,
+        }
+    }
+
     /// Returns the size of dimension `axis`.
     ///
     /// # Errors
@@ -99,7 +117,7 @@ impl Shape {
     /// Returns the same shape using the most specific variant:
     /// rank 0 → `Scalar`, 1 → `Vector`, 2 → `Matrix`, otherwise `Tensor`.
     pub fn canonical(&self) -> Shape {
-        Shape::from(self.dims())
+        self.clone().into_canonical()
     }
 
     /// Checks that the shape can back a container.
@@ -108,22 +126,21 @@ impl Shape {
     /// * [`MathError::EmptyTensor`] if any dimension is 0.
     /// * [`MathError::InvalidShape`] if the element count overflows `usize`.
     pub fn validate(&self) -> Result<()> {
-        let dims = self.dims();
-        if dims.contains(&0) {
-            return Err(MathError::EmptyTensor);
-        }
-        dims.iter()
-            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-            .ok_or_else(|| MathError::InvalidShape {
+        self.with_dims(|dims| {
+            if dims.contains(&0) {
+                return Err(MathError::EmptyTensor);
+            }
+            dims.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)).ok_or_else(|| MathError::InvalidShape {
                 reason: format!("number of elements in {self} overflows usize"),
             })?;
-        Ok(())
+            Ok(())
+        })
     }
 }
 
 impl PartialEq for Shape {
     fn eq(&self, other: &Self) -> bool {
-        self.dims() == other.dims()
+        self.with_dims(|a| other.with_dims(|b| a == b))
     }
 }
 
@@ -131,7 +148,7 @@ impl Eq for Shape {}
 
 impl Hash for Shape {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.dims().hash(state);
+        self.with_dims(|d| d.hash(state));
     }
 }
 

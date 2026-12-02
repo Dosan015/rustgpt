@@ -458,13 +458,14 @@ fn run_benchmark(a: BenchmarkArgs, out: &mut dyn Write) -> Result<()> {
     let targets: Vec<usize> = ids.iter().map(|i| (i + 1) % v).collect();
     writeln!(
         out,
-        "model: {} layers, {} heads, width {}, context {} → {} parameters; matmul threads: {}",
+        "model: {} layers, {} heads, width {}, context {} → {} parameters; matmul threads: {}, simd: {}",
         config.n_layer,
         config.n_head,
         config.n_embd,
         t,
         gpt.num_parameters(),
-        rust_math::parallel::effective_threads()
+        rust_math::parallel::effective_threads(),
+        if rust_math::simd::enabled() { rust_math::simd::backend() } else { "off" }
     )?;
     let time = |f: &mut dyn FnMut() -> Result<()>| -> Result<f64> {
         f()?; // warm-up
@@ -486,7 +487,7 @@ fn run_benchmark(a: BenchmarkArgs, out: &mut dyn Write) -> Result<()> {
     writeln!(out, "forward          [B={b}, T={t}]: {:>9.2} ms  ({:.0} tokens/s)", fwd * 1e3, (b * t) as f64 / fwd)?;
     writeln!(out, "forward+backward [B={b}, T={t}]: {:>9.2} ms  ({:.0} tokens/s)", train_step * 1e3, (b * t) as f64 / train_step)?;
     let naive = time(&mut || generate_naive(&gpt, &[0], gen_tokens, &Sampler::greedy(), &mut rng).map(|_| ()))?;
-    writeln!(out, "generate {gen_tokens} tokens (KV cache):  {:>9.2} ms  ({:.1} tokens/s)", generation * 1e3, gen_tokens as f64 / generation)?;
+    writeln!(out, "generate {gen_tokens} tokens (decoder):   {:>9.2} ms  ({:.1} tokens/s)", generation * 1e3, gen_tokens as f64 / generation)?;
     writeln!(out, "generate {gen_tokens} tokens (no cache):  {:>9.2} ms  ({:.1} tokens/s)", naive * 1e3, gen_tokens as f64 / naive)?;
     Ok(())
 }

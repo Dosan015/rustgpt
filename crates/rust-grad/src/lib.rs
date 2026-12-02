@@ -1,4 +1,4 @@
-//! # rust-grad — v0.4.0 Autograd, layers, losses, optimisers
+//! # rust-grad — v0.7.0 Autograd, layers, losses, optimisers
 //!
 //! Tensor-level reverse-mode automatic differentiation on top of `rust-math`,
 //! written with the standard library only.
@@ -33,7 +33,11 @@
 //! * [`loss`]: [`cross_entropy`](loss::cross_entropy), [`mse`](loss::mse);
 //! * [`optim`]: [`Sgd`](optim::Sgd) (momentum, weight decay), [`AdamW`](optim::AdamW)
 //!   and [`clip_grad_norm`](optim::clip_grad_norm) (v0.3.0, with [`Var::set_grad`]);
-//! * ops `log_softmax`, `softmax`, `index_select`, `pick`, `masked_fill`.
+//! * ops `log_softmax`, `softmax`, `index_select`, `pick`, `masked_fill`;
+//! * v0.5.0: fused kernels for last-axis `softmax`/`log_softmax` and
+//!   [`Var::layer_norm`], and an `exp`-based GELU (≈ 4.8× faster on `f32`);
+//! * v0.6.0: [`Var::matmul_nt`], and a `matmul` backward that uses transpose-free kernels;
+//! * v0.7.0: [`nn::functional::gelu_scalar`] and [`nn::LayerNorm::eps`], for slice-based inference.
 //!
 //! ## Semantics
 //!

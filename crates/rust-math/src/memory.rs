@@ -123,9 +123,15 @@ pub struct Layout {
 impl Layout {
     /// Creates the row-major layout for `shape`. The stored shape is canonicalised.
     pub fn row_major(shape: &Shape) -> Self {
+        Self::from_shape(shape.clone())
+    }
+
+    /// Like [`Layout::row_major`], taking ownership of the shape (no copy of its dimensions).
+    pub fn from_shape(shape: Shape) -> Self {
+        let shape = shape.into_canonical();
         let dims = shape.dims();
         let strides = row_major_strides(&dims);
-        Self { shape: shape.canonical(), dims, strides }
+        Self { shape, dims, strides }
     }
 
     /// Returns the shape this layout describes.

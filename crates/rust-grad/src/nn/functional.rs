@@ -19,11 +19,21 @@ pub fn linear<T: Float>(x: &Var<T>, w: &Var<T>, b: Option<&Var<T>>) -> Result<Va
 
 /// Layer normalisation over the last axis:
 /// `(x − mean) / sqrt(var + eps) · gamma + beta` (population variance).
+/// A thin wrapper over the fused [`Var::layer_norm`].
 ///
 /// # Errors
 /// * [`MathError::DimensionMismatch`] if `x` is a scalar.
-/// * Broadcasting errors if `gamma`/`beta` do not match the last axis.
+/// * [`MathError::ShapeMismatch`] unless `gamma`/`beta` are vectors of the last-axis length.
 pub fn layer_norm<T: Float>(x: &Var<T>, gamma: &Var<T>, beta: &Var<T>, eps: T) -> Result<Var<T>> {
+    x.layer_norm(gamma, beta, eps)
+}
+
+/// The unfused reference implementation of [`layer_norm`], built from primitive ops
+/// (kept for testing the fused kernel).
+///
+/// # Errors
+/// As [`layer_norm`]; `gamma`/`beta` may be anything that broadcasts.
+pub fn layer_norm_reference<T: Float>(x: &Var<T>, gamma: &Var<T>, beta: &Var<T>, eps: T) -> Result<Var<T>> {
     let rank = x.value().rank();
     if rank == 0 {
         return Err(MathError::DimensionMismatch { expected: 1, found: 0 });
@@ -34,6 +44,12 @@ pub fn layer_norm<T: Float>(x: &Var<T>, gamma: &Var<T>, beta: &Var<T>, eps: T) -
     let eps = Var::constant(Tensor::new([1], vec![eps])?);
     let inv_std = var.add(&eps)?.powf(T::from_f64(-0.5));
     centered.mul(&inv_std)?.mul(gamma)?.add(beta)
+}
+
+/// GELU of one value (tanh approximation), exactly as [`Var::gelu`] computes it; for
+/// code that works on plain slices.
+pub fn gelu_scalar<T: Float>(x: T) -> T {
+    crate::ops::gelu(x)
 }
 
 /// Inverted dropout: zeroes each element with probability `p` and scales the rest

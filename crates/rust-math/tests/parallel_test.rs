@@ -62,6 +62,9 @@ fn batched_matmul_is_bit_identical() {
     let w = Tensor::<f32>::randn([96, 80], 0.0, 1.0, &mut rng).unwrap();
     for threads in [3, 4] {
         same_for_threads(threads, || x.matmul(&w).unwrap());
+        // transposed operands take the packing path, also when split across threads
+        same_for_threads(threads, || x.matmul_nt(&w.transpose(0, 1).unwrap()).unwrap());
+        same_for_threads(threads, || x.matmul_tn(&x).unwrap());
     }
 }
 

@@ -30,16 +30,25 @@ const GELU_K: f64 = 0.797_884_560_802_865_4;
 /// Cubic coefficient of the GELU approximation.
 const GELU_C: f64 = 0.044_715;
 
-fn gelu<T: Float>(x: T) -> T {
-    let x = x.to_f64();
-    let t = (GELU_K * (x + GELU_C * x * x * x)).tanh();
-    scalar(0.5 * x * (1.0 + t))
+/// `tanh` via one `exp`: `1 − 2 / (1 + e^{2u})`. Exact at the limits (`±1` when
+/// `e^{2u}` over/underflows) and several times faster than `tanh` on `f32`. Its absolute
+/// error is about one ulp of 1, which is what GELU and its derivative need.
+fn tanh_via_exp<T: Float>(u: T) -> T {
+    let two = T::ONE + T::ONE;
+    T::ONE - two / (T::ONE + (two * u).exp())
+}
+
+pub(crate) fn gelu<T: Float>(x: T) -> T {
+    let (k, c, half) = (scalar::<T>(GELU_K), scalar::<T>(GELU_C), scalar::<T>(0.5));
+    let t = tanh_via_exp(k * (x + c * x * x * x));
+    half * x * (T::ONE + t)
 }
 
 fn gelu_grad<T: Float>(x: T) -> T {
-    let x = x.to_f64();
-    let t = (GELU_K * (x + GELU_C * x * x * x)).tanh();
-    scalar(0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * GELU_K * (1.0 + 3.0 * GELU_C * x * x))
+    let (k, c, half) = (scalar::<T>(GELU_K), scalar::<T>(GELU_C), scalar::<T>(0.5));
+    let three = scalar::<T>(3.0);
+    let t = tanh_via_exp(k * (x + c * x * x * x));
+    half * (T::ONE + t) + half * x * (T::ONE - t * t) * k * (T::ONE + three * c * x * x)
 }
 
 impl<T: Float> Var<T> {
@@ -153,7 +162,8 @@ impl<T: Float> Var<T> {
     // ---------- linear algebra ----------
 
     /// Batched matrix product (see [`Tensor::matmul`]): `(…, m, k) · (…, k, n)`.
-    /// Gradients: `∂A = ∂C · Bᵀ`, `∂B = Aᵀ · ∂C`, summed over broadcast batch axes.
+    /// Gradients: `∂A = ∂C · Bᵀ`, `∂B = Aᵀ · ∂C` (computed with transpose-free kernels),
+    /// summed over broadcast batch axes.
     ///
     /// # Errors
     /// As [`Tensor::matmul`].
@@ -161,9 +171,21 @@ impl<T: Float> Var<T> {
         let value = self.value().matmul(&other.value())?;
         Ok(Var::from_op(value, vec![self.clone(), other.clone()], |g, x, _| {
             let (a, b) = (x[0], x[1]);
-            let bt = b.transpose(b.rank() - 2, b.rank() - 1)?;
-            let at = a.transpose(a.rank() - 2, a.rank() - 1)?;
-            Ok(vec![sum_to(g.matmul(&bt)?, a.shape())?, sum_to(at.matmul(g)?, b.shape())?])
+            Ok(vec![sum_to(g.matmul_nt(b)?, a.shape())?, sum_to(a.matmul_tn(g)?, b.shape())?])
+        }))
+    }
+
+    /// `self · otherᵀ` over the last two axes without copying the transpose (see
+    /// [`Tensor::matmul_nt`]): `(…, m, k) · (…, n, k)ᵀ → (…, m, n)`, e.g. attention scores
+    /// `Q·Kᵀ`. Gradients: `∂A = ∂C · B`, `∂B = ∂Cᵀ · A`.
+    ///
+    /// # Errors
+    /// As [`Tensor::matmul_nt`].
+    pub fn matmul_nt(&self, other: &Var<T>) -> Result<Var<T>> {
+        let value = self.value().matmul_nt(&other.value())?;
+        Ok(Var::from_op(value, vec![self.clone(), other.clone()], |g, x, _| {
+            let (a, b) = (x[0], x[1]);
+            Ok(vec![sum_to(g.matmul(b)?, a.shape())?, sum_to(g.matmul_tn(a)?, b.shape())?])
         }))
     }
 
@@ -277,22 +299,111 @@ impl<T: Float> Var<T> {
     /// # Errors
     /// [`MathError::OutOfBounds`](rust_math::MathError::OutOfBounds) if `axis >= rank`.
     pub fn log_softmax(&self, axis: usize) -> Result<Var<T>> {
-        let value = log_softmax(&self.value(), axis)?;
+        let x = self.value();
+        if axis + 1 == x.rank() {
+            // Fused last-axis kernel: one pass per row, no temporaries.
+            let value = map_rows(&x, log_softmax_row)?;
+            drop(x);
+            return Ok(Var::from_op(value, vec![self.clone()], |g, _, y| {
+                Ok(vec![map_rows2(g, y, |gr, yr, dx| {
+                    let total = gr.iter().map(|v| v.to_f64()).sum::<f64>();
+                    for ((d, &gv), &yv) in dx.iter_mut().zip(gr).zip(yr) {
+                        *d = gv - yv.exp() * T::from_f64(total);
+                    }
+                })?])
+            }));
+        }
+        let value = log_softmax(&x, axis)?;
+        drop(x);
         Ok(Var::from_op(value, vec![self.clone()], move |g, _, out| {
             Ok(vec![g.sub(&out.exp().mul(&g.sum_axis(axis, true)?)?)?])
         }))
     }
 
     /// Softmax along `axis` (stable). Backward: `∂x = y · (g − Σ g·y)`.
-    /// A slice that is entirely `-inf` yields NaN.
+    /// A slice that is entirely `-inf` yields NaN. The last axis uses a fused kernel.
     ///
     /// # Errors
     /// [`MathError::OutOfBounds`](rust_math::MathError::OutOfBounds) if `axis >= rank`.
     pub fn softmax(&self, axis: usize) -> Result<Var<T>> {
-        let value = log_softmax(&self.value(), axis)?.exp();
+        let x = self.value();
+        if axis + 1 == x.rank() {
+            let value = map_rows(&x, softmax_row)?;
+            drop(x);
+            return Ok(Var::from_op(value, vec![self.clone()], |g, _, y| {
+                Ok(vec![map_rows2(g, y, |gr, yr, dx| {
+                    let dot = gr.iter().zip(yr).map(|(&a, &b)| a.to_f64() * b.to_f64()).sum::<f64>();
+                    let dot = T::from_f64(dot);
+                    for ((d, &gv), &yv) in dx.iter_mut().zip(gr).zip(yr) {
+                        *d = yv * (gv - dot);
+                    }
+                })?])
+            }));
+        }
+        let value = log_softmax(&x, axis)?.exp();
+        drop(x);
         Ok(Var::from_op(value, vec![self.clone()], move |g, _, y| {
             let dot = g.mul(y)?.sum_axis(axis, true)?;
             Ok(vec![y.mul(&g.sub(&dot)?)?])
+        }))
+    }
+
+    /// Layer normalisation over the last axis, fused into one op:
+    /// `y = (x − mean) / sqrt(var + eps) · gamma + beta` (population variance, statistics
+    /// in `f64`). Backward uses the closed form
+    /// `∂x = rstd · (ĝ − mean(ĝ) − x̂ · mean(ĝ · x̂))` with `ĝ = ∂y · gamma`.
+    ///
+    /// # Errors
+    /// * [`MathError::DimensionMismatch`](rust_math::MathError::DimensionMismatch) if `self` is a scalar.
+    /// * [`MathError::ShapeMismatch`](rust_math::MathError::ShapeMismatch) unless `gamma` and `beta`
+    ///   are vectors of the last-axis length.
+    pub fn layer_norm(&self, gamma: &Var<T>, beta: &Var<T>, eps: T) -> Result<Var<T>> {
+        use rust_math::MathError;
+        let x = self.value();
+        let Some(&d) = x.layout().dims().last() else {
+            return Err(MathError::DimensionMismatch { expected: 1, found: 0 });
+        };
+        for p in [gamma, beta] {
+            if p.shape() != Shape::Vector(d) {
+                return Err(MathError::ShapeMismatch { expected: Shape::Vector(d), found: p.shape() });
+            }
+        }
+        let (gv, bv) = (gamma.value(), beta.value());
+        let (gs, bs) = (gv.as_slice(), bv.as_slice());
+        let eps64 = eps.to_f64();
+        let value = map_rows(&x, |row, out| {
+            let (mean, rstd) = row_stats(row, eps64);
+            for (((o, &v), &g), &b) in out.iter_mut().zip(row).zip(gs).zip(bs) {
+                *o = T::from_f64((v.to_f64() - mean) * rstd * g.to_f64() + b.to_f64());
+            }
+        })?;
+        drop((x, gv, bv));
+        Ok(Var::from_op(value, vec![self.clone(), gamma.clone(), beta.clone()], move |g, inp, _| {
+            let (x, gamma) = (inp[0], inp[1].as_slice());
+            let mut dgamma = vec![0.0f64; d];
+            let mut dbeta = vec![0.0f64; d];
+            let mut dx = vec![T::ZERO; x.len()];
+            let mut xhat = vec![0.0f64; d];
+            for ((row, gr), dxr) in x.as_slice().chunks_exact(d).zip(g.as_slice().chunks_exact(d)).zip(dx.chunks_exact_mut(d)) {
+                let (mean, rstd) = row_stats(row, eps64);
+                let (mut m1, mut m2) = (0.0, 0.0);
+                for i in 0..d {
+                    xhat[i] = (row[i].to_f64() - mean) * rstd;
+                    let gi = gr[i].to_f64();
+                    let dxhat = gi * gamma[i].to_f64();
+                    m1 += dxhat;
+                    m2 += dxhat * xhat[i];
+                    dgamma[i] += gi * xhat[i];
+                    dbeta[i] += gi;
+                }
+                let (m1, m2) = (m1 / d as f64, m2 / d as f64);
+                for i in 0..d {
+                    let dxhat = gr[i].to_f64() * gamma[i].to_f64();
+                    dxr[i] = T::from_f64(rstd * (dxhat - m1 - xhat[i] * m2));
+                }
+            }
+            let to_t = |v: Vec<f64>| Tensor::new([d], v.into_iter().map(T::from_f64).collect());
+            Ok(vec![Tensor::new(x.shape().clone(), dx)?, to_t(dgamma)?, to_t(dbeta)?])
         }))
     }
 
@@ -356,6 +467,58 @@ impl<T: Float> Var<T> {
             Ok(vec![g.zip_with(&mask, |gv, m| if m != T::ZERO { T::ZERO } else { gv })?])
         }))
     }
+}
+
+/// Applies `f(row, out_row)` to every last-axis row of `x`.
+fn map_rows<T: Float>(x: &Tensor<T>, f: impl Fn(&[T], &mut [T])) -> Result<Tensor<T>> {
+    let d = *x.layout().dims().last().expect("rank >= 1");
+    let mut out = vec![T::ZERO; x.len()];
+    for (row, o) in x.as_slice().chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+        f(row, o);
+    }
+    Tensor::new(x.shape().clone(), out)
+}
+
+/// Like [`map_rows`] over two tensors of the same shape.
+fn map_rows2<T: Float>(a: &Tensor<T>, b: &Tensor<T>, f: impl Fn(&[T], &[T], &mut [T])) -> Result<Tensor<T>> {
+    let d = *a.layout().dims().last().expect("rank >= 1");
+    let mut out = vec![T::ZERO; a.len()];
+    for ((ra, rb), o) in a.as_slice().chunks_exact(d).zip(b.as_slice().chunks_exact(d)).zip(out.chunks_exact_mut(d)) {
+        f(ra, rb, o);
+    }
+    Tensor::new(a.shape().clone(), out)
+}
+
+fn row_max<T: Float>(row: &[T]) -> T {
+    row.iter().fold(T::NEG_INFINITY, |m, &v| if v > m { v } else { m })
+}
+
+fn softmax_row<T: Float>(row: &[T], out: &mut [T]) {
+    let max = row_max(row);
+    let mut total = 0.0f64;
+    for (o, &v) in out.iter_mut().zip(row) {
+        *o = (v - max).exp();
+        total += o.to_f64();
+    }
+    let inv = T::from_f64(1.0 / total);
+    out.iter_mut().for_each(|o| *o = *o * inv);
+}
+
+fn log_softmax_row<T: Float>(row: &[T], out: &mut [T]) {
+    let max = row_max(row);
+    let total: f64 = row.iter().map(|&v| (v - max).exp().to_f64()).sum();
+    let lse = max + T::from_f64(total.ln());
+    for (o, &v) in out.iter_mut().zip(row) {
+        *o = v - lse;
+    }
+}
+
+/// Mean and `1 / sqrt(var + eps)` of a row, in `f64`.
+fn row_stats<T: Float>(row: &[T], eps: f64) -> (f64, f64) {
+    let n = row.len() as f64;
+    let mean = row.iter().map(|v| v.to_f64()).sum::<f64>() / n;
+    let var = row.iter().map(|v| (v.to_f64() - mean).powi(2)).sum::<f64>() / n;
+    (mean, 1.0 / (var + eps).sqrt())
 }
 
 fn log_softmax<T: Float>(x: &Tensor<T>, axis: usize) -> Result<Tensor<T>> {

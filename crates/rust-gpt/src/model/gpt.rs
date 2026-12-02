@@ -124,6 +124,27 @@ impl<T: Float> Gpt<T> {
     }
 }
 
+/// Borrowed views of a model's layers, for the slice-based [`Decoder`](crate::inference::Decoder).
+pub(crate) struct Parts<'a, T: Float> {
+    pub(crate) token_embedding: &'a Embedding<T>,
+    pub(crate) position_embedding: &'a Embedding<T>,
+    pub(crate) blocks: &'a [Block<T>],
+    pub(crate) ln_f: Option<&'a LayerNorm<T>>,
+    pub(crate) lm_head: &'a Linear<T>,
+}
+
+impl<T: Float> Gpt<T> {
+    pub(crate) fn parts(&self) -> Parts<'_, T> {
+        Parts {
+            token_embedding: &self.token_embedding,
+            position_embedding: &self.position_embedding,
+            blocks: &self.blocks,
+            ln_f: self.ln_f.as_ref(),
+            lm_head: &self.lm_head,
+        }
+    }
+}
+
 /// Per-layer key/value cache for incremental decoding with [`Gpt::forward_cached`].
 #[derive(Debug, Clone)]
 pub struct KvCache<T: Float> {

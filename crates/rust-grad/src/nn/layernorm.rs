@@ -47,6 +47,11 @@ impl<T: Float> LayerNorm<T> {
     pub fn beta(&self) -> &Var<T> {
         &self.beta
     }
+
+    /// The `eps` added to the variance.
+    pub fn eps(&self) -> T {
+        self.eps
+    }
 }
 
 impl<T: Float> Module<T> for LayerNorm<T> {

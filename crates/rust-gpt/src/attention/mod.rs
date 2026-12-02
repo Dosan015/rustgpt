@@ -71,7 +71,7 @@ impl<T: Float> CausalSelfAttention<T> {
         let v = heads(self.value.forward(x)?)?;
 
         let scale = T::from_f64(1.0 / (hd as f64).sqrt());
-        let scores = q.matmul(&k.transpose(2, 3)?)?.scale(scale);
+        let scores = q.matmul_nt(&k)?.scale(scale);
         let att = scores.masked_fill(&causal_mask(t)?, T::NEG_INFINITY)?.softmax(3)?;
         let att = self.attn_dropout.forward(&att)?;
         // [B, H, T, hd] → [B, T, H, hd] → [B, T, D]
@@ -90,14 +90,16 @@ impl<T: Float> CausalSelfAttention<T> {
 /// each `[B, H, len, D/H]`. Filled by [`CausalSelfAttention::forward_cached`].
 #[derive(Debug, Clone, Default)]
 pub struct LayerCache<T: Float> {
-    keys: Option<Tensor<T>>,
-    values: Option<Tensor<T>>,
+    // Stored as constant `Var`s so each step copies the cache once (in `concat`) and
+    // hands it to the attention maths without a second copy.
+    keys: Option<Var<T>>,
+    values: Option<Var<T>>,
 }
 
 impl<T: Float> LayerCache<T> {
     /// Number of cached positions.
     pub fn len(&self) -> usize {
-        self.keys.as_ref().map_or(0, |k| k.layout().dims()[2])
+        self.keys.as_ref().map_or(0, |k| k.value().layout().dims()[2])
     }
 
     /// Returns `true` if nothing is cached.
@@ -112,13 +114,14 @@ impl<T: Float> LayerCache<T> {
     }
 }
 
-fn append<T: Float>(slot: &mut Option<Tensor<T>>, new: Tensor<T>) -> Result<Tensor<T>> {
-    let all = match slot.take() {
-        Some(old) => Tensor::concat(&[&old, &new], 2)?,
+fn append<T: Float>(slot: &mut Option<Var<T>>, new: Tensor<T>) -> Result<Var<T>> {
+    let all = match slot.as_ref() {
+        Some(old) => Tensor::concat(&[&old.value(), &new], 2)?,
         None => new,
     };
-    *slot = Some(all.clone());
-    Ok(all)
+    let var = Var::constant(all);
+    *slot = Some(var.clone()); // shares the node: no copy
+    Ok(var)
 }
 
 impl<T: Float> CausalSelfAttention<T> {
@@ -152,24 +155,37 @@ impl<T: Float> CausalSelfAttention<T> {
         let v_new = heads(self.value.forward(x)?)?.value().clone();
         // Validate before mutating, so a failure leaves the cache intact.
         if let Some(old) = &cache.keys {
+            let old = old.value();
             if old.layout().dims()[..2] != k_new.layout().dims()[..2] {
                 return Err(MathError::ShapeMismatch { expected: old.shape().clone(), found: k_new.shape().clone() }.into());
             }
         }
-        let k = Var::constant(append(&mut cache.keys, k_new)?);
-        let v = Var::constant(append(&mut cache.values, v_new)?);
+        let k = append(&mut cache.keys, k_new)?;
+        let v = append(&mut cache.values, v_new)?;
 
         let scale = T::from_f64(1.0 / (hd as f64).sqrt());
-        let scores = q.matmul(&k.transpose(2, 3)?)?.scale(scale); // [B, H, t, past + t]
-        let total = past + t;
-        // query i (absolute position past + i) may not see keys j > past + i
-        let mask = Tensor::new(
-            [t, total],
-            (0..t * total).map(|idx| if idx % total > past + idx / total { T::ONE } else { T::ZERO }).collect(),
-        )?;
-        let att = scores.masked_fill(&mask, T::NEG_INFINITY)?.softmax(3)?;
+        let scores = q.matmul_nt(&k)?.scale(scale); // [B, H, t, past + t]
+        let att = if t == 1 {
+            // a single new position may see every cached one: nothing to mask
+            scores.softmax(3)?
+        } else {
+            let total = past + t;
+            // query i (absolute position past + i) may not see keys j > past + i
+            let mask = Tensor::new(
+                [t, total],
+                (0..t * total).map(|idx| if idx % total > past + idx / total { T::ONE } else { T::ZERO }).collect(),
+            )?;
+            scores.masked_fill(&mask, T::NEG_INFINITY)?.softmax(3)?
+        };
         let y = att.matmul(&v)?.transpose(1, 2)?.reshape([b, t, d])?;
         Ok(self.proj.forward(&y)?)
+    }
+}
+
+impl<T: Float> CausalSelfAttention<T> {
+    /// `(query, key, value, output)` projections and the number of heads.
+    pub(crate) fn parts(&self) -> ([&Linear<T>; 4], usize) {
+        ([&self.query, &self.key, &self.value, &self.proj], self.n_head)
     }
 }
 

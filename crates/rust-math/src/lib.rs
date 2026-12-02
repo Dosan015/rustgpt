@@ -1,4 +1,4 @@
-//! # rust-math — v0.5.0 Multi-threaded matmul
+//! # rust-math — v0.10.0 NEON matmul + slice BLAS
 //!
 //! Data model for the RustGPT math stack, written with the Rust standard library only
 //! (no `ndarray`, `nalgebra`, `tch`, `burn` or `candle`).
@@ -12,6 +12,14 @@
 //! deterministic [`Rng`] with uniform/normal/Xavier/Kaiming initialisers and
 //! `concat`, `stack`, `split`, `chunk`, `narrow` on tensors. v0.5.0 runs large
 //! `matmul`s on several threads (see [`parallel`]) with bit-identical results.
+//! v0.6.0 replaces the matmul kernel with a register-blocked 4×16 micro-kernel
+//! (≈ 1.65× faster, still bit-identical to the naive loop). v0.7.0 adds
+//! [`Tensor::matmul_nt`] (`A·Bᵀ`) and [`Tensor::matmul_tn`] (`Aᵀ·B`), which read the
+//! transposed operand through strides instead of copying it. v0.8.0 adds a NEON FMA
+//! micro-kernel for `f32` on `aarch64` (see [`simd`]; the crate's only `unsafe` code).
+//! v0.9.0 adds 1×16 SIMD tiles for one-row products (generation) and cuts allocations
+//! when building tensors ([`Shape::with_dims`], [`Layout::from_shape`]). v0.10.0 exposes
+//! [`blas::gemm_acc`] on plain slices for callers that manage their own buffers.
 //!
 //! | Type | Purpose |
 //! |---|---|
@@ -53,6 +61,7 @@
 #[macro_use]
 mod macros;
 
+pub mod blas;
 pub mod broadcast;
 pub mod dtype;
 pub mod error;
@@ -65,6 +74,7 @@ pub mod parallel;
 pub mod random;
 pub mod scalar;
 pub mod shape;
+pub mod simd;
 pub mod tensor;
 pub mod vector;
 
