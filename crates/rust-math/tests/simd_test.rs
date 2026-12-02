@@ -19,7 +19,12 @@ fn with_simd<R>(on: bool, f: impl FnOnce() -> R) -> R {
 fn backend_and_switch() {
     let _g = lock();
     let backend = simd::backend();
-    assert!(backend == "neon" || backend == "portable");
+    assert!(["neon", "avx2", "portable"].contains(&backend));
+    #[cfg(target_arch = "x86_64")]
+    {
+        let detected = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+        assert_eq!(backend, if detected { "avx2" } else { "portable" });
+    }
     simd::set_enabled(false);
     assert!(!simd::enabled());
     simd::set_enabled(true);
@@ -89,5 +94,23 @@ trait FromFnInts {
 impl FromFnInts for Matrix<f32> {
     fn from_fn_ints(r: usize, c: usize) -> Self {
         Matrix::new(r, c, (0..r * c).map(|i| (i % 7) as f32 - 3.0).collect()).unwrap()
+    }
+}
+
+/// A transposed `B` with one stored column (`k = 1`, an outer product) has row stride 1;
+/// the SIMD tiles used to reject it. Covers the one-row, tile and packed paths.
+#[test]
+fn outer_products_through_matmul_nt() {
+    let _g = lock();
+    for m in [1, 3, 4, 7, 8, 9] {
+        let a = Tensor::<f32>::new([m, 1], (0..m).map(|i| i as f32 + 1.0).collect()).unwrap();
+        for n in [15, 16, 33] {
+            let b = Tensor::<f32>::new([n, 1], (0..n).map(|j| j as f32 - 2.0).collect()).unwrap();
+            for on in [true, false] {
+                let got = with_simd(on, || a.matmul_nt(&b).unwrap());
+                let want: Vec<f32> = (0..m * n).map(|e| ((e / n) as f32 + 1.0) * ((e % n) as f32 - 2.0)).collect();
+                assert_eq!(got.as_slice(), want, "{m}×1×{n}, simd = {on}");
+            }
+        }
     }
 }

@@ -20,7 +20,7 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.10.0 is done (v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.11.0 is done (v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
@@ -48,8 +48,8 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-gpt` v0.4.0: `inference::Decoder` is an allocation-free, slice-based generation
   path, and `generate` uses it. Its logits must match `Gpt::forward` (in f64 to 1e-12);
   `tests/decoder_test.rs` checks this.
-- The proposed next work is an x86_64 AVX2+FMA kernel (write and test it **on Fedora**),
-  longer training on real corpora, and reducing training-side allocations (SPEC §5b).
+- The proposed next work is SIMD for the ragged right columns (`n % 16`), longer training
+  on real corpora, and reducing training-side allocations (SPEC §5b).
   Confirm the direction with the user before starting.
 
 ## Commands
@@ -191,8 +191,15 @@ The user works on two machines.
   update `src/decoder.rs` in the same change: it re-implements the forward pass on
   slices. The decoder tests catch a mismatch.
 
+- On Fedora (i3-1115G4, 2 cores) AVX2 made 256³ 17× faster than SSE2, so gemm no longer
+  dominates there. `--threads 2` helps only large models (D=256: 1.35×) and slows small ones.
+- One-row products on x86 use `simd::row_product`, which streams rows of `B`. Plain 1×16
+  tiles were *slower* than the portable loop at 1×1024×1024 (0.83×). Keep it.
+
 ## Known open items
 
+- `parallel::MACS_PER_NS = 2.0` was tuned for the phone. With AVX2 (≈ 50) automatic mode
+  overestimates the serial time. It has no effect while calibration picks one thread.
 - `Matrix::transpose` costs about 10 ns per element on the phone even though it is tiled.
   The cause has not been investigated.
 - Performance: on the phone, a 4-layer D=64 GPT forward + backward pass at B=4, T=32

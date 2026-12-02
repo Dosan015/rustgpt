@@ -69,7 +69,8 @@ pub(crate) fn gemm_view<T: Numeric>(a: View<'_, T>, b: View<'_, T>, out: &mut [T
     gemm_view_with(crate::simd::enabled(), a, b, out, m, k, n);
 }
 
-/// [`gemm_view`] with an explicit choice of the SIMD tile kernel (used for `f32` only).
+/// [`gemm_view`] with an explicit choice of the SIMD tile kernel. `simd` is only a request:
+/// the portable kernel runs if `T` is not `f32` or this CPU has no SIMD backend.
 pub(crate) fn gemm_view_with<T: Numeric>(
     simd: bool,
     a: View<'_, T>,
@@ -80,7 +81,10 @@ pub(crate) fn gemm_view_with<T: Numeric>(
     n: usize,
 ) {
     debug_assert_eq!(out.len(), m * n);
-    let simd = simd && crate::simd::as_f32(a.data).is_some();
+    let simd = simd && crate::simd::as_f32(a.data).is_some() && crate::simd::backend() != "portable";
+    // With k = 1 the row stride of B is never used, but a transposed n×1 matrix reports
+    // rs = 1, cs = 1. Give it the stride of a row-major 1×n matrix, which it equals.
+    let b = if k == 1 && b.cs == 1 { View { rs: n, ..b } } else { b };
     let (m_full, n_full) = (m - m % MR, n - n % NR);
     // Pack B panels into a contiguous buffer unless they already are (ldb == NR) or the
     // product is a single tile row (packing would not be reused). For a row-major B with
@@ -90,6 +94,8 @@ pub(crate) fn gemm_view_with<T: Numeric>(
     let mut panel = if pack { vec![T::ZERO; KC * NR] } else { Vec::new() };
     for p0 in (0..k).step_by(KC) {
         let p1 = (p0 + KC).min(k);
+        // Bottom rows over a row-major B may run on a whole-row kernel instead of tiles.
+        let rows_done = simd && b.cs == 1 && (m_full..m).all(|i| simd_whole_row(a, b, out, i, p0, p1, n, n_full));
         for j in (0..n_full).step_by(NR) {
             // (data, index of element (p0, j), row stride) of a contiguous-row B panel
             let (data, start, ld) = if !pack {
@@ -119,7 +125,7 @@ pub(crate) fn gemm_view_with<T: Numeric>(
                     micro_tile(a, data, start, ld, out, i, j, p0, p1, n);
                 }
             }
-            if simd {
+            if simd && !rows_done {
                 // bottom rows (all of them for a one-row product, e.g. a generation
                 // step): 1×16 SIMD tiles on the same panel
                 for i in m_full..m {
@@ -237,6 +243,39 @@ fn simd_row<T: Numeric>(
     crate::simd::tile_1x16(&tile, out);
 }
 
+/// Runs columns `0..width` of row `i` with the whole-row SIMD kernel, if the target has one
+/// (otherwise returns `false` and leaves `out` unchanged). `T` is known to be `f32`.
+#[allow(clippy::too_many_arguments)]
+fn simd_whole_row<T: Numeric>(
+    a: View<'_, T>,
+    b: View<'_, T>,
+    out: &mut [T],
+    i: usize,
+    p0: usize,
+    p1: usize,
+    n: usize,
+    width: usize,
+) -> bool {
+    let (Some(a_data), Some(b_data), Some(out)) =
+        (crate::simd::as_f32(a.data), crate::simd::as_f32(b.data), crate::simd::as_f32_mut(out))
+    else {
+        unreachable!("simd_whole_row is only used for f32");
+    };
+    let row = crate::simd::Tile {
+        a: a_data,
+        a_at: a.offset + i * a.rs + p0 * a.cs,
+        a_rs: a.rs,
+        a_cs: a.cs,
+        b: b_data,
+        b_at: b.offset + p0 * b.rs,
+        ldb: b.rs,
+        o_at: i * n,
+        n,
+        depth: p1 - p0,
+    };
+    crate::simd::row_product(&row, width, out)
+}
+
 /// Plain `i-p-j` loop over a sub-rectangle (same per-element order as the tiles).
 #[allow(clippy::too_many_arguments)]
 fn edge<T: Numeric>(
@@ -344,6 +383,74 @@ mod tests {
         gemm_acc(&a, &b, &mut fast, 6, 20, 19); // f64: always the portable kernel
         reference(&a, &b, &mut slow, 20, 19);
         assert!(fast.iter().zip(&slow).all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+
+    /// Every SIMD element must be exactly `fma(a, b, acc)` in increasing `p`: this pins the
+    /// tiles and the streaming row kernel to one another and to a scalar reference.
+    #[test]
+    fn simd_is_bit_identical_to_scalar_fma() {
+        if crate::simd::backend() == "portable" {
+            return;
+        }
+        // n is a multiple of NR, so no column takes the (non-FMA) edge path
+        for (m, k, n) in [(1, 1, 16), (1, 7, 32), (1, 8, 16), (1, 300, 48), (3, 17, 64), (4, 5, 16), (6, 259, 32), (8, 64, 64), (11, 513, 80)] {
+            let (a, b, init) = (data(m * k, 8), data(k * n, 9), data(m * n, 10));
+            let mut want = init.clone();
+            for i in 0..m {
+                for p in 0..k {
+                    for j in 0..n {
+                        want[i * n + j] = a[i * k + p].mul_add(b[p * n + j], want[i * n + j]);
+                    }
+                }
+            }
+            let (at, bt) = (transpose(&a, m, k), transpose(&b, k, n));
+            for va in [View::row_major(&a, 0, k), View::transposed(&at, 0, m)] {
+                for vb in [View::row_major(&b, 0, n), View::transposed(&bt, 0, k)] {
+                    let mut got = init.clone();
+                    gemm_view_with(true, va, vb, &mut got, m, k, n);
+                    assert!(got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()), "{m}×{k}×{n}");
+                }
+            }
+        }
+    }
+
+    /// Each kernel must reject (by panicking in safe code) a tile that is one element too
+    /// long in any of `a`, `b` and `out`, and accept the exact fit.
+    #[test]
+    fn simd_kernels_check_every_bound() {
+        use crate::simd::{Tile, backend, row_product, tile_1x16, tile_4x16};
+        if backend() == "portable" {
+            return;
+        }
+        let depth = 9;
+        type Kernel = fn(&Tile<'_>, &mut [f32]);
+        let kernels: [(usize, Kernel); 3] = [
+            (4, tile_4x16),
+            (1, tile_1x16),
+            (1, |t, out| {
+                // targets without a row kernel fall back to the tile
+                if !row_product(t, 16, out) {
+                    tile_1x16(t, out);
+                }
+            }),
+        ];
+        for (rows, kernel) in kernels {
+            for short in [None, Some(0), Some(1), Some(2)] {
+                let len = |which: usize, full: usize| full - usize::from(short == Some(which));
+                let a = vec![1.0f32; len(0, rows * depth)];
+                let b = vec![1.0f32; len(1, depth * 16)];
+                let mut out = vec![0.0f32; len(2, rows * 16)];
+                let t = Tile { a: &a, a_at: 0, a_rs: depth, a_cs: 1, b: &b, b_at: 0, ldb: 16, o_at: 0, n: 16, depth };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel(&t, &mut out)));
+                assert_eq!(result.is_ok(), short.is_none(), "rows = {rows}, short = {short:?}");
+                if short.is_none() {
+                    assert!(out.iter().all(|&x| x == depth as f32));
+                    // zero depth touches nothing
+                    kernel(&Tile { depth: 0, ..t }, &mut out);
+                    assert!(out.iter().all(|&x| x == depth as f32));
+                }
+            }
+        }
     }
 
     fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {

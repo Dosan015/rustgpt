@@ -3,6 +3,7 @@
 //! | Target | `f32` matmul micro-kernel |
 //! |---|---|
 //! | `aarch64` (NEON, always present) | 4×16 tiles, plus 1×16 tiles for the leftover rows (one-row products), with fused multiply-add |
+//! | `x86_64` with AVX2 and FMA (detected at run time) | the same 4×16 and 1×16 tiles, plus a streaming one-row kernel, with fused multiply-add |
 //! | anything else | the portable safe kernel |
 //!
 //! `f64` always uses the portable kernel.
@@ -27,9 +28,24 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed) && backend() != "portable"
 }
 
-/// Name of the SIMD backend compiled for this target: `"neon"` or `"portable"`.
+/// Name of the SIMD backend this process can use: `"neon"`, `"avx2"` or `"portable"`.
+///
+/// NEON is chosen at compile time. AVX2 + FMA are detected on the running CPU (the result
+/// is cached by `std`), so one `x86_64` binary works on every CPU.
 pub fn backend() -> &'static str {
-    if cfg!(all(target_arch = "aarch64", target_feature = "neon")) { "neon" } else { "portable" }
+    if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+        return "neon";
+    }
+    #[cfg(target_arch = "x86_64")]
+    if avx2_available() {
+        return "avx2";
+    }
+    "portable"
+}
+
+#[cfg(target_arch = "x86_64")]
+fn avx2_available() -> bool {
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
 }
 
 /// Reinterprets `&[T]` as `&[f32]` when `T` *is* `f32`.
@@ -53,6 +69,7 @@ pub(crate) fn as_f32_mut<T: 'static>(s: &mut [T]) -> Option<&mut [f32]> {
 }
 
 /// Operands of one 4×16 tile `out[i..i+4, j..j+16] += A[i..i+4, p0..p1] · B[p0..p1, j..j+16]`.
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 pub(crate) struct Tile<'a> {
     /// `A` data; element `(r, p)` of the tile is at `a_at + r·a_rs + (p − p0)·a_cs`.
     pub a: &'a [f32],
@@ -205,14 +222,153 @@ pub(crate) fn tile_1x16(t: &Tile<'_>, out: &mut [f32]) {
     }
 }
 
+/// Runs one 4×16 tile with AVX2 + FMA. Panics (in safe code) if the CPU lacks them or if
+/// any element the tile would touch is out of bounds.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn tile_4x16(t: &Tile<'_>, out: &mut [f32]) {
+    tile_x86::<4>(t, out);
+}
+
+/// One-row 1×16 tile (`a_rs` is unused): the matrix–vector case of generation.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn tile_1x16(t: &Tile<'_>, out: &mut [f32]) {
+    tile_x86::<1>(t, out);
+}
+
+/// Checks the CPU and every bound, then runs the `R×16` AVX2 tile.
+#[cfg(target_arch = "x86_64")]
+fn tile_x86<const R: usize>(t: &Tile<'_>, out: &mut [f32]) {
+    if t.depth == 0 {
+        return;
+    }
+    assert!(avx2_available(), "AVX2 and FMA are required");
+    // Bounds of every access, checked once. All index maths in the kernel stays within them.
+    let last_a = t.a_at + (R - 1) * t.a_rs + (t.depth - 1) * t.a_cs;
+    let last_b = t.b_at + (t.depth - 1) * t.ldb + 15;
+    let last_o = t.o_at + (R - 1) * t.n + 15;
+    assert!(last_a < t.a.len() && last_b < t.b.len() && last_o < out.len(), "tile out of bounds");
+    assert!(t.n >= 16 && t.ldb >= 16, "rows of B and out must hold 16 values");
+    // SAFETY: the CPU supports AVX2 and FMA, and the bounds required by `tile_avx2` hold
+    // (both checked above).
+    unsafe { tile_avx2::<R>(t, out) }
+}
+
+/// The AVX2 kernel: `R` rows × 2 vectors of accumulators (8 registers for `R = 4`, enough
+/// to cover the latency of two FMA units), 2 vectors of `B`, and 1 broadcast of `A`.
+///
+/// # Safety
+/// The CPU must support AVX2 and FMA, and the last elements of `a`, `b` and `out` that the
+/// tile touches (`last_*` in [`tile_x86`]) must be in bounds, with `depth > 0`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tile_avx2<const R: usize>(t: &Tile<'_>, out: &mut [f32]) {
+    use std::arch::x86_64::{__m256, _mm256_broadcast_ss, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps};
+
+    // SAFETY: every offset below is ≤ the corresponding bound promised by the caller
+    // (a: r < R, step < depth; b: step < depth, lane ≤ 15; out: r < R, lane ≤ 15), the
+    // regions are valid for the borrows' lifetimes, `out` is borrowed exclusively, and
+    // the load/store intrinsics used here accept unaligned addresses.
+    unsafe {
+        let o = out.as_mut_ptr().add(t.o_at);
+        let (ap, bp) = (t.a.as_ptr().add(t.a_at), t.b.as_ptr().add(t.b_at));
+        let mut acc: [[__m256; 2]; R] = [[_mm256_setzero_ps(); 2]; R];
+        for (r, row) in acc.iter_mut().enumerate() {
+            *row = [_mm256_loadu_ps(o.add(r * t.n)), _mm256_loadu_ps(o.add(r * t.n + 8))];
+        }
+        for step in 0..t.depth {
+            let brow = bp.add(step * t.ldb);
+            let (b0, b1) = (_mm256_loadu_ps(brow), _mm256_loadu_ps(brow.add(8)));
+            for (r, row) in acc.iter_mut().enumerate() {
+                let av = _mm256_broadcast_ss(&*ap.add(r * t.a_rs + step * t.a_cs));
+                row[0] = _mm256_fmadd_ps(av, b0, row[0]);
+                row[1] = _mm256_fmadd_ps(av, b1, row[1]);
+            }
+        }
+        for (r, row) in acc.iter().enumerate() {
+            _mm256_storeu_ps(o.add(r * t.n), row[0]);
+            _mm256_storeu_ps(o.add(r * t.n + 8), row[1]);
+        }
+    }
+}
+
+/// Runs a whole one-row product `out[o_at..o_at+width] += a[..] · B` (`width` a multiple of
+/// 16, `B` row-major; `a_rs` and `n` are unused) and returns `true`, or returns `false` if
+/// this target has no such kernel and the caller must use [`tile_1x16`].
+///
+/// Bit-identical to covering the row with 1×16 tiles (the same FMAs in the same order), but
+/// it streams 8 rows of `B` at a time instead of walking down a 16-column strip. A strip
+/// of a large `B` touches a new page at every step, which the prefetcher cannot follow.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn row_product(t: &Tile<'_>, width: usize, out: &mut [f32]) -> bool {
+    if t.depth == 0 || width == 0 {
+        return true;
+    }
+    assert!(avx2_available(), "AVX2 and FMA are required");
+    let last_a = t.a_at + (t.depth - 1) * t.a_cs;
+    let last_b = t.b_at + (t.depth - 1) * t.ldb + width - 1;
+    let last_o = t.o_at + width - 1;
+    assert!(last_a < t.a.len() && last_b < t.b.len() && last_o < out.len(), "row out of bounds");
+    assert!(width.is_multiple_of(16) && t.ldb >= width, "rows of B must hold `width` values");
+    let mut step = 0;
+    // SAFETY: the CPU supports AVX2 and FMA, the bounds required by `axpy_avx2` hold for
+    // every `step + D <= depth`, and `width` is a multiple of 8 (all checked above).
+    unsafe {
+        while step + 8 <= t.depth {
+            axpy_avx2::<8>(t, step, width, out);
+            step += 8;
+        }
+        while step < t.depth {
+            axpy_avx2::<1>(t, step, width, out);
+            step += 1;
+        }
+    }
+    true
+}
+
+/// `out += Σ_{d<D} a[step + d] · B[step + d, ..width]`, in increasing `d`.
+///
+/// # Safety
+/// The CPU must support AVX2 and FMA; `step + D <= depth`, `width` is a multiple of 8, and
+/// the bounds checked in [`row_product`] hold.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_avx2<const D: usize>(t: &Tile<'_>, step: usize, width: usize, out: &mut [f32]) {
+    use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps};
+
+    // SAFETY: a and b offsets use steps `step + d < depth`, and lanes `j + 7 < width`, so
+    // they are within the bounds promised by the caller. The borrows are valid, `out` is
+    // exclusive, and the loads and stores accept unaligned addresses.
+    unsafe {
+        let o = out.as_mut_ptr().add(t.o_at);
+        let (ap, bp) = (t.a.as_ptr().add(t.a_at), t.b.as_ptr().add(t.b_at));
+        let av: [_; D] = std::array::from_fn(|d| _mm256_set1_ps(*ap.add((step + d) * t.a_cs)));
+        let rows: [_; D] = std::array::from_fn(|d| bp.add((step + d) * t.ldb));
+        let mut j = 0;
+        while j < width {
+            let mut acc = _mm256_loadu_ps(o.add(j));
+            for d in 0..D {
+                acc = _mm256_fmadd_ps(av[d], _mm256_loadu_ps(rows[d].add(j)), acc);
+            }
+            _mm256_storeu_ps(o.add(j), acc);
+            j += 8;
+        }
+    }
+}
+
+/// No streaming row kernel on this target: the caller uses [`tile_1x16`].
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn row_product(_: &Tile<'_>, _: usize, _: &mut [f32]) -> bool {
+    false
+}
+
 /// Portable stand-in on targets without a SIMD backend (never called: `enabled()` is false).
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
 pub(crate) fn tile_4x16(_: &Tile<'_>, _: &mut [f32]) {
     unreachable!("no SIMD backend on this target");
 }
 
 /// Portable stand-in on targets without a SIMD backend (never called).
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
 pub(crate) fn tile_1x16(_: &Tile<'_>, _: &mut [f32]) {
     unreachable!("no SIMD backend on this target");
 }
