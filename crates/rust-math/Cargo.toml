@@ -1,0 +1,13 @@
+[package]
+name = "rust-math"
+description = "From-scratch math foundation for RustGPT (std only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Тек Rust Standard Library — тәуелділіктер жоқ.
+[dependencies]
+
+[[bench]]
+name = "foundation"
+harness = false

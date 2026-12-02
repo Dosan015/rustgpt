@@ -1,0 +1,5 @@
+# Termux + proot: `cc` proot ішіндегі GNU линкерін көрсетеді, ал ол Android
+# кітапханаларын (liblog, libunwind) таппайды. Сондықтан Termux clang-ты қолданамыз.
+# Бұл баптау тек aarch64-linux-android target-іне әсер етеді.
+[target.aarch64-linux-android]
+linker = "/data/data/com.termux/files/usr/bin/clang"
