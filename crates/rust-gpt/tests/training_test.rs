@@ -18,7 +18,9 @@ fn gpt_overfits_a_small_text() {
     let mut rng = Rng::new(0);
 
     let mut losses = Vec::new();
-    for _ in 0..150 {
+    // 150 steps sufficed for most seeds only: 1–3 of 40 missed the greedy check with or
+    // without SIMD, so any change in rounding could flip the pinned seed.
+    for _ in 0..300 {
         let batch = data.random_batch(8, 16, &mut rng).unwrap();
         let loss = gpt.loss(&batch.inputs, &batch.targets, batch.batch_size).unwrap();
         losses.push(loss.item().unwrap());

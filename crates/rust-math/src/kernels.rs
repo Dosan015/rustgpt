@@ -15,6 +15,9 @@ const NR: usize = 16;
 /// Depth of a `k` block: an `KC × NR` panel of `B` (16 KiB in `f32`) stays in L1.
 const KC: usize = 256;
 
+/// Smallest `k` for which packing the ragged columns pays off (measured: 0.88× at `k = 1`).
+const MIN_PAD_DEPTH: usize = 4;
+
 /// A read-only strided matrix view: element `(r, c)` is `data[offset + r·rs + c·cs]`.
 /// Row-major is `rs = cols, cs = 1`; its transpose is the same data with `rs = 1, cs = cols`.
 #[derive(Debug, Clone, Copy)]
@@ -91,7 +94,11 @@ pub(crate) fn gemm_view_with<T: Numeric>(
     // a large power-of-two row stride, the unpacked panel rows alias the same L1 cache
     // sets; packing removes those conflict misses.
     let pack = b.cs != 1 || (b.rs != NR && m >= 2 * MR);
-    let mut panel = if pack { vec![T::ZERO; KC * NR] } else { Vec::new() };
+    // The ragged right columns of full tile rows run on SIMD tiles over a zero-padded panel.
+    // This must not depend on `m` beyond the tile rows: the bottom `m % MR` rows always use
+    // `edge`, because a thread's last band may consist of them alone.
+    let pad = simd && n_full < n && m_full > 0 && k >= MIN_PAD_DEPTH;
+    let mut panel = if pack || pad { vec![T::ZERO; k.min(KC) * NR] } else { Vec::new() };
     for p0 in (0..k).step_by(KC) {
         let p1 = (p0 + KC).min(k);
         // Bottom rows over a row-major B may run on a whole-row kernel instead of tiles.
@@ -134,7 +141,14 @@ pub(crate) fn gemm_view_with<T: Numeric>(
             }
         }
         // ragged right columns and bottom rows
-        edge(a, b, out, 0..m_full, n_full..n, p0..p1, n);
+        if pad {
+            pack_padded(b, &mut panel, n_full..n, p0..p1);
+            for i in (0..m_full).step_by(MR) {
+                simd_padded_tile(a, &panel, out, i, n_full, p0, p1, n);
+            }
+        } else {
+            edge(a, b, out, 0..m_full, n_full..n, p0..p1, n);
+        }
         let bottom_cols = if simd { n_full..n } else { 0..n };
         edge(a, b, out, m_full..m, bottom_cols, p0..p1, n);
     }
@@ -206,6 +220,51 @@ fn simd_tile<T: Numeric>(
         depth: p1 - p0,
     };
     crate::simd::tile_4x16(&tile, out);
+}
+
+/// Packs the ragged columns `cols` (fewer than `NR`) of `B` into an `NR`-wide panel whose
+/// remaining columns are zero.
+fn pack_padded<T: Numeric>(b: View<'_, T>, panel: &mut [T], cols: std::ops::Range<usize>, ps: std::ops::Range<usize>) {
+    let width = cols.len();
+    let rows = panel.chunks_exact_mut(NR).zip(ps);
+    for (dst, p) in rows {
+        let (used, rest) = dst.split_at_mut(width);
+        if b.cs == 1 {
+            let at = b.offset + p * b.rs + cols.start;
+            used.copy_from_slice(&b.data[at..at + width]);
+        } else {
+            for (d, j) in used.iter_mut().zip(cols.clone()) {
+                *d = b.at(p, j);
+            }
+        }
+        rest.fill(T::ZERO);
+    }
+}
+
+/// Runs the tile at rows `i..i + MR` and ragged columns `j..n` on a panel from
+/// [`pack_padded`], through a local `MR × NR` copy of `out`. The padding columns may compute
+/// anything (`NaN` if `A` has infinities) and are discarded.
+#[allow(clippy::too_many_arguments)]
+fn simd_padded_tile<T: Numeric>(
+    a: View<'_, T>,
+    panel: &[T],
+    out: &mut [T],
+    i: usize,
+    j: usize,
+    p0: usize,
+    p1: usize,
+    n: usize,
+) {
+    let width = n - j;
+    let mut local = [T::ZERO; MR * NR];
+    for (r, row) in local.chunks_exact_mut(NR).enumerate() {
+        row[..width].copy_from_slice(&out[(i + r) * n + j..(i + r) * n + n]);
+    }
+    // the local block is a 4×16 `out` of its own: tile row 0, column 0, stride NR
+    simd_tile(a.skip_rows(i), panel, 0, NR, &mut local, 0, 0, p0, p1, NR);
+    for (r, row) in local.chunks_exact(NR).enumerate() {
+        out[(i + r) * n + j..(i + r) * n + n].copy_from_slice(&row[..width]);
+    }
 }
 
 /// Runs a one-row 1×16 tile with the SIMD kernel; `T` is known to be `f32`.
@@ -409,6 +468,44 @@ mod tests {
                     let mut got = init.clone();
                     gemm_view_with(true, va, vb, &mut got, m, k, n);
                     assert!(got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()), "{m}×{k}×{n}");
+                }
+            }
+        }
+    }
+
+    /// Ragged columns: full tile rows use FMA over a padded panel, the bottom rows and
+    /// `k < MIN_PAD_DEPTH` use the plain loop.
+    #[test]
+    fn ragged_columns_match_their_scalar_references() {
+        if crate::simd::backend() == "portable" {
+            return;
+        }
+        for m in [1, 3, 4, 7, 8, 13] {
+            for k in [1, 3, 4, 9, 256, 257, 520] {
+                for n in [1, 5, 15, 17, 33, 65] {
+                    let (mut a, b, init) = (data(m * k, 11), data(k * n, 12), data(m * n, 13));
+                    a[0] = f32::INFINITY; // ∞·0 in the padding must not leak into `out`
+                    let mut want = init.clone();
+                    for i in 0..m {
+                        let in_tile = i < m - m % MR;
+                        for p in 0..k {
+                            for j in 0..n {
+                                // whole-panel columns are always FMA
+                                let fma = j < n - n % NR || (in_tile && k >= MIN_PAD_DEPTH);
+                                let (x, y, o) = (a[i * k + p], b[p * n + j], &mut want[i * n + j]);
+                                *o = if fma { x.mul_add(y, *o) } else { *o + x * y };
+                            }
+                        }
+                    }
+                    let (at, bt) = (transpose(&a, m, k), transpose(&b, k, n));
+                    for va in [View::row_major(&a, 0, k), View::transposed(&at, 0, m)] {
+                        for vb in [View::row_major(&b, 0, n), View::transposed(&bt, 0, k)] {
+                            let mut got = init.clone();
+                            gemm_view_with(true, va, vb, &mut got, m, k, n);
+                            let same = |(x, y): (&f32, &f32)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan());
+                            assert!(got.iter().zip(&want).all(same), "{m}×{k}×{n}");
+                        }
+                    }
                 }
             }
         }
