@@ -11,16 +11,16 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 | Crate | Мазмұны | Күйі |
 |---|---|---|
 | `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | 🔨 v0.4.0 |
-| `crates/rust-grad` | autograd, nn қабаттары, loss, optimizer | ⏳ 2–5-этаптар |
+| `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW) | ✅ v0.2.0 (2–5-этаптар) |
 | `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, train, inference, CLI | ⏳ 6–20-этаптар |
 
 ## Жол картасы
 
 - [ ] 1. Математикалық негіз (`rust-math`): v0.1.0 деректер моделі ✅, v0.2.0 операциялар ✅, v0.3.0 редукциялар ✅, v0.4.0 RNG + layout ✅
-- [ ] 2. Autograd (`+ - * / pow exp log tanh relu gelu`, `loss.backward()`)
-- [ ] 3. NN ядросы: Linear, Activation, Dropout, Embedding, LayerNorm
-- [ ] 4. Loss: CrossEntropy, MSE
-- [ ] 5. Optimizer: SGD → AdamW
+- [x] 2. Autograd (`+ - * / pow exp log tanh relu gelu`, `loss.backward()`): `rust-grad` v0.1.0
+- [x] 3. NN ядросы: Linear, Activation, Dropout, Embedding, LayerNorm
+- [x] 4. Loss: CrossEntropy, MSE
+- [x] 5. Optimizer: SGD → AdamW
 - [ ] 6. Tokenizer: Character → BPE
 - [ ] 7. Dataset: txt / jsonl / csv, batch, shuffle
 - [ ] 8–9. Token + Position Embedding
@@ -34,6 +34,10 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 ## rust-math
 
 Толығырақ: [`crates/rust-math/README.md`](crates/rust-math/README.md).
+
+## rust-grad
+
+Толығырақ: [`crates/rust-grad/README.md`](crates/rust-grad/README.md).
 
 ## Іске қосу
 

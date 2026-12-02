@@ -13,8 +13,8 @@ the roadmap and the design rules. This file covers how to work here.
 
 RustGPT: a GPT written from scratch in Rust, **std only**. Never add ML or math crates
 (`ndarray`, `nalgebra`, `tch`, `burn`, `candle`, …) and never add any external dependency,
-including `criterion`. Cargo workspace layout: `crates/rust-math` exists; `rust-grad` and
-`rust-gpt` come later. The work proceeds in milestones that the user defines. Implement
+including `criterion`. Cargo workspace layout: `crates/rust-math` and `crates/rust-grad` exist;
+`rust-gpt` comes later. Each crate has its own version. The work proceeds in milestones that the user defines. Implement
 what the current milestone asks for and nothing from later milestones. For example,
 v0.1.0 deliberately had no arithmetic.
 
@@ -24,8 +24,13 @@ v0.1.0 deliberately had no arithmetic.
   dot/matmul (including batched), transpose/permute/reshape/broadcast_to, the `Float` trait,
   reductions, exp/ln/sqrt/powf/tanh/abs, a deterministic `Rng` with initialisers, and
   concat/stack/narrow/split/chunk.
-- The proposed next step is stage 2: autograd in a new `crates/rust-grad` (SPEC §4).
-  Confirm the scope with the user before starting.
+- `rust-grad` v0.2.0 is done (stages 2–5): autograd `Var` + `gradcheck`; nn (`Module`,
+  `Linear`, `Embedding`, `LayerNorm`, `Dropout`, `Activation`, `causal_mask`,
+  `nn::functional`); loss (`cross_entropy`, `mse`); optim (`Sgd`, `AdamW`); and the ops
+  log_softmax/softmax/index_select/pick/masked_fill. The `bigram` example trains a
+  character-level LM.
+- The proposed next step is stage 6 onward in a new `crates/rust-gpt` (tokenizer, dataset,
+  attention, transformer, GPT). Confirm the scope with the user before starting.
 
 ## Commands
 
@@ -34,7 +39,8 @@ cargo test                                   # all tests (unit + integration + d
 cargo clippy --all-targets -- -D warnings    # must be clean
 cargo doc --no-deps                          # must produce 0 warnings
 cargo run -p rust-math --example tensor      # also: vector, matrix
-cargo bench -p rust-math                     # std-only bench, prints timings
+cargo run -p rust-grad --example xor          # also: --release --example bigram
+cargo bench -p rust-math                     # std-only bench, prints timings (also -p rust-grad)
 ```
 
 Run all three checks (test, clippy, doc) before reporting a milestone as done.
@@ -76,6 +82,23 @@ The user works on two machines.
   error branch with an exact `Err(MathError::…)` assertion where practical.
 - Keep `README.md` (root and crate) and the roadmap table in `SPEC.md` in sync when a
   milestone lands.
+
+## Code conventions (rust-grad)
+
+- Ops live in `src/ops.rs` as `impl<T: Float> Var<T>` methods. The forward computes with
+  `rust-math`; the backward closure has the form `|grad_out, inputs, output| -> Vec<grad_in>`.
+- A backward closure must **never capture a `Var`**. Capture only constants (axis, exponent,
+  shapes) and read values from the `inputs`/`output` arguments. This keeps the graph acyclic
+  and lets `Node`'s iterative `Drop` work.
+- Gradients of broadcast inputs go through `sum_to(grad, input_shape)`.
+- Every new op needs a `gradcheck` test in `tests/ops_test.rs` (f64, ε = 1e-6, tolerance
+  1e-6, inputs kept away from kinks or domain edges). Reference values for forward
+  results must come from an independent computation (e.g. Python), not from memory.
+- Every layer has a stateless form in `nn::functional` (gradcheck-able) and a struct that
+  owns its parameters and implements `Module`. Layers validate their input shapes and
+  return `MathError`s.
+- Optimisers validate hyper-parameters (`InvalidArgument`), skip parameters without a
+  gradient, and update through `Var::set_value`.
 
 ## Known open items
 

@@ -30,7 +30,7 @@ rustgpt/
 ├── .cargo/config.toml    Termux линкері (тек aarch64-linux-android үшін)
 └── crates/
     ├── rust-math/        математика: деректер моделі және операциялар
-    ├── rust-grad/        autograd, nn қабаттары, loss, optimizer        (әлі жоқ)
+    ├── rust-grad/        autograd, nn, loss, optimizer ✅
     └── rust-gpt/         tokenizer, dataset, transformer, train, CLI    (әлі жоқ)
 ```
 
@@ -53,10 +53,10 @@ Corpus → Tokenizer → Vocabulary → Token Embedding + Position Embedding
 | # | Этап | Crate | Күйі |
 |---|---|---|---|
 | 1 | Математикалық негіз | rust-math | ✅ v0.1.0, ✅ v0.2.0, ✅ v0.3.0, ✅ v0.4.0 |
-| 2 | Autograd: `+ - * / pow exp log tanh relu gelu`, `loss.backward()` | rust-grad | ⏳ |
-| 3 | NN ядросы: Linear, Activation, Dropout, Embedding, LayerNorm | rust-grad | ⏳ |
-| 4 | Loss: CrossEntropy, MSE | rust-grad | ⏳ |
-| 5 | Optimizer: SGD, сосын AdamW | rust-grad | ⏳ |
+| 2 | Autograd: `+ - * / pow exp log tanh relu gelu`, `loss.backward()` | rust-grad | ✅ v0.1.0 |
+| 3 | NN ядросы: Linear, Activation, Dropout, Embedding, LayerNorm | rust-grad | ✅ v0.2.0 |
+| 4 | Loss: CrossEntropy, MSE | rust-grad | ✅ v0.2.0 |
+| 5 | Optimizer: SGD, сосын AdamW | rust-grad | ✅ v0.2.0 |
 | 6 | Tokenizer: алдымен Character, сосын BPE | rust-gpt | ⏳ |
 | 7 | Dataset: txt / jsonl / csv, batch, shuffle | rust-gpt | ⏳ |
 | 8 | Token Embedding: `vocab × hidden` (мысалы, 5000 × 128) | rust-gpt | ⏳ |
@@ -121,15 +121,60 @@ Corpus → Tokenizer → Vocabulary → Token Embedding + Position Embedding
 - `MathError::InvalidArgument { reason }` — дұрыс емес параметрлер үшін (shape-ке қатысы жоқ).
 - `rust-version = "1.87"`.
 
-### Келесі: 2-этап — `rust-grad`
-`rust-math` енді autograd пен nn қабаттарына қажеттінің бәрін береді. Келесі жұмыс — жаңа
-`crates/rust-grad` crate-і (SPEC §4, 2–5-этаптар).
 
 ### Кейінгі нұсқалар (жоспар)
 - Өнімділік: көпағынды matmul (`std::thread::scope`), блоктық gemm.
 - Integer типтері. Олар үшін `Neg` талабын бөлек `Signed` trait-іне шығару керек.
 
 ---
+
+## 5a. rust-grad
+
+### v0.1.0 — Autograd ✅ (2-этап)
+
+- **Тензор деңгейі.** Әр түйін бүтін бір `Tensor` сақтайды. Бұл скаляр деңгейіндегі Micrograd емес.
+- `Var<T: Float>`: ішінде `Rc<Node>` бар. Түйін мыналарды сақтайды: мән (`RefCell<Tensor>`), жапырақтың градиенті, ата-ана түйіндер, backward
+  функциясы `Fn(grad_out, input_values, output_value) -> Vec<grad_in>`.
+- Жапырақтар: `Var::param` (градиент талап етеді), `Var::constant` (талап етпейді). Optimizer үшін `set_value` бар.
+- `backward()` (скаляр нәтиже үшін) және `backward_with(seed)`. Тәртіп итеративті DFS арқылы анықталады, аралық
+  градиенттер `HashMap`-та уақытша сақталады, ал жапырақтарда жинақталады.
+- `Drop` итеративті. Backward функциялары `Var`-ды ұстамайды, тек тұрақтыларды ұстайды. Сондықтан графта цикл болмайды.
+- Операциялар: `add sub mul div neg scale powf exp ln tanh relu gelu matmul sum mean sum_axis
+  mean_axis reshape transpose`, сондай-ақ `&a op &b` операторлары.
+- Broadcast жасалған кірістің градиенті `sum_to` арқылы бастапқы shape-іне қайтарылады.
+- `gradcheck` (public): орталық айырымдармен тексереді. Әр жаңа операцияға gradcheck тесті міндетті.
+
+### v0.2.0 — Layers, Losses, Optimizers ✅ (3–5-этаптар)
+
+- **Операциялар:**
+  - `log_softmax`/`softmax` кез келген ось бойынша. Олар `x − max` тәсілімен есептеледі, backward-ы жабық түрдегі формуламен.
+  - `index_select` — 0-ось бойынша таңдау, Embedding үшін. Бір индекс бірнеше рет кездессе, оның градиенттері қосылады.
+  - `pick` — `[n, C]` матрицасының әр жолынан бір элемент алады, cross-entropy үшін.
+  - `masked_fill(mask, value)` — маска broadcast жасалады. Маскаланған позициялар градиент алмайды.
+- **nn:**
+  - `Module<T>` trait-і: `parameters`, `num_parameters`, `zero_grad`.
+  - `Linear(in, out, bias)`: `W` Xavier-uniform, `b = 0`.
+  - `Embedding(vocab, dim)`: `N(0, 0.02²)`.
+  - `LayerNorm(dim)`: `γ = 1`, `β = 0`, `eps = 1e-5`.
+  - `Dropout(p, seed)`: inverted dropout, train/eval режимдерімен.
+  - `Activation`, `causal_mask(t)`.
+  - Функционалдық нұсқалар `nn::functional` ішінде: `linear`, `layer_norm`, `dropout`.
+- **loss:**
+  - `cross_entropy(logits [n, C], targets)` = `−mean(log_softmax · onehot)`. Мұнда logits-тің `[B, T, V]` түрін алдымен `[B·T, V]` түріне келтіру керек.
+  - `mse` — broadcasting-сіз, shape-тер тең болуы керек.
+- **optim:**
+  - `Optimizer<T>` trait-і: `step`, `zero_grad`, `learning_rate`, `set_learning_rate`.
+  - `Sgd`: momentum және L2 weight decay параметрлерімен.
+  - `AdamW`: weight decay бөлек қолданылады (decoupled), bias түзетуі бар. Әдепкі мәндер: `lr = 1e-3`, `β = (0.9, 0.999)`, `ε = 1e-8`, `wd = 0.01`.
+    `wd = 0` болса, бұл қарапайым Adam болады, сондықтан бөлек `adam.rs` жоқ.
+- Барлық гиперпараметр тексеріледі, дұрыс болмаса `InvalidArgument` қайтарылады.
+
+### Келесі: 6-этап — `rust-gpt`
+Жаңа `crates/rust-gpt` crate-і:
+- tokenizer (алдымен Character, сосын BPE);
+- dataset;
+- token және position embedding;
+- causal self-attention, multi-head attention, Transformer block, GPT моделі.
 
 ## 6. Дизайн қағидалары (міндетті)
 
