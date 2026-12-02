@@ -3,9 +3,26 @@
 RustGPT-тың математикалық негізі. **Тек Rust Standard Library** — `ndarray`, `nalgebra`,
 `tch`, `burn`, `candle` қолданылмайды.
 
-## v0.1.0 — Foundation
+## v0.2.0 — Operations
 
-Бұл нұсқада тек деректер моделі бар, математикалық операциялар әлі жоқ.
+| Операция | Vector | Matrix | Tensor |
+|---|---|---|---|
+| `add` `sub` `mul` `div` (broadcasting) | ✅ | ✅ | ✅ |
+| `&a + &b` операторлары (`Result` қайтарады) | ✅ | ✅ | ✅ |
+| `map`, `scale`, `-&a` | ✅ | ✅ | ✅ |
+| `dot` | ✅ | | |
+| `matmul` | | ✅ (+ `matvec`) | ✅ batched, batch өлшемдері broadcast |
+| `transpose` | | ✅ | ✅ `transpose(a, b)`, `permute` |
+| `reshape` | | ✅ | ✅ |
+| `broadcast_to` | | | ✅ |
+
+`Scalar` үшін `+ - * / Neg` қарапайым операторлар іске асырылған.
+
+**Broadcasting (NumPy ережелері):** өлшемдер оң жақтан салыстырылады. Олар тең болуы
+немесе біреуі 1 болуы керек. Мысалы, `[512, 768] + [768]` → `[512, 768]` (bias қосу),
+`[n, d] - [n, 1]` → `[n, d]` (LayerNorm-дағы әр жолдан орташа мәнді азайту).
+
+## v0.1.0 — Foundation
 
 | Модуль | Мазмұны |
 |---|---|
@@ -32,9 +49,11 @@ fn main() -> Result<(), MathError> {
     let v = Vector::<f32>::zeros(10)?;
     println!("{:?}", v);
 
-    let mut t = Tensor::<f32>::zeros([2, 8, 512, 768])?;
-    t.set(&[1, 7, 511, 767], 1.0)?;
-    println!("{} elements, strides {:?}", t.len(), t.layout().strides());
+    // Attention scores: (B, H, T, D) · (B, H, D, T) → (B, H, T, T)
+    let q = Tensor::<f32>::ones([2, 8, 64, 32])?;
+    let k = Tensor::<f32>::ones([2, 8, 64, 32])?;
+    let scores = q.matmul(&k.transpose(2, 3)?)?.scale(1.0 / 32f32.sqrt());
+    println!("{}", scores.shape()); // [2, 8, 64, 64]
     Ok(())
 }
 ```
@@ -45,6 +64,3 @@ cargo run -p rust-math --example vector    # matrix, tensor
 cargo bench -p rust-math
 ```
 
-## Келесі: v0.2.0
-
-`add`, `sub`, `mul`, `div`, `dot`, `matmul`, `transpose`, `reshape`, `broadcast`.

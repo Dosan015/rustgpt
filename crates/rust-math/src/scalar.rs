@@ -65,3 +65,28 @@ impl<T: Numeric> fmt::Display for Scalar<T> {
         write!(f, "{}", self.value)
     }
 }
+
+macro_rules! scalar_op {
+    ($trait:ident, $method:ident, $op:tt) => {
+        impl<T: Numeric> std::ops::$trait for Scalar<T> {
+            type Output = Scalar<T>;
+
+            fn $method(self, rhs: Scalar<T>) -> Scalar<T> {
+                Scalar::new(self.value $op rhs.value)
+            }
+        }
+    };
+}
+
+scalar_op!(Add, add, +);
+scalar_op!(Sub, sub, -);
+scalar_op!(Mul, mul, *);
+scalar_op!(Div, div, /);
+
+impl<T: Numeric> std::ops::Neg for Scalar<T> {
+    type Output = Scalar<T>;
+
+    fn neg(self) -> Scalar<T> {
+        Scalar::new(-self.value)
+    }
+}

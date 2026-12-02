@@ -55,3 +55,59 @@ fn display_and_debug() {
     assert_eq!(v.to_string(), "[1, 2.5]");
     assert!(format!("{v:?}").contains("Vector"));
 }
+
+fn v(data: &[f32]) -> Vector<f32> {
+    Vector::new(data.to_vec()).unwrap()
+}
+
+#[test]
+fn elementwise() {
+    let (a, b) = (v(&[1.0, 2.0, 3.0]), v(&[4.0, 5.0, 6.0]));
+    assert_eq!(a.add(&b).unwrap(), v(&[5.0, 7.0, 9.0]));
+    assert_eq!(b.sub(&a).unwrap(), v(&[3.0, 3.0, 3.0]));
+    assert_eq!(a.mul(&b).unwrap(), v(&[4.0, 10.0, 18.0]));
+    assert_eq!(b.div(&a).unwrap(), v(&[4.0, 2.5, 2.0]));
+    assert_eq!(a.scale(2.0), v(&[2.0, 4.0, 6.0]));
+    assert_eq!(a.map(|x| x * x), v(&[1.0, 4.0, 9.0]));
+    assert_eq!(-&a, v(&[-1.0, -2.0, -3.0]));
+}
+
+#[test]
+fn operators() -> Result<(), MathError> {
+    let (a, b) = (v(&[1.0, 2.0]), v(&[3.0, 4.0]));
+    assert_eq!((&a + &b)?, v(&[4.0, 6.0]));
+    assert_eq!((&a - &b)?, v(&[-2.0, -2.0]));
+    assert_eq!((&a * &b)?, v(&[3.0, 8.0]));
+    assert_eq!((&b / &a)?, v(&[3.0, 2.0]));
+    Ok(())
+}
+
+#[test]
+fn length_one_broadcasts() {
+    let a = v(&[1.0, 2.0, 3.0]);
+    assert_eq!(a.mul(&v(&[10.0])).unwrap(), v(&[10.0, 20.0, 30.0]));
+    assert_eq!(v(&[10.0]).sub(&a).unwrap(), v(&[9.0, 8.0, 7.0]));
+}
+
+#[test]
+fn elementwise_mismatch() {
+    let err = MathError::ShapeMismatch { expected: Shape::Vector(2), found: Shape::Vector(3) };
+    assert_eq!(v(&[1.0, 2.0]).add(&v(&[1.0, 2.0, 3.0])), Err(err.clone()));
+    assert_eq!(&v(&[1.0, 2.0]) / &v(&[1.0, 2.0, 3.0]), Err(err));
+}
+
+#[test]
+fn dot() {
+    assert_eq!(v(&[1.0, 2.0, 3.0]).dot(&v(&[4.0, 5.0, 6.0])), Ok(32.0));
+    assert_eq!(
+        v(&[1.0]).dot(&v(&[1.0, 2.0])),
+        Err(MathError::DimensionMismatch { expected: 1, found: 2 })
+    );
+}
+
+#[test]
+fn division_by_zero_is_ieee() {
+    let r = v(&[1.0, 0.0]).div(&v(&[0.0, 0.0])).unwrap();
+    assert!(r.get(0).unwrap().is_infinite());
+    assert!(r.get(1).unwrap().is_nan());
+}

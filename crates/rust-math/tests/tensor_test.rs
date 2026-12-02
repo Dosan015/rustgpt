@@ -121,3 +121,149 @@ fn display() {
     let big = Tensor::<f64>::zeros([2, 5]).unwrap();
     assert_eq!(big.to_string(), "Tensor<f64>[2, 5] [0, 0, 0, 0, 0, 0, 0, 0, … +2 more]");
 }
+
+fn arange(shape: &[usize]) -> Tensor<f32> {
+    let n = shape.iter().product::<usize>();
+    Tensor::new(shape, (0..n).map(|x| x as f32).collect()).unwrap()
+}
+
+#[test]
+fn elementwise_broadcasting() -> Result<(), MathError> {
+    let x = arange(&[2, 3]);
+    let b = Tensor::new([3], vec![10.0, 20.0, 30.0])?;
+    assert_eq!((&x + &b)?.as_slice(), &[10.0, 21.0, 32.0, 13.0, 24.0, 35.0]);
+    assert_eq!((&x + &b)?.shape(), &Shape::Matrix(2, 3));
+    assert_eq!((&x - &x)?, Tensor::zeros([2, 3])?);
+    let two: Tensor<f32> = Scalar::new(2.0).into();
+    assert_eq!((&x * &two)?, x.scale(2.0));
+    assert_eq!((&b / &Tensor::new([1], vec![10.0])?)?.as_slice(), &[1.0, 2.0, 3.0]);
+    assert_eq!(x.add(&b)?, b.add(&x)?);
+    assert_eq!(x.sub(&x)?.mul(&x)?.div(&b)?, Tensor::zeros([2, 3])?);
+    assert_eq!(-&b, b.map(|v| -v));
+
+    // rank grows: [4,1,3] ∘ [2,1] → [4,2,3]
+    let p = Tensor::<f32>::ones([4, 1, 3])?;
+    let q = Tensor::<f32>::ones([2, 1])?;
+    assert_eq!(p.add(&q)?.shape(), &Shape::Tensor(vec![4, 2, 3]));
+    Ok(())
+}
+
+#[test]
+fn elementwise_mismatch() {
+    assert_eq!(
+        arange(&[2, 3]).add(&arange(&[2])),
+        Err(MathError::ShapeMismatch { expected: Shape::Matrix(2, 3), found: Shape::Vector(2) })
+    );
+}
+
+#[test]
+fn broadcast_to() -> Result<(), MathError> {
+    let b = Tensor::new([3], vec![1.0f32, 2.0, 3.0])?;
+    let e = b.broadcast_to([2, 3])?;
+    assert_eq!(e.as_slice(), &[1.0, 2.0, 3.0, 1.0, 2.0, 3.0]);
+    let col = Tensor::new([2, 1], vec![1.0f32, 2.0])?;
+    assert_eq!(col.broadcast_to([2, 2])?.as_slice(), &[1.0, 1.0, 2.0, 2.0]);
+    assert_eq!(b.broadcast_to([3])?, b);
+    // incompatible, or target smaller than source
+    let err = |to: Shape| MathError::ShapeMismatch { expected: to, found: Shape::Vector(3) };
+    assert_eq!(b.broadcast_to([2, 4]), Err(err(Shape::Matrix(2, 4))));
+    assert_eq!(b.broadcast_to([1]), Err(err(Shape::Vector(1))));
+    Ok(())
+}
+
+#[test]
+fn permute_and_transpose() -> Result<(), MathError> {
+    let x = arange(&[2, 3]);
+    let xt = x.transpose(0, 1)?;
+    assert_eq!(xt.as_slice(), &[0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+    assert_eq!(Matrix::try_from(xt)?, Matrix::try_from(x.clone())?.transpose());
+
+    let y = arange(&[2, 3, 4]);
+    let p = y.permute(&[2, 0, 1])?;
+    assert_eq!(p.shape(), &Shape::Tensor(vec![4, 2, 3]));
+    for i in 0..2 {
+        for j in 0..3 {
+            for k in 0..4 {
+                assert_eq!(p.get(&[k, i, j])?, y.get(&[i, j, k])?);
+            }
+        }
+    }
+    assert_eq!(y.permute(&[0, 1, 2])?, y);
+    assert_eq!(y.transpose(1, 1)?, y);
+    Ok(())
+}
+
+#[test]
+fn permute_errors() {
+    let y = arange(&[2, 3, 4]);
+    assert_eq!(y.permute(&[0, 1]), Err(MathError::DimensionMismatch { expected: 3, found: 2 }));
+    assert!(matches!(y.permute(&[0, 0, 1]), Err(MathError::InvalidShape { .. })));
+    assert!(matches!(y.permute(&[0, 1, 3]), Err(MathError::InvalidShape { .. })));
+    assert_eq!(
+        y.transpose(0, 3),
+        Err(MathError::OutOfBounds { index: vec![3], shape: Shape::Tensor(vec![2, 3, 4]) })
+    );
+}
+
+#[test]
+fn matmul_2d_matches_matrix() -> Result<(), MathError> {
+    let a = arange(&[3, 4]);
+    let b = arange(&[4, 2]);
+    let expected = Matrix::try_from(a.clone())?.matmul(&Matrix::try_from(b.clone())?)?;
+    assert_eq!(Matrix::try_from(a.matmul(&b)?)?, expected);
+    Ok(())
+}
+
+#[test]
+fn matmul_batched_attention_shape() -> Result<(), MathError> {
+    // (B=2, H=3, T=4, D=5) · (B, H, D, T) → (B, H, T, T)
+    let q = arange(&[2, 3, 4, 5]).scale(0.01);
+    let k = arange(&[2, 3, 4, 5]).scale(0.02);
+    let scores = q.matmul(&k.transpose(2, 3)?)?;
+    assert_eq!(scores.shape(), &Shape::Tensor(vec![2, 3, 4, 4]));
+    // every (b, h) block equals the plain 2-D product
+    for b in 0..2 {
+        for h in 0..3 {
+            let block = |t: &Tensor<f32>| -> Matrix<f32> {
+                let s = (b * 3 + h) * 20;
+                Matrix::new(4, 5, t.as_slice()[s..s + 20].to_vec()).unwrap()
+            };
+            let expected = block(&q).matmul(&block(&k).transpose())?;
+            let s = (b * 3 + h) * 16;
+            assert_eq!(&scores.as_slice()[s..s + 16], expected.as_slice());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn matmul_broadcasts_shared_weight() -> Result<(), MathError> {
+    // (B=2, T=3, D=4) · (D=4, E=2) → (2, 3, 2)
+    let x = arange(&[2, 3, 4]);
+    let w = arange(&[4, 2]);
+    let y = x.matmul(&w)?;
+    assert_eq!(y.shape(), &Shape::Tensor(vec![2, 3, 2]));
+    let x1 = Matrix::new(3, 4, x.as_slice()[12..].to_vec())?;
+    let expected = x1.matmul(&Matrix::try_from(w.clone())?)?;
+    assert_eq!(&y.as_slice()[6..], expected.as_slice());
+    // and the other way round: (4, 2)·… with batch on the right
+    let z = Tensor::<f32>::ones([3, 2])?.matmul(&Tensor::ones([5, 2, 4])?)?;
+    assert_eq!(z.shape(), &Shape::Tensor(vec![5, 3, 4]));
+    assert!(z.iter().all(|&v| v == 2.0));
+    Ok(())
+}
+
+#[test]
+fn matmul_errors() {
+    let v = Tensor::<f32>::ones([3]).unwrap();
+    let m = Tensor::<f32>::ones([3, 2]).unwrap();
+    assert_eq!(v.matmul(&m), Err(MathError::DimensionMismatch { expected: 2, found: 1 }));
+    assert_eq!(m.matmul(&v), Err(MathError::DimensionMismatch { expected: 2, found: 1 }));
+    assert_eq!(m.matmul(&m), Err(MathError::DimensionMismatch { expected: 2, found: 3 }));
+    let a = Tensor::<f32>::ones([2, 2, 2]).unwrap();
+    let b = Tensor::<f32>::ones([3, 2, 2]).unwrap();
+    assert_eq!(
+        a.matmul(&b),
+        Err(MathError::ShapeMismatch { expected: Shape::Vector(2), found: Shape::Vector(3) })
+    );
+}

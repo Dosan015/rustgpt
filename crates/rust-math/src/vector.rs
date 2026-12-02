@@ -2,8 +2,10 @@
 
 use std::fmt;
 
+use crate::broadcast;
 use crate::dtype::DType;
 use crate::error::{MathError, Result};
+use crate::kernels;
 use crate::memory::Buffer;
 use crate::numeric::Numeric;
 use crate::shape::Shape;
@@ -139,3 +141,33 @@ impl<T: Numeric> fmt::Display for Vector<T> {
         write!(f, "]")
     }
 }
+
+impl<T: Numeric> Vector<T> {
+    /// Applies `f` to every element.
+    pub fn map(&self, f: impl Fn(T) -> T) -> Self {
+        Self::from_buffer(self.iter().map(|&x| f(x)).collect::<Vec<_>>().into())
+    }
+
+    /// Combines two vectors element-wise with `f`. A length-1 vector broadcasts.
+    ///
+    /// # Errors
+    /// [`MathError::ShapeMismatch`] if the lengths differ and neither is 1.
+    pub fn zip_with(&self, other: &Self, f: impl Fn(T, T) -> T) -> Result<Self> {
+        let (_, data) =
+            broadcast::zip_with(self.as_slice(), &self.shape(), other.as_slice(), &other.shape(), f)?;
+        Ok(Self::from_buffer(data.into()))
+    }
+
+    /// Dot product `Σ aᵢ·bᵢ`.
+    ///
+    /// # Errors
+    /// [`MathError::DimensionMismatch`] if the lengths differ.
+    pub fn dot(&self, other: &Self) -> Result<T> {
+        if self.len() != other.len() {
+            return Err(MathError::DimensionMismatch { expected: self.len(), found: other.len() });
+        }
+        Ok(kernels::dot(self.as_slice(), other.as_slice()))
+    }
+}
+
+elementwise_ops!(Vector);

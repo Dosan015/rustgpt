@@ -124,10 +124,7 @@ impl Layout {
     /// Creates the row-major layout for `shape`. The stored shape is canonicalised.
     pub fn row_major(shape: &Shape) -> Self {
         let dims = shape.dims();
-        let mut strides = vec![1; dims.len()];
-        for k in (0..dims.len().saturating_sub(1)).rev() {
-            strides[k] = strides[k + 1] * dims[k + 1];
-        }
+        let strides = row_major_strides(&dims);
         Self { shape: shape.canonical(), dims, strides }
     }
 
@@ -175,4 +172,13 @@ impl Layout {
         }
         Ok(offset)
     }
+}
+
+/// Row-major strides for `dims`: `[2, 3, 4]` → `[12, 4, 1]`.
+pub(crate) fn row_major_strides(dims: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1; dims.len()];
+    for k in (0..dims.len().saturating_sub(1)).rev() {
+        strides[k] = strides[k + 1] * dims[k + 1];
+    }
+    strides
 }

@@ -4,17 +4,19 @@ GPT архитектурасын Rust тілінде **нөлден** жазу �
 сияқты дайын ML фреймворктары қолданылмайды: математика, autograd, attention,
 optimizer және tokenizer — бәрі өзіміз жазған код.
 
+Толық спецификация: [`SPEC.md`](SPEC.md). Claude Code-қа арналған нұсқаулық: [`CLAUDE.md`](CLAUDE.md).
+
 ## Құрылымы (Cargo workspace)
 
 | Crate | Мазмұны | Күйі |
 |---|---|---|
-| `crates/rust-math` | Scalar, Vector, Matrix, Tensor, Shape, DType, Buffer/Layout, MathError | 🔨 v0.1.0 Foundation дайын; v0.2.0 (операциялар) келесі |
+| `crates/rust-math` | Scalar, Vector, Matrix, Tensor, Shape, DType, MathError; add/sub/mul/div, broadcasting, dot, matmul, transpose | 🔨 v0.2.0 |
 | `crates/rust-grad` | autograd, nn қабаттары, loss, optimizer | ⏳ 2–5-этаптар |
 | `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, train, inference, CLI | ⏳ 6–20-этаптар |
 
 ## Жол картасы
 
-- [ ] 1. Математикалық негіз (`rust-math`): v0.1.0 деректер моделі ✅, v0.2.0 операциялар ⏳
+- [ ] 1. Математикалық негіз (`rust-math`): v0.1.0 деректер моделі ✅, v0.2.0 операциялар ✅
 - [ ] 2. Autograd (`+ - * / pow exp log tanh relu gelu`, `loss.backward()`)
 - [ ] 3. NN ядросы: Linear, Activation, Dropout, Embedding, LayerNorm
 - [ ] 4. Loss: CrossEntropy, MSE

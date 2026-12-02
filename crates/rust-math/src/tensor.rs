@@ -2,8 +2,10 @@
 
 use std::fmt;
 
+use crate::broadcast;
 use crate::dtype::DType;
 use crate::error::{MathError, Result};
+use crate::kernels;
 use crate::matrix::Matrix;
 use crate::memory::{Buffer, Layout};
 use crate::numeric::Numeric;
@@ -235,3 +237,129 @@ impl<T: Numeric> fmt::Display for Tensor<T> {
         write!(f, "]")
     }
 }
+
+impl<T: Numeric> Tensor<T> {
+    /// Builds a tensor from parts already known to be consistent.
+    fn from_parts(shape: &Shape, data: Vec<T>) -> Self {
+        debug_assert_eq!(shape.num_elements(), data.len());
+        Self { layout: Layout::row_major(shape), data: Buffer::from_vec(data) }
+    }
+
+    /// Applies `f` to every element.
+    pub fn map(&self, f: impl Fn(T) -> T) -> Self {
+        Self::from_parts(self.shape(), self.iter().map(|&x| f(x)).collect())
+    }
+
+    /// Combines two tensors element-wise with `f`, broadcasting their shapes
+    /// (see [`crate::broadcast`]).
+    ///
+    /// # Errors
+    /// [`MathError::ShapeMismatch`] if the shapes cannot be broadcast.
+    pub fn zip_with(&self, other: &Self, f: impl Fn(T, T) -> T) -> Result<Self> {
+        let (shape, data) =
+            broadcast::zip_with(self.as_slice(), self.shape(), other.as_slice(), other.shape(), f)?;
+        Ok(Self::from_parts(&shape, data))
+    }
+
+    /// Materialises this tensor broadcast to `shape`.
+    ///
+    /// # Errors
+    /// [`MathError::ShapeMismatch`] (`expected: shape`, `found: self.shape()`) if
+    /// `self` cannot be broadcast to exactly `shape`.
+    pub fn broadcast_to(&self, shape: impl Into<Shape>) -> Result<Self> {
+        let target = shape.into();
+        let mismatch = || MathError::ShapeMismatch { expected: target.clone(), found: self.shape().clone() };
+        let out = broadcast::broadcast_shapes(self.shape(), &target).map_err(|_| mismatch())?;
+        if out != target {
+            return Err(mismatch());
+        }
+        Ok(Self::from_parts(&target, broadcast::expand(self.as_slice(), self.shape(), &target)))
+    }
+
+    /// Reorders the axes: axis `i` of the result is axis `axes[i]` of `self`.
+    ///
+    /// # Errors
+    /// * [`MathError::DimensionMismatch`] if `axes.len() != rank()`.
+    /// * [`MathError::InvalidShape`] if `axes` is not a permutation of `0..rank()`.
+    pub fn permute(&self, axes: &[usize]) -> Result<Self> {
+        let rank = self.rank();
+        if axes.len() != rank {
+            return Err(MathError::DimensionMismatch { expected: rank, found: axes.len() });
+        }
+        let mut seen = vec![false; rank];
+        for &a in axes {
+            if a >= rank || std::mem::replace(&mut seen[a], true) {
+                return Err(MathError::InvalidShape {
+                    reason: format!("{axes:?} is not a permutation of 0..{rank}"),
+                });
+            }
+        }
+        let (dims, strides) = (self.layout.dims(), self.layout.strides());
+        let new_dims: Vec<usize> = axes.iter().map(|&a| dims[a]).collect();
+        let src_strides: Vec<usize> = axes.iter().map(|&a| strides[a]).collect();
+        let src = self.as_slice();
+        let mut data = Vec::with_capacity(self.len());
+        broadcast::walk(&new_dims, [&src_strides], |[i]| data.push(src[i]));
+        Ok(Self::from_parts(&Shape::from(new_dims), data))
+    }
+
+    /// Swaps two axes. `t.transpose(rank-2, rank-1)` transposes the trailing matrices
+    /// (e.g. `K → Kᵀ` in attention).
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if either axis is `>= rank()`.
+    pub fn transpose(&self, axis_a: usize, axis_b: usize) -> Result<Self> {
+        let rank = self.rank();
+        for axis in [axis_a, axis_b] {
+            if axis >= rank {
+                return Err(MathError::OutOfBounds { index: vec![axis], shape: self.shape().clone() });
+            }
+        }
+        let mut axes: Vec<usize> = (0..rank).collect();
+        axes.swap(axis_a, axis_b);
+        self.permute(&axes)
+    }
+
+    /// Matrix product over the last two axes, broadcasting the leading (batch) axes:
+    /// `(…, m, k) · (…, k, n) → (…, m, n)`.
+    ///
+    /// Attention scores, for example: `(B, H, T, D) · (B, H, D, T) → (B, H, T, T)`;
+    /// a shared weight broadcasts: `(B, T, D) · (D, E) → (B, T, E)`.
+    ///
+    /// # Errors
+    /// * [`MathError::DimensionMismatch`] if an operand has rank < 2
+    ///   (`expected: 2`) or the inner dimensions differ (`expected: k`).
+    /// * [`MathError::ShapeMismatch`] if the batch axes cannot be broadcast.
+    pub fn matmul(&self, other: &Self) -> Result<Self> {
+        for t in [self, other] {
+            if t.rank() < 2 {
+                return Err(MathError::DimensionMismatch { expected: 2, found: t.rank() });
+            }
+        }
+        let (a_batch, a_mat) = self.layout.dims().split_at(self.rank() - 2);
+        let (b_batch, b_mat) = other.layout.dims().split_at(other.rank() - 2);
+        let (m, k, n) = (a_mat[0], a_mat[1], b_mat[1]);
+        if b_mat[0] != k {
+            return Err(MathError::DimensionMismatch { expected: k, found: b_mat[0] });
+        }
+        let batch = broadcast::broadcast_dims(a_batch, b_batch).ok_or_else(|| MathError::ShapeMismatch {
+            expected: Shape::from(a_batch),
+            found: Shape::from(b_batch),
+        })?;
+        // Strides in units of whole matrices: one step = one m×k (or k×n) block.
+        let sa = broadcast::broadcast_strides(a_batch, &batch);
+        let sb = broadcast::broadcast_strides(b_batch, &batch);
+        let (a, b) = (self.as_slice(), other.as_slice());
+        let mut out = vec![T::ZERO; batch.iter().product::<usize>() * m * n];
+        let mut blocks = out.chunks_exact_mut(m * n);
+        broadcast::walk(&batch, [&sa, &sb], |[i, j]| {
+            let block = blocks.next().expect("one output block per batch index");
+            kernels::gemm_acc(&a[i * m * k..(i + 1) * m * k], &b[j * k * n..(j + 1) * k * n], block, m, k, n);
+        });
+        let mut dims = batch;
+        dims.extend([m, n]);
+        Ok(Self::from_parts(&Shape::from(dims), out))
+    }
+}
+
+elementwise_ops!(Tensor);

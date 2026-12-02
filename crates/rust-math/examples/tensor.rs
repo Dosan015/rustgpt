@@ -8,16 +8,25 @@ fn main() -> Result<(), MathError> {
     t.set(&[1, 7, 15, 63], 1.0)?;
     println!("{t}");
     println!("rank = {}, len = {}, strides = {:?}", t.rank(), t.len(), t.layout().strides());
+    println!("flatten -> {}", t.flatten().shape());
+    println!("reshape -> {}", t.reshape([16, 16, 64])?.shape());
+    println!("bad reshape -> {}", t.reshape([3, 3]).unwrap_err());
 
-    let flat = t.flatten();
-    println!("flatten -> {}", flat.shape());
+    // Attention scores: Q·Kᵀ / √d  with Q, K: (B=1, H=2, T=3, D=4)
+    let n = 24;
+    let q = Tensor::new([1, 2, 3, 4], (0..n).map(|i| i as f32 * 0.1).collect())?;
+    let k = Tensor::new([1, 2, 3, 4], (0..n).map(|i| (n - i) as f32 * 0.1).collect())?;
+    let scores = q.matmul(&k.transpose(2, 3)?)?.scale(1.0 / 4f32.sqrt());
+    println!("scores {} -> {scores}", scores.shape());
 
-    let r = t.reshape([16, 16, 64])?;
-    println!("reshape -> {}", r.shape());
-    println!("bad reshape -> {:?}", t.reshape([3, 3]).unwrap_err().to_string());
+    // Linear layer with broadcasting bias: (T=3, D=4)·(D=4, E=2) + (E=2)
+    let x = Tensor::<f32>::ones([3, 4])?;
+    let w = Tensor::<f32>::ones([4, 2])?;
+    let b = Tensor::new([2], vec![0.5f32, -0.5])?;
+    let y = (&x.matmul(&w)? + &b)?;
+    let y: Matrix<f32> = y.try_into()?;
+    println!("linear -> {y}");
 
-    // Tensor <-> Matrix
-    let m: Matrix<f32> = Tensor::ones(Shape::Matrix(2, 3))?.try_into()?;
-    println!("as matrix = {m}");
+    println!("bias as [3,2] -> {}", b.broadcast_to(Shape::Matrix(3, 2))?);
     Ok(())
 }
