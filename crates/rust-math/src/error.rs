@@ -36,6 +36,12 @@ pub enum MathError {
     },
     /// A container would have no elements (empty data or a zero-sized dimension).
     EmptyTensor,
+    /// A non-shape argument is invalid, e.g. `low > high` for a uniform
+    /// distribution, a negative standard deviation, or `n == 0` for a range.
+    InvalidArgument {
+        /// Human-readable explanation.
+        reason: String,
+    },
 }
 
 /// Convenience alias: `Result<T, MathError>`.
@@ -55,6 +61,7 @@ impl fmt::Display for MathError {
             }
             Self::InvalidShape { reason } => write!(f, "invalid shape: {reason}"),
             Self::EmptyTensor => write!(f, "tensor has no elements"),
+            Self::InvalidArgument { reason } => write!(f, "invalid argument: {reason}"),
         }
     }
 }

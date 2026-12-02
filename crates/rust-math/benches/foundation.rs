@@ -5,7 +5,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use rust_math::{Matrix, Tensor, Vector};
+use rust_math::{Matrix, Rng, Tensor, Vector};
 
 fn bench(name: &str, iters: u32, mut f: impl FnMut()) {
     f(); // warm-up
@@ -72,5 +72,47 @@ fn main() {
     });
     bench("Q·Kᵀ [1,4,64,32]·[1,4,32,64]", 200, || {
         black_box(q.matmul(&kt).unwrap());
+    });
+
+    // ---- v0.3.0 reductions ----
+    bench("Matrix 512×768 sum_axis(1)", 200, || {
+        black_box(x.sum_axis(1).unwrap());
+    });
+    bench("Matrix 512×768 variance_axis(1)", 200, || {
+        black_box(x.variance_axis(1).unwrap());
+    });
+    bench("Matrix 512×768 sum_axis(0)", 200, || {
+        black_box(x.sum_axis(0).unwrap());
+    });
+    let scores = q.matmul(&kt).unwrap();
+    bench("softmax [1,4,64,64] (max, sub, exp, sum, div)", 200, || {
+        let shifted = scores.sub(&scores.max_axis(3, true).unwrap()).unwrap();
+        let e = shifted.exp();
+        black_box(e.div(&e.sum_axis(3, true).unwrap()).unwrap());
+    });
+
+    // ---- v0.4.0 random & layout ----
+    let mut rng = Rng::new(0);
+    bench("Rng::next_u64 × 1e6", 10, || {
+        let mut acc = 0u64;
+        for _ in 0..1_000_000 {
+            acc ^= rng.next_u64();
+        }
+        black_box(acc);
+    });
+    bench("Matrix::<f32>::xavier_uniform(512, 768)", 20, || {
+        black_box(Matrix::<f32>::xavier_uniform(512, 768, &mut rng).unwrap());
+    });
+    bench("Matrix::<f32>::kaiming_normal(512, 768)", 20, || {
+        black_box(Matrix::<f32>::kaiming_normal(512, 768, &mut rng).unwrap());
+    });
+    let heads: Vec<Tensor<f32>> = (0..8).map(|_| Tensor::zeros([64, 96]).unwrap()).collect();
+    let refs: Vec<&Tensor<f32>> = heads.iter().collect();
+    bench("Tensor::concat 8 × [64,96] on axis 1", 500, || {
+        black_box(Tensor::concat(&refs, 1).unwrap());
+    });
+    let qkv = Tensor::<f32>::zeros([64, 3 * 768]).unwrap();
+    bench("Tensor::chunk [64, 2304] → 3 on axis 1", 500, || {
+        black_box(qkv.chunk(1, 3).unwrap());
     });
 }

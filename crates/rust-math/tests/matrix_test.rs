@@ -156,3 +156,8 @@ fn transpose_larger_than_tile() {
         }
     }
 }
+
+#[test]
+fn iter_row_major() {
+    assert_eq!(sample().iter().copied().collect::<Vec<_>>(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+}

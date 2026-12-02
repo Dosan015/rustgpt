@@ -159,6 +159,11 @@ impl<T: Numeric> Matrix<T> {
         Ok(Vector::from_buffer(Buffer::from_vec(data)))
     }
 
+    /// Returns an iterator over the elements in row-major order.
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.data.iter()
+    }
+
     /// Returns the row-major elements as a slice.
     pub fn as_slice(&self) -> &[T] {
         self.data.as_slice()
@@ -272,3 +277,129 @@ impl<T: Numeric> Matrix<T> {
 }
 
 elementwise_ops!(Matrix);
+
+float_ops!(Matrix);
+
+impl<T: crate::numeric::Float> Matrix<T> {
+    /// Checks `axis` (0 = down the rows, 1 = along each row).
+    fn check_axis(&self, axis: usize) -> Result<()> {
+        if axis < 2 {
+            Ok(())
+        } else {
+            Err(MathError::OutOfBounds { index: vec![axis], shape: self.shape() })
+        }
+    }
+
+    /// Reduces one axis, keeping it with size 1:
+    /// axis 0 → `1 × cols` (one value per column), axis 1 → `rows × 1` (one value per row).
+    fn reduce(&self, axis: usize, kernel: fn(&[T], &[usize], usize) -> Vec<T>) -> Result<Self> {
+        self.check_axis(axis)?;
+        let data = kernel(self.as_slice(), &[self.rows, self.cols], axis);
+        let (rows, cols) = if axis == 0 { (1, self.cols) } else { (self.rows, 1) };
+        Ok(Self::from_buffer(rows, cols, data.into()))
+    }
+
+    /// Sum along `axis` (kept with size 1). Axis 0 → `1 × cols`, axis 1 → `rows × 1`.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis > 1`.
+    pub fn sum_axis(&self, axis: usize) -> Result<Self> {
+        self.reduce(axis, crate::reduce::sum_axis)
+    }
+
+    /// Mean along `axis` (kept with size 1).
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis > 1`.
+    pub fn mean_axis(&self, axis: usize) -> Result<Self> {
+        self.reduce(axis, crate::reduce::mean_axis)
+    }
+
+    /// Population variance along `axis` (kept with size 1). LayerNorm uses axis 1.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis > 1`.
+    pub fn variance_axis(&self, axis: usize) -> Result<Self> {
+        self.reduce(axis, crate::reduce::variance_axis)
+    }
+
+    /// Maximum along `axis` (kept with size 1). NaN propagates.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis > 1`.
+    pub fn max_axis(&self, axis: usize) -> Result<Self> {
+        self.reduce(axis, crate::reduce::max_axis)
+    }
+
+    /// Minimum along `axis` (kept with size 1). NaN propagates.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis > 1`.
+    pub fn min_axis(&self, axis: usize) -> Result<Self> {
+        self.reduce(axis, crate::reduce::min_axis)
+    }
+
+    /// Index of the maximum along `axis`: axis 1 gives one column index per row
+    /// (e.g. the predicted token per position), axis 0 one row index per column.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis > 1`.
+    pub fn argmax_axis(&self, axis: usize) -> Result<Vec<usize>> {
+        self.check_axis(axis)?;
+        Ok(crate::reduce::argmax_axis(self.as_slice(), &[self.rows, self.cols], axis))
+    }
+
+    /// Index of the minimum along `axis` (see [`Matrix::argmax_axis`]).
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis > 1`.
+    pub fn argmin_axis(&self, axis: usize) -> Result<Vec<usize>> {
+        self.check_axis(axis)?;
+        Ok(crate::reduce::argmin_axis(self.as_slice(), &[self.rows, self.cols], axis))
+    }
+}
+
+impl<T: crate::numeric::Float> Matrix<T> {
+    /// Creates a matrix with samples from `U[low, high)`.
+    ///
+    /// # Errors
+    /// * [`MathError::EmptyTensor`] if `rows` or `cols` is 0.
+    /// * [`MathError::InvalidArgument`] for invalid bounds.
+    pub fn rand_uniform(rows: usize, cols: usize, low: T, high: T, rng: &mut crate::Rng) -> Result<Self> {
+        Shape::Matrix(rows, cols).validate()?;
+        let dist = crate::random::Uniform::new(low, high)?;
+        Ok(Self::from_buffer(rows, cols, crate::random::fill(rows * cols, || dist.sample(rng)).into()))
+    }
+
+    /// Creates a matrix with samples from `N(mean, std²)`.
+    ///
+    /// # Errors
+    /// * [`MathError::EmptyTensor`] if `rows` or `cols` is 0.
+    /// * [`MathError::InvalidArgument`] for invalid parameters.
+    pub fn randn(rows: usize, cols: usize, mean: T, std: T, rng: &mut crate::Rng) -> Result<Self> {
+        Shape::Matrix(rows, cols).validate()?;
+        let dist = crate::random::Normal::new(mean, std)?;
+        Ok(Self::from_buffer(rows, cols, crate::random::fill(rows * cols, || dist.sample(rng)).into()))
+    }
+
+    /// Xavier/Glorot uniform weights for `Y = X·W` with `W: rows × cols`
+    /// (`fan_in = rows`, `fan_out = cols`).
+    ///
+    /// # Errors
+    /// [`MathError::EmptyTensor`] if `rows` or `cols` is 0.
+    pub fn xavier_uniform(rows: usize, cols: usize, rng: &mut crate::Rng) -> Result<Self> {
+        Shape::Matrix(rows, cols).validate()?;
+        let b: T = crate::random::xavier_bound(rows, cols)?;
+        Self::rand_uniform(rows, cols, -b, b, rng)
+    }
+
+    /// Kaiming/He normal weights for `Y = X·W` with `W: rows × cols` (`fan_in = rows`).
+    ///
+    /// # Errors
+    /// [`MathError::EmptyTensor`] if `rows` or `cols` is 0.
+    pub fn kaiming_normal(rows: usize, cols: usize, rng: &mut crate::Rng) -> Result<Self> {
+        Shape::Matrix(rows, cols).validate()?;
+        let std: T = crate::random::kaiming_std(rows)?;
+        Self::randn(rows, cols, T::ZERO, std, rng)
+    }
+}

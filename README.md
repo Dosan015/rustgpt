@@ -10,13 +10,13 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 
 | Crate | Мазмұны | Күйі |
 |---|---|---|
-| `crates/rust-math` | Scalar, Vector, Matrix, Tensor, Shape, DType, MathError; add/sub/mul/div, broadcasting, dot, matmul, transpose | 🔨 v0.2.0 |
+| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | 🔨 v0.4.0 |
 | `crates/rust-grad` | autograd, nn қабаттары, loss, optimizer | ⏳ 2–5-этаптар |
 | `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, train, inference, CLI | ⏳ 6–20-этаптар |
 
 ## Жол картасы
 
-- [ ] 1. Математикалық негіз (`rust-math`): v0.1.0 деректер моделі ✅, v0.2.0 операциялар ✅
+- [ ] 1. Математикалық негіз (`rust-math`): v0.1.0 деректер моделі ✅, v0.2.0 операциялар ✅, v0.3.0 редукциялар ✅, v0.4.0 RNG + layout ✅
 - [ ] 2. Autograd (`+ - * / pow exp log tanh relu gelu`, `loss.backward()`)
 - [ ] 3. NN ядросы: Linear, Activation, Dropout, Embedding, LayerNorm
 - [ ] 4. Loss: CrossEntropy, MSE

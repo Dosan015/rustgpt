@@ -19,6 +19,13 @@ fn main() -> Result<(), MathError> {
     let scores = q.matmul(&k.transpose(2, 3)?)?.scale(1.0 / 4f32.sqrt());
     println!("scores {} -> {scores}", scores.shape());
 
+    // Softmax over the last axis (numerically stable): exp(x - max) / sum(exp(x - max))
+    let shifted = scores.sub(&scores.max_axis(3, true)?)?;
+    let e = shifted.exp();
+    let probs = e.div(&e.sum_axis(3, true)?)?;
+    println!("softmax rows sum to {}", probs.sum_axis(3, false)?);
+    println!("most attended key per query: {:?}", probs.argmax_axis(3)?);
+
     // Linear layer with broadcasting bias: (T=3, D=4)·(D=4, E=2) + (E=2)
     let x = Tensor::<f32>::ones([3, 4])?;
     let w = Tensor::<f32>::ones([4, 2])?;

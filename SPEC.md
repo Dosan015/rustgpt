@@ -52,7 +52,7 @@ Corpus → Tokenizer → Vocabulary → Token Embedding + Position Embedding
 
 | # | Этап | Crate | Күйі |
 |---|---|---|---|
-| 1 | Математикалық негіз | rust-math | ✅ v0.1.0, ✅ v0.2.0, ⏳ v0.3.0 |
+| 1 | Математикалық негіз | rust-math | ✅ v0.1.0, ✅ v0.2.0, ✅ v0.3.0, ✅ v0.4.0 |
 | 2 | Autograd: `+ - * / pow exp log tanh relu gelu`, `loss.backward()` | rust-grad | ⏳ |
 | 3 | NN ядросы: Linear, Activation, Dropout, Embedding, LayerNorm | rust-grad | ⏳ |
 | 4 | Loss: CrossEntropy, MSE | rust-grad | ⏳ |
@@ -99,17 +99,33 @@ Corpus → Tokenizer → Vocabulary → Token Embedding + Position Embedding
 - `Matrix::reshape`, `Tensor::reshape`, `Tensor::flatten`, `Tensor::broadcast_to`.
 - `broadcast_shapes(&Shape, &Shape)`.
 
-### v0.3.0 — Reductions ⏳ (келесі)
+### v0.3.0 — Reductions ✅
 
-LayerNorm, softmax және loss үшін қажет:
-- `sum`, `mean`, `max`, `min`, `variance`: толық тензор бойынша және ось бойынша (`keepdim` параметрімен).
-- `argmax` ось бойынша (greedy sampling үшін).
-- Элементтер бойынша функциялар: `exp`, `ln`, `sqrt`, `powf`, `tanh`. Бұл үшін `Numeric`-ті кеңейту керек
-  немесе `Float` trait-ін бөлек жасау керек.
-- Сандық тұрақтылық: softmax үшін `x - max(x)`, ұзын қосындыларды `f64`-те жинау.
+- `trait Float: Numeric + PartialOrd`: `exp`, `ln`, `sqrt`, `powf`, `tanh`, `abs`, `is_nan`,
+  `INFINITY`/`NEG_INFINITY`/`NAN`, `from_f64`/`to_f64`.
+- Бүкіл контейнер бойынша: `sum`, `mean`, `variance`, `max`, `min`, `argmax`, `argmin`. Контейнер бос
+  болмайтындықтан, бұлар `Result` қайтармайды.
+- Ось бойынша: `Matrix::*_axis(axis)` (ось 1 өлшеммен сақталады), `Tensor::*_axis(axis, keepdim)`,
+  `argmax_axis`/`argmin_axis` (`Vec<usize>` қайтарады).
+- Элементтер бойынша: `exp`, `ln`, `sqrt`, `powf`, `tanh`, `abs`.
+- Сандық тұрақтылық: жинау `f64`-те жүреді, дисперсия екі өтумен (алдымен орта мән, сосын ауытқулар квадраты) есептеледі (популяциялық, `/n`), `max`/`min`
+  NaN-ды тасымалдайды.
+
+### v0.4.0 — Random & Layout ops ✅
+
+- `Rng`: xoshiro256** (seed SplitMix64 арқылы жайылады). Тізбек тестте бекітілген: оны өзгерту — үйлесімділікті бұзатын өзгеріс.
+  Әдістері: `next_u64`, `next_f64`, `gen_range`, `shuffle`, `uniform<T>`, `normal<T>` (Box–Muller).
+- `random::xavier_bound`, `random::kaiming_std`. Vector/Matrix/Tensor үшін: `rand_uniform`, `randn`,
+  `xavier_uniform`, `kaiming_normal`. `Matrix` үшін `fan_in = rows`, `fan_out = cols` деп қабылданады (`Y = X·W`).
+- `Tensor::concat`, `Tensor::stack`, `narrow`, `split`, `chunk`.
+- `MathError::InvalidArgument { reason }` — дұрыс емес параметрлер үшін (shape-ке қатысы жоқ).
+- `rust-version = "1.87"`.
+
+### Келесі: 2-этап — `rust-grad`
+`rust-math` енді autograd пен nn қабаттарына қажеттінің бәрін береді. Келесі жұмыс — жаңа
+`crates/rust-grad` crate-і (SPEC §4, 2–5-этаптар).
 
 ### Кейінгі нұсқалар (жоспар)
-- Кездейсоқ сандар генераторы (xoshiro256**) және инициализация: uniform, normal, Xavier, Kaiming.
 - Өнімділік: көпағынды matmul (`std::thread::scope`), блоктық gemm.
 - Integer типтері. Олар үшін `Neg` талабын бөлек `Signed` trait-іне шығару керек.
 
@@ -129,6 +145,7 @@ LayerNorm, softmax және loss үшін қажет:
    - `OutOfBounds { index, shape }` — индекс шекарадан тыс.
    - `InvalidShape { reason }` — shape дұрыс емес: жолдар ұзындығы әртүрлі, permutation қате, `usize` толып кетеді.
    - `EmptyTensor` — элементтер жоқ.
+   - `InvalidArgument { reason }` — shape-ке қатысы жоқ дұрыс емес параметр (`low > high`, `std < 0`, `n == 0`).
 6. **IEEE-754:** нөлге бөлу немесе overflow кезінде қате қайтарылмайды, `inf`/`NaN` шығады.
 7. **Ыстық циклдер** `get()` арқылы емес, тікелей `as_slice()` және `kernels` арқылы жұмыс істейді.
 

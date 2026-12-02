@@ -363,3 +363,298 @@ impl<T: Numeric> Tensor<T> {
 }
 
 elementwise_ops!(Tensor);
+
+float_ops!(Tensor);
+
+impl<T: crate::numeric::Float> Tensor<T> {
+    /// Checks `axis` and returns the shape after reducing it.
+    fn reduced_shape(&self, axis: usize, keepdim: bool) -> Result<Shape> {
+        if axis >= self.rank() {
+            return Err(MathError::OutOfBounds { index: vec![axis], shape: self.shape().clone() });
+        }
+        let mut dims = self.layout.dims().to_vec();
+        if keepdim {
+            dims[axis] = 1;
+        } else {
+            dims.remove(axis);
+        }
+        Ok(Shape::from(dims))
+    }
+
+    fn reduce(
+        &self,
+        axis: usize,
+        keepdim: bool,
+        kernel: fn(&[T], &[usize], usize) -> Vec<T>,
+    ) -> Result<Self> {
+        let shape = self.reduced_shape(axis, keepdim)?;
+        Ok(Self::from_parts(&shape, kernel(self.as_slice(), self.layout.dims(), axis)))
+    }
+
+    /// Sum along `axis`. With `keepdim` the axis stays with size 1 (handy for
+    /// broadcasting the result back), otherwise it is removed.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis >= rank()`.
+    pub fn sum_axis(&self, axis: usize, keepdim: bool) -> Result<Self> {
+        self.reduce(axis, keepdim, crate::reduce::sum_axis)
+    }
+
+    /// Mean along `axis` (see [`Tensor::sum_axis`] for `keepdim`).
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis >= rank()`.
+    pub fn mean_axis(&self, axis: usize, keepdim: bool) -> Result<Self> {
+        self.reduce(axis, keepdim, crate::reduce::mean_axis)
+    }
+
+    /// Population variance along `axis` (see [`Tensor::sum_axis`] for `keepdim`).
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis >= rank()`.
+    pub fn variance_axis(&self, axis: usize, keepdim: bool) -> Result<Self> {
+        self.reduce(axis, keepdim, crate::reduce::variance_axis)
+    }
+
+    /// Maximum along `axis`; NaN propagates. Softmax uses
+    /// `x - x.max_axis(last, true)` for numerical stability.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis >= rank()`.
+    pub fn max_axis(&self, axis: usize, keepdim: bool) -> Result<Self> {
+        self.reduce(axis, keepdim, crate::reduce::max_axis)
+    }
+
+    /// Minimum along `axis`; NaN propagates.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis >= rank()`.
+    pub fn min_axis(&self, axis: usize, keepdim: bool) -> Result<Self> {
+        self.reduce(axis, keepdim, crate::reduce::min_axis)
+    }
+
+    /// Index of the maximum along `axis`, one per position of the remaining axes,
+    /// in row-major order (i.e. laid out like `max_axis(axis, false)`).
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis >= rank()`.
+    pub fn argmax_axis(&self, axis: usize) -> Result<Vec<usize>> {
+        self.reduced_shape(axis, false)?;
+        Ok(crate::reduce::argmax_axis(self.as_slice(), self.layout.dims(), axis))
+    }
+
+    /// Index of the minimum along `axis` (see [`Tensor::argmax_axis`]).
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `axis >= rank()`.
+    pub fn argmin_axis(&self, axis: usize) -> Result<Vec<usize>> {
+        self.reduced_shape(axis, false)?;
+        Ok(crate::reduce::argmin_axis(self.as_slice(), self.layout.dims(), axis))
+    }
+}
+
+impl<T: crate::numeric::Float> Tensor<T> {
+    /// Creates a tensor with samples from `U[low, high)`.
+    ///
+    /// # Errors
+    /// * Shape errors as in [`Tensor::new`].
+    /// * [`MathError::InvalidArgument`] for invalid bounds.
+    pub fn rand_uniform(shape: impl Into<Shape>, low: T, high: T, rng: &mut crate::Rng) -> Result<Self> {
+        let shape = shape.into();
+        shape.validate()?;
+        let dist = crate::random::Uniform::new(low, high)?;
+        Ok(Self::from_parts(&shape, crate::random::fill(shape.num_elements(), || dist.sample(rng))))
+    }
+
+    /// Creates a tensor with samples from `N(mean, std²)`.
+    ///
+    /// # Errors
+    /// * Shape errors as in [`Tensor::new`].
+    /// * [`MathError::InvalidArgument`] for invalid parameters.
+    pub fn randn(shape: impl Into<Shape>, mean: T, std: T, rng: &mut crate::Rng) -> Result<Self> {
+        let shape = shape.into();
+        shape.validate()?;
+        let dist = crate::random::Normal::new(mean, std)?;
+        Ok(Self::from_parts(&shape, crate::random::fill(shape.num_elements(), || dist.sample(rng))))
+    }
+
+    /// Xavier/Glorot uniform initialisation with explicit fans.
+    ///
+    /// # Errors
+    /// * Shape errors as in [`Tensor::new`].
+    /// * [`MathError::InvalidArgument`] if `fan_in + fan_out == 0`.
+    pub fn xavier_uniform(
+        shape: impl Into<Shape>,
+        fan_in: usize,
+        fan_out: usize,
+        rng: &mut crate::Rng,
+    ) -> Result<Self> {
+        let b: T = crate::random::xavier_bound(fan_in, fan_out)?;
+        Self::rand_uniform(shape, -b, b, rng)
+    }
+
+    /// Kaiming/He normal initialisation with an explicit `fan_in`.
+    ///
+    /// # Errors
+    /// * Shape errors as in [`Tensor::new`].
+    /// * [`MathError::InvalidArgument`] if `fan_in == 0`.
+    pub fn kaiming_normal(shape: impl Into<Shape>, fan_in: usize, rng: &mut crate::Rng) -> Result<Self> {
+        let std: T = crate::random::kaiming_std(fan_in)?;
+        Self::randn(shape, T::ZERO, std, rng)
+    }
+}
+
+/// Layout operations: joining and slicing along an axis.
+impl<T: Numeric> Tensor<T> {
+    fn check_axis(&self, axis: usize) -> Result<()> {
+        if axis < self.rank() {
+            Ok(())
+        } else {
+            Err(MathError::OutOfBounds { index: vec![axis], shape: self.shape().clone() })
+        }
+    }
+
+    /// Number of elements in one step along `axis` (product of the trailing dims).
+    fn inner(&self, axis: usize) -> usize {
+        self.layout.dims()[axis + 1..].iter().product()
+    }
+
+    /// Joins tensors along an existing `axis`. All other dimensions must match.
+    ///
+    /// Multi-head attention concatenates the heads' outputs along the feature axis:
+    /// `[T, d_h] × H → [T, H·d_h]`.
+    ///
+    /// # Errors
+    /// * [`MathError::EmptyTensor`] if `tensors` is empty.
+    /// * [`MathError::OutOfBounds`] if `axis >= rank`.
+    /// * [`MathError::DimensionMismatch`] if the ranks differ (`expected`: first tensor's rank).
+    /// * [`MathError::ShapeMismatch`] if a dimension other than `axis` differs
+    ///   (`expected`: first tensor's shape).
+    pub fn concat(tensors: &[&Tensor<T>], axis: usize) -> Result<Self> {
+        let first = *tensors.first().ok_or(MathError::EmptyTensor)?;
+        first.check_axis(axis)?;
+        let dims = first.layout.dims();
+        let mut axis_len = 0;
+        for t in tensors {
+            if t.rank() != first.rank() {
+                return Err(MathError::DimensionMismatch { expected: first.rank(), found: t.rank() });
+            }
+            let other = t.layout.dims();
+            if (0..dims.len()).any(|d| d != axis && dims[d] != other[d]) {
+                return Err(MathError::ShapeMismatch {
+                    expected: first.shape().clone(),
+                    found: t.shape().clone(),
+                });
+            }
+            axis_len += other[axis];
+        }
+        let outer: usize = dims[..axis].iter().product();
+        let inner = first.inner(axis);
+        let mut data = Vec::with_capacity(outer * axis_len * inner);
+        for o in 0..outer {
+            for t in tensors {
+                let run = t.layout.dims()[axis] * inner;
+                data.extend_from_slice(&t.as_slice()[o * run..(o + 1) * run]);
+            }
+        }
+        let mut out_dims = dims.to_vec();
+        out_dims[axis] = axis_len;
+        Ok(Self::from_parts(&Shape::from(out_dims), data))
+    }
+
+    /// Joins equally shaped tensors along a **new** axis inserted at `axis`
+    /// (`0..=rank`). Stacking `B` sequences `[T]` along 0 gives a batch `[B, T]`.
+    ///
+    /// # Errors
+    /// * [`MathError::EmptyTensor`] if `tensors` is empty.
+    /// * [`MathError::OutOfBounds`] if `axis > rank`.
+    /// * [`MathError::ShapeMismatch`] if the shapes differ.
+    pub fn stack(tensors: &[&Tensor<T>], axis: usize) -> Result<Self> {
+        let first = *tensors.first().ok_or(MathError::EmptyTensor)?;
+        if axis > first.rank() {
+            return Err(MathError::OutOfBounds { index: vec![axis], shape: first.shape().clone() });
+        }
+        let mut dims = first.layout.dims().to_vec();
+        dims.insert(axis, 1);
+        let expanded: Vec<Tensor<T>> = tensors
+            .iter()
+            .map(|t| {
+                if t.shape() == first.shape() {
+                    Ok(Self { layout: Layout::row_major(&Shape::from(dims.as_slice())), data: t.data.clone() })
+                } else {
+                    Err(MathError::ShapeMismatch { expected: first.shape().clone(), found: t.shape().clone() })
+                }
+            })
+            .collect::<Result<_>>()?;
+        Self::concat(&expanded.iter().collect::<Vec<_>>(), axis)
+    }
+
+    /// Returns the sub-tensor `start .. start + len` along `axis` (a copy).
+    ///
+    /// # Errors
+    /// * [`MathError::OutOfBounds`] if `axis >= rank` or `start + len` exceeds the axis
+    ///   (`index`: `[axis, start + len]`).
+    /// * [`MathError::EmptyTensor`] if `len == 0`.
+    pub fn narrow(&self, axis: usize, start: usize, len: usize) -> Result<Self> {
+        self.check_axis(axis)?;
+        let dims = self.layout.dims();
+        let end = start.checked_add(len).filter(|&e| e <= dims[axis]).ok_or_else(|| {
+            MathError::OutOfBounds { index: vec![axis, start.saturating_add(len)], shape: self.shape().clone() }
+        })?;
+        if len == 0 {
+            return Err(MathError::EmptyTensor);
+        }
+        let inner = self.inner(axis);
+        let block = dims[axis] * inner;
+        let mut data = Vec::with_capacity(self.len() / dims[axis] * len);
+        for chunk in self.as_slice().chunks_exact(block) {
+            data.extend_from_slice(&chunk[start * inner..end * inner]);
+        }
+        let mut out_dims = dims.to_vec();
+        out_dims[axis] = len;
+        Ok(Self::from_parts(&Shape::from(out_dims), data))
+    }
+
+    /// Splits along `axis` into pieces of the given sizes (inverse of [`Tensor::concat`]).
+    ///
+    /// # Errors
+    /// * [`MathError::OutOfBounds`] if `axis >= rank`.
+    /// * [`MathError::EmptyTensor`] if `sizes` is empty or contains 0.
+    /// * [`MathError::DimensionMismatch`] if the sizes do not add up to the axis length.
+    pub fn split(&self, axis: usize, sizes: &[usize]) -> Result<Vec<Self>> {
+        self.check_axis(axis)?;
+        if sizes.is_empty() || sizes.contains(&0) {
+            return Err(MathError::EmptyTensor);
+        }
+        let total = sizes.iter().try_fold(0usize, |a, &s| a.checked_add(s)).unwrap_or(usize::MAX);
+        if total != self.layout.dims()[axis] {
+            return Err(MathError::DimensionMismatch { expected: self.layout.dims()[axis], found: total });
+        }
+        let mut start = 0;
+        sizes
+            .iter()
+            .map(|&len| {
+                let piece = self.narrow(axis, start, len);
+                start += len;
+                piece
+            })
+            .collect()
+    }
+
+    /// Splits along `axis` into `n` equal pieces, e.g. a fused QKV projection
+    /// `[T, 3·d]` into Q, K, V.
+    ///
+    /// # Errors
+    /// * [`MathError::OutOfBounds`] if `axis >= rank`.
+    /// * [`MathError::InvalidArgument`] if `n == 0` or `n` does not divide the axis length.
+    pub fn chunk(&self, axis: usize, n: usize) -> Result<Vec<Self>> {
+        self.check_axis(axis)?;
+        let len = self.layout.dims()[axis];
+        if n == 0 || !len.is_multiple_of(n) {
+            return Err(MathError::InvalidArgument {
+                reason: format!("chunk: axis {axis} of length {len} cannot be split into {n} equal parts"),
+            });
+        }
+        self.split(axis, &vec![len / n; n])
+    }
+}

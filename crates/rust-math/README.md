@@ -3,6 +3,59 @@
 RustGPT-тың математикалық негізі. **Тек Rust Standard Library** — `ndarray`, `nalgebra`,
 `tch`, `burn`, `candle` қолданылмайды.
 
+## v0.4.0 — Random & Layout ops
+
+**`Rng`** — детерминирленген генератор (xoshiro256**, seed SplitMix64 арқылы жайылады):
+
+| Әдіс | Сипаттамасы |
+|---|---|
+| `Rng::new(seed)`, `next_u64`, `next_f64` | Негізгі тізбек. Ол тестте бекітілген және Python эталонымен тексерілген. |
+| `uniform(low, high)`, `normal(mean, std)` | Кез келген `T: Float` үшін. Параметрлер дұрыс болмаса, `InvalidArgument` қайтарады. |
+| `gen_range(n)`, `shuffle(&mut [E])` | Индекс таңдау және Fisher–Yates араластыру (dataset үшін). |
+
+**Инициализация** (Vector, Matrix, Tensor): `rand_uniform`, `randn`, `xavier_uniform`, `kaiming_normal`.
+`Matrix` үшін `Y = X·W` формуласы қабылданады, яғни `fan_in = rows`, `fan_out = cols`.
+
+**Tensor-дің layout операциялары:**
+
+| Әдіс | Мысал |
+|---|---|
+| `Tensor::concat(&[&a, &b], axis)` | бастардың нәтижелерін біріктіру: `[T, d] × H → [T, H·d]` |
+| `Tensor::stack(&[&a, &b], axis)` | батч құрастыру: `[T] × B → [B, T]` |
+| `narrow(axis, start, len)` | ось бойынша кесінді алу |
+| `split(axis, &sizes)` | ось бойынша бөліктерге бөлу (`concat`-қа кері амал) |
+| `chunk(axis, n)` | ось бойынша тең бөліктерге бөлу: QKV `[T, 3d]` → Q, K, V |
+
+```rust
+let mut rng = Rng::new(42);
+let w_qkv = Matrix::<f32>::xavier_uniform(768, 3 * 768, &mut rng)?;
+let qkv: Tensor<f32> = x.matmul(&w_qkv)?.into();
+let [q, k, v]: [Tensor<f32>; 3] = qkv.chunk(1, 3)?.try_into().unwrap();
+```
+
+## v0.3.0 — Reductions
+
+`T: Float` (`f32`, `f64`) үшін:
+
+| | Vector | Matrix | Tensor |
+|---|---|---|---|
+| `sum` `mean` `variance` `max` `min` `argmax` `argmin` (бүкіл контейнер бойынша) | ✅ | ✅ | ✅ |
+| `*_axis` (ось бойынша) | | ✅ (ось сақталады: `1×c` / `r×1`) | ✅ `keepdim` параметрімен |
+| `argmax_axis` `argmin_axis` | | ✅ | ✅ |
+| `exp` `ln` `sqrt` `powf` `tanh` `abs` | ✅ | ✅ | ✅ |
+
+- Қосындылар `f64`-те жиналады. Дисперсия популяциялық (`n`-ге бөлінеді) және екі өтумен (алдымен орта мән, сосын ауытқулар квадраты) есептеледі.
+- `max`/`min` NaN-ды тасымалдайды: элементтердің ішінде NaN болса, нәтиже де NaN болады. `argmax`/`argmin` бірінші кездескен NaN-ның
+  индексін береді. NaN жоқ болса, ең үлкен (немесе ең кіші) мәннің бірінші индексін береді.
+
+Softmax (сандық тұрақты нұсқасы):
+
+```rust
+let shifted = x.sub(&x.max_axis(last, true)?)?;
+let e = shifted.exp();
+let probs = e.div(&e.sum_axis(last, true)?)?;
+```
+
 ## v0.2.0 — Operations
 
 | Операция | Vector | Matrix | Tensor |

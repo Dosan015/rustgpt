@@ -1,4 +1,4 @@
-//! # rust-math — v0.2.0 Operations
+//! # rust-math — v0.4.0 Random & Layout ops
 //!
 //! Data model for the RustGPT math stack, written with the Rust standard library only
 //! (no `ndarray`, `nalgebra`, `tch`, `burn` or `candle`).
@@ -6,15 +6,21 @@
 //! v0.1.0 defined *how numbers are stored*; v0.2.0 adds the core operations:
 //! element-wise `add`/`sub`/`mul`/`div` with NumPy-style [broadcasting](broadcast),
 //! `dot`, `matmul` (including batched tensors), `transpose`/`permute`, `reshape`
-//! and `broadcast_to`.
+//! and `broadcast_to`. v0.3.0 adds reductions (`sum`, `mean`, `variance`, `max`,
+//! `min`, `argmax`, whole-container or per axis) and element-wise `exp`, `ln`,
+//! `sqrt`, `powf`, `tanh`, `abs` for [`Float`] element types. v0.4.0 adds a
+//! deterministic [`Rng`] with uniform/normal/Xavier/Kaiming initialisers and
+//! `concat`, `stack`, `split`, `chunk`, `narrow` on tensors.
 //!
 //! | Type | Purpose |
 //! |---|---|
 //! | [`Numeric`] | Element trait implemented by supported number types (`f32`, `f64`) |
+//! | [`Float`] | `Numeric` plus ordering, `exp`/`ln`/`sqrt`/…, `f64` conversion |
 //! | [`DType`] | Runtime tag of an element type |
 //! | [`Shape`] | Dimensions of a container (`Scalar`, `Vector`, `Matrix`, `Tensor`) |
 //! | [`Buffer`], [`Layout`] | Contiguous row-major storage and index → offset mapping |
 //! | [`Scalar`], [`Vector`], [`Matrix`], [`Tensor`] | Containers |
+//! | [`Rng`] | Deterministic random numbers (xoshiro256**) |
 //! | [`MathError`] | Error type returned by every fallible function |
 //!
 //! ## Invariants
@@ -50,9 +56,11 @@ pub mod broadcast;
 pub mod dtype;
 pub mod error;
 mod kernels;
+mod reduce;
 pub mod matrix;
 pub mod memory;
 pub mod numeric;
+pub mod random;
 pub mod scalar;
 pub mod shape;
 pub mod tensor;
@@ -63,7 +71,8 @@ pub use dtype::DType;
 pub use error::{MathError, Result};
 pub use matrix::Matrix;
 pub use memory::{Buffer, Layout};
-pub use numeric::Numeric;
+pub use numeric::{Float, Numeric};
+pub use random::Rng;
 pub use scalar::Scalar;
 pub use shape::Shape;
 pub use tensor::Tensor;

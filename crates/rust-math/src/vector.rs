@@ -171,3 +171,29 @@ impl<T: Numeric> Vector<T> {
 }
 
 elementwise_ops!(Vector);
+
+float_ops!(Vector);
+
+impl<T: crate::numeric::Float> Vector<T> {
+    /// Creates a vector with samples from `U[low, high)`.
+    ///
+    /// # Errors
+    /// * [`MathError::EmptyTensor`] if `len == 0`.
+    /// * [`MathError::InvalidArgument`] for invalid bounds (see [`Rng::uniform`](crate::Rng::uniform)).
+    pub fn rand_uniform(len: usize, low: T, high: T, rng: &mut crate::Rng) -> Result<Self> {
+        Shape::Vector(len).validate()?;
+        let dist = crate::random::Uniform::new(low, high)?;
+        Ok(Self::from_buffer(crate::random::fill(len, || dist.sample(rng)).into()))
+    }
+
+    /// Creates a vector with samples from `N(mean, std²)`.
+    ///
+    /// # Errors
+    /// * [`MathError::EmptyTensor`] if `len == 0`.
+    /// * [`MathError::InvalidArgument`] for invalid parameters (see [`Rng::normal`](crate::Rng::normal)).
+    pub fn randn(len: usize, mean: T, std: T, rng: &mut crate::Rng) -> Result<Self> {
+        Shape::Vector(len).validate()?;
+        let dist = crate::random::Normal::new(mean, std)?;
+        Ok(Self::from_buffer(crate::random::fill(len, || dist.sample(rng)).into()))
+    }
+}

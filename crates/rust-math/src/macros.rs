@@ -68,3 +68,85 @@ macro_rules! elementwise_ops {
         }
     };
 }
+
+/// Generates whole-container reductions and element-wise float functions for a
+/// container with `as_slice` and `map`. Requires `T: Float`.
+macro_rules! float_ops {
+    ($ty:ident) => {
+        impl<T: $crate::numeric::Float> $ty<T> {
+            /// Sum of all elements (accumulated in `f64`).
+            pub fn sum(&self) -> T {
+                let d = self.as_slice();
+                $crate::reduce::total(d, |dims| $crate::reduce::sum_axis(d, dims, 0))
+            }
+
+            /// Arithmetic mean of all elements (accumulated in `f64`).
+            pub fn mean(&self) -> T {
+                let d = self.as_slice();
+                $crate::reduce::total(d, |dims| $crate::reduce::mean_axis(d, dims, 0))
+            }
+
+            /// Population variance of all elements (divides by `n`; two-pass, `f64`).
+            pub fn variance(&self) -> T {
+                let d = self.as_slice();
+                $crate::reduce::total(d, |dims| $crate::reduce::variance_axis(d, dims, 0))
+            }
+
+            /// Largest element. Returns NaN if any element is NaN.
+            pub fn max(&self) -> T {
+                let d = self.as_slice();
+                $crate::reduce::total(d, |dims| $crate::reduce::max_axis(d, dims, 0))
+            }
+
+            /// Smallest element. Returns NaN if any element is NaN.
+            pub fn min(&self) -> T {
+                let d = self.as_slice();
+                $crate::reduce::total(d, |dims| $crate::reduce::min_axis(d, dims, 0))
+            }
+
+            /// Row-major (flat) index of the largest element: the first NaN if
+            /// there is one, otherwise the first occurrence of the maximum.
+            pub fn argmax(&self) -> usize {
+                let d = self.as_slice();
+                $crate::reduce::total(d, |dims| $crate::reduce::argmax_axis(d, dims, 0))
+            }
+
+            /// Row-major (flat) index of the smallest element: the first NaN if
+            /// there is one, otherwise the first occurrence of the minimum.
+            pub fn argmin(&self) -> usize {
+                let d = self.as_slice();
+                $crate::reduce::total(d, |dims| $crate::reduce::argmin_axis(d, dims, 0))
+            }
+
+            /// Element-wise `eˣ`.
+            pub fn exp(&self) -> Self {
+                self.map(T::exp)
+            }
+
+            /// Element-wise natural logarithm (`ln 0 = -inf`, negative → NaN).
+            pub fn ln(&self) -> Self {
+                self.map(T::ln)
+            }
+
+            /// Element-wise square root (negative → NaN).
+            pub fn sqrt(&self) -> Self {
+                self.map(T::sqrt)
+            }
+
+            /// Element-wise power `xᵖ`.
+            pub fn powf(&self, p: T) -> Self {
+                self.map(|x| x.powf(p))
+            }
+
+            /// Element-wise hyperbolic tangent.
+            pub fn tanh(&self) -> Self {
+                self.map(T::tanh)
+            }
+
+            /// Element-wise absolute value.
+            pub fn abs(&self) -> Self {
+                self.map(T::abs)
+            }
+        }
+    };
+}

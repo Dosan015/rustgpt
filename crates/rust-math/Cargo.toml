@@ -4,6 +4,7 @@ description = "From-scratch math foundation for RustGPT (std only)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 # Тек Rust Standard Library — тәуелділіктер жоқ.
 [dependencies]

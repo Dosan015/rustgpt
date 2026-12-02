@@ -19,6 +19,7 @@ fn display_messages() {
         ),
         (MathError::InvalidShape { reason: "ragged".into() }, "invalid shape: ragged"),
         (MathError::EmptyTensor, "tensor has no elements"),
+        (MathError::InvalidArgument { reason: "n must be > 0".into() }, "invalid argument: n must be > 0"),
     ];
     for (err, msg) in cases {
         assert_eq!(err.to_string(), msg);
