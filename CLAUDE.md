@@ -48,8 +48,10 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-gpt` v0.4.0: `inference::Decoder` is an allocation-free, slice-based generation
   path, and `generate` uses it. Its logits must match `Gpt::forward` (in f64 to 1e-12);
   `tests/decoder_test.rs` checks this.
-- The proposed next work is reducing training-side allocations and longer training
-  on real corpora (SPEC §5b).
+- A 2.2M-parameter model was trained on Kazakh Wikipedia on Fedora (val 2.98, SPEC §5b).
+  `data/` and `models/` are git-ignored and exist only on that machine.
+- The proposed next work is mid-run checkpoint/resume (`train` saves only at the end) and
+  faster BPE training (SPEC §5b).
   Confirm the direction with the user before starting.
 
 ## Commands
