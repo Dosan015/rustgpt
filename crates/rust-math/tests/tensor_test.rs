@@ -290,3 +290,38 @@ fn transposed_matmuls_equal_explicit_transposes() -> Result<(), MathError> {
     assert!(matches!(randn(&[3]).matmul_nt(&w), Err(MathError::DimensionMismatch { expected: 2, found: 1 })));
     Ok(())
 }
+
+#[test]
+fn matmul_tn_sum_is_the_batch_sum_of_matmul_tn() {
+    let mut rng = rust_math::Rng::new(21);
+    for (k, n) in [(5, 7), (12, 40), (20, 33)] {
+        let a = Tensor::<f64>::randn([2, 3, 6, k], 0.0, 1.0, &mut rng).unwrap();
+        let g = Tensor::<f64>::randn([2, 3, 6, n], 0.0, 1.0, &mut rng).unwrap();
+        let want = a.matmul_tn(&g).unwrap().sum_axis(0, false).unwrap().sum_axis(0, false).unwrap();
+        let got = a.matmul_tn_sum(&g).unwrap();
+        assert_eq!(got.shape(), want.shape());
+        assert!(got.iter().zip(want.iter()).all(|(x, y)| (x - y).abs() < 1e-12));
+    }
+    // rank 2: exactly matmul_tn
+    let a = Tensor::<f32>::randn([9, 5], 0.0, 1.0, &mut rng).unwrap();
+    assert_eq!(a.matmul_tn_sum(&a).unwrap(), a.matmul_tn(&a).unwrap());
+
+    let t = |d: &[usize]| Tensor::<f32>::zeros(d.to_vec()).unwrap();
+    let dim = |e, f| Err(MathError::DimensionMismatch { expected: e, found: f });
+    assert_eq!(t(&[4]).matmul_tn_sum(&t(&[4, 2])), dim(2, 1));
+    assert_eq!(t(&[4, 2]).matmul_tn_sum(&t(&[4])), dim(2, 1));
+    assert_eq!(t(&[4, 2]).matmul_tn_sum(&t(&[3, 2])), dim(4, 3));
+    assert_eq!(
+        t(&[2, 4, 2]).matmul_tn_sum(&t(&[3, 4, 2])),
+        Err(MathError::ShapeMismatch { expected: Shape::Vector(2), found: Shape::Vector(3) })
+    );
+}
+
+#[test]
+fn shared_matrix_product_equals_one_product_per_batch() {
+    let mut rng = rust_math::Rng::new(22);
+    let a = Tensor::<f64>::randn([2, 3, 5, 7], 0.0, 1.0, &mut rng).unwrap();
+    let b = Tensor::<f64>::randn([7, 18], 0.0, 1.0, &mut rng).unwrap();
+    let per_batch = a.matmul(&b.broadcast_to([2, 3, 7, 18]).unwrap()).unwrap();
+    assert_eq!(a.matmul(&b).unwrap(), per_batch); // f64: the portable kernel, exact
+}

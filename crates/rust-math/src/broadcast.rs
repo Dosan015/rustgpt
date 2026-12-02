@@ -132,7 +132,21 @@ pub(crate) fn zip_with<T: Copy>(
 pub(crate) fn expand<T: Copy>(src: &[T], from: &Shape, to: &Shape) -> Vec<T> {
     let to_dims = to.dims();
     let strides = broadcast_strides(&from.dims(), &to_dims);
-    let mut data = Vec::with_capacity(to.num_elements());
-    walk(&to_dims, [&strides], |[i]| data.push(src[i]));
+    gather(src, &to_dims, &strides)
+}
+
+/// Reads `src` through `strides` into a new row-major buffer of shape `dims`. The last axis
+/// runs as a tight loop.
+pub(crate) fn gather<T: Copy>(src: &[T], dims: &[usize], strides: &[usize]) -> Vec<T> {
+    let Some(last) = dims.len().checked_sub(1) else {
+        return src[..1].to_vec(); // a scalar
+    };
+    let (n, step) = (dims[last], strides[last]);
+    let mut data = Vec::with_capacity(dims.iter().product());
+    walk(&dims[..last], [&strides[..last]], |[i]| match step {
+        0 => data.extend(std::iter::repeat_n(src[i], n)),
+        1 => data.extend_from_slice(&src[i..i + n]),
+        _ => data.extend(src[i..].iter().step_by(step).take(n)),
+    });
     data
 }

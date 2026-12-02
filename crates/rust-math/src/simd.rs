@@ -68,6 +68,29 @@ pub(crate) fn as_f32_mut<T: 'static>(s: &mut [T]) -> Option<&mut [f32]> {
     }
 }
 
+/// `exp` of every element (see [`vmath`](crate::vmath)). The AVX2 build of the loop gives
+/// the same bits as the portable one; it only runs 8 lanes at a time.
+pub(crate) fn exp_f32_slice(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if enabled() {
+        // SAFETY: on x86_64 `enabled()` implies that AVX2 was detected (`avx2_available`).
+        return unsafe { exp_avx2(x) };
+    }
+    exp_loop(x);
+}
+
+#[inline(always)]
+fn exp_loop(x: &mut [f32]) {
+    x.iter_mut().for_each(|v| *v = crate::vmath::exp_f32(*v));
+}
+
+/// [`exp_loop`], auto-vectorised for AVX2 (deliberately without FMA: same bits).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn exp_avx2(x: &mut [f32]) {
+    exp_loop(x);
+}
+
 /// Operands of one 4×16 tile `out[i..i+4, j..j+16] += A[i..i+4, p0..p1] · B[p0..p1, j..j+16]`.
 #[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 pub(crate) struct Tile<'a> {

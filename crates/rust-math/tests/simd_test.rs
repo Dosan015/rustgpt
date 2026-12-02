@@ -71,9 +71,13 @@ fn simd_results_do_not_depend_on_thread_count() {
     let b = Matrix::<f32>::randn(131, 83, 0.0, 1.0, &mut rng).unwrap();
     set_num_threads(1);
     let serial = a.matmul(&b).unwrap();
+    let ta = Tensor::<f32>::randn([3, 50, 97], 0.0, 1.0, &mut rng).unwrap();
+    let tg = Tensor::<f32>::randn([3, 50, 83], 0.0, 1.0, &mut rng).unwrap();
+    let serial_tn = ta.matmul_tn_sum(&tg).unwrap();
     for threads in [2, 3, 5, 7] {
         set_num_threads(threads);
         assert_eq!(a.matmul(&b).unwrap(), serial, "threads = {threads}");
+        assert_eq!(ta.matmul_tn_sum(&tg).unwrap(), serial_tn, "threads = {threads}");
     }
     set_num_threads(DEFAULT_THREADS);
 }

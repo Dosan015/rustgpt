@@ -1,6 +1,7 @@
 //! A slice-based, allocation-free decoder for generation.
 
-use rust_grad::nn::functional::gelu_scalar;
+use rust_math::vmath::exp_slice;
+use rust_grad::nn::functional::gelu_slice;
 use rust_grad::nn::{LayerNorm, Linear};
 use rust_math::{blas, Float, MathError, Shape};
 
@@ -210,7 +211,7 @@ fn layer_norm<T: Float>(x: &[T], ln: &LayerNorm<T>, out: &mut [T]) {
 
 fn feed_forward<T: Float>(x: &[T], fc: &Linear<T>, proj: &Linear<T>, hidden: &mut [T], out: &mut [T]) -> Result<()> {
     linear(x, fc, hidden)?;
-    hidden.iter_mut().for_each(|h| *h = gelu_scalar(*h));
+    gelu_slice(hidden);
     linear(hidden, proj, out)
 }
 
@@ -243,11 +244,9 @@ fn attend<T: Float>(
         }
         // softmax as in the fused op: exp(x − max), f64 sum, multiply by 1/sum
         let max = s.iter().fold(T::NEG_INFINITY, |m, &x| if x > m { x } else { m });
-        let mut total = 0.0f64;
-        for sj in s.iter_mut() {
-            *sj = (*sj - max).exp();
-            total += sj.to_f64();
-        }
+        s.iter_mut().for_each(|sj| *sj = *sj - max);
+        exp_slice(s);
+        let total: f64 = s.iter().map(|sj| sj.to_f64()).sum();
         let inv = T::from_f64(1.0 / total);
         s.iter_mut().for_each(|sj| *sj = *sj * inv);
         let out = &mut att[h * hd..(h + 1) * hd];

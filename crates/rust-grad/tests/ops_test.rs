@@ -387,3 +387,54 @@ fn fused_layer_norm_matches_reference() -> Result<(), MathError> {
     assert!(matches!(xf.layer_norm(&gf, &bad, 1e-5), Err(MathError::ShapeMismatch { .. })));
     Ok(())
 }
+
+#[test]
+fn gelu_f32_is_the_same_for_every_position_and_form() {
+    use rust_grad::nn::functional::{gelu_scalar, gelu_slice};
+    // 150 elements: whole 64-element blocks and a remainder
+    let xs: Vec<f32> = (0..150).map(|i| i as f32 * 0.11 - 8.0).collect();
+    let mut slice = xs.clone();
+    gelu_slice(&mut slice);
+    let var = Var::param(Tensor::new([150], xs.clone()).unwrap());
+    let y = var.gelu();
+    y.sum().unwrap().backward().unwrap();
+    let wide = Var::param(Tensor::new([150], xs.iter().map(|&x| f64::from(x)).collect()).unwrap());
+    let wide_y = wide.gelu();
+    wide_y.sum().unwrap().backward().unwrap();
+    let (grad, wide_grad) = (var.grad().unwrap(), wide.grad().unwrap());
+    for i in 0..150 {
+        assert_eq!(slice[i].to_bits(), gelu_scalar(xs[i]).to_bits());
+        assert_eq!(slice[i].to_bits(), y.value().as_slice()[i].to_bits());
+        // f64 (which uses the scalar `exp`) is the reference
+        assert!((f64::from(slice[i]) - wide_y.value().as_slice()[i]).abs() < 2e-6, "x = {}", xs[i]);
+        assert!((f64::from(grad.as_slice()[i]) - wide_grad.as_slice()[i]).abs() < 4e-6, "x = {}", xs[i]);
+    }
+}
+
+#[test]
+fn masked_f32_softmax_matches_f64() {
+    let n = 37;
+    let x: Vec<f32> = (0..n * n).map(|e| if e % n > e / n { f32::NEG_INFINITY } else { (e * 7 % 23) as f32 * 0.4 }).collect();
+    let wide = Var::param(Tensor::new([n, n], x.iter().map(|&v| f64::from(v)).collect()).unwrap()).softmax(1).unwrap();
+    let p = Var::param(Tensor::new([n, n], x).unwrap()).softmax(1).unwrap();
+    for (e, (&a, &b)) in p.value().iter().zip(wide.value().iter()).enumerate() {
+        assert!((f64::from(a) - b).abs() < 2e-7, "{a} vs {b}");
+        assert!(e % n <= e / n || a == 0.0); // masked entries are exactly zero
+    }
+}
+
+#[test]
+fn masked_fill_mask_must_broadcast_to_the_input() {
+    let x = Var::param(randn(&[2, 3], 90));
+    for dims in [vec![4], vec![2, 2, 3], vec![3, 1]] {
+        let mask = Tensor::<f64>::zeros(dims).unwrap();
+        let want = MathError::ShapeMismatch { expected: x.shape(), found: mask.shape().clone() };
+        assert_eq!(x.masked_fill(&mask, 0.0).err(), Some(want));
+    }
+    // a mask of size 1 along an axis is broadcast
+    let mask = Tensor::new([2, 1], vec![0.0, 1.0]).unwrap();
+    let y = x.masked_fill(&mask, 9.0).unwrap();
+    assert_eq!(y.value().as_slice()[3..], [9.0; 3]);
+    y.sum().unwrap().backward().unwrap();
+    assert_eq!(x.grad().unwrap().as_slice(), [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+}

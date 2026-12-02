@@ -46,10 +46,17 @@ pub fn layer_norm_reference<T: Float>(x: &Var<T>, gamma: &Var<T>, beta: &Var<T>,
     centered.mul(&inv_std)?.mul(gamma)?.add(beta)
 }
 
-/// GELU of one value (tanh approximation), exactly as [`Var::gelu`] computes it; for
-/// code that works on plain slices.
+/// GELU of every element in place (tanh approximation), exactly as [`Var::gelu`] computes
+/// it; for code that works on plain slices.
+pub fn gelu_slice<T: Float>(x: &mut [T]) {
+    crate::ops::gelu_slice(x);
+}
+
+/// GELU of one value: [`gelu_slice`] of a one-element slice. Use the slice form for many.
 pub fn gelu_scalar<T: Float>(x: T) -> T {
-    crate::ops::gelu(x)
+    let mut one = [x];
+    crate::ops::gelu_slice(&mut one);
+    one[0]
 }
 
 /// Inverted dropout: zeroes each element with probability `p` and scales the rest
@@ -67,7 +74,8 @@ pub fn dropout<T: Float>(x: &Var<T>, p: T, rng: &mut Rng) -> Result<Var<T>> {
     let shape = x.shape();
     let threshold = keep.to_f64();
     let mask: Vec<T> = (0..shape.num_elements())
-        .map(|_| if rng.next_f64() < threshold { scale } else { T::ZERO })
+        // indexing instead of branching: the outcome is unpredictable by design
+        .map(|_| [T::ZERO, scale][usize::from(rng.next_f64() < threshold)])
         .collect();
     x.mul(&Var::constant(Tensor::new(shape, mask)?))
 }

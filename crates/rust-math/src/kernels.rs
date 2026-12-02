@@ -99,8 +99,17 @@ pub(crate) fn gemm_view_with<T: Numeric>(
     // `edge`, because a thread's last band may consist of them alone.
     let pad = simd && n_full < n && m_full > 0 && k >= MIN_PAD_DEPTH;
     let mut panel = if pack || pad { vec![T::ZERO; k.min(KC) * NR] } else { Vec::new() };
+    // A transposed A has a long stride along `p`: a tile would touch one cache line (and
+    // often one page) per step. Pack it into MR-wide strips once and reuse them for every
+    // column panel of B.
+    let pack_a = simd && a.cs != 1 && m_full > 0 && n >= 2 * NR;
+    let mut strips = if pack_a { vec![T::ZERO; m_full * k.min(KC)] } else { Vec::new() };
     for p0 in (0..k).step_by(KC) {
         let p1 = (p0 + KC).min(k);
+        let depth = p1 - p0;
+        if pack_a {
+            pack_strips(a, &mut strips, m_full, p0..p1);
+        }
         // Bottom rows over a row-major B may run on a whole-row kernel instead of tiles.
         let rows_done = simd && b.cs == 1 && (m_full..m).all(|i| simd_whole_row(a, b, out, i, p0, p1, n, n_full));
         for j in (0..n_full).step_by(NR) {
@@ -127,7 +136,7 @@ pub(crate) fn gemm_view_with<T: Numeric>(
             };
             for i in (0..m_full).step_by(MR) {
                 if simd {
-                    simd_tile(a, data, start, ld, out, i, j, p0, p1, n);
+                    simd_tile(tile_a(a, &strips, pack_a, i, p0, depth), data, start, ld, out, i, j, depth, n);
                 } else {
                     micro_tile(a, data, start, ld, out, i, j, p0, p1, n);
                 }
@@ -144,13 +153,40 @@ pub(crate) fn gemm_view_with<T: Numeric>(
         if pad {
             pack_padded(b, &mut panel, n_full..n, p0..p1);
             for i in (0..m_full).step_by(MR) {
-                simd_padded_tile(a, &panel, out, i, n_full, p0, p1, n);
+                simd_padded_tile(tile_a(a, &strips, pack_a, i, p0, depth), &panel, out, i, n_full, depth, n);
             }
         } else {
             edge(a, b, out, 0..m_full, n_full..n, p0..p1, n);
         }
         let bottom_cols = if simd { n_full..n } else { 0..n };
         edge(a, b, out, m_full..m, bottom_cols, p0..p1, n);
+    }
+}
+
+/// Packs rows `0..m_full` of `A`, steps `ps`, as `MR`-wide strips: strip `s` holds
+/// `A[s·MR + r, p]` at `s·MR·depth + (p − p0)·MR + r`.
+fn pack_strips<T: Numeric>(a: View<'_, T>, strips: &mut [T], m_full: usize, ps: std::ops::Range<usize>) {
+    let depth = ps.len();
+    // Four strips at a time: for a transposed `f32` A their 16 rows are one or two cache lines.
+    const GROUP: usize = 4;
+    for (g, group) in strips[..m_full * depth].chunks_mut(GROUP * MR * depth).enumerate() {
+        for (pp, p) in ps.clone().enumerate() {
+            let at = a.offset + g * GROUP * MR * a.rs + p * a.cs;
+            for (s, strip) in group.chunks_exact_mut(MR * depth).enumerate() {
+                for (r, d) in strip[pp * MR..(pp + 1) * MR].iter_mut().enumerate() {
+                    *d = a.data[at + (s * MR + r) * a.rs];
+                }
+            }
+        }
+    }
+}
+
+/// `A` as a SIMD tile at row `i` reads it: element `(0, 0)` of the view is `A[i, p0]`.
+fn tile_a<'a, T: Copy>(a: View<'a, T>, strips: &'a [T], packed: bool, i: usize, p0: usize, depth: usize) -> View<'a, T> {
+    if packed {
+        View { data: strips, offset: i * depth, rs: 1, cs: MR }
+    } else {
+        View { offset: a.offset + i * a.rs + p0 * a.cs, ..a }
     }
 }
 
@@ -187,7 +223,7 @@ fn micro_tile<T: Numeric>(
     }
 }
 
-/// Runs one tile with the SIMD kernel; `T` is known to be `f32`.
+/// Runs one tile with the SIMD kernel; `T` is known to be `f32`. `a` starts at the tile (see [`tile_a`]).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn simd_tile<T: Numeric>(
@@ -198,8 +234,7 @@ fn simd_tile<T: Numeric>(
     out: &mut [T],
     i: usize,
     j: usize,
-    p0: usize,
-    p1: usize,
+    depth: usize,
     n: usize,
 ) {
     let (Some(a_data), Some(b_data), Some(out)) =
@@ -209,7 +244,7 @@ fn simd_tile<T: Numeric>(
     };
     let tile = crate::simd::Tile {
         a: a_data,
-        a_at: a.offset + i * a.rs + p0 * a.cs,
+        a_at: a.offset,
         a_rs: a.rs,
         a_cs: a.cs,
         b: b_data,
@@ -217,7 +252,7 @@ fn simd_tile<T: Numeric>(
         ldb,
         o_at: i * n + j,
         n,
-        depth: p1 - p0,
+        depth,
     };
     crate::simd::tile_4x16(&tile, out);
 }
@@ -251,8 +286,7 @@ fn simd_padded_tile<T: Numeric>(
     out: &mut [T],
     i: usize,
     j: usize,
-    p0: usize,
-    p1: usize,
+    depth: usize,
     n: usize,
 ) {
     let width = n - j;
@@ -261,7 +295,7 @@ fn simd_padded_tile<T: Numeric>(
         row[..width].copy_from_slice(&out[(i + r) * n + j..(i + r) * n + n]);
     }
     // the local block is a 4×16 `out` of its own: tile row 0, column 0, stride NR
-    simd_tile(a.skip_rows(i), panel, 0, NR, &mut local, 0, 0, p0, p1, NR);
+    simd_tile(a, panel, 0, NR, &mut local, 0, 0, depth, NR);
     for (r, row) in local.chunks_exact(NR).enumerate() {
         out[(i + r) * n + j..(i + r) * n + n].copy_from_slice(&row[..width]);
     }

@@ -1,4 +1,4 @@
-//! # rust-math — v0.12.0 NEON/AVX2 matmul + slice BLAS
+//! # rust-math — v0.14.0 NEON/AVX2 matmul + slice BLAS
 //!
 //! Data model for the RustGPT math stack, written with the Rust standard library only
 //! (no `ndarray`, `nalgebra`, `tch`, `burn` or `candle`).
@@ -22,6 +22,9 @@
 //! [`blas::gemm_acc`] on plain slices for callers that manage their own buffers.
 //! v0.11.0 adds the same kernels for `x86_64` with AVX2 + FMA, detected at run time.
 //! v0.12.0 runs the ragged right columns (`n % 16`) on SIMD tiles too.
+//! v0.13.0 adds a vectorised `exp` on slices ([`vmath::exp_slice`]).
+//! v0.14.0 computes products with a matrix shared by all batches as one product, and adds
+//! [`Tensor::matmul_tn_sum`] for their gradient.
 //!
 //! | Type | Purpose |
 //! |---|---|
@@ -79,6 +82,7 @@ pub mod shape;
 pub mod simd;
 pub mod tensor;
 pub mod vector;
+pub mod vmath;
 
 pub use broadcast::broadcast_shapes;
 pub use dtype::DType;

@@ -20,14 +20,14 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.12.0 is done (v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.14.0 is done (v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
   dot/matmul (including batched), transpose/permute/reshape/broadcast_to, the `Float` trait,
   reductions, exp/ln/sqrt/powf/tanh/abs, a deterministic `Rng` with initialisers, and
   concat/stack/narrow/split/chunk.
-- `rust-grad` v0.7.0 is done (adds `gelu_scalar` and `LayerNorm::eps`) (stages 2–5, plus `set_grad`, `clip_grad_norm`, `no_grad`, fused
+- `rust-grad` v0.9.0 is done (v0.9.0: one-product weight gradients; v0.8.0: GELU/softmax on `exp_slice`, `gelu_slice`; v0.7.0 adds `gelu_scalar` and `LayerNorm::eps`) (stages 2–5, plus `set_grad`, `clip_grad_norm`, `no_grad`, fused
   softmax/log_softmax/`layer_norm`, an exp-based GELU, `matmul_nt`, and a transpose-free
   matmul backward): autograd `Var` + `gradcheck`; nn (`Module`,
   `Linear`, `Embedding`, `LayerNorm`, `Dropout`, `Activation`, `causal_mask`,
@@ -48,8 +48,8 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-gpt` v0.4.0: `inference::Decoder` is an allocation-free, slice-based generation
   path, and `generate` uses it. Its logits must match `Gpt::forward` (in f64 to 1e-12);
   `tests/decoder_test.rs` checks this.
-- The proposed next work is speeding up non-gemm ops (profile on Fedora first), longer training
-  on real corpora, and reducing training-side allocations (SPEC §5b).
+- The proposed next work is reducing training-side allocations and longer training
+  on real corpora (SPEC §5b).
   Confirm the direction with the user before starting.
 
 ## Commands
@@ -191,13 +191,22 @@ The user works on two machines.
   update `src/decoder.rs` in the same change: it re-implements the forward pass on
   slices. The decoder tests catch a mismatch.
 
-- On Fedora (i3-1115G4, 2 cores) AVX2 made 256³ 17× faster than SSE2, so gemm no longer
-  dominates there. `--threads 2` helps only large models (D=256: 1.35×) and slows small ones.
+- On Fedora (i3-1115G4, 2 cores) AVX2 made 256³ 17× faster than SSE2, but gemm was still
+  ≈ 58% of training samples at D=128 (gdb sampling, before v0.14.0). `--threads 2` helps only large models (D=256: 1.35×) and slows small ones.
 - One-row products on x86 use `simd::row_product`, which streams rows of `B`. Plain 1×16
   tiles were *slower* than the portable loop at 1×1024×1024 (0.83×). Keep it.
 - Ragged columns (`n % 16`) use padded tiles for full tile rows only. The bottom `m % MR`
   rows must always use `edge`: a thread's last band may consist of them alone, so any
   rule that depends on the band's `m` would make results depend on the thread count.
+
+- `vmath::exp_f32` must stay free of FMA: its bits are pinned by a hash for all targets. Code
+  that needs `Var::gelu`/`softmax` bits on slices must use `gelu_slice`/`exp_slice`. Avoid
+  results that underflow (subnormals cost a microcode assist: it made masked softmax 2× slower).
+
+- `rustgpt benchmark` on glibc is dominated by page faults (heap trimmed on every graph
+  drop), and changes of allocation pattern move it either way. Compare real `train` runs
+  (user time), or set `MALLOC_TRIM_THRESHOLD_` and `MALLOC_MMAP_THRESHOLD_` very high.
+- The phone has not yet run v0.13.0/v0.14.0 (`cargo test`, `profile_ops`): do that first there.
 
 ## Known open items
 

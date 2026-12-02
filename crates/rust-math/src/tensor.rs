@@ -297,9 +297,7 @@ impl<T: Numeric> Tensor<T> {
         let (dims, strides) = (self.layout.dims(), self.layout.strides());
         let new_dims: Vec<usize> = axes.iter().map(|&a| dims[a]).collect();
         let src_strides: Vec<usize> = axes.iter().map(|&a| strides[a]).collect();
-        let src = self.as_slice();
-        let mut data = Vec::with_capacity(self.len());
-        broadcast::walk(&new_dims, [&src_strides], |[i]| data.push(src[i]));
+        let data = broadcast::gather(self.as_slice(), &new_dims, &src_strides);
         Ok(Self::from_parts(&Shape::from(new_dims), data))
     }
 
@@ -354,6 +352,35 @@ impl<T: Numeric> Tensor<T> {
         self.matmul_with(other, Op::T, Op::N)
     }
 
+    /// `Σ Aᵀ·B` over all batches: `(…, m, k)ᵀ · (…, m, n) → (k, n)`, where the leading axes
+    /// are equal. This is the gradient of a weight matrix shared by all batches; it equals
+    /// [`Tensor::matmul_tn`] summed over the batch axes (up to rounding), as one product.
+    ///
+    /// # Errors
+    /// * [`MathError::DimensionMismatch`] if an operand has rank < 2 (`expected: 2`), or the
+    ///   row counts `m` differ.
+    /// * [`MathError::ShapeMismatch`] if the leading axes differ.
+    pub fn matmul_tn_sum(&self, other: &Self) -> Result<Self> {
+        for t in [self, other] {
+            if t.rank() < 2 {
+                return Err(MathError::DimensionMismatch { expected: 2, found: t.rank() });
+            }
+        }
+        let (a_batch, a_mat) = self.layout.dims().split_at(self.rank() - 2);
+        let (b_batch, b_mat) = other.layout.dims().split_at(other.rank() - 2);
+        if a_mat[0] != b_mat[0] {
+            return Err(MathError::DimensionMismatch { expected: a_mat[0], found: b_mat[0] });
+        }
+        if a_batch != b_batch {
+            return Err(MathError::ShapeMismatch { expected: Shape::from(a_batch), found: Shape::from(b_batch) });
+        }
+        let (m, n) = (a_mat[1], b_mat[1]);
+        let mut out = vec![T::ZERO; m * n];
+        let ops = Operands { a: self.as_slice(), b: other.as_slice(), ta: Op::T, tb: Op::N, m, k: self.len() / m, n };
+        crate::parallel::batched_gemm(ops, &mut out, &[(0, 0)]);
+        Ok(Self::from_parts(&Shape::Matrix(m, n), out))
+    }
+
     fn matmul_with(&self, other: &Self, ta: Op, tb: Op) -> Result<Self> {
         for t in [self, other] {
             if t.rank() < 2 {
@@ -366,6 +393,16 @@ impl<T: Numeric> Tensor<T> {
         let (kb, n) = if tb == Op::N { (b_mat[0], b_mat[1]) } else { (b_mat[1], b_mat[0]) };
         if kb != k {
             return Err(MathError::DimensionMismatch { expected: k, found: kb });
+        }
+        if ta == Op::N && b_batch.is_empty() {
+            // (…, m, k) · (k, n): all batches share B, so this is one product with more rows.
+            let rows = self.len() / k;
+            let mut out = vec![T::ZERO; rows * n];
+            let ops = Operands { a: self.as_slice(), b: other.as_slice(), ta, tb, m: rows, k, n };
+            crate::parallel::batched_gemm(ops, &mut out, &[(0, 0)]);
+            let mut dims = a_batch.to_vec();
+            dims.extend([m, n]);
+            return Ok(Self::from_parts(&Shape::from(dims), out));
         }
         let batch = broadcast::broadcast_dims(a_batch, b_batch).ok_or_else(|| MathError::ShapeMismatch {
             expected: Shape::from(a_batch),

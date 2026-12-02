@@ -1,7 +1,8 @@
 //! Differentiable operations on [`Var`]. Each forward computes a `rust-math`
 //! value; each backward rule maps the output gradient to input gradients.
 
-use rust_math::{Float, Result, Shape, Tensor};
+use rust_math::vmath::exp_slice;
+use rust_math::{broadcast_shapes, Float, MathError, Result, Shape, Tensor};
 
 use crate::var::Var;
 
@@ -10,8 +11,13 @@ use crate::var::Var;
 pub(crate) fn sum_to<T: Float>(grad: Tensor<T>, target: &Shape) -> Result<Tensor<T>> {
     let target_dims = target.dims();
     let mut g = grad;
-    while g.rank() > target_dims.len() {
-        g = g.sum_axis(0, false)?;
+    let extra = g.rank().saturating_sub(target_dims.len());
+    if extra > 0 {
+        // sum all leading axes at once
+        let (lead, rest) = g.layout().dims().split_at(extra);
+        let mut dims = vec![lead.iter().product()];
+        dims.extend(rest);
+        g = Tensor::new(dims, g.into_vec())?.sum_axis(0, false)?;
     }
     for (axis, &d) in target_dims.iter().enumerate() {
         if d == 1 && g.layout().dims()[axis] != 1 {
@@ -30,25 +36,52 @@ const GELU_K: f64 = 0.797_884_560_802_865_4;
 /// Cubic coefficient of the GELU approximation.
 const GELU_C: f64 = 0.044_715;
 
-/// `tanh` via one `exp`: `1 − 2 / (1 + e^{2u})`. Exact at the limits (`±1` when
-/// `e^{2u}` over/underflows) and several times faster than `tanh` on `f32`. Its absolute
-/// error is about one ulp of 1, which is what GELU and its derivative need.
-fn tanh_via_exp<T: Float>(u: T) -> T {
-    let two = T::ONE + T::ONE;
-    T::ONE - two / (T::ONE + (two * u).exp())
+/// Elements per block of the GELU loops: the exponentials of a block go through a stack
+/// buffer, so that [`exp_slice`] can vectorise them.
+const BLOCK: usize = 64;
+
+/// Writes `tanh(u)` for `u = k·(x + c·x³)` to `t`, via one `exp`: `1 − 2 / (1 + e^{2u})`.
+/// Exact at the limits (`±1` when `e^{2u}` over/underflows) and several times faster than
+/// `tanh` on `f32`. Its absolute error is about one ulp of 1, which is what GELU and its
+/// derivative need. The slices have equal length.
+fn gelu_tanh<T: Float>(x: &[T], t: &mut [T]) {
+    let (k, c, two) = (scalar::<T>(GELU_K), scalar::<T>(GELU_C), T::ONE + T::ONE);
+    for (t, &x) in t.iter_mut().zip(x) {
+        *t = two * (k * (x + c * x * x * x));
+    }
+    exp_slice(t);
+    for t in t {
+        *t = T::ONE - two / (T::ONE + *t);
+    }
 }
 
-pub(crate) fn gelu<T: Float>(x: T) -> T {
-    let (k, c, half) = (scalar::<T>(GELU_K), scalar::<T>(GELU_C), scalar::<T>(0.5));
-    let t = tanh_via_exp(k * (x + c * x * x * x));
-    half * x * (T::ONE + t)
+/// GELU of every element, in place. The result of an element does not depend on its
+/// position or on the slice length.
+pub(crate) fn gelu_slice<T: Float>(x: &mut [T]) {
+    let half = scalar::<T>(0.5);
+    let mut buffer = [T::ZERO; BLOCK];
+    for xs in x.chunks_mut(BLOCK) {
+        let t = &mut buffer[..xs.len()];
+        gelu_tanh(xs, t);
+        for (x, &t) in xs.iter_mut().zip(&*t) {
+            *x = half * *x * (T::ONE + t);
+        }
+    }
 }
 
-fn gelu_grad<T: Float>(x: T) -> T {
+/// `out = g · gelu′(x)`; the slices have equal length.
+fn gelu_backward<T: Float>(g: &[T], x: &[T], out: &mut [T]) {
     let (k, c, half) = (scalar::<T>(GELU_K), scalar::<T>(GELU_C), scalar::<T>(0.5));
     let three = scalar::<T>(3.0);
-    let t = tanh_via_exp(k * (x + c * x * x * x));
-    half * (T::ONE + t) + half * x * (T::ONE - t * t) * k * (T::ONE + three * c * x * x)
+    let mut buffer = [T::ZERO; BLOCK];
+    for ((gs, xs), outs) in g.chunks(BLOCK).zip(x.chunks(BLOCK)).zip(out.chunks_mut(BLOCK)) {
+        let t = &mut buffer[..xs.len()];
+        gelu_tanh(xs, t);
+        for (((o, &g), &x), &t) in outs.iter_mut().zip(gs).zip(xs).zip(&*t) {
+            let d = half * (T::ONE + t) + half * x * (T::ONE - t * t) * k * (T::ONE + three * c * x * x);
+            *o = g * d;
+        }
+    }
 }
 
 impl<T: Float> Var<T> {
@@ -155,8 +188,16 @@ impl<T: Float> Var<T> {
     /// Element-wise GELU, tanh approximation (as in GPT-2):
     /// `0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))`.
     pub fn gelu(&self) -> Var<T> {
-        let value = self.value().map(gelu);
-        Var::from_op(value, vec![self.clone()], |g, x, _| Ok(vec![g.mul(&x[0].map(gelu_grad))?]))
+        let x = self.value();
+        let mut y = x.as_slice().to_vec();
+        gelu_slice(&mut y);
+        let value = Tensor::new(x.shape().clone(), y).expect("same shape as the input");
+        drop(x);
+        Var::from_op(value, vec![self.clone()], |g, x, _| {
+            let mut dx = vec![T::ZERO; g.len()];
+            gelu_backward(g.as_slice(), x[0].as_slice(), &mut dx);
+            Ok(vec![Tensor::new(g.shape().clone(), dx)?])
+        })
     }
 
     // ---------- linear algebra ----------
@@ -171,7 +212,9 @@ impl<T: Float> Var<T> {
         let value = self.value().matmul(&other.value())?;
         Ok(Var::from_op(value, vec![self.clone(), other.clone()], |g, x, _| {
             let (a, b) = (x[0], x[1]);
-            Ok(vec![sum_to(g.matmul_nt(b)?, a.shape())?, sum_to(a.matmul_tn(g)?, b.shape())?])
+            // A weight matrix shared by all batches: one product instead of one per batch.
+            let db = if b.rank() == 2 { a.matmul_tn_sum(g)? } else { sum_to(a.matmul_tn(g)?, b.shape())? };
+            Ok(vec![sum_to(g.matmul_nt(b)?, a.shape())?, db])
         }))
     }
 
@@ -307,8 +350,10 @@ impl<T: Float> Var<T> {
             return Ok(Var::from_op(value, vec![self.clone()], |g, _, y| {
                 Ok(vec![map_rows2(g, y, |gr, yr, dx| {
                     let total = gr.iter().map(|v| v.to_f64()).sum::<f64>();
-                    for ((d, &gv), &yv) in dx.iter_mut().zip(gr).zip(yr) {
-                        *d = gv - yv.exp() * T::from_f64(total);
+                    dx.copy_from_slice(yr);
+                    exp_slice(dx);
+                    for (d, &gv) in dx.iter_mut().zip(gr) {
+                        *d = gv - *d * T::from_f64(total);
                     }
                 })?])
             }));
@@ -358,7 +403,6 @@ impl<T: Float> Var<T> {
     /// * [`MathError::ShapeMismatch`](rust_math::MathError::ShapeMismatch) unless `gamma` and `beta`
     ///   are vectors of the last-axis length.
     pub fn layer_norm(&self, gamma: &Var<T>, beta: &Var<T>, eps: T) -> Result<Var<T>> {
-        use rust_math::MathError;
         let x = self.value();
         let Some(&d) = x.layout().dims().last() else {
             return Err(MathError::DimensionMismatch { expected: 1, found: 0 });
@@ -460,7 +504,11 @@ impl<T: Float> Var<T> {
     /// [`MathError::ShapeMismatch`](rust_math::MathError::ShapeMismatch) if `mask` does not broadcast to `self`.
     pub fn masked_fill(&self, mask: &Tensor<T>, value: T) -> Result<Var<T>> {
         let x = self.value();
-        let mask = mask.broadcast_to(x.shape().clone())?;
+        // The mask is broadcast on the fly: check that it does not enlarge the result.
+        if !broadcast_shapes(mask.shape(), x.shape()).is_ok_and(|s| s == *x.shape()) {
+            return Err(MathError::ShapeMismatch { expected: x.shape().clone(), found: mask.shape().clone() });
+        }
+        let mask = mask.clone();
         let out = x.zip_with(&mask, |a, m| if m != T::ZERO { value } else { a })?;
         drop(x);
         Ok(Var::from_op(out, vec![self.clone()], move |g, _, _| {
@@ -493,20 +541,25 @@ fn row_max<T: Float>(row: &[T]) -> T {
     row.iter().fold(T::NEG_INFINITY, |m, &v| if v > m { v } else { m })
 }
 
+/// `out = exp(row − max)`; returns the sum of `out`, accumulated in `f64`.
+fn exp_shifted<T: Float>(row: &[T], max: T, out: &mut [T]) -> f64 {
+    for (o, &v) in out.iter_mut().zip(row) {
+        *o = v - max;
+    }
+    exp_slice(out);
+    out.iter().map(|v| v.to_f64()).sum()
+}
+
 fn softmax_row<T: Float>(row: &[T], out: &mut [T]) {
     let max = row_max(row);
-    let mut total = 0.0f64;
-    for (o, &v) in out.iter_mut().zip(row) {
-        *o = (v - max).exp();
-        total += o.to_f64();
-    }
+    let total = exp_shifted(row, max, out);
     let inv = T::from_f64(1.0 / total);
     out.iter_mut().for_each(|o| *o = *o * inv);
 }
 
 fn log_softmax_row<T: Float>(row: &[T], out: &mut [T]) {
     let max = row_max(row);
-    let total: f64 = row.iter().map(|&v| (v - max).exp().to_f64()).sum();
+    let total = exp_shifted(row, max, out);
     let lse = max + T::from_f64(total.ln());
     for (o, &v) in out.iter_mut().zip(row) {
         *o = v - lse;
@@ -528,7 +581,6 @@ fn log_softmax<T: Float>(x: &Tensor<T>, axis: usize) -> Result<Tensor<T>> {
 }
 
 fn index_select<T: Float>(x: &Tensor<T>, indices: &[usize]) -> Result<Tensor<T>> {
-    use rust_math::MathError;
     if x.rank() == 0 {
         return Err(MathError::DimensionMismatch { expected: 1, found: 0 });
     }
@@ -550,7 +602,6 @@ fn index_select<T: Float>(x: &Tensor<T>, indices: &[usize]) -> Result<Tensor<T>>
 }
 
 fn pick<T: Float>(x: &Tensor<T>, indices: &[usize]) -> Result<Tensor<T>> {
-    use rust_math::MathError;
     if x.rank() != 2 {
         return Err(MathError::DimensionMismatch { expected: 2, found: x.rank() });
     }
