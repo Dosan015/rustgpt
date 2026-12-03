@@ -80,3 +80,65 @@ fn small_products_stay_correct() {
     assert!(big_row.iter().all(|&v| v == 1024.0));
     set_num_threads(DEFAULT_THREADS);
 }
+
+#[test]
+fn many_dispatches_match_serial() {
+    let _guard = lock();
+    let mut rng = Rng::new(3);
+    // 64·64·64 multiply-adds: just above the parallel threshold, so the pool's
+    // hand-over (not the arithmetic) dominates and races would show up
+    let a = Matrix::<f32>::randn(64, 64, 0.0, 1.0, &mut rng).unwrap();
+    let b = Matrix::<f32>::randn(64, 64, 0.0, 1.0, &mut rng).unwrap();
+    set_num_threads(1);
+    let serial = a.matmul(&b).unwrap();
+    set_num_threads(4);
+    for _ in 0..2000 {
+        assert_eq!(a.matmul(&b).unwrap(), serial);
+    }
+    set_num_threads(DEFAULT_THREADS);
+}
+
+#[test]
+fn workers_resume_after_sleeping() {
+    let _guard = lock();
+    let mut rng = Rng::new(4);
+    let a = Matrix::<f32>::randn(96, 80, 0.0, 1.0, &mut rng).unwrap();
+    let b = Matrix::<f32>::randn(80, 72, 0.0, 1.0, &mut rng).unwrap();
+    set_num_threads(1);
+    let serial = a.matmul(&b).unwrap();
+    set_num_threads(3);
+    for _ in 0..3 {
+        assert_eq!(a.matmul(&b).unwrap(), serial);
+        // idle for longer than the workers spin, so they go to sleep
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert_eq!(a.matmul(&b).unwrap(), serial);
+    set_num_threads(DEFAULT_THREADS);
+}
+
+#[test]
+fn concurrent_callers_get_correct_results() {
+    let _guard = lock();
+    let mut rng = Rng::new(5);
+    let inputs: Vec<_> = (0..4)
+        .map(|_| {
+            let a = Tensor::<f32>::randn([2, 64, 48], 0.0, 1.0, &mut rng).unwrap();
+            let b = Tensor::<f32>::randn([48, 56], 0.0, 1.0, &mut rng).unwrap();
+            (a, b)
+        })
+        .collect();
+    set_num_threads(1);
+    let serial: Vec<_> = inputs.iter().map(|(a, b)| a.matmul(b).unwrap()).collect();
+    // several threads share the pool: one at a time runs on it, the others alone
+    set_num_threads(4);
+    std::thread::scope(|s| {
+        for ((a, b), expected) in inputs.iter().zip(&serial) {
+            s.spawn(move || {
+                for _ in 0..100 {
+                    assert_eq!(&a.matmul(b).unwrap(), expected);
+                }
+            });
+        }
+    });
+    set_num_threads(DEFAULT_THREADS);
+}

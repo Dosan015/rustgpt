@@ -1,0 +1,837 @@
+<!doctype html>
+<html lang="kk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustGPT оқыту нұсқаулығы</title>
+<style>
+:root {
+  --bg: #fbfaf7; --surface: #ffffff; --surface-2: #f3f1ec; --text: #1d1c1a; --muted: #5f5b53;
+  --border: #e2ded5; --accent: #b4461f; --accent-soft: #f6e4dc; --code-bg: #f3f1ec;
+  --ok: #2f7a4b; --ok-soft: #e1f1e6; --warn: #8a5a00; --warn-soft: #fbefd5; --info: #2b5c8a; --info-soft: #e2edf7;
+  --chart-1: #b4461f; --chart-2: #2b5c8a; --grid: #e7e3da;
+  --sidebar-w: 280px; --radius: 10px;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161513; --surface: #1e1d1a; --surface-2: #272521; --text: #ece9e2; --muted: #a8a397;
+    --border: #34312b; --accent: #f08a5d; --accent-soft: #3a261d; --code-bg: #24221e;
+    --ok: #7fcf9b; --ok-soft: #1d3125; --warn: #e8b85c; --warn-soft: #362b17; --info: #8cbbe6; --info-soft: #1b2a38;
+    --chart-1: #f08a5d; --chart-2: #8cbbe6; --grid: #2e2c27;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161513; --surface: #1e1d1a; --surface-2: #272521; --text: #ece9e2; --muted: #a8a397;
+  --border: #34312b; --accent: #f08a5d; --accent-soft: #3a261d; --code-bg: #24221e;
+  --ok: #7fcf9b; --ok-soft: #1d3125; --warn: #e8b85c; --warn-soft: #362b17; --info: #8cbbe6; --info-soft: #1b2a38;
+  --chart-1: #f08a5d; --chart-2: #8cbbe6; --grid: #2e2c27;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 72px; -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.65 var(--sans); }
+a { color: var(--accent); }
+code, pre, kbd { font-family: var(--mono); font-size: 0.88em; }
+:not(pre) > code { background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 5px; overflow-wrap: anywhere; }
+
+/* Layout */
+.topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 12px;
+  height: 56px; padding: 0 16px; background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+.topbar .brand { font-weight: 700; letter-spacing: -0.01em; text-decoration: none; color: var(--text); }
+.topbar .brand span { color: var(--accent); }
+.topbar .spacer { flex: 1; }
+.icon-btn { border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 8px;
+  height: 36px; min-width: 36px; padding: 0 10px; font: inherit; font-size: 14px; cursor: pointer; }
+.menu-btn { display: none; }
+.progress { position: absolute; left: 0; bottom: -1px; height: 2px; background: var(--accent); width: 0; }
+
+.layout { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); max-width: 1240px; margin: 0 auto; }
+nav.toc { position: sticky; top: 56px; align-self: start; height: calc(100vh - 56px); overflow-y: auto;
+  padding: 24px 16px 40px 20px; border-right: 1px solid var(--border); font-size: 14.5px; }
+nav.toc ol { list-style: none; margin: 0; padding: 0; counter-reset: s; }
+nav.toc li { counter-increment: s; }
+nav.toc a { display: flex; gap: 8px; padding: 6px 10px; border-radius: 7px; color: var(--muted); text-decoration: none; line-height: 1.35; }
+nav.toc a::before { content: counter(s); min-width: 1.4em; color: var(--muted); opacity: 0.7; font-variant-numeric: tabular-nums; }
+nav.toc a:hover { background: var(--surface-2); color: var(--text); }
+nav.toc a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+nav.toc .toc-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 10px 10px; }
+
+main { padding: 32px 48px 120px; min-width: 0; }
+.content { max-width: 780px; }
+header.hero { padding: 8px 0 24px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+header.hero h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.15; margin: 0 0 12px; letter-spacing: -0.02em; }
+header.hero p { color: var(--muted); margin: 0; font-size: 18px; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.chip { font-size: 13px; padding: 3px 10px; border-radius: 99px; background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+
+section { padding-top: 32px; }
+h2 { font-size: 26px; line-height: 1.25; margin: 16px 0 12px; letter-spacing: -0.01em; }
+h2 .num { color: var(--accent); margin-right: 8px; }
+h3 { font-size: 19px; margin: 28px 0 8px; }
+p, ul, ol { margin: 0 0 14px; }
+li { margin-bottom: 4px; }
+.lead { font-size: 18px; color: var(--muted); }
+
+/* Code */
+.code { position: relative; margin: 12px 0 18px; }
+.code pre { margin: 0; background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 16px; overflow-x: auto; line-height: 1.55; font-size: 14px; }
+.code .label { position: absolute; top: 0; left: 14px; transform: translateY(-50%); font-size: 11px; padding: 0 6px;
+  background: var(--bg); color: var(--muted); border-radius: 4px; font-family: var(--sans); letter-spacing: 0.04em; }
+.copy { position: absolute; top: 8px; right: 8px; font-size: 12px; height: 28px; padding: 0 9px; opacity: 0.85; }
+.c { color: var(--muted); }
+.out { color: var(--muted); }
+
+/* Callouts */
+.note { border-radius: var(--radius); padding: 12px 16px; margin: 16px 0; border: 1px solid; }
+.note > :last-child { margin-bottom: 0; }
+.note strong:first-child { display: block; margin-bottom: 2px; }
+.note.why { background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 30%, transparent); }
+.note.why strong:first-child { color: var(--info); }
+.note.tip { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 30%, transparent); }
+.note.tip strong:first-child { color: var(--ok); }
+.note.warn { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
+.note.warn strong:first-child { color: var(--warn); }
+
+/* Tables */
+.table-wrap { overflow-x: auto; margin: 12px 0 18px; border: 1px solid var(--border); border-radius: var(--radius); }
+table { border-collapse: collapse; width: 100%; font-size: 15px; background: var(--surface); }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { background: var(--surface-2); font-weight: 600; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* Steps */
+.steps { counter-reset: st; list-style: none; padding: 0; }
+.steps > li { counter-increment: st; position: relative; padding-left: 44px; margin-bottom: 18px; }
+.steps > li::before { content: counter(st); position: absolute; left: 0; top: 0; width: 30px; height: 30px; border-radius: 50%;
+  background: var(--accent); color: #fff; display: grid; place-items: center; font-weight: 700; font-size: 14px; }
+
+/* Cards / widgets */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin: 16px 0 22px; }
+.card h4 { margin: 0 0 4px; font-size: 16px; }
+.card .sub { color: var(--muted); font-size: 14px; margin-bottom: 14px; }
+.form { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.form input, .form select { font: inherit; font-size: 15px; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); width: 100%; min-width: 0; }
+.result { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.stat { background: var(--surface-2); border-radius: 10px; padding: 10px 12px; }
+.stat .k { font-size: 12.5px; color: var(--muted); }
+.stat .v { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.stat .v small { font-size: 13px; font-weight: 500; color: var(--muted); }
+svg text { font-family: var(--sans); }
+.chart { width: 100%; height: auto; display: block; }
+.figure { margin: 16px 0 22px; }
+.figure figcaption { font-size: 14px; color: var(--muted); margin-top: 6px; }
+.pipeline { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; margin: 16px 0 22px; }
+.pipeline .box { flex: 1 1 120px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 14px; }
+.pipeline .box b { display: block; font-size: 13px; color: var(--accent); margin-bottom: 2px; }
+.pipeline .arrow { align-self: center; color: var(--muted); font-size: 18px; }
+details { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; margin: 10px 0; }
+details summary { cursor: pointer; font-weight: 600; }
+details[open] summary { margin-bottom: 8px; }
+.kbd { font-family: var(--mono); font-size: 0.85em; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px; padding: 0 5px; background: var(--surface); }
+footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 14px; }
+.backtop { position: fixed; right: 16px; bottom: 16px; z-index: 15; opacity: 0; pointer-events: none; transition: opacity .2s; }
+.backtop.show { opacity: 1; pointer-events: auto; }
+
+/* Mobile */
+@media (max-width: 920px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .menu-btn { display: inline-block; }
+  nav.toc { position: fixed; top: 56px; left: 0; bottom: 0; width: min(86vw, 320px); height: auto; z-index: 30;
+    background: var(--bg); transform: translateX(-102%); transition: transform .22s ease; border-right: 1px solid var(--border);
+    box-shadow: 0 10px 30px rgba(0,0,0,.18); }
+  body.nav-open nav.toc { transform: none; }
+  .scrim { display: none; position: fixed; inset: 56px 0 0 0; background: rgba(0,0,0,.35); z-index: 25; }
+  body.nav-open .scrim { display: block; }
+  main { padding: 20px 16px 100px; }
+  body { font-size: 16.5px; }
+  h2 { font-size: 23px; }
+  .code pre { font-size: 13px; padding: 12px; }
+  .steps > li { padding-left: 40px; }
+}
+@media print {
+  .topbar, nav.toc, .copy, .backtop, .scrim { display: none !important; }
+  .layout { display: block; } main { padding: 0; }
+}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Мазмұн" aria-expanded="false">☰ Мазмұн</button>
+  <a class="brand" href="#top">Rust<span>GPT</span> · оқыту нұсқаулығы</a>
+  <div class="spacer"></div>
+  <button class="icon-btn" id="themeBtn" aria-label="Тақырыпты ауыстыру" title="Жарық/қараңғы">◐</button>
+  <div class="progress" id="progress"></div>
+</div>
+<div class="scrim" id="scrim"></div>
+
+<div class="layout">
+<nav class="toc" id="toc" aria-label="Мазмұн">
+  <div class="toc-title">Мазмұн</div>
+  <ol>
+    <li><a href="#quick">Жылдам бастау</a></li>
+    <li><a href="#how">GPT қалай үйренеді</a></li>
+    <li><a href="#data">Деректерді дайындау</a></li>
+    <li><a href="#tokenizer">Токенизатор</a></li>
+    <li><a href="#model">Модель өлшемі</a></li>
+    <li><a href="#hparams">Оқыту параметрлері</a></li>
+    <li><a href="#log">Логты оқу</a></li>
+    <li><a href="#resume">Сақтау және жалғастыру</a></li>
+    <li><a href="#generate">Мәтін генерациялау</a></li>
+    <li><a href="#speed">Жылдамдық: телефон мен компьютер</a></li>
+    <li><a href="#recipe">Рецепт: қазақ Уикипедиясы</a></li>
+    <li><a href="#experiments">Эксперимент жүргізу тәртібі</a></li>
+    <li><a href="#trouble">Ақаулар және шешімдер</a></li>
+    <li><a href="#glossary">Сөздік</a></li>
+  </ol>
+</nav>
+
+<main id="top">
+<div class="content">
+
+<header class="hero">
+  <h1>RustGPT-ты қалай оқыту керек — және неге дәл солай</h1>
+  <p>Деректен бастап мәтін генерациялауға дейін: әр қадам, әр параметр және оның артындағы себеп.</p>
+  <div class="meta">
+    <span class="chip">rust-gpt v0.5.1</span>
+    <span class="chip">rust-math v0.16.0</span>
+    <span class="chip">Termux (Android) және Fedora</span>
+    <span class="chip">2026-12-03</span>
+  </div>
+</header>
+
+<!-- 1 -->
+<section id="quick">
+<h2><span class="num">1</span>Жылдам бастау</h2>
+<p class="lead">Төрт командамен модель оқытып, одан мәтін аласыз. Әр команданың мағынасы төменгі бөлімдерде толық түсіндірілген.</p>
+<ol class="steps">
+  <li><strong>Release режимінде жинау.</strong> Debug режимінде оқыту ондаған есе баяу.
+<div class="code"><pre>cargo build -p rust-gpt --release --bin rustgpt</pre></div></li>
+  <li><strong>Машинаның жылдамдығын өлшеу.</strong> Бұл ұзақ оқытудың қанша уақыт алатынын алдын ала білуге көмектеседі.
+<div class="code"><pre>./target/release/rustgpt benchmark --layers 4 --embd 128 --batch 16 --threads 4</pre></div></li>
+  <li><strong>Оқыту.</strong> Кез келген <code>.txt</code> файлмен бастауға болады.
+<div class="code"><pre>./target/release/rustgpt train --data corpus.txt \
+  --tokenizer byte-bpe --vocab-size 512 \
+  --layers 4 --embd 128 --block 64 \
+  --steps 2000 --batch 16 --threads 4 --out models/first</pre></div></li>
+  <li><strong>Генерация.</strong>
+<div class="code"><pre>./target/release/rustgpt generate --model models/first \
+  --prompt "Қазақстан" --tokens 200 --temperature 0.8</pre></div></li>
+</ol>
+<div class="note tip"><strong>Кеңес</strong>
+Алғашқы оқытуды кішкентай етіп жасаңыз (200–500 қадам). Мақсат — бүкіл тізбектің жұмыс істейтінін көру. Үлкен оқыту сағаттар алады, ал қате параметр оны бекер етеді.</div>
+</section>
+
+<!-- 2 -->
+<section id="how">
+<h2><span class="num">2</span>GPT қалай үйренеді</h2>
+<p>GPT бір ғана тапсырманы шешеді: <strong>алдыңғы токендерге қарап, келесі токенді болжау</strong>. Оқыту — осы болжамды мыңдаған мысалда біртіндеп жақсарту. Модель мағынаны, грамматиканы, фактілерді «білуге» тырыспайды. Бірақ келесі сөзді жақсы болжау үшін оларды ішінара үйренуге мәжбүр болады.</p>
+
+<div class="pipeline" role="img" aria-label="Мәтіннен болжамға дейінгі тізбек">
+  <div class="box"><b>Мәтін</b>«Қазақ тілі»</div><div class="arrow">→</div>
+  <div class="box"><b>Токенизатор</b>[210, 154, 291, …]</div><div class="arrow">→</div>
+  <div class="box"><b>Embedding</b>әр токен → D санды вектор + орын векторы</div><div class="arrow">→</div>
+  <div class="box"><b>Блоктар × L</b>attention + feed-forward</div><div class="arrow">→</div>
+  <div class="box"><b>Logits</b>V сан: әр токеннің ұпайы</div><div class="arrow">→</div>
+  <div class="box"><b>Softmax</b>ықтималдықтар → келесі токен</div>
+</div>
+
+<h3>Бір оқыту қадамы</h3>
+<ol>
+  <li><strong>Batch алу.</strong> Корпустан кездейсоқ <code>B</code> үзінді алынады, әрқайсысының ұзындығы <code>T</code> токен (<code>--batch</code>, <code>--block</code>). Мақсат (target) — дәл сол үзінді, бір токенге жылжытылған.</li>
+  <li><strong>Forward.</strong> Модель әр позиция үшін келесі токеннің ықтималдығын есептейді. Causal mask модельге «болашаққа» қарауға жол бермейді: <code>t</code> позициясы тек <code>0..t</code> токендерін көреді.</li>
+  <li><strong>Loss.</strong> Cross-entropy: дұрыс токенге берілген ықтималдықтың теріс логарифмі, барлық позиция бойынша орташа. Модель дұрыс токенге 1.0 берсе, loss = 0.</li>
+  <li><strong>Backward.</strong> Autograd (<code>rust-grad</code>) әр параметр үшін градиентті есептейді: loss-ты азайту үшін параметрді қай бағытта жылжыту керек.</li>
+  <li><strong>Clip + AdamW.</strong> Градиенттің жалпы нормасы шектеледі (<code>--clip</code>). Содан кейін AdamW әр параметрді learning rate-ке пропорционал қадаммен жаңартады.</li>
+</ol>
+
+<div class="note why"><strong>Неге бастапқы loss ≈ ln(V)?</strong>
+Оқытылмаған модель барлық <code>V</code> токенге шамамен бірдей ықтималдық береді: 1/V. Сонда loss = −ln(1/V) = ln(V). Мысалы, vocab 512 болса, ln 512 ≈ 6.24. Нақты оқытуда 0-қадамның loss-ы 6.46 болды. Егер бастапқы loss бұдан әлдеқайда жоғары болса, бастапқы салмақтарда немесе деректе қате бар.</div>
+
+<h3>Loss-тың мағынасы</h3>
+<ul>
+  <li><strong>Perplexity = e<sup>loss</sup></strong> — модель әр қадамда «қанша нұсқаның арасында ойланып тұрғанын» көрсетеді. Мысалы, loss 2.98 → perplexity ≈ 20.</li>
+  <li><strong>Бит/таңба</strong> — әртүрлі токенизаторлы модельдерді салыстыру үшін: loss × (токен саны / таңба саны) / ln 2. Loss-ты әр токенизатор үшін тікелей салыстыруға болмайды, себебі бір токен әртүрлі көлемдегі мәтінді қамтиды.</li>
+</ul>
+</section>
+
+<!-- 3 -->
+<section id="data">
+<h2><span class="num">3</span>Деректерді дайындау</h2>
+<p>Модель тек деректе бар нәрсені үйренеді. Сондықтан деректің сапасы көбіне модель өлшемінен маңыздырақ.</p>
+
+<div class="table-wrap"><table>
+<tr><th>Формат</th><th>Қалай оқылады</th><th>Мысал</th></tr>
+<tr><td><code>.txt</code></td><td>Файл тұтасымен, өзгеріссіз</td><td><code>--data kitap.txt</code></td></tr>
+<tr><td><code>.jsonl</code></td><td>Әр жолда бір JSON объект. <code>--key</code> өрісі алынады (әдепкі <code>text</code>). Құжаттар жаңа жол таңбасымен біріктіріледі.</td><td><code>--data wiki.jsonl --key text</code></td></tr>
+<tr><td><code>.csv</code></td><td>RFC 4180. <code>--key</code> бағаны алынады (әдепкі <code>text</code>).</td><td><code>--data news.csv --key body</code></td></tr>
+</table></div>
+
+<h3>Train / validation бөлінісі</h3>
+<p>Токендер тізбегі <strong>90% / 10%</strong> болып бөлінеді: алғашқы 90% оқытуға, ал <strong>соңғы 10%</strong> тексеруге (validation) кетеді. Модель validation бөлігін ешқашан көрмейді. Сондықтан val loss модельдің <em>жаңа</em> мәтінге қаншалықты жақсы жалпылайтынын көрсетеді.</p>
+<div class="note warn"><strong>Абай болыңыз: бөлініс кездейсоқ емес</strong>
+Validation — файлдың ең соңы. Егер файл тақырып бойынша сұрыпталса (мысалы, соңында тек спорт мақалалары тұрса), val loss train loss-тан жасанды түрде жоғары болады. Корпусты оқытар алдында құжат деңгейінде араластырған дұрыс:
+<div class="code"><pre>shuf wiki.jsonl -o wiki-shuffled.jsonl   <span class="c"># әр жол — бір құжат</span></pre></div></div>
+
+<h3>Қанша дерек керек?</h3>
+<p>Ұсынылатын шамамен ереже: <strong>параметр санынан кемінде ~20 есе көп токен</strong>. Мысалы, 2.2 млн параметрлі модельге шамамен 44 млн токен керек. Дерек аз болса, модель мәтінді жаттап алады: train loss төмендейді, ал val loss өседі. Бұл <em>overfitting</em>. Мұндай жағдайда кішірек модель алыңыз, <code>--dropout</code> қосыңыз немесе дерек көбейтіңіз.</p>
+<div class="table-wrap"><table>
+<tr><th>Корпус</th><th class="num">Көлемі</th><th>Неге жарайды</th></tr>
+<tr><td>Бір кітап</td><td class="num">≈ 0.5–1 МБ</td><td>Тізбекті тексеруге, стиль көшіруге. Үлкен модель тез жаттап алады.</td></tr>
+<tr><td>Қазақ Уикипедиясы (9067 мақала)</td><td class="num">29 МБ, 6.65 млн токен</td><td>1–2 млн параметрлі модельге жеткілікті.</td></tr>
+<tr><td>Толық kkwiki</td><td class="num">≈ 96 млн таңба</td><td>Үлкенірек модельге келесі қадам.</td></tr>
+</table></div>
+
+<h3>Тазалау</h3>
+<ul>
+  <li>HTML тегтерін, wiki-белгілерді (<code>[[…]]</code>, <code>{{…}}</code>), навигация мәтінін алып тастаңыз. Әйтпесе модель соларды үйренеді.</li>
+  <li>Қайталанатын үлгілерді (мысалы, «Бұл мақаланы толықтыруға көмектесіңіз») азайтыңыз. Модель жиі кездесетін фразаны шамадан тыс қайталайтын болады.</li>
+  <li>Кодтау тек UTF-8 болуы керек.</li>
+</ul>
+</section>
+
+<!-- 4 -->
+<section id="tokenizer">
+<h2><span class="num">4</span>Токенизатор</h2>
+<p>Токенизатор мәтінді сандарға бөледі. Ол модельдің «әліпбиін» анықтайды және оқытудан кейін өзгертуге болмайды, себебі <code>vocab.json</code> модельмен бірге сақталады.</p>
+<div class="table-wrap"><table>
+<tr><th>Түрі</th><th>Токен деген не</th><th>Артықшылығы</th><th>Кемшілігі</th></tr>
+<tr><td><code>char</code> (әдепкі)</td><td>Бір таңба</td><td>Қарапайым. Vocab шағын (≈100–200).</td><td>Тізбек ұзын: <code>--block 64</code> небәрі 64 таңбаны қамтиды. Бір токенде ақпарат аз.</td></tr>
+<tr><td><code>bpe</code></td><td>Жиі кездесетін таңба тіркестері (сөз бөліктері)</td><td>Бір токен ≈ 2–4 таңба, контекст ұзағырақ.</td><td>Корпуста жоқ таңба кодталмайды.</td></tr>
+<tr><td><code>byte-bpe</code></td><td>UTF-8 байттарының тіркестері</td><td>Кез келген мәтінді кодтай алады, ешқашан «белгісіз таңба» болмайды.</td><td>Кирилл таңбасы 2 байт, сондықтан шағын vocab-та токендер қысқарақ болады.</td></tr>
+</table></div>
+<div class="note why"><strong>Неге қазақ тіліне byte-bpe ұсынылады?</strong>
+Қазақ тілі — жалғамалы тіл: бір түбірге көп қосымша жалғанады (<em>қала-лар-ымыз-да</em>). BPE жиі қосымшаларды (<em>-лар, -дың, -ға</em>) жеке токен ретінде үйренеді, сондықтан модель сөз құрылымын жеңіл көреді. Byte деңгейі кездейсоқ латын, араб әріптері немесе эмодзи кездессе де қатесіз жұмыс істейді.</div>
+
+<h3>Vocab өлшемін таңдау</h3>
+<p>Vocab үлкен болса, мәтін қысқарады (контекстке көп мәтін сыяды), бірақ embedding мен шығыс қабаты (<code>V × D</code> параметр әрқайсысы) өседі және сирек токендер нашар үйренеді. Шағын модельдерге <strong>512–1024</strong> жақсы баланс. Мысалы, 2.2 млн параметрлі қазақ моделінде 1024 қолданылды.</p>
+
+<h3>Токенизаторды тексеру</h3>
+<div class="code"><pre>./target/release/rustgpt tokenize --model models/first --text "Қазақ тілі"
+<span class="out">vocab:   512
+tokens:  8 (from 10 chars)
+ids:     [210, 154, 291, 183, 380, 305, 485, 263]
+pieces:  ["�", "�", "а�", "�", "ақ", " т", "іл", "і"]
+decoded: Қазақ тілі</span></pre></div>
+<p><code>�</code> белгілері қате емес: byte-bpe кирилл әрпінің 2 байтын бөлек токенге бөлуі мүмкін, ал жартылай таңбаны экранға шығару мүмкін емес. Ең маңызды тексеріс — <code>decoded</code> жолы бастапқы мәтінмен дәл сәйкес келуі. Токен/таңба қатынасы (мұнда 8/10) неғұрлым аз болса, сығу соғұрлым жақсы.</p>
+<div class="note tip"><strong>Жылдамдық</strong>
+BPE оқыту v0.5.1-ден бастап инкременталды: 29 МБ корпуста 1024 vocab шамамен 4 секундта үйретіледі.</div>
+</section>
+
+<!-- 5 -->
+<section id="model">
+<h2><span class="num">5</span>Модель өлшемі</h2>
+<div class="table-wrap"><table>
+<tr><th>Параметр</th><th>Әдепкі</th><th>Мағынасы және әсері</th></tr>
+<tr><td><code>--layers</code></td><td>2</td><td>Блоктар саны (L). Тереңдік: күрделірек заңдылықтар. Уақыт L-ге сызықтық өседі.</td></tr>
+<tr><td><code>--embd</code></td><td>64</td><td>Ені (D). Әр токеннің векторлық өлшемі. Параметр саны D²-қа пропорционал өседі.</td></tr>
+<tr><td><code>--heads</code></td><td>4</td><td>Attention head саны. <code>embd</code>-ке қалдықсыз бөлінуі керек. Head өлшемі = D / heads (әдетте 32–64).</td></tr>
+<tr><td><code>--block</code></td><td>64</td><td>Контекст ұзындығы (T): модель бір мезетте қанша токенді көреді. Attention құны T²-қа пропорционал.</td></tr>
+<tr><td><code>--dropout</code></td><td>0.1</td><td>Оқыту кезінде нейрондардың кездейсоқ бөлігін өшіреді. Overfitting-ке қарсы. Дерек көп болса, 0 қойыңыз.</td></tr>
+<tr><td><code>--norm</code></td><td>pre</td><td>LayerNorm орны. <code>pre</code> (GPT-2 сияқты) терең модельдерде тұрақтырақ. <code>post</code> — бастапқы Transformer нұсқасы.</td></tr>
+</table></div>
+
+<div class="card" id="paramCalc">
+  <h4>Параметр калькуляторы</h4>
+  <div class="sub">Формула кодпен дәл сәйкес келеді: тексерілген мысалдар — 932 608 (L4, D128, T64, V512) және 2 197 632 (L4, D192, T128, V1024).</div>
+  <div class="form">
+    <label>Қабат (L)<input type="number" id="pL" value="4" min="1"></label>
+    <label>Ені (D)<input type="number" id="pD" value="192" min="8" step="8"></label>
+    <label>Head<input type="number" id="pH" value="6" min="1"></label>
+    <label>Контекст (T)<input type="number" id="pT" value="128" min="8"></label>
+    <label>Vocab (V)<input type="number" id="pV" value="1024" min="2"></label>
+  </div>
+  <div class="result">
+    <div class="stat"><div class="k">Барлық параметр</div><div class="v" id="pTotal">–</div></div>
+    <div class="stat"><div class="k">Блоктарда</div><div class="v" id="pBlocks">–</div></div>
+    <div class="stat"><div class="k">Embedding + шығыс</div><div class="v" id="pEmb">–</div></div>
+    <div class="stat"><div class="k">Ұсынылатын дерек</div><div class="v" id="pData">–</div></div>
+  </div>
+  <p id="pWarn" style="margin:10px 0 0;color:var(--warn);font-size:14px"></p>
+</div>
+<details><summary>Формула</summary>
+<p>Бір блок: Q, K, V және шығыс проекциясы — 4·(D² + D). Feed-forward (D → 4D → D) — 8D² + 5D. Екі LayerNorm — 4D. Барлығы <strong>12D² + 13D</strong>.</p>
+<p>Модель: L·(12D² + 13D) + V·D (токен embedding) + T·D (орын embedding) + 2D (соңғы LayerNorm) + V·D (bias-сыз <code>lm_head</code>).</p>
+</details>
+
+<h3>Өлшемді қалай таңдау керек</h3>
+<ul>
+  <li><strong>Енін тереңдіктен бұрын өсіріңіз.</strong> Шағын модельдерде D=128–256 және L=4–6 жақсы нәтиже береді.</li>
+  <li><strong>Контекст.</strong> byte-bpe 1024 болса, бір токен ≈ 2.4 таңба. Сонда T=128 шамамен 300 таңба, яғни бір-екі сөйлем.</li>
+  <li><strong>Уақытқа қараңыз.</strong> Модельді екі есе үлкейтсеңіз, бір қадам да шамамен екі есе баяулайды. Ал модель дұрыс үйренуі үшін қадам саны да көбеюі керек.</li>
+</ul>
+</section>
+
+<!-- 6 -->
+<section id="hparams">
+<h2><span class="num">6</span>Оқыту параметрлері</h2>
+<div class="table-wrap"><table>
+<tr><th>Параметр</th><th>Әдепкі</th><th>Не үшін</th></tr>
+<tr><td><code>--steps</code></td><td>1000</td><td>Оптимизация қадамдарының саны. Модель барлығы steps × batch × block токен көреді.</td></tr>
+<tr><td><code>--batch</code></td><td>16</td><td>Бір қадамдағы үзінділер саны. Үлкен batch градиентті тұрақтырақ етеді, бірақ қадамды баяулатады.</td></tr>
+<tr><td><code>--lr</code></td><td>3e-3</td><td>Ең жоғары learning rate: бір қадамда параметрлер қаншалықты өзгереді.</td></tr>
+<tr><td><code>--min-lr</code></td><td>3e-4</td><td>Cosine кестесінің соңындағы lr.</td></tr>
+<tr><td><code>--warmup</code></td><td>100</td><td>lr 0-ден <code>--lr</code>-ге дейін сызықтық өсетін қадамдар саны.</td></tr>
+<tr><td><code>--weight-decay</code></td><td>0.01</td><td>AdamW салмақтарды нөлге қарай сәл тартады. Бұл регуляризация.</td></tr>
+<tr><td><code>--clip</code></td><td>1.0</td><td>Градиент нормасының шегі (0 = өшірулі).</td></tr>
+<tr><td><code>--eval-interval</code></td><td>100</td><td>Әр N қадамда val loss есептеледі (8 кездейсоқ batch бойынша).</td></tr>
+<tr><td><code>--seed</code></td><td>42</td><td>Бастапқы салмақтар мен batch таңдауы. Бірдей seed бірдей нәтиже береді.</td></tr>
+<tr><td><code>--log</code></td><td>50</td><td>Әр N қадамда train loss басылады.</td></tr>
+</table></div>
+
+<h3>Learning rate кестесі</h3>
+<p>Кесте екі бөліктен тұрады. Алдымен <strong>warmup</strong>: lr сызықтық түрде өседі. Сосын <strong>cosine</strong>: lr <code>--min-lr</code>-ге дейін біртіндеп түседі.</p>
+<div class="card">
+  <h4>Кестені өзіңіз көріңіз</h4>
+  <div class="sub">Бұл <code>TrainConfig::learning_rate_at</code> функциясымен бірдей есептеледі.</div>
+  <div class="form">
+    <label>Қадам<input type="number" id="lSteps" value="8000" min="2"></label>
+    <label>Warmup<input type="number" id="lWarm" value="200" min="0"></label>
+    <label>lr<input type="text" id="lLr" value="3e-3"></label>
+    <label>min-lr<input type="text" id="lMin" value="1e-4"></label>
+  </div>
+  <svg class="chart" id="lrChart" viewBox="0 0 640 230" role="img" aria-label="Learning rate кестесінің графигі"></svg>
+</div>
+<div class="note why"><strong>Неге warmup?</strong>
+Оқытудың басында AdamW-тың моменттік бағалаулары әлі дәл емес, ал кездейсоқ салмақтардың градиенттері үлкен және ретсіз. Бірден үлкен lr берсе, модель тұрақсыз аймаққа «секіріп» кетуі мүмкін: loss күрт өседі немесе NaN болады. Warmup оптимизаторға алдымен бағытты табуға уақыт береді.</div>
+<div class="note why"><strong>Неге соңында lr азаяды?</strong>
+Үлкен lr жақсы аймақты тез табады, бірақ оның түбіне жете алмай, айналасында тербеліп жүреді. lr азайған сайын қадамдар нақтырақ болады да, loss тағы төмендейді. Соңғы қадамдарда val loss-тың айтарлықтай түсетіні сондықтан.</div>
+
+<h3>Learning rate-ті қалай таңдау керек</h3>
+<p>Ең сенімді әдіс — қысқа сынақ. Бірнеше lr-ді 300 қадамнан жүргізіп, val loss-ты салыстырыңыз. Қазақ моделінде нәтиже мынадай болды: 3e-3 → 4.79, 1.5e-3 → 4.86, 7e-4 → 5.15. Сондықтан 3e-3 таңдалды. Қысқа сынақ үлкен lr-ге сәл артықшылық беретінін ескеріңіз.</p>
+<ul>
+  <li>Loss басында өсіп кетсе немесе NaN болса: lr-ді 2–3 есе азайтыңыз немесе warmup-ты ұзартыңыз.</li>
+  <li>Loss өте баяу түссе және <code>|g|</code> кішкентай болса: lr-ді көбейтіп көріңіз.</li>
+  <li>Модель үлкейген сайын тұрақты lr әдетте кішірейеді.</li>
+</ul>
+
+<div class="note why"><strong>Неге gradient clipping?</strong>
+Кейде бір batch өте үлкен градиент береді (сирек токендер, ұзақ тәуелділіктер). Clipping жалпы норманы 1.0-ден асырмайды: бағыт сақталады, тек ұзындығы қысқарады. Бір нашар batch бүкіл оқытуды бұза алмайды. Логтағы <code>|g|</code> — clipping-ке дейінгі норма.</div>
+</section>
+
+<!-- 7 -->
+<section id="log">
+<h2><span class="num">7</span>Логты оқу</h2>
+<div class="code"><pre><span class="out">corpus: 65075 chars → 41757 tokens (vocab 512), model: 932608 parameters
+step     0  loss 6.4581  lr 6.00e-4  |g| 2.150
+step    10  loss 5.5597  lr 2.87e-3  |g| 0.536
+step    19  loss 5.4350  val 5.3268  lr 2.07e-3  |g| 0.755
+…
+done in 28.2s: final loss 5.2642, val 5.0984; saved to models/first</span></pre></div>
+<div class="table-wrap"><table>
+<tr><th>Өріс</th><th>Мағынасы</th></tr>
+<tr><td><code>corpus</code></td><td>Таңба мен токен саны. Олардың қатынасы токенизатордың сығу дәрежесін көрсетеді (мұнда 1.56 таңба/токен).</td></tr>
+<tr><td><code>loss</code></td><td>Осы қадамның batch-ындағы train loss. Шулы болады, сондықтан жалпы үрдісіне қараңыз.</td></tr>
+<tr><td><code>val</code></td><td>Модель көрмеген бөліктегі loss. Ең маңызды көрсеткіш осы.</td></tr>
+<tr><td><code>lr</code></td><td>Осы қадамдағы learning rate (кесте бойынша).</td></tr>
+<tr><td><code>|g|</code></td><td>Clipping-ке дейінгі градиент нормасы. Кенет күрт өссе, тұрақсыздықтың белгісі.</td></tr>
+</table></div>
+
+<div class="figure">
+<svg class="chart" viewBox="0 0 640 250" role="img" aria-label="Қалыпты оқыту мен overfitting-тің loss қисықтары">
+  <g id="lossDemo"></g>
+</svg>
+<figcaption>Сызба (нақты өлшем емес): сол жақта — қалыпты оқыту, train мен val бірге түседі; оң жақта — overfitting, val loss бір сәттен кейін өсе бастайды.</figcaption>
+</div>
+
+<h3>Диагноз</h3>
+<div class="table-wrap"><table>
+<tr><th>Көрініс</th><th>Себебі</th><th>Не істеу керек</th></tr>
+<tr><td>Train мен val бірге түсіп жатыр</td><td>Қалыпты жағдай</td><td>Оқытуды жалғастырыңыз, модельді үлкейтуге болады</td></tr>
+<tr><td>Train түсуде, val өсуде</td><td>Overfitting: дерек модельге аз</td><td>Кішірек модель, <code>--dropout 0.1–0.2</code>, көбірек дерек, азырақ қадам</td></tr>
+<tr><td>Екеуі де бір деңгейде тұрып қалды</td><td>Модель тым кішкентай немесе lr тым аз</td><td>Модельді үлкейтіңіз немесе lr-ді өсіріңіз</td></tr>
+<tr><td>Loss кенет өсті, <code>|g|</code> үлкен</td><td>lr тым үлкен</td><td>lr-ді азайтыңыз, warmup-ты ұзартыңыз</td></tr>
+<tr><td>Loss = NaN</td><td>Тұрақсыздық</td><td>lr-ді 3 есе азайтып, басынан бастаңыз</td></tr>
+</table></div>
+<div class="note warn"><strong>Val шулы</strong>
+Val тек 8 кездейсоқ batch бойынша бағаланады, сондықтан ±0.05 тербеліс қалыпты (қазақ моделінде соңғы бағалаулар 2.92–2.98 аралығында болды). Бір нүктеге емес, бірнеше бағалаудың үрдісіне қараңыз.</div>
+</section>
+
+<!-- 8 -->
+<section id="resume">
+<h2><span class="num">8</span>Сақтау және жалғастыру</h2>
+<p>Ұзақ оқыту үзілуі мүмкін: телефон ұйықтайды, батарея таусылады, процесс өлтіріледі. Сондықтан күй әр <code>--save-interval</code> қадамда (әдепкі 500) сақталады.</p>
+<div class="table-wrap"><table>
+<tr><th>Файл</th><th>Ішінде не бар</th></tr>
+<tr><td><code>config.json</code></td><td>Модель архитектурасы</td></tr>
+<tr><td><code>vocab.json</code></td><td>Токенизатор</td></tr>
+<tr><td><code>weights.bin</code></td><td>Салмақтар (формат <code>RGPT</code> v1)</td></tr>
+<tr><td><code>train_state.bin</code></td><td>Аяқталмаған оқыту: салмақтар, AdamW моменттері, барлық кездейсоқ генераторлар, параметрлер, корпустың fingerprint-і және checksum</td></tr>
+</table></div>
+<div class="code"><pre><span class="c"># үзілген оқытуды жалғастыру (сол корпуспен)</span>
+./target/release/rustgpt train --resume models/kk --data data/kkwiki.jsonl --key text --threads 4</pre></div>
+<div class="note why"><strong>Неге жалғастырылған оқыту дәл бірдей?</strong>
+<code>train_state.bin</code> оқытудың бүкіл күйін сақтайды, тіпті dropout пен batch таңдауының кездейсоқ генераторларын да. Сондықтан үзіліп, қайта жалғасқан оқыту үзіліссіз оқытумен <strong>бит-бітімен</strong> бірдей нәтиже береді. Бұл <code>resume_test.rs</code>-те тексеріледі. Сақтау атомды: файл алдымен уақытша жазылады, сосын ауыстырылады, сондықтан жазу кезінде үзілсе де ескі күй бүлінбейді.</div>
+<ul>
+  <li><code>--resume</code> кезінде тек <code>--data</code>, <code>--key</code>, <code>--save-interval</code>, <code>--log</code>, <code>--threads</code> беруге болады. Қалғаны сақталған күйден алынады.</li>
+  <li>Корпус өзгерсе, fingerprint сәйкес келмейді және жалғастыру қатемен тоқтайды. Бұл әдейі жасалған: басқа дерекпен жалғастыру «бірдей» оқыту болмайды.</li>
+  <li><code>--threads</code> санын өзгертуге болады: нәтиже ағын санына тәуелді емес.</li>
+</ul>
+</section>
+
+<!-- 9 -->
+<section id="generate">
+<h2><span class="num">9</span>Мәтін генерациялау</h2>
+<div class="code"><pre>./target/release/rustgpt generate --model models/kk --prompt "Алматы — " \
+  --tokens 300 --temperature 0.8 --top-p 0.9 --seed 7</pre></div>
+<p>Модель әр қадамда барлық токенге ықтималдық береді. Сүзгілер мына ретпен қолданылады: <strong>temperature → top-k → top-p → таңдау</strong>.</p>
+<div class="table-wrap"><table>
+<tr><th>Параметр</th><th>Не істейді</th><th>Қашан қолдану керек</th></tr>
+<tr><td><code>--temperature 0</code></td><td>Greedy: әрқашан ең ықтимал токен</td><td>Детерминирленген нәтиже керек болса. Бірақ жиі бір фразаны қайталап, тұйыққа тіреледі.</td></tr>
+<tr><td><code>--temperature 0.5–0.8</code></td><td>Үлестірімді «қайрайды»: ықтимал токендер басымырақ болады</td><td>Жинақы, сенімді мәтін</td></tr>
+<tr><td><code>--temperature 1.0+</code></td><td>Модельдің өз үлестірімі немесе одан да тегіс</td><td>Әртүрлілік, бірақ қате сөздер көбейеді</td></tr>
+<tr><td><code>--top-k 40</code></td><td>Тек ең ықтимал 40 токен қалады</td><td>Сирек «қоқыс» токендерді кесу</td></tr>
+<tr><td><code>--top-p 0.9</code></td><td>Жиынтық ықтималдығы 90%-ға жететін ең аз жиын қалады</td><td>top-k-ден икемдірек: модель сенімді болса, жиын кішкентай болады</td></tr>
+</table></div>
+<div class="note tip"><strong>Қайталаулар</strong>
+Шағын модельдер төмен temperature-де бір сөзді қайталайды (қазақ моделі t=0.5-те «министрлік, Президент» сөздерін қайталады). Temperature-ді 0.8–0.9-ға көтеріп, <code>--top-p 0.9</code> қосып көріңіз.</div>
+<p>Генерация KV cache пен арнайы <code>Decoder</code> арқылы жүреді: алдыңғы токендердің есептеулері қайта қолданылады. Сондықтан ол оқытудан әлдеқайда жылдам (шағын модельде 12–13 мың токен/с). Контекст <code>--block</code>-тан ұзарса, ең ескі токендер терезеден шығып қалады.</p>
+</section>
+
+<!-- 10 -->
+<section id="speed">
+<h2><span class="num">10</span>Жылдамдық: телефон мен компьютер</h2>
+<h3><code>--threads</code></h3>
+<p>Оқыту уақытының шамамен 65%-ы матрицалық көбейтуге (gemm) кетеді. <code>--threads N</code> осы көбейтінділерді N ағынға бөледі. Нәтиже ағын санына қарамастан бит-бітімен бірдей.</p>
+<div class="table-wrap"><table>
+<tr><th>Машина</th><th>Ұсыныс</th><th>Неге</th></tr>
+<tr><td>Телефон (Kryo 260: 4 үлкен + 4 кіші ядро)</td><td><code>--threads 4</code> немесе <code>0</code></td><td>Нақты оқыту 1.93× жылдамдады (rust-math v0.16.0, тұрақты ағындар пулы). Шағын модельде (D=64, B=4) пайдасы аз.</td></tr>
+<tr><td>Fedora (i3-1115G4, 2 ядро)</td><td>Үлкен модельге <code>--threads 2</code></td><td>D=256-да 1.35× жылдамдады. Кіші модельде пайдасы жоқ. v0.16.0 онда әлі өлшенген жоқ.</td></tr>
+</table></div>
+<div class="note why"><strong>Неге бұрын ағындар баяулататын?</strong>
+Android-тағы proot әр жүйелік шақыруды ұстап алады, сондықтан бір ағын туғызу шамамен 5 мс тұратын. Ал шағын модельдегі бір көбейтінді 1–3 мс. v0.16.0-де ағындар бір рет туғызылады және жұмыс күтіп spin жасайды: тапсырманы беру 1–40 мкс-қа дейін қысқарды. Бұл spin процессорды көбірек жүктейді: 4 ағында user time шамамен 2 есе көп, сондықтан батарея да тезірек таусылады.</div>
+
+<h3>Уақытты алдын ала бағалау</h3>
+<div class="code"><pre>./target/release/rustgpt benchmark --layers 4 --embd 192 --heads 6 --block 128 --batch 16 --threads 4
+<span class="out">model: 4 layers, 6 heads, width 192, context 128 → 1902720 parameters; matmul threads: 4, simd: neon
+forward+backward [B=16, T=128]:   3069.21 ms  (667 tokens/s)</span></pre></div>
+<div class="card">
+  <h4>Оқыту уақытының калькуляторы</h4>
+  <div class="sub">Бір қадамның уақытын <code>benchmark</code>-тың <code>forward+backward</code> жолынан алыңыз. AdamW және validation тағы ≈5–10% қосады.</div>
+  <div class="form">
+    <label>Қадам<input type="number" id="tSteps" value="8000" min="1"></label>
+    <label>Бір қадам, мс<input type="number" id="tMs" value="3069" min="1"></label>
+    <label>Batch<input type="number" id="tB" value="16" min="1"></label>
+    <label>Контекст (T)<input type="number" id="tT" value="128" min="1"></label>
+  </div>
+  <div class="result">
+    <div class="stat"><div class="k">Жалпы уақыт (≈ +8%)</div><div class="v" id="tTotal">–</div></div>
+    <div class="stat"><div class="k">Көрілетін токендер</div><div class="v" id="tTok">–</div></div>
+    <div class="stat"><div class="k">Жылдамдық</div><div class="v" id="tRate">–</div></div>
+  </div>
+</div>
+<div class="table-wrap"><table>
+<tr><th>Өлшем (2026-12-03, B=4, T=64)</th><th class="num">Оқыту, токен/с</th><th class="num">Генерация, токен/с</th></tr>
+<tr><td>Телефон, 2 қабат, D=64, 1 ағын</td><td class="num">≈ 5 000</td><td class="num">12–13 мың</td></tr>
+<tr><td>Телефон, 2 қабат, D=64, 4 ағын</td><td class="num">≈ 7 100</td><td class="num">12–13 мың</td></tr>
+<tr><td>Телефон, 4 қабат, D=128, 1 ағын</td><td class="num">≈ 990</td><td class="num">≈ 1 400</td></tr>
+<tr><td>Телефон, 4 қабат, D=128, 4 ағын</td><td class="num">≈ 1 600</td><td class="num">≈ 1 400</td></tr>
+</table></div>
+
+<h3>Телефонда ұзақ оқыту</h3>
+<ul>
+  <li><strong>Ұйқыдан қорғау.</strong> Termux-та (proot-тан тыс) <code>termux-wake-lock</code> командасын орындаңыз. Әйтпесе экран сөнгенде Android процесті баяулатып немесе тоқтатып тастайды.</li>
+  <li><strong>Зарядтағышқа қосыңыз.</strong> Процессор ұзақ уақыт толық жүктемеде жұмыс істейді.</li>
+  <li><strong>Қызу.</strong> Телефон қызса, жиілігін төмендетеді, сондықтан жылдамдық 1.5–2 есе түсуі мүмкін. Бұл қалыпты, ал үзілген оқытуды <code>--resume</code> жалғастырады.</li>
+  <li><strong>Жад.</strong> Телефон жады аз болса, своп қолданылады, сөйтіп бәрі баяулайды. Басқа қосымшаларды жабыңыз.</li>
+  <li><strong>Фонда жүргізу.</strong> Терминал жабылса да оқыту тоқтамауы үшін:
+<div class="code"><pre>nohup ./target/release/rustgpt train … --threads 4 > train.log 2>&1 &
+tail -f train.log   <span class="c"># логты қарау</span></pre></div></li>
+</ul>
+</section>
+
+<!-- 11 -->
+<section id="recipe">
+<h2><span class="num">11</span>Рецепт: қазақ Уикипедиясы</h2>
+<p>Бұл модель Fedora-да оқытылды. Оның деректері мен салмақтары (<code>data/</code>, <code>models/</code>) git-ке кірмейді, сондықтан тек сол машинада бар.</p>
+<div class="table-wrap"><table>
+<tr><th>Не</th><th>Мәні</th></tr>
+<tr><td>Корпус</td><td><code>kkwiki-20261201</code> (CC BY-SA), 9067 мақала, 16.0 млн таңба, 6.65 млн токен</td></tr>
+<tr><td>Токенизатор</td><td>byte-bpe, vocab 1024</td></tr>
+<tr><td>Модель</td><td>4 қабат, D=192, 6 head, T=128, dropout 0 → 2.2 млн параметр</td></tr>
+<tr><td>Оқыту</td><td>8000 қадам, B=16, lr 3e-3 → 1e-4, warmup 200</td></tr>
+<tr><td>Уақыт</td><td>Fedora, <code>--threads 2</code>: 59 мин. Телефонда, <code>--threads 4</code>: ≈ 7 сағат (бағалау)</td></tr>
+<tr><td>Нәтиже</td><td>val loss 2.98, perplexity ≈ 20, ≈ 1.8 бит/таңба</td></tr>
+</table></div>
+<div class="code"><pre>./target/release/rustgpt train --data data/kkwiki.jsonl --key text \
+  --tokenizer byte-bpe --vocab-size 1024 \
+  --layers 4 --embd 192 --heads 6 --block 128 --dropout 0 \
+  --steps 8000 --batch 16 --lr 3e-3 --min-lr 1e-4 --warmup 200 \
+  --eval-interval 500 --save-interval 500 --threads 4 --out models/kk</pre></div>
+<div class="note why"><strong>Неге dropout 0?</strong>
+Модель барлығы 8000 × 16 × 128 ≈ 16 млн токен көреді, яғни корпусты шамамен 2.5 рет қана айналады. Ал train мен val арасындағы айырма кішкентай болды. Overfitting жоқ кезде dropout тек оқытуды баяулатады. Модельдің шегі — оның өлшемі мен оқыту ұзақтығы.</div>
+<p><strong>Нәтиженің сапасы.</strong> Сөздер мен қосымшалар негізінен дұрыс, модель энциклопедиялық стильді үйренген. Бірақ мағына байланыспайды, ал фактілер ойдан шығарылған. 2 млн параметрлі модельден мұнан артығын күтуге болмайды.</p>
+<p><strong>Келесі қадамдар:</strong> модельді үлкейту (мысалы, D=256, L=6), толық корпусты (96 млн таңба) пайдалану, қадам санын көбейту.</p>
+<h3>Басқалармен салыстыру: Tiny Shakespeare</h3>
+<p>Шағын модельдер үшін ең танымал ашық эталон — Karpathy-дің <a href="https://github.com/karpathy/char-rnn">Tiny Shakespeare</a> корпусы (1.1 МБ, 65 таңба). <a href="https://github.com/karpathy/nanoGPT">nanoGPT</a> осы корпуста CPU-ға арналған шағын конфигурацияның нәтижесін жариялаған. Біз дәл сол гиперпараметрлерді қолдандық:</p>
+<div class="code"><pre>curl -LO https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
+./target/release/rustgpt train --data input.txt --tokenizer char \
+  --layers 4 --heads 4 --embd 128 --block 64 --dropout 0 --batch 12 \
+  --steps 2000 --lr 1e-3 --min-lr 1e-4 --warmup 100 --weight-decay 0.1 \
+  --eval-interval 250 --threads 4 --out models/shakespeare</pre></div>
+<div class="table-wrap"><table>
+<tr><th>Модель</th><th class="num">Параметр</th><th class="num">val loss</th><th>Уақыт</th></tr>
+<tr><td>nanoGPT «baby GPT» (PyTorch, MacBook CPU)</td><td class="num">≈ 0.80 млн</td><td class="num">1.88</td><td>≈ 3 мин</td></tr>
+<tr><td><strong>RustGPT</strong> (телефон, 4 ағын)</td><td class="num">0.82 млн</td><td class="num"><strong>1.79</strong></td><td>19 мин</td></tr>
+<tr><td>nanoGPT GPU нұсқасы (6×384, T=256)</td><td class="num">10.7 млн</td><td class="num">1.47</td><td>≈ 3 мин (A100)</td></tr>
+</table></div>
+<p><strong>Айырма неден?</strong> Біз инициализацияны nanoGPT-тағыдай (GPT-2 тәсілі: барлық салмақ N(0, 0.02), residual проекциялары 1/√(2L)-ге кішірейтілген) етіп көрдік. Нәтиже дәл <strong>1.878</strong> болды. Яғни айырманың себебі инициализацияда. Біздің Xavier инициализациясы басында «сенімді қате» болжам жасайды (бастапқы loss 5.22, ал ln 65 = 4.17), бірақ бұл соңғы нәтижеге зиян келтірмейді. Тек шығыс қабатын кішірейту бастапқы loss-ты 4.19-ға түсірді, ал соңғы val 1.802 болды (айырма шу деңгейінде). Сондықтан Xavier қалды.</p>
+<p>Біздің 1.79 — val бөлігінің барлық 111 488 таңбасы бойынша есептелген. nanoGPT-тың 1.88-і 20 кездейсоқ batch бойынша. Айырмашылықтар: nanoGPT-та embedding пен шығыс салмақтары ортақ, bias жоқ, β2 = 0.99, ал weight decay тек 2D салмақтарға қолданылады. Сапасы бірдей деңгейде, ал жылдамдыққа келсек, телефон PyTorch пен ноутбуктен баяу. Үлгі (temperature 0.8):</p>
+<div class="code"><pre><span class="out">ROMEO:
+No, a loves, my lady's lettly the dend,
+And me will wonder's know thou hadd yurn?
+You more stround be husband to me.</span></pre></div>
+
+</section>
+
+<!-- 12 -->
+<section id="experiments">
+<h2><span class="num">12</span>Эксперимент жүргізу тәртібі</h2>
+<ol class="steps">
+  <li><strong>Тізбекті тексеріңіз.</strong> Кішкентай модельді 200 қадам оқытыңыз. Loss ln(V)-дан басталып, төмендеуі керек.</li>
+  <li><strong>Overfit тесті.</strong> Шағын мәтінге (мысалы, 10 КБ) модельді әдейі жаттатыңыз. Train loss 1-ден төмен түспесе, кодта немесе параметрлерде қате бар.</li>
+  <li><strong>lr іздеу.</strong> 3–4 lr-ді 300 қадамнан салыстырыңыз (мысалы, 1e-3, 2e-3, 3e-3, 6e-3).</li>
+  <li><strong>Өлшемді таңдаңыз.</strong> Калькулятормен параметр мен уақытты есептеңіз. Деректен көп параметр алмаңыз.</li>
+  <li><strong>Толық оқыту.</strong> <code>--save-interval</code> және <code>nohup</code> қолданыңыз. Val-ды бақылап отырыңыз.</li>
+  <li><strong>Жазып алыңыз.</strong> Әр эксперименттің командасын, нәтижесін және уақытын сақтаңыз. Бір мезгілде тек бір параметрді өзгертіңіз, сонда не әсер еткенін білесіз.</li>
+</ol>
+<div class="note warn"><strong>Салыстыру ережесі</strong>
+Телефонда жылдамдықты әртүрлі уақыттағы жүгірістер арасында салыстыруға болмайды: қызу мен своп нәтижені өзгертеді. А мен Б нұсқаларын кезекпен (А, Б, А, Б) жүргізіп, ең жақсы нәтижені алыңыз.</div>
+</section>
+
+<!-- 13 -->
+<section id="trouble">
+<h2><span class="num">13</span>Ақаулар және шешімдер</h2>
+<details><summary><code>holds an unfinished run</code></summary>
+<p><code>--out</code> қалтасында аяқталмаған оқыту бар (<code>train_state.bin</code>). Оны ұмытып, үстінен жазып жібермеу үшін бағдарлама тоқтайды. Не <code>--resume ҚАЛТА</code> арқылы жалғастырыңыз, не басқа <code>--out</code> таңдаңыз.</p></details>
+<details><summary>Корпус fingerprint-і сәйкес емес</summary>
+<p><code>--resume</code> кезінде <code>--data</code> және <code>--key</code> бастапқы оқытудағыдай болуы керек, ал файл өзгермеуі керек.</p></details>
+<details><summary>Деректер жеткіліксіз (<code>Data</code> қатесі)</summary>
+<p>Корпустың val бөлігі (соңғы 10%) кемінде <code>block + 1</code> токеннен тұруы керек. Деректі көбейтіңіз немесе <code>--block</code>-ты азайтыңыз.</p></details>
+<details><summary><code>heads</code> бөлінбейді</summary>
+<p><code>--embd</code> <code>--heads</code>-қа қалдықсыз бөлінуі керек (мысалы, 192 / 6 = 32).</p></details>
+<details><summary>Жинау кезінде жад жетпеді немесе тест бинарийі segfault береді</summary>
+<p>Телефонда release LTO жадты көп алады:</p>
+<div class="code"><pre>CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo build -p rust-gpt --release --bin rustgpt</pre></div>
+<p>Жад жетпей үзілген линковка бүлінген бинарий қалдыруы мүмкін. Ол бинарийді <code>target/debug/deps</code>-тан өшіріп, қайта жинаңыз.</p></details>
+<details><summary>Генерацияланған мәтін мағынасыз</summary>
+<p>Оқыту аз болды (val loss әлі жоғары) немесе модель тым кішкентай. Салыстыру үшін: қазақ моделінде val loss 4.5 болғанда (500-қадам) мәтін әлі бұрмаланған еді, ал 2.98-де сөздер негізінен дұрыс шықты. Temperature-ді 0.7-ге түсіріп көріңіз.</p></details>
+<details><summary>Ағындар жылдамдатпайды</summary>
+<p>Модель тым шағын (D=64, B=4). Көбейтінділер кішкентай, сондықтан ағындарды үйлестіру уақыты пайдадан асып кетеді. <code>benchmark</code> арқылы 1 мен 4 ағынды кезектестіріп өлшеңіз.</p></details>
+</section>
+
+<!-- 14 -->
+<section id="glossary">
+<h2><span class="num">14</span>Сөздік</h2>
+<div class="table-wrap"><table>
+<tr><th>Термин</th><th>Түсініктеме</th></tr>
+<tr><td>Токен</td><td>Модельдің мәтін бірлігі: таңба, сөз бөлігі немесе байт тіркесі.</td></tr>
+<tr><td>Embedding</td><td>Токенді D өлшемді векторға айналдыратын, оқытылатын кесте.</td></tr>
+<tr><td>Attention</td><td>Әр позиция алдыңғы позициялардың қайсысына «назар аудару» керегін өзі шешеді.</td></tr>
+<tr><td>Logits</td><td>Softmax-қа дейінгі өңделмеген ұпайлар.</td></tr>
+<tr><td>Loss (cross-entropy)</td><td>Дұрыс токен ықтималдығының теріс логарифмі. Неғұрлым төмен болса, соғұрлым жақсы.</td></tr>
+<tr><td>Градиент</td><td>Loss-тың параметр бойынша туындысы: параметрді қай бағытта өзгерту керек.</td></tr>
+<tr><td>AdamW</td><td>Әр параметрге бейімделген қадам жасайтын оптимизатор. Weight decay-ді градиенттен бөлек қолданады.</td></tr>
+<tr><td>Batch</td><td>Бір қадамда бірге өңделетін мысалдар.</td></tr>
+<tr><td>Epoch</td><td>Корпусты бір рет толық айналып өту.</td></tr>
+<tr><td>Overfitting</td><td>Модель жалпы заңдылықты емес, оқыту мәтінін жаттап алады.</td></tr>
+<tr><td>Perplexity</td><td>e<sup>loss</sup>: модельдің әр қадамдағы «таңдау нұсқаларының» тиімді саны.</td></tr>
+<tr><td>KV cache</td><td>Генерация кезінде алдыңғы токендердің key/value мәндерін сақтап, қайта есептемеу.</td></tr>
+</table></div>
+</section>
+
+<footer>
+  RustGPT — Rust-та нөлден жазылған GPT, тек std. Бұл бетті жергілікті серверде ашу:
+  <code>python3 -m http.server 8000 -d docs/guide</code>, сосын браузерде <code>http://localhost:8000</code>.
+</footer>
+</div>
+</main>
+</div>
+<button class="icon-btn backtop" id="backTop" aria-label="Жоғарыға">↑ Жоғары</button>
+
+<script>
+(function () {
+  "use strict";
+  var root = document.documentElement;
+  // Theme
+  try { var saved = localStorage.getItem("rgpt-theme"); if (saved) root.setAttribute("data-theme", saved); } catch (e) {}
+  document.getElementById("themeBtn").addEventListener("click", function () {
+    var dark = root.getAttribute("data-theme") ? root.getAttribute("data-theme") === "dark"
+      : window.matchMedia("(prefers-color-scheme: dark)").matches;
+    var next = dark ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try { localStorage.setItem("rgpt-theme", next); } catch (e) {}
+    drawAll();
+  });
+
+  // Mobile menu
+  var menuBtn = document.getElementById("menuBtn");
+  function setNav(open) { document.body.classList.toggle("nav-open", open); menuBtn.setAttribute("aria-expanded", open); }
+  menuBtn.addEventListener("click", function () { setNav(!document.body.classList.contains("nav-open")); });
+  document.getElementById("scrim").addEventListener("click", function () { setNav(false); });
+  document.querySelectorAll("nav.toc a").forEach(function (a) { a.addEventListener("click", function () { setNav(false); }); });
+
+  // Scroll spy, progress, back to top
+  var links = Array.prototype.slice.call(document.querySelectorAll("nav.toc a"));
+  var sections = links.map(function (a) { return document.querySelector(a.getAttribute("href")); });
+  var progress = document.getElementById("progress"), backTop = document.getElementById("backTop");
+  function onScroll() {
+    var y = window.scrollY, h = document.documentElement.scrollHeight - window.innerHeight;
+    progress.style.width = (h > 0 ? (y / h) * 100 : 0) + "%";
+    backTop.classList.toggle("show", y > 800);
+    var current = 0;
+    sections.forEach(function (s, i) { if (s && s.getBoundingClientRect().top < 120) current = i; });
+    links.forEach(function (a, i) { a.classList.toggle("active", i === current); });
+  }
+  window.addEventListener("scroll", onScroll, { passive: true });
+  backTop.addEventListener("click", function () { window.scrollTo({ top: 0 }); });
+
+  // Copy buttons
+  document.querySelectorAll("pre").forEach(function (pre) {
+    var wrap = pre.parentElement;
+    if (!wrap.classList.contains("code")) return;
+    if (pre.querySelector(".out") && !pre.textContent.trim().split("\n")[0].match(/^\.\/|^cargo|^nohup|^CARGO|^shuf|^python/)) return;
+    var b = document.createElement("button");
+    b.className = "icon-btn copy"; b.textContent = "Көшіру";
+    b.addEventListener("click", function () {
+      var clone = pre.cloneNode(true);
+      clone.querySelectorAll(".out, .c").forEach(function (n) { n.remove(); });
+      var text = clone.textContent.replace(/[ \t]+$/gm, "").trim();
+      var done = function () { b.textContent = "Көшірілді ✓"; setTimeout(function () { b.textContent = "Көшіру"; }, 1500); };
+      if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
+      function fallback() {
+        var ta = document.createElement("textarea"); ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); done(); } catch (e) {} ta.remove();
+      }
+    });
+    wrap.appendChild(b);
+  });
+
+  function css(name) { return getComputedStyle(root).getPropertyValue(name).trim(); }
+  function num(id) { var v = parseFloat(document.getElementById(id).value); return isFinite(v) ? v : 0; }
+  function fmtInt(n) { return Math.round(n).toLocaleString("ru-RU"); }
+  function fmtShort(n) {
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + " млрд";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + " млн";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + " мың";
+    return String(Math.round(n));
+  }
+  var SVGNS = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, text) {
+    var e = document.createElementNS(SVGNS, tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (text != null) e.textContent = text;
+    return e;
+  }
+
+  // Parameter calculator (matches Gpt::num_parameters)
+  function params() {
+    var L = num("pL"), D = num("pD"), H = num("pH"), T = num("pT"), V = num("pV");
+    var blocks = L * (12 * D * D + 13 * D), emb = 2 * V * D + T * D + 2 * D;
+    var total = blocks + emb;
+    document.getElementById("pTotal").textContent = fmtShort(total);
+    document.getElementById("pBlocks").textContent = fmtShort(blocks);
+    document.getElementById("pEmb").textContent = fmtShort(emb);
+    document.getElementById("pData").innerHTML = "≥ " + fmtShort(20 * total) + " <small>токен</small>";
+    var warn = "";
+    if (H > 0 && D % H !== 0) warn = "Ескерту: D (" + D + ") head санына (" + H + ") қалдықсыз бөлінбейді — модель құрылмайды.";
+    else if (H > 0 && D / H < 16) warn = "Head өлшемі " + (D / H) + " — тым кішкентай; әдетте 32–64.";
+    document.getElementById("pWarn").textContent = warn;
+  }
+  ["pL", "pD", "pH", "pT", "pV"].forEach(function (id) { document.getElementById(id).addEventListener("input", params); });
+
+  // Learning-rate schedule (matches TrainConfig::learning_rate_at)
+  function lrAt(step, steps, warm, lr, min) {
+    if (step < warm) return lr * (step + 1) / warm;
+    var decay = Math.max(steps - warm, 1), p = Math.min((step - warm) / decay, 1);
+    return min + (lr - min) * 0.5 * (1 + Math.cos(Math.PI * p));
+  }
+  function drawLr() {
+    var svg = document.getElementById("lrChart");
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    var steps = Math.max(2, Math.round(num("lSteps"))), warm = Math.max(0, Math.round(num("lWarm")));
+    var lr = parseFloat(document.getElementById("lLr").value), min = parseFloat(document.getElementById("lMin").value);
+    if (!(lr > 0) || !(min >= 0) || min > lr) {
+      svg.appendChild(el("text", { x: 320, y: 115, "text-anchor": "middle", fill: css("--warn"), "font-size": 15 }, "Керек: 0 ≤ min-lr ≤ lr"));
+      return;
+    }
+    var W = 640, Hh = 230, l = 62, r = 16, t = 14, b = 40, pw = W - l - r, ph = Hh - t - b;
+    var grid = css("--grid"), muted = css("--muted");
+    for (var i = 0; i <= 4; i++) {
+      var y = t + ph - (ph * i / 4);
+      svg.appendChild(el("line", { x1: l, x2: W - r, y1: y, y2: y, stroke: grid }));
+      svg.appendChild(el("text", { x: l - 8, y: y + 4, "text-anchor": "end", "font-size": 12, fill: muted }, (lr * i / 4).toExponential(1)));
+    }
+    for (var j = 0; j <= 4; j++) {
+      var x = l + pw * j / 4;
+      svg.appendChild(el("text", { x: x, y: Hh - 18, "text-anchor": "middle", "font-size": 12, fill: muted }, fmtInt(steps * j / 4)));
+    }
+    svg.appendChild(el("text", { x: l + pw / 2, y: Hh - 2, "text-anchor": "middle", "font-size": 12, fill: muted }, "қадам"));
+    var n = Math.min(steps, 400), d = "";
+    for (var k = 0; k <= n; k++) {
+      var s = Math.min(steps - 1, Math.round((steps - 1) * k / n));
+      var v = lrAt(s, steps, warm, lr, min);
+      d += (k ? "L" : "M") + (l + pw * s / (steps - 1)).toFixed(1) + " " + (t + ph - ph * v / lr).toFixed(1);
+    }
+    if (warm > 0 && warm < steps) {
+      var wx = l + pw * warm / (steps - 1);
+      svg.appendChild(el("rect", { x: l, y: t, width: Math.max(0, wx - l), height: ph, fill: css("--accent-soft") }));
+      svg.appendChild(el("text", { x: Math.min(wx + 6, W - r - 60), y: t + 16, "font-size": 12, fill: css("--accent") }, "warmup " + warm));
+    }
+    svg.appendChild(el("path", { d: d, fill: "none", stroke: css("--chart-1"), "stroke-width": 2.5, "stroke-linejoin": "round" }));
+  }
+  ["lSteps", "lWarm", "lLr", "lMin"].forEach(function (id) { document.getElementById(id).addEventListener("input", drawLr); });
+
+  // Illustrative loss curves
+  function drawLossDemo() {
+    var g = document.getElementById("lossDemo");
+    while (g.firstChild) g.removeChild(g.firstChild);
+    var muted = css("--muted"), grid = css("--grid"), c1 = css("--chart-1"), c2 = css("--chart-2");
+    function panel(x0, title, val) {
+      var w = 290, h = 170, t = 30;
+      g.appendChild(el("text", { x: x0, y: 16, "font-size": 13, "font-weight": 600, fill: css("--text") }, title));
+      g.appendChild(el("line", { x1: x0, x2: x0, y1: t, y2: t + h, stroke: grid }));
+      g.appendChild(el("line", { x1: x0, x2: x0 + w, y1: t + h, y2: t + h, stroke: grid }));
+      g.appendChild(el("text", { x: x0 + w, y: t + h + 16, "text-anchor": "end", "font-size": 12, fill: muted }, "қадам →"));
+      var tr = "", va = "";
+      for (var i = 0; i <= 60; i++) {
+        var p = i / 60, train = 6.2 * Math.exp(-3.2 * p) + 2.6 - (val ? 1.0 * p : 0);
+        var v = val ? (p < 0.4 ? train + 0.08 : train + 0.08 + 3.2 * (p - 0.4) * (p - 0.4) + 1.0 * (p - 0.4)) : train + 0.12;
+        var X = x0 + w * p, Y1 = t + h - (train - 1) / 7.6 * h, Y2 = t + h - (v - 1) / 7.6 * h;
+        tr += (i ? "L" : "M") + X.toFixed(1) + " " + Y1.toFixed(1);
+        va += (i ? "L" : "M") + X.toFixed(1) + " " + Y2.toFixed(1);
+      }
+      g.appendChild(el("path", { d: tr, fill: "none", stroke: c1, "stroke-width": 2.2 }));
+      g.appendChild(el("path", { d: va, fill: "none", stroke: c2, "stroke-width": 2.2, "stroke-dasharray": "6 4" }));
+    }
+    panel(20, "Қалыпты", false);
+    panel(340, "Overfitting", true);
+    g.appendChild(el("line", { x1: 20, x2: 44, y1: 236, y2: 236, stroke: c1, "stroke-width": 2.2 }));
+    g.appendChild(el("text", { x: 50, y: 240, "font-size": 12, fill: muted }, "train loss"));
+    g.appendChild(el("line", { x1: 140, x2: 164, y1: 236, y2: 236, stroke: c2, "stroke-width": 2.2, "stroke-dasharray": "6 4" }));
+    g.appendChild(el("text", { x: 170, y: 240, "font-size": 12, fill: muted }, "val loss"));
+  }
+
+  // Training-time estimate
+  function timeCalc() {
+    var steps = num("tSteps"), ms = num("tMs"), B = num("tB"), T = num("tT");
+    var sec = steps * ms / 1000 * 1.08, h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+    document.getElementById("tTotal").innerHTML = h > 0 ? h + " <small>сағ</small> " + m + " <small>мин</small>" : m + " <small>мин</small>";
+    document.getElementById("tTok").textContent = fmtShort(steps * B * T);
+    document.getElementById("tRate").innerHTML = (ms > 0 ? fmtInt(B * T / (ms / 1000)) : "–") + " <small>токен/с</small>";
+  }
+  ["tSteps", "tMs", "tB", "tT"].forEach(function (id) { document.getElementById(id).addEventListener("input", timeCalc); });
+
+  function drawAll() { drawLr(); drawLossDemo(); }
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", drawAll);
+  params(); timeCalc(); drawAll(); onScroll();
+})();
+</script>
+</body>
+</html>

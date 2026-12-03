@@ -10,7 +10,7 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 
 | Crate | Мазмұны | Күйі |
 |---|---|---|
-| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.15.0 (+ NEON және AVX2 FMA matmul/GEMV, slice BLAS) |
+| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.16.0 (+ NEON және AVX2 FMA matmul/GEMV, slice BLAS, ағындар пулы) |
 | `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW, `clip_grad_norm`) | ✅ v0.10.0 (2–5-этаптар, `no_grad`, fused операциялар) |
 | `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.5.1 (6–20-этаптар, `Decoder`, byte-level BPE) |
 
@@ -47,6 +47,14 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 cargo build --release -p rust-gpt
 ./target/release/rustgpt train --data corpus.txt --out model --steps 2000
 ./target/release/rustgpt generate --model model --prompt "Бір күні " --tokens 300
+```
+
+## Оқыту нұсқаулығы
+
+Модельді қалай оқыту керек және неге солай істелетіні егжей-тегжейлі түсіндірілген веб бет: `docs/guide/index.html`. Компьютерде де, телефонда да оқуға ыңғайлы, интернетсіз ашылады.
+
+```sh
+python3 -m http.server 8000 -d docs/guide   # сосын браузерде http://localhost:8000
 ```
 
 ## Іске қосу

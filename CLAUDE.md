@@ -20,7 +20,7 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.15.0 is done (v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.16.0 is done (v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
@@ -54,8 +54,11 @@ v0.1.0 deliberately had no arithmetic.
   mid-run checkpoints and `train --resume`.
 - `rust-gpt` v0.5.1: incremental BPE training (≈50×) and cached encoding. Merges must stay
   identical to `learn_merges_reference` in `bpe.rs`: saved vocabularies depend on it.
-- The proposed next work is a larger model on the Kazakh corpus (SPEC §5b).
-  Confirm the direction with the user before starting.
+- **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
+  (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh) with a pure-Rust, std-only engine,
+  later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
+  accept "impossible" for pure-Rust, resource-efficient models: plan within Rust.
+  Next stage to implement: L1 (safetensors reader, streaming conversion).
 
 ## Commands
 
@@ -87,8 +90,11 @@ The user works on two machines.
 ## `unsafe` policy
 
 - `unsafe` is allowed **only** in `crates/rust-math/src/simd.rs` (the user approved it on
-  2026-12-02). Every `unsafe` block carries a `// SAFETY:` comment, and all bounds are
-  checked with `assert!` in safe code before entering it.
+  2026-12-02) and in the `pool` module of `crates/rust-math/src/parallel.rs` (approved
+  2026-12-03, one block that erases a job's lifetime). Every `unsafe` block carries a
+  `// SAFETY:` comment, and all bounds are checked with `assert!` in safe code before
+  entering it. Diagnostic tools that need `unsafe` (e.g. a counting `GlobalAlloc`) live
+  outside the repository.
 - Never add SIMD code for a target you cannot compile and run here. x86_64 (AVX2) must be
   written and tested on Fedora (`cargo test` with `simd` on, plus `tests/simd_test.rs`).
 - SIMD `f32` results need not be bit-identical to the portable kernel (FMA), but they must
@@ -163,11 +169,18 @@ The user works on two machines.
 
 ## Performance notes (measure, don't assume)
 
-- On this Android/proot phone, threads make the model **slower** even when isolated
-  matmuls get faster. Spawning a thread costs about 0.5 ms, and every syscall is
-  ptrace-trapped. `available_parallelism()` is cached for this reason. Keep
-  `DEFAULT_THREADS = 1` unless an end-to-end model benchmark (`rustgpt benchmark`)
-  shows a real gain.
+- On this Android/proot phone every syscall is ptrace-trapped: `thread::scope` with three
+  threads costs ≈ 5 ms, a Condvar wake-up 0.5–1.4 ms, a spinning hand-over 1–40 µs. This
+  is why `--threads 4` used to make the model 4× slower, and why matmul (v0.16.0) uses a
+  persistent pool whose workers spin for `pool::SPIN` (10 ms) before sleeping. Never put a
+  futex (contended mutex, condvar, spawn) on the per-product path. The pool has at most
+  `cores - 1` workers; more spinning threads than cores only take turns.
+  With the pool, 4 threads train a 4-layer D=128 model 1.9× faster on the phone
+  (bit-identical weights). `DEFAULT_THREADS` is still 1: change it only after measuring
+  real `train` runs on both machines (Fedora has not run v0.16.0 yet).
+- The phone (Kryo 260, 4 big + 4 little cores) schedules a single thread on a big core;
+  the little cores are 2× slower. `available_parallelism()` reports 6 or 8 there,
+  varying between runs.
 - The phone swaps under memory pressure, which makes timings drift between runs. Compare
   A/B **within one process** (or in back-to-back runs), never against numbers from earlier.
 - Android's allocator (scudo) is slow, so a `Tensor::new` costs about 1.4 µs for tiny
@@ -214,17 +227,28 @@ The user works on two machines.
 - `rustgpt benchmark` on glibc is dominated by page faults (heap trimmed on every graph
   drop), and changes of allocation pattern move it either way. Compare real `train` runs
   (user time), or set `MALLOC_TRIM_THRESHOLD_` and `MALLOC_MMAP_THRESHOLD_` very high.
-- The phone has not yet run v0.13.0–v0.15.0 (`cargo test`, `profile_ops`): do that first there.
+- The phone ran v0.13.0–v0.15.0 on 2026-12-03: `cargo test`, clippy and doc are clean.
+  `profile_ops` (warm): matmul 33M MAC 10.0 ms, gelu [4,128,512] 4.45 ms, softmax
+  [4,4,128,128] 4.78 ms, bwd matmul 30.3 ms, bwd softmax 8.0 ms.
+- Weight init (Tiny Shakespeare, nanoGPT's baby-GPT config, full val): Xavier 1.790,
+  GPT-2 init (N(0, 0.02), residual proj /√(2L)) 1.878, lm_head-only N(0, 0.02) 1.802.
+  The high initial loss (5.2 vs ln 65 = 4.17) is harmless; keep Xavier unless a new
+  measurement says otherwise.
+- Training step profile on the phone (4 layers, D=128, T=64, B=16, V=1024, 1 thread):
+  forward 35%, backward 59%, AdamW 3%, clip 1%, graph drop 2%. The allocator takes < 7%
+  (≈ 8000 allocations per step); gemm ≈ 65%.
 
 ## Known open items
 
 - `parallel::MACS_PER_NS = 2.0` was tuned for the phone. With AVX2 (≈ 50) automatic mode
-  overestimates the serial time. It has no effect while calibration picks one thread.
+  overestimates the serial time. On the phone, automatic mode now picks all cores.
 - `Matrix::transpose` costs about 10 ns per element on the phone even though it is tiled.
   The cause has not been investigated.
 - Performance: on the phone, a 4-layer D=64 GPT forward + backward pass at B=4, T=32
-  takes about 100 ms. Through `rustgpt benchmark`, a 2-layer model with D=64 and T=64
-  reaches about 2000 tokens/s for training and about 350 tokens/s for generation. Single-threaded gemm and the per-op tensor allocations dominate.
+  takes about 100 ms. Through `rustgpt benchmark` (2026-12-03, v0.5.1), a 2-layer model
+  with D=64 and T=64 reaches about 5000 tokens/s for training and 12–13k tokens/s for
+  decoder generation. 4 layers, D=128: about 975 tokens/s training, 1400 tokens/s
+  generation. `--threads 4` is 4× slower there (240 tokens/s). Single-threaded gemm and the per-op tensor allocations dominate.
   Single-threaded by default; see the performance notes.
 - `kernels::dot`/`gemm_acc` accumulate in `T`, while the reductions accumulate in `f64`.
   This is fine for now; revisit it if long `f32` dot products turn out to be inaccurate.
