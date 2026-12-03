@@ -13,7 +13,7 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 | `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.16.0 (+ NEON және AVX2 FMA matmul/GEMV, slice BLAS, ағындар пулы) |
 | `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW, `clip_grad_norm`) | ✅ v0.10.0 (2–5-этаптар, `no_grad`, fused операциялар) |
 | `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.5.1 (6–20-этаптар, `Decoder`, byte-level BPE) |
-| `crates/rust-llm`  | ашық модельдерді (Qwen3) таза Rust-та іске қосу: safetensors, `.rglm` форматы, `rustllm` CLI | 🚧 v0.1.0 (L1: салмақ файлдары) |
+| `crates/rust-llm`  | ашық модельдерді (Qwen3) таза Rust-та іске қосу: safetensors, `.rglm` форматы, `rustllm` CLI | 🚧 v0.2.0 (L1 салмақтар, L2 tokenizer) |
 
 ## Жол картасы
 

@@ -118,3 +118,67 @@ fn human_sizes_in_reports() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("1.2 MB"), "{text}");
 }
+
+#[test]
+fn parses_tokenize() {
+    use rust_llm::cli::Input;
+    assert_eq!(
+        parse(&args("tokenize --tokenizer t.json --text hi --chat --plain --ids")).unwrap(),
+        Command::Tokenize { tokenizer: "t.json".into(), input: Input::Text("hi".into()), chat: true, plain: true, ids: true }
+    );
+    assert_eq!(
+        parse(&args("tokenize --tokenizer m.rglm --file in.txt")).unwrap(),
+        Command::Tokenize { tokenizer: "m.rglm".into(), input: Input::File("in.txt".into()), chat: false, plain: false, ids: false }
+    );
+    assert!(config_error("tokenize --text hi").contains("--tokenizer"));
+    assert!(config_error("tokenize --tokenizer t").contains("--text or --file"));
+    assert!(config_error("tokenize --tokenizer").contains("needs a value"));
+    assert!(config_error("tokenize --tokenizer t --text x --fast").contains("unknown flag"));
+}
+
+#[test]
+fn tokenize_from_json_directory_and_rglm() {
+    let dir = TempDir::new("cli-tok");
+    let model = dir.join("model");
+    std::fs::create_dir(&model).unwrap();
+    std::fs::write(model.join("tokenizer.json"), common::Spec::new().json()).unwrap();
+    std::fs::write(model.join("tokenizer_config.json"), "{}").unwrap();
+    write_safetensors(&model.join("model.safetensors"), &[T { name: "w", dtype: "F32", shape: vec![1], data: f32s(&[1.0]) }], &[]);
+    let rglm = dir.join("m.rglm");
+    run(parse(&args(&format!("convert --input {} --output {}", model.display(), rglm.display()))).unwrap(), &mut Vec::new()).unwrap();
+    let m = Rglm::open(&rglm).unwrap();
+    assert!(m.meta("tokenizer.json").is_some() && m.meta("tokenizer_config.json").is_some());
+    assert!(m.meta("config.json").is_none(), "only files that exist are stored");
+    let input = dir.join("in.txt");
+    std::fs::write(&input, "hello world").unwrap();
+    for source in [model.join("tokenizer.json"), model.clone(), rglm.clone()] {
+        let mut out = Vec::new();
+        let cmd = format!("tokenize --tokenizer {} --file {}", source.display(), input.display());
+        run(parse(&args(&cmd)).unwrap(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("7 tokens for 11 characters"), "{text}");
+        assert!(text.contains("ids: [258, 111, 259, 111, 114, 108, 100]"), "{text}");
+        assert!(text.contains("pieces: [\"hell\", \"o\", \" w\""), "{text}");
+        assert!(text.contains("decode(encode(text)) == NFC(text): true"), "{text}");
+    }
+    // --chat recognises the template's control tokens; --plain alone does not
+    let mut out = Vec::new();
+    run(parse(&args(&format!("tokenize --tokenizer {} --text <|im_start|>", rglm.display()))).unwrap(), &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("ids: [261]"));
+    let mut out = Vec::new();
+    run(parse(&args(&format!("tokenize --tokenizer {} --text <|im_start|> --plain", rglm.display()))).unwrap(), &mut out).unwrap();
+    assert!(!String::from_utf8(out).unwrap().contains("ids: [261]"));
+    let mut out = Vec::new();
+    run(parse(&args(&format!("tokenize --tokenizer {} --text hi --chat", rglm.display()))).unwrap(), &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains("ids: [261, 117, 115, 101, 114, 10"), "user turn starts with <|im_start|>user\\n");
+    // an .rglm without a tokenizer, and a missing file
+    let bare_dir = dir.join("bare");
+    std::fs::create_dir(&bare_dir).unwrap();
+    std::fs::copy(model.join("model.safetensors"), bare_dir.join("model.safetensors")).unwrap();
+    let bare = dir.join("bare.rglm");
+    run(parse(&args(&format!("convert --input {} --output {}", bare_dir.display(), bare.display()))).unwrap(), &mut Vec::new()).unwrap();
+    let r = run(parse(&args(&format!("tokenize --tokenizer {} --text x", bare.display()))).unwrap(), &mut Vec::new());
+    assert!(matches!(r, Err(Error::Config(m)) if m.contains("does not contain tokenizer.json")));
+    let r = run(parse(&args(&format!("tokenize --tokenizer {} --file {}", rglm.display(), dir.join("nope").display()))).unwrap(), &mut Vec::new());
+    assert!(matches!(r, Err(Error::Io(_))));
+}

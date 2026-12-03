@@ -11,7 +11,12 @@
 //!   checkpoint into it in constant memory (a 4 GB model does not fit a phone's RAM);
 //! * [`dtype`] converts between `bf16`, `f16` and `f32`.
 //!
-//! The `rustllm` binary exposes `convert` and `inspect` ([`cli`]).
+//! v0.2.0 (stage L2) adds the tokenizer:
+//! * [`unicode`]: `\p{L}`, `\p{N}`, `\s` and NFC from Unicode 16.0.0 tables;
+//! * [`tokenizer`]: Hugging Face `tokenizer.json` (byte-level BPE, the Qwen pre-tokenizer,
+//!   added tokens) and the Qwen3 chat format ([`tokenizer::chat`]).
+//!
+//! The `rustllm` binary exposes `convert`, `inspect` and `tokenize` ([`cli`]).
 
 #![warn(missing_docs)]
 
@@ -23,5 +28,7 @@ mod error;
 mod hash;
 pub mod rglm;
 pub mod safetensors;
+pub mod tokenizer;
+pub mod unicode;
 
 pub use error::{Error, Result};

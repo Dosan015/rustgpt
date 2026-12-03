@@ -335,7 +335,7 @@ Corpus → Tokenizer → Vocabulary → Token Embedding + Position Embedding
 | Кезең | Мазмұны | Тексеру |
 |---|---|---|
 | L1. Салмақ файлдары ✅ v0.1.0 | safetensors парсері (8 байт ұзындық + JSON header, бұрынғы JSON парсері), `model.safetensors.index.json` бөліктері, bf16 → f32. Файлды тұтас жадқа оқымай, тензорды бір-бірлеп оқып, өз форматымызға (`RGLM`) **ағынмен** түрлендіру: 4–10 ГБ файл телефонның жадына сыймайды. | Header-дегі shape/offset-тің бәрі тексеріледі, бүлінген файл модельге тимейді |
-| L2. Токенизатор | HF `tokenizer.json`: byte-level BPE (`merges`, `added_tokens`), Qwen pre-tokenizer-ін (regex-ті) қолдан жазу, ChatML (`<\|im_start\|>` …) шаблоны. | `encode`/`decode` айналымы, карточкадағы мысалдармен салыстыру |
+| L2. Токенизатор ✅ v0.2.0 | HF `tokenizer.json`: byte-level BPE (`merges`, `added_tokens`), Qwen pre-tokenizer-ін (regex-ті) қолдан жазу, ChatML (`<\|im_start\|>` …) шаблоны. | `encode`/`decode` айналымы, карточкадағы мысалдармен салыстыру |
 | L3. Qwen3 forward (f32) | RMSNorm, RoPE (θ config-тен), GQA, Q/K RMSNorm, SwiGLU, tied embedding, KV cache, `Decoder` сияқты slice-тарда. Алдымен Qwen3-0.6B. | (1) Pytorch-сыз, **таза Python-да жазылған тәуелсіз эталон** бірнеше токеннің logits-ін береді (бір реттік, баяу, бірақ тәуелсіз); (2) қазақ/ағылшын мәтіндегі perplexity; (3) greedy чаттың мағыналы болуы |
 | L4. Квантизация | int8 (жол бойынша масштаб), сосын 4-бит (32 салмақтық блоктар). NEON және AVX2 int8 dot ядролары `simd.rs`-те (рұқсат етілген жалғыз `unsafe` орны). | f32 нұсқасымен logits айырмасы және perplexity-дің өсуі шектеулі (мысалы < 2%) |
 | L5. Қазақша чат | `farabi-1.7b`: `rustllm chat` CLI (ағынды шығару, temperature/top-p, repetition penalty, карточка ұсынған параметрлер). Телефонда int8/q4. | Нақты сұрақтар жиынтығы, жылдамдық (токен/с) екі машинада |
@@ -347,6 +347,17 @@ Corpus → Tokenizer → Vocabulary → Token Embedding + Position Embedding
 - `safetensors`, `checkpoint` (shard-тар), `dtype`, `rglm` (v1), `convert` (ағынмен, 1M элементтік бөліктер, атомды жазу), `rustllm convert | inspect | help`. 27 тест.
 - Нақты Qwen3-0.6B header-і тексерілді: 311 BF16 тензор, 1.5 ГБ. Header HTTP Range арқылы sparse файлға жазылды, себебі телефонда бос орын 816 МБ еді. Нақты деректермен толық түрлендіру әлі жасалған жоқ, ол үшін ≈ 3 ГБ бос орын керек.
 - L3 үшін ескерту: `tie_word_embeddings: true` болғанымен, файлда `lm_head.weight` бөлек тұр (155.6M). Оның embedding-пен бірдей екенін тексеріп, түрлендіргенде тастап кетуге болады (311 МБ үнемделеді). HF `Linear` салмағы `[out, in]` түрінде сақталады.
+
+### L2 нәтижесі ✅ (rust-llm v0.2.0)
+- `unicode` (UCD 16.0.0 кестелері, Rust генераторы), `tokenizer` (HF byte-level BPE, Qwen pre-tokenizer-і, қосымша токендер, NFC), `tokenizer::chat` (Qwen3 ChatML), `rustllm tokenize`.
+- Тәуелсіз эталондар (`tests/fixtures/gen_*.py`):
+  - Python `unicodedata`: әр code point;
+  - Python `re`: 3058 pre-token үлгісі;
+  - jinja2: нақты чат шаблоны, 30 жағдай;
+  - GPT-2 BPE циклі: нақты tokenizer.
+  Сөздікті тексеру: 148 286 токеннің бәрі өзіне айналады.
+- L1 нақты деректермен расталды: Qwen3-0.6B-ны түрлендіру 33 с алды, 311 тензор байтқа дейін бірдей. `lm_head.weight == embed_tokens`, сондықтан L3-те оны тастап кетуге болады (311 МБ).
+- **Қазақша токендеу әлсіз:** бір токенге 1.76 таңба келеді, ал ағылшынша 3.70. Генерация мен контекст үшін бұл 2 есе шығын. Мүмкін шешім: қазақ токендерін қосу (L7 кезінде) немесе Qwen3.5-Kazakh tokenizer-і (264K vocab, оған 16K қазақ токені қосылған).
 
 ### Ресурстар (бағалау, өлшеу керек)
 - Жад: 0.6B int8 ≈ 0.7 ГБ; 1.7B int8 ≈ 2 ГБ, q4 ≈ 1.1 ГБ; 4B q4 ≈ 2.5–3 ГБ (embedding кестесі 264K × 2560 = 676M параметр). Телефонда бос жад ≈ 2 ГБ, сондықтан 1.7B-ге q4 керек, ал 4B тек Fedora-да.

@@ -56,7 +56,9 @@ v0.1.0 deliberately had no arithmetic.
   identical to `learn_merges_reference` in `bpe.rs`: saved vocabularies depend on it.
 - `rust-llm` v0.1.0 (L1) is done: `safetensors`, `checkpoint` (shards), `dtype`
   (bf16/f16/f32), the `.rglm` v1 format and streaming `convert`, `rustllm convert | inspect`.
-  Next: L2 (the HF `tokenizer.json` byte-level BPE and Qwen's pre-tokenizer).
+- `rust-llm` v0.2.0 (L2) is done: `unicode` (UCD 16.0.0 tables), `tokenizer` (HF
+  byte-level BPE, the hand-written Qwen pre-tokenizer, added tokens, NFC), `tokenizer::chat`
+  (Qwen3 ChatML), `rustllm tokenize`. Next: L3 (the Qwen3 forward pass).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -163,6 +165,16 @@ The user works on two machines.
   an independent `fnv`). Real model files are not in the repo; to check a real header
   without disk space, fetch it with an HTTP range request into a sparse file (`truncate -s`).
 - JSON comes from `rust_gpt::dataset::json`; `as_usize` is exact up to 2⁵³.
+- Unicode tables are generated (`examples/gen_unicode_tables.rs` from the official UCD
+  files); never edit `src/unicode/tables.rs` by hand. Python 3.14's `unicodedata` is also
+  16.0.0 and is the independent reference (`tests/fixtures/gen_unicode_fixtures.py`).
+- Tokenizer behaviour must match Hugging Face exactly. Unsupported `tokenizer.json` options
+  are rejected (`Error::Config`), never approximated. References come from independent
+  code: Python `re` for the pre-tokenizer, jinja2 for the chat template (venv in the
+  scratchpad, not a project dependency), a classic GPT-2 BPE loop for token ids.
+- Real model files stay out of the repo; their tests are `#[ignore]` and read
+  `RUSTLLM_QWEN3_DIR` (`cargo test -p rust-llm --release -- --ignored`).
+- User text inside prompts is encoded with `AddedTokens::AsText` (no control-token injection).
 
 ## Code conventions (rust-gpt)
 

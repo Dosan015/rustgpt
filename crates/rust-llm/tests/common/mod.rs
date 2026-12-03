@@ -95,3 +95,77 @@ pub fn fnv(bytes: &[u8]) -> u64 {
     }
     h
 }
+
+use rust_llm::tokenizer::byte_level::byte_to_char;
+use rust_llm::tokenizer::pretokenize::QWEN_PATTERN;
+
+/// JSON string literal.
+pub fn q(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A small Qwen-style tokenizer: the 256 byte symbols (ids 0..256 in byte order), merges
+/// h+e, l+l, he+ll, Ġ+w, a+a, then added tokens `<|im_start|>` (special) and `<think>`.
+pub struct Spec {
+    pub normalizer: String,
+    pub pre: String,
+    pub decoder: String,
+    pub post: String,
+    pub model_extra: String,
+    pub vocab: Vec<(String, u32)>,
+    pub merges: String,
+    pub added: String,
+}
+
+impl Spec {
+    pub fn new() -> Self {
+        let mut vocab: Vec<(String, u32)> = byte_to_char().iter().enumerate().map(|(b, c)| (c.to_string(), b as u32)).collect();
+        for (i, t) in ["he", "ll", "hell", "Ġw", "aa"].iter().enumerate() {
+            vocab.push((t.to_string(), 256 + i as u32));
+        }
+        Self {
+            normalizer: r#"{"type":"NFC"}"#.into(),
+            pre: format!(
+                r#"{{"type":"Sequence","pretokenizers":[{{"type":"Split","pattern":{{"Regex":{}}},"behavior":"Isolated","invert":false}},{{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}}]}}"#,
+                q(QWEN_PATTERN)
+            ),
+            decoder: r#"{"type":"ByteLevel"}"#.into(),
+            post: r#"{"type":"ByteLevel"}"#.into(),
+            model_extra: r#""dropout":null,"unk_token":null,"continuing_subword_prefix":"","end_of_word_suffix":"","byte_fallback":false,"ignore_merges":false"#.into(),
+            vocab,
+            merges: r#"[["h","e"],"l l",["he","ll"],["Ġ","w"],["a","a"]]"#.into(),
+            added: r#"[{"id":261,"content":"<|im_start|>","special":true,"normalized":false},{"id":262,"content":"<think>","special":false}]"#.into(),
+        }
+    }
+
+    pub fn json(&self) -> String {
+        let vocab: Vec<String> = self.vocab.iter().map(|(t, i)| format!("{}:{i}", q(t))).collect();
+        format!(
+            r#"{{"added_tokens":{},"normalizer":{},"pre_tokenizer":{},"post_processor":{},"decoder":{},"model":{{"type":"BPE",{},"vocab":{{{}}},"merges":{}}}}}"#,
+            self.added,
+            self.normalizer,
+            self.pre,
+            self.post,
+            self.decoder,
+            self.model_extra,
+            vocab.join(","),
+            self.merges
+        )
+    }
+
+    pub fn load(&self) -> rust_llm::Result<rust_llm::tokenizer::Tokenizer> {
+        use rust_llm::tokenizer::Tokenizer;
+        Tokenizer::from_json(&self.json())
+    }
+}
+

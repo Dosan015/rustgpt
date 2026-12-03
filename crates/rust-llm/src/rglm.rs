@@ -213,6 +213,12 @@ impl Rglm {
     }
 }
 
+/// Whether `path` is a file that starts with the `.rglm` signature.
+pub fn is_rglm(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    path.is_file() && File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == MAGIC
+}
+
 /// Rounds `n` up to a multiple of [`ALIGN`].
 pub(crate) const fn align(n: u64) -> u64 {
     n.div_ceil(ALIGN) * ALIGN
