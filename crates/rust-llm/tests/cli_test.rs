@@ -49,6 +49,10 @@ fn parse_errors() {
     assert!(config_error("convert --output o").contains("--input"));
     assert!(config_error("convert --input i").contains("--output"));
     assert!(config_error("convert --input i --output o --dtype f16").contains("--dtype"));
+    for (flag, target) in [("q8", Target::Q8), ("q4", Target::Q4)] {
+        let Command::Convert { target: t, .. } = parse(&args(&format!("convert --input a --output b --dtype {flag}"))).unwrap() else { panic!() };
+        assert_eq!(t, target);
+    }
     assert!(config_error("convert --input").contains("needs a value"));
     assert!(config_error("convert --input i --output o --fast").contains("unknown flag"));
     assert!(config_error("inspect").contains("PATH"));
@@ -181,4 +185,111 @@ fn tokenize_from_json_directory_and_rglm() {
     assert!(matches!(r, Err(Error::Config(m)) if m.contains("does not contain tokenizer.json")));
     let r = run(parse(&args(&format!("tokenize --tokenizer {} --file {}", rglm.display(), dir.join("nope").display()))).unwrap(), &mut Vec::new());
     assert!(matches!(r, Err(Error::Io(_))));
+}
+
+#[test]
+fn parses_generate() {
+    use rust_llm::cli::GenerateArgs;
+    let Command::Generate(a) = parse(&args("generate --model m.rglm --prompt hi")).unwrap() else { panic!() };
+    assert_eq!(
+        a,
+        GenerateArgs {
+            model: "m.rglm".into(),
+            prompt: "hi".into(),
+            chat: false,
+            think: false,
+            tokens: 200,
+            sampler: rust_gpt::sampling::Sampler::greedy(),
+            seed: 0,
+            threads: 1
+        }
+    );
+    let cmd = "generate --model m --prompt p --chat --think --tokens 5 --temperature 0.7 --top-k 40 --top-p 0.9 --seed 3 --threads 4";
+    let Command::Generate(a) = parse(&args(cmd)).unwrap() else { panic!() };
+    assert!(a.chat && a.think);
+    assert_eq!(a.threads, 4);
+    assert_eq!((a.tokens, a.seed, a.sampler.temperature, a.sampler.top_k, a.sampler.top_p), (5, 3, 0.7, Some(40), Some(0.9)));
+    assert!(config_error("generate --prompt p").contains("--model"));
+    assert!(config_error("generate --model m").contains("--prompt"));
+    assert!(config_error("generate --model m --prompt p --think").contains("--chat"));
+    assert!(config_error("generate --model m --prompt p --tokens many").contains("whole number"));
+    assert!(config_error("generate --model m --prompt p --temperature hot").contains("number"));
+    assert!(config_error("generate --model m --prompt p --seed -1").contains("whole number"));
+    assert!(config_error("generate --model m --prompt p --temperature -1").contains("temperature"));
+    assert!(config_error("generate --model m --prompt p --fast").contains("unknown flag"));
+    assert!(config_error("generate --model").contains("needs a value"));
+}
+
+/// The tiny Qwen3 fixture with the 263-token test tokenizer, as one `.rglm`.
+fn tiny_model(dir: &TempDir, tokenizer_json: &str) -> PathBuf {
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen3_tiny");
+    let model = dir.join("tiny");
+    std::fs::create_dir(&model).unwrap();
+    for f in ["config.json", "model.safetensors"] {
+        std::fs::copy(format!("{src}/{f}"), model.join(f)).unwrap();
+    }
+    std::fs::write(model.join("tokenizer.json"), tokenizer_json).unwrap();
+    let out = dir.join("tiny.rglm");
+    run(parse(&args(&format!("convert --input {} --output {}", model.display(), out.display()))).unwrap(), &mut Vec::new()).unwrap();
+    out
+}
+
+fn generate(cmd: &str) -> rust_llm::Result<String> {
+    let mut out = Vec::new();
+    run(parse(&args(cmd))?, &mut out)?;
+    Ok(String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn generate_end_to_end() {
+    let dir = TempDir::new("cli-gen");
+    let m = tiny_model(&dir, &common::Spec::new().json());
+    let greedy = format!("generate --model {} --prompt hello --tokens 8", m.display());
+    let a = generate(&greedy).unwrap();
+    assert_eq!(a, generate(&greedy).unwrap(), "greedy is deterministic");
+    assert!(a.ends_with('\n'));
+    let sampled = format!("generate --model {} --prompt hello --tokens 8 --temperature 1.0 --seed 5", m.display());
+    assert_eq!(generate(&sampled).unwrap(), generate(&sampled).unwrap(), "same seed, same text");
+    let chat = format!("generate --model {} --prompt hello --chat --think --tokens 3", m.display());
+    generate(&chat).unwrap();
+    // the tiny tokenizer has no <|im_end|>, so generation always runs to --tokens
+    let one = format!("generate --model {} --prompt hello --tokens 1", m.display());
+    generate(&one).unwrap();
+    // an empty prompt, and a tokenizer larger than the model
+    let empty = format!("generate --model {} --prompt", m.display());
+    assert!(parse(&args(&empty)).is_err());
+    let mut big = common::Spec::new();
+    big.vocab.push(("zz".into(), 263));
+    big.added = r#"[{"id":261,"content":"<|im_start|>","special":true},{"id":262,"content":"<think>"},{"id":264,"content":"<x>"}]"#.into();
+    let dir2 = TempDir::new("cli-gen-big");
+    let m2 = tiny_model(&dir2, &big.json());
+    let r = generate(&format!("generate --model {} --prompt hi", m2.display()));
+    assert!(matches!(&r, Err(Error::Config(e)) if e.contains("embeddings")), "{r:?}");
+}
+
+#[test]
+fn perplexity_command() {
+    let Command::Perplexity { context, max_tokens, threads, .. } = parse(&args("perplexity --model m --file f")).unwrap() else { panic!() };
+    assert_eq!((context, max_tokens, threads), (256, None, 1));
+    let cmd = "perplexity --model m --file f --context 64 --max-tokens 100 --threads 4";
+    let Command::Perplexity { context, max_tokens, threads, .. } = parse(&args(cmd)).unwrap() else { panic!() };
+    assert_eq!((context, max_tokens, threads), (64, Some(100), 4));
+    assert!(config_error("perplexity --file f").contains("--model"));
+    assert!(config_error("perplexity --model m").contains("--file"));
+    assert!(config_error("perplexity --model m --file f --context 1").contains("at least 2"));
+    assert!(config_error("perplexity --model m --file f --context x").contains("whole number"));
+    assert!(config_error("perplexity --model m --file f --fast").contains("unknown flag"));
+    assert!(config_error("perplexity --model").contains("needs a value"));
+
+    let dir = TempDir::new("cli-ppl");
+    let m = tiny_model(&dir, &common::Spec::new().json());
+    let text = dir.join("t.txt");
+    std::fs::write(&text, "hello world, hello world, hello world").unwrap();
+    let run_ppl = |extra: &str| generate(&format!("perplexity --model {} --file {} {extra}", m.display(), text.display()));
+    let full = run_ppl("--context 8").unwrap();
+    assert!(full.contains("perplexity"), "{full}");
+    let limited = run_ppl("--context 8 --max-tokens 5").unwrap();
+    assert!(limited.starts_with("5 tokens scored"), "{limited}");
+    std::fs::write(&text, "h").unwrap();
+    assert!(matches!(run_ppl(""), Err(Error::Config(e)) if e.contains("too short")));
 }

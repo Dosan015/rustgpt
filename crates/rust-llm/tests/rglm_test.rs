@@ -267,3 +267,51 @@ fn header_errors() {
     assert_eq!(m.get("a").unwrap().dtype, StoredDType::BF16);
     assert!(matches!(m.read_f32("a"), Err(Error::Format(_))), "checksum 0 does not match");
 }
+
+#[test]
+fn quantized_targets() {
+    let dir = TempDir::new("rglm-quant");
+    let path = dir.join("model.safetensors");
+    let w: Vec<f32> = (0..4 * 64).map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0).collect();
+    write_safetensors(
+        &path,
+        &[
+            T { name: "model.embed_tokens.weight", dtype: "F32", shape: vec![4, 64], data: f32s(&w) },
+            T { name: "w", dtype: "F32", shape: vec![4, 64], data: f32s(&w) },
+            T { name: "odd", dtype: "F32", shape: vec![2, 3], data: f32s(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]) },
+            T { name: "norm", dtype: "BF16", shape: vec![64], data: u16s(&[0x3F80; 64]) },
+        ],
+        &[],
+    );
+    let ck = Checkpoint::open(&path).unwrap();
+    for (target, w_type) in [(Target::Q8, StoredDType::Q8), (Target::Q4, StoredDType::Q4)] {
+        let out = dir.join("q.rglm");
+        convert(&ck, &out, &Options { target, ..Options::default() }).unwrap();
+        let m = Rglm::open(&out).unwrap();
+        let types: Vec<_> = m.tensors().iter().map(|t| (t.name.as_str(), t.dtype)).collect();
+        assert_eq!(
+            types,
+            [("model.embed_tokens.weight", StoredDType::Q8), ("norm", StoredDType::F32), ("odd", StoredDType::F32), ("w", w_type)],
+            "{target:?}: tables stay 8-bit, vectors and odd widths stay f32"
+        );
+        assert_eq!(m.get("w").unwrap().len, if w_type == StoredDType::Q8 { 256 + 32 } else { 128 + 32 });
+        let back = m.read_f32("w").unwrap();
+        // Q8: within half a step. Q4_0 has levels −8 … 7 with the step set by the value of
+        // largest magnitude (here −2.0 → step 0.25), so positive values above 7 steps clip:
+        // within one step.
+        let bound = if w_type == StoredDType::Q8 { 0.5 * 2.0 / 127.0 } else { 2.0 / 8.0 };
+        for (a, b) in w.iter().zip(&back) {
+            assert!((a - b).abs() <= bound + 1e-6, "{target:?}: {a} → {b}");
+        }
+        assert_eq!(m.read_f32("norm").unwrap(), vec![1.0; 64]);
+        assert_eq!(StoredDType::Q4.name(), "Q4");
+    }
+    // a Q8 tensor whose last axis is not a multiple of 32 is rejected in the header
+    let dir2 = TempDir::new("rglm-quant-bad");
+    let bad = dir2.join("x.rglm");
+    crafted(&bad, &H::new().u32(0).u32(1).tensor("a", 2, &[2, 33], 128, 66 + 8).0, 256);
+    assert!(matches!(Rglm::open(&bad), Err(Error::Format(e)) if e.contains("does not suit Q8")));
+    assert_eq!(StoredDType::Q8.byte_len(&[2, 64]), Some(128 + 16));
+    assert_eq!(StoredDType::Q4.byte_len(&[2, 64]), Some(64 + 16));
+    assert_eq!(StoredDType::Q4.byte_len(&[]), None);
+}

@@ -1,0 +1,209 @@
+//! The Qwen3 model on a tiny random checkpoint (tests/fixtures/qwen3_tiny, from
+//! gen_qwen3_tiny.py) against the f64 numpy reference, plus configuration and error cases.
+
+mod common;
+
+use common::TempDir;
+use rust_gpt::dataset::json::{self, Json};
+use rust_llm::checkpoint::Checkpoint;
+use rust_llm::convert::{convert, Options, Target};
+use rust_llm::qwen3::{dot, Matrix, Qwen3, Qwen3Config};
+use rust_llm::rglm::Rglm;
+use rust_llm::Error;
+
+const TINY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen3_tiny");
+const EXPECTED: &str = include_str!("fixtures/qwen3_tiny/expected.json");
+const CONFIG: &str = include_str!("fixtures/qwen3_tiny/config.json");
+
+fn floats(v: &Json) -> Vec<f64> {
+    v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect()
+}
+
+/// The tiny model converted to `.rglm` with `target`, in `dir`.
+fn tiny(dir: &TempDir, target: Target) -> Qwen3 {
+    let out = dir.join("tiny.rglm");
+    let metadata = vec![("config.json".to_string(), CONFIG.to_string())];
+    convert(&Checkpoint::open(TINY).unwrap(), &out, &Options { target, metadata, ..Options::default() }).unwrap();
+    Qwen3::load(&Rglm::open(&out).unwrap()).unwrap()
+}
+
+fn max_gap(got: &[f32], want: &[f64]) -> f64 {
+    assert_eq!(got.len(), want.len());
+    got.iter().zip(want).map(|(&g, &w)| (f64::from(g) - w).abs()).fold(0.0, f64::max)
+}
+
+#[test]
+fn matches_the_reference_for_bf16_and_f32_weights() {
+    let expected = json::parse(EXPECTED).unwrap();
+    let prompt: Vec<u32> = expected.get("prompt").unwrap().as_array().unwrap().iter().map(|v| v.as_usize().unwrap() as u32).collect();
+    let want = floats(expected.get("logits").unwrap());
+    let want_prefix = floats(expected.get("prefix_logits").unwrap());
+    for target in [Target::Keep, Target::F32] {
+        let dir = TempDir::new("qwen3-tiny");
+        let model = tiny(&dir, target);
+        assert_eq!(model.config().num_kv_heads, 2);
+        assert!(!model.config().tie_word_embeddings);
+        // whole prompt
+        let mut cache = model.new_cache();
+        let logits = model.forward(&prompt, &mut cache).unwrap();
+        assert!(max_gap(&logits, &want) < 1e-5, "{target:?}: {}", max_gap(&logits, &want));
+        assert_eq!((cache.len(), cache.is_empty()), (7, false));
+        // prefix, then the rest in two uneven steps
+        let mut cache = model.new_cache();
+        assert!(cache.is_empty());
+        let prefix = model.forward(&prompt[..3], &mut cache).unwrap();
+        assert!(max_gap(&prefix, &want_prefix) < 1e-5);
+        model.forward(&prompt[3..4], &mut cache).unwrap();
+        let rest = model.forward(&prompt[4..], &mut cache).unwrap();
+        assert!(max_gap(&rest, &want) < 1e-5, "incremental");
+        cache.clear();
+        assert!(cache.is_empty());
+        let again = model.forward(&prompt, &mut cache).unwrap();
+        assert_eq!(again, logits, "a cleared cache starts over");
+    }
+}
+
+#[test]
+fn quantized_weights_stay_close() {
+    // o_proj ([16, 32]) is the tiny model's one matrix with a multiple-of-32 width, so it
+    // is quantised; the rest stays f32.
+    let expected = json::parse(EXPECTED).unwrap();
+    let prompt: Vec<u32> = expected.get("prompt").unwrap().as_array().unwrap().iter().map(|v| v.as_usize().unwrap() as u32).collect();
+    let want = floats(expected.get("logits").unwrap());
+    for (target, tolerance) in [(Target::Q8, 0.05), (Target::Q4, 0.5)] {
+        let dir = TempDir::new("qwen3-quant");
+        let model = tiny(&dir, target);
+        let mut cache = model.new_cache();
+        let batched = model.forward(&prompt, &mut cache).unwrap();
+        let gap = max_gap(&batched, &want);
+        assert!(gap < tolerance, "{target:?}: {gap}");
+        assert!(gap > 0.0, "{target:?}: quantisation changes the result");
+        // token by token uses 8-bit activations; still close
+        let mut cache = model.new_cache();
+        let mut last = Vec::new();
+        for &t in &prompt {
+            last = model.forward(&[t], &mut cache).unwrap();
+        }
+        assert!(max_gap(&last, &want) < tolerance, "{target:?} incremental");
+    }
+}
+
+#[test]
+fn forward_all_and_threads() {
+    let expected = json::parse(EXPECTED).unwrap();
+    let prompt: Vec<u32> = expected.get("prompt").unwrap().as_array().unwrap().iter().map(|v| v.as_usize().unwrap() as u32).collect();
+    let dir = TempDir::new("qwen3-all");
+    let model = tiny(&dir, Target::Keep);
+    let all = model.forward_all(&prompt, &mut model.new_cache()).unwrap();
+    let v = model.config().vocab_size;
+    assert_eq!(all.len(), prompt.len() * v);
+    assert!(max_gap(&all[(prompt.len() - 1) * v..], &floats(expected.get("logits").unwrap())) < 1e-5);
+    assert!(max_gap(&all[2 * v..3 * v], &floats(expected.get("prefix_logits").unwrap())) < 1e-5);
+    // the same bits for any thread count
+    let single = model.forward(&prompt, &mut model.new_cache()).unwrap();
+    rust_math::parallel::set_num_threads(4);
+    let four = model.forward(&prompt, &mut model.new_cache()).unwrap();
+    let mut cache = model.new_cache();
+    model.forward(&prompt[..6], &mut cache).unwrap();
+    let step = model.forward(&prompt[6..], &mut cache).unwrap();
+    rust_math::parallel::set_num_threads(1);
+    assert_eq!(single, four);
+    let mut cache = model.new_cache();
+    model.forward(&prompt[..6], &mut cache).unwrap();
+    assert_eq!(step, model.forward(&prompt[6..], &mut cache).unwrap());
+}
+
+#[test]
+fn forward_errors_change_nothing() {
+    let dir = TempDir::new("qwen3-errors");
+    let model = tiny(&dir, Target::Keep);
+    let mut cache = model.new_cache();
+    model.forward(&[1, 2], &mut cache).unwrap();
+    assert!(matches!(model.forward(&[], &mut cache), Err(Error::Config(_))));
+    assert!(matches!(model.forward(&[264], &mut cache), Err(Error::Config(m)) if m.contains("outside")));
+    let too_long = vec![1u32; 63];
+    assert!(matches!(model.forward(&too_long, &mut cache), Err(Error::Config(m)) if m.contains("exceed")));
+    assert_eq!(cache.len(), 2);
+    let mut foreign = rust_llm::qwen3::KvCache::default();
+    assert!(matches!(model.forward(&[1], &mut foreign), Err(Error::Config(m)) if m.contains("another model")));
+    assert!(format!("{model:?}").contains("Qwen3"));
+}
+
+fn config_with(edit: &str, value: &str) -> String {
+    let mut root = json::parse(CONFIG).unwrap();
+    let Json::Object(fields) = &mut root else { panic!() };
+    let parsed = json::parse(value).unwrap();
+    match fields.iter_mut().find(|(k, _)| k == edit) {
+        Some((_, v)) => *v = parsed,
+        None => fields.push((edit.to_string(), parsed)),
+    }
+    root.to_string()
+}
+
+#[test]
+fn config_validation() {
+    let c = Qwen3Config::from_json(CONFIG).unwrap();
+    assert_eq!((c.hidden_size, c.num_layers, c.head_dim, c.vocab_size), (16, 2, 8, 264));
+    assert_eq!(c.rope_theta, 10000.0);
+    let config_errors = [
+        ("model_type", "\"llama\"", "model_type"),
+        ("hidden_act", "\"gelu\"", "hidden_act"),
+        ("attention_bias", "true", "attention_bias"),
+        ("use_sliding_window", "true", "use_sliding_window"),
+        ("rope_scaling", "{\"type\":\"yarn\"}", "rope_scaling"),
+        ("num_key_value_heads", "3", "multiple"),
+        ("head_dim", "7", "even"),
+    ];
+    for (key, value, needle) in config_errors {
+        match Qwen3Config::from_json(&config_with(key, value)) {
+            Err(Error::Config(m)) => assert!(m.contains(needle), "{key}: {m}"),
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+    let format_errors = [("hidden_size", "0"), ("vocab_size", "\"40\""), ("rms_norm_eps", "-1"), ("rope_theta", "null")];
+    for (key, value) in format_errors {
+        assert!(matches!(Qwen3Config::from_json(&config_with(key, value)), Err(Error::Format(_))), "{key}");
+    }
+    assert!(matches!(Qwen3Config::from_json("{"), Err(Error::Format(_))));
+}
+
+#[test]
+fn load_errors() {
+    let dir = TempDir::new("qwen3-load");
+    let ck = Checkpoint::open(TINY).unwrap();
+    let out = dir.join("m.rglm");
+    // no config.json
+    convert(&ck, &out, &Options::default()).unwrap();
+    assert!(matches!(Qwen3::load(&Rglm::open(&out).unwrap()), Err(Error::Config(m)) if m.contains("config.json")));
+    // a missing tensor
+    let with_config = |skip: &str, config: &str| {
+        let options = Options { skip_prefixes: vec![skip.into()], metadata: vec![("config.json".into(), config.into())], ..Options::default() };
+        convert(&ck, &out, &options).unwrap();
+        Qwen3::load(&Rglm::open(&out).unwrap())
+    };
+    assert!(matches!(with_config("model.layers.1.mlp.up", CONFIG), Err(Error::Config(m)) if m.contains("missing tensor")));
+    assert!(matches!(with_config("model.norm", CONFIG), Err(Error::Config(m)) if m.contains("missing tensor")));
+    assert!(matches!(with_config("lm_head", CONFIG), Err(Error::Config(m)) if m.contains("lm_head")));
+    // tied: lm_head is not needed
+    let tied = config_with("tie_word_embeddings", "true");
+    assert!(with_config("lm_head", &tied).unwrap().config().tie_word_embeddings);
+    // wrong shapes: claim a wider model or a different head width
+    assert!(matches!(with_config("zzz", &config_with("intermediate_size", "32")), Err(Error::Format(m)) if m.contains("shape")));
+    assert!(matches!(with_config("zzz", &config_with("head_dim", "4")), Err(Error::Format(m)) if m.contains("shape")));
+}
+
+#[test]
+fn matrix_and_dot() {
+    // bf16 bits of 1, 2, 3, 4, 5, 6 and the same as f32: [2, 3] times two vectors
+    let bits = [0x3F80, 0x4000, 0x4040, 0x4080, 0x40A0, 0x40C0];
+    let bf = Matrix::Bf16 { data: bits.to_vec(), rows: 2, cols: 3 };
+    let f = Matrix::F32 { data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], rows: 2, cols: 3 };
+    for m in [bf, f] {
+        assert_eq!((m.rows(), m.cols()), (2, 3));
+        let mut out = vec![0.0; 4];
+        m.matmul(&[1.0, 0.0, -1.0, 0.5, 0.5, 0.5], &mut out);
+        assert_eq!(out, [-2.0, -2.0, 3.0, 7.5]);
+    }
+    let a: Vec<f32> = (0..19).map(|i| i as f32).collect();
+    assert_eq!(dot(&a, &a), (0..19).map(|i| (i * i) as f32).sum::<f32>(), "remainder lanes");
+}

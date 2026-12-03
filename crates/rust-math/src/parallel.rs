@@ -157,6 +157,53 @@ pub fn num_threads() -> usize {
     }
 }
 
+/// Runs `f(index, chunk)` for every `chunk_len`-element chunk of `data` (the last one may
+/// be shorter; a `chunk_len` of 0 is treated as 1), on [`effective_threads`] threads: the
+/// caller and the pool's workers pull chunks from a shared queue.
+///
+/// Every chunk is handled by exactly one call, so as long as `f` depends only on its
+/// arguments the results are **identical for any thread count**. Single-threaded settings
+/// run the chunks in order on the calling thread, without touching the pool.
+///
+/// ```
+/// let mut squares = vec![0u64; 10];
+/// rust_math::parallel::for_each_chunk(&mut squares, 3, |i, chunk| {
+///     for (j, v) in chunk.iter_mut().enumerate() {
+///         let n = (i * 3 + j) as u64;
+///         *v = n * n;
+///     }
+/// });
+/// assert_eq!(squares[9], 81);
+/// ```
+///
+/// # Panics
+/// If `f` panics (on any thread), after every chunk in progress has finished.
+pub fn for_each_chunk<T: Send>(data: &mut [T], chunk_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let chunk_len = chunk_len.max(1);
+    let chunks = data.len().div_ceil(chunk_len);
+    let threads = effective_threads().min(chunks);
+    if threads <= 1 {
+        for (i, chunk) in data.chunks_mut(chunk_len).enumerate() {
+            f(i, chunk);
+        }
+        return;
+    }
+    // Each task is taken once, by the thread that drew its index: its mutex is never
+    // contended, so no futex system call (which `proot` would trap).
+    let tasks: Vec<Mutex<Option<&mut [T]>>> = data.chunks_mut(chunk_len).map(|c| Mutex::new(Some(c))).collect();
+    let next = AtomicUsize::new(0);
+    pool::run(threads - 1, &|| {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = tasks.get(i) else { break };
+            let chunk = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(chunk) = chunk {
+                f(i, chunk);
+            }
+        }
+    });
+}
+
 /// Whether an operand block is stored as is (`N`) or is to be read transposed (`T`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {

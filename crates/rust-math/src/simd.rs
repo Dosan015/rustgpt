@@ -6,6 +6,11 @@
 //! | `x86_64` with AVX2 and FMA (detected at run time) | the same 4×16 and 1×16 tiles, plus a streaming one-row kernel, with fused multiply-add |
 //! | anything else | the portable safe kernel |
 //!
+//! Quantised dot products ([`quant`](crate::quant)): on `aarch64` the integer block sums
+//! of `Q8_0`/`Q4_0` rows use NEON widening multiplies (`smull` + `sadalp`; the CPUs this
+//! was written on have no `sdot`). Integer sums are exact, so the results are identical to
+//! the portable code.
+//!
 //! `f64` always uses the portable kernel.
 //!
 //! **Numerics.** FMA rounds `acc + a·b` once instead of twice, so `f32` products are no
@@ -394,4 +399,81 @@ pub(crate) fn tile_4x16(_: &Tile<'_>, _: &mut [f32]) {
 #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
 pub(crate) fn tile_1x16(_: &Tile<'_>, _: &mut [f32]) {
     unreachable!("no SIMD backend on this target");
+}
+
+/// Dot product of a quantised row with a `Q8_0` vector, NEON version of
+/// [`quant`](crate::quant)'s portable `row_dot`: four blocks at a time, their exact integer
+/// sums gathered into one vector, converted to `f32` (exact: |sum| ≤ 32·128·128 < 2²⁴),
+/// multiplied by `scale_a · scale_b` and added to lane `k mod 4` (no FMA), then
+/// `(l0 + l1) + (l2 + l3)`. The same operations in the same order as the portable code,
+/// so the same bits. Returns `None` where there is no SIMD kernel or SIMD is disabled.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(crate) fn row_dot_quant(a: crate::quant::QuantRow<'_>, a_scales: &[f32], b: &[i8], b_scales: &[f32]) -> Option<f32> {
+    use crate::quant::QuantRow;
+    use std::arch::aarch64::{
+        int32x4_t, vaddq_f32, vandq_u8, vcvtq_f32_s32, vdupq_n_f32, vdupq_n_s32, vdupq_n_s8, vdupq_n_u8, vget_low_s8, vld1q_f32,
+        vld1q_s8, vld1q_u8, vmulq_f32, vmull_high_s8, vmull_s8, vpadalq_s16, vpaddq_s32, vreinterpretq_s8_u8, vshrq_n_u8,
+        vst1q_f32, vsubq_s8,
+    };
+    if !enabled() {
+        return None;
+    }
+    let n = a_scales.len();
+    let a_len = match a {
+        QuantRow::Q8(q) => q.len(),
+        QuantRow::Q4(p) => 2 * p.len(),
+    };
+    assert!(a_len == 32 * n && b.len() == 32 * n && b_scales.len() == n, "block lengths");
+    let mut lanes = [0.0f32; 4];
+    // SAFETY: block k reads 32 values of `a` at block k (16 bytes if packed), b[32k ..][..32], and the scales
+    // at k .. k + 4 only for k + 4 ≤ n; all in bounds by the assert above. NEON is always
+    // present on this target.
+    unsafe {
+        let block = |k: usize| -> int32x4_t {
+            let pb = b.as_ptr().add(32 * k);
+            let (b0, b1) = (vld1q_s8(pb), vld1q_s8(pb.add(16)));
+            let (a0, a1) = match a {
+                QuantRow::Q4(p) => {
+                    let bytes = vld1q_u8(p.as_ptr().add(16 * k));
+                    let eight = vdupq_n_s8(8);
+                    (
+                        vsubq_s8(vreinterpretq_s8_u8(vandq_u8(bytes, vdupq_n_u8(0x0F))), eight),
+                        vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(bytes)), eight),
+                    )
+                }
+                QuantRow::Q8(q) => {
+                    let pa = q.as_ptr().add(32 * k);
+                    (vld1q_s8(pa), vld1q_s8(pa.add(16)))
+                }
+            };
+            // i8·i8 fits in i16; pairs are widened to i32 as they are added.
+            let mut acc = vpadalq_s16(vdupq_n_s32(0), vmull_s8(vget_low_s8(a0), vget_low_s8(b0)));
+            acc = vpadalq_s16(acc, vmull_high_s8(a0, b0));
+            acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(a1), vget_low_s8(b1)));
+            vpadalq_s16(acc, vmull_high_s8(a1, b1))
+        };
+        let mut total = vdupq_n_f32(0.0);
+        let mut k = 0;
+        while k + 4 <= n {
+            let (s0, s1, s2, s3) = (block(k), block(k + 1), block(k + 2), block(k + 3));
+            let sums = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+            let scales = vmulq_f32(vld1q_f32(a_scales.as_ptr().add(k)), vld1q_f32(b_scales.as_ptr().add(k)));
+            total = vaddq_f32(total, vmulq_f32(vcvtq_f32_s32(sums), scales));
+            k += 4;
+        }
+        vst1q_f32(lanes.as_mut_ptr(), total);
+        while k < n {
+            let s = block(k);
+            let sum = vpaddq_s32(vpaddq_s32(s, s), vpaddq_s32(s, s));
+            let sum = std::arch::aarch64::vgetq_lane_s32::<0>(sum);
+            lanes[k % 4] += sum as f32 * (a_scales[k] * b_scales[k]);
+            k += 1;
+        }
+    }
+    Some((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+pub(crate) fn row_dot_quant(_: crate::quant::QuantRow<'_>, _: &[f32], _: &[i8], _: &[f32]) -> Option<f32> {
+    None
 }

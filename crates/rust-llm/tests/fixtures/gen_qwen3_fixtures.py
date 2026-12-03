@@ -1,4 +1,5 @@
-"""Independent references for the real Qwen3 tokenizer (tests/qwen3_test.rs).
+"""Independent references for the real Qwen3 tokenizer (tests/qwen3_tokenizer_test.rs,
+tests/chat_test.rs).
 
 * qwen3_chat.jsonl: the chat template rendered by jinja2 from tokenizer_config.json.
 * qwen3_tokens.jsonl: token ids from a plain-Python reimplementation of the Hugging Face

@@ -1,0 +1,181 @@
+use rust_math::quant::{dot_q8, quantize_q8, Q8Matrix, BLOCK};
+use rust_math::{MathError, Rng};
+
+fn random(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    (0..n).map(|_| (rng.next_f64() as f32 * 2.0 - 1.0) * scale).collect()
+}
+
+#[test]
+fn quantizes_blocks() {
+    let mut v: Vec<f32> = (0..BLOCK).map(|i| i as f32 - 16.0).collect(); // −16 … 15
+    v.extend(vec![0.0; BLOCK]);
+    let (mut q, mut s) = (vec![1], vec![1.0]);
+    quantize_q8(&v, &mut q, &mut s).unwrap();
+    assert_eq!(s, [16.0 / 127.0, 0.0], "max |v| maps to 127; a zero block has scale 0");
+    assert_eq!(q[0], -127);
+    assert_eq!(q[16], 0);
+    assert_eq!(q[31], (15.0f32 * 127.0 / 16.0).round() as i8);
+    assert!(q[BLOCK..].iter().all(|&x| x == 0));
+    // the error of every value is at most half a step
+    let v = random(4 * BLOCK, 1, 3.0);
+    quantize_q8(&v, &mut q, &mut s).unwrap();
+    for (k, block) in v.chunks(BLOCK).enumerate() {
+        for (i, &x) in block.iter().enumerate() {
+            let back = f32::from(q[k * BLOCK + i]) * s[k];
+            assert!((back - x).abs() <= s[k] * 0.5 + 1e-6, "{x} → {back}");
+        }
+    }
+}
+
+#[test]
+fn quantize_errors() {
+    let (mut q, mut s) = (Vec::new(), Vec::new());
+    assert!(matches!(quantize_q8(&[0.0; 31], &mut q, &mut s), Err(MathError::InvalidArgument { .. })));
+    let mut v = vec![0.0; BLOCK];
+    v[3] = f32::NAN;
+    assert!(matches!(quantize_q8(&v, &mut q, &mut s), Err(MathError::InvalidArgument { .. })));
+    v[3] = f32::INFINITY;
+    assert!(quantize_q8(&v, &mut q, &mut s).is_err());
+}
+
+#[test]
+fn dot_matches_the_dequantized_product() {
+    for blocks in [1, 2, 7, 96] {
+        let n = blocks * BLOCK;
+        let (a, b) = (random(n, 2, 1.5), random(n, 3, 0.7));
+        let (mut qa, mut sa, mut qb, mut sb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        quantize_q8(&a, &mut qa, &mut sa).unwrap();
+        quantize_q8(&b, &mut qb, &mut sb).unwrap();
+        let reference: f64 = (0..n).map(|i| f64::from(qa[i]) * f64::from(sa[i / BLOCK]) * f64::from(qb[i]) * f64::from(sb[i / BLOCK])).sum();
+        let got = dot_q8(&qa, &sa, &qb, &sb).unwrap();
+        assert!((f64::from(got) - reference).abs() < 1e-4 * (1.0 + reference.abs()), "{blocks}: {got} vs {reference}");
+        // and close to the unquantised product
+        let exact: f64 = a.iter().zip(&b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum();
+        assert!((f64::from(got) - exact).abs() < 0.02 * (n as f64).sqrt(), "{blocks}: {got} vs exact {exact}");
+    }
+    assert!(matches!(dot_q8(&[0; 32], &[1.0], &[0; 64], &[1.0, 1.0]), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(dot_q8(&[0; 32], &[1.0, 2.0], &[0; 32], &[1.0]), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(dot_q8(&[0; 33], &[1.0], &[0; 33], &[1.0]), Err(MathError::DimensionMismatch { .. })));
+}
+
+#[test]
+fn matrix() {
+    let (rows, cols) = (5, 2 * BLOCK);
+    let w = random(rows * cols, 4, 1.0);
+    let m = Q8Matrix::quantize(&w, rows, cols).unwrap();
+    assert_eq!((m.rows(), m.cols(), m.bytes()), (5, 64, 5 * 64 + 4 * 10));
+    let x = random(cols, 5, 1.0);
+    let (mut xq, mut xs) = (Vec::new(), Vec::new());
+    quantize_q8(&x, &mut xq, &mut xs).unwrap();
+    let mut out = vec![0.0; 3];
+    m.matvec_rows(2, &xq, &xs, &mut out).unwrap();
+    let mut row = vec![0.0; cols];
+    for (i, o) in out.iter().enumerate() {
+        m.dequantize_row(2 + i, &mut row).unwrap();
+        let exact: f32 = row.iter().zip(&x).map(|(a, b)| a * b).sum();
+        assert!((o - exact).abs() < 0.05, "{o} vs {exact}");
+    }
+    m.matvec_rows(5, &xq, &xs, &mut []).unwrap();
+    assert!(matches!(m.matvec_rows(3, &xq, &xs, &mut out), Err(MathError::OutOfBounds { .. })));
+    assert!(matches!(m.matvec_rows(0, &xq[..32], &xs, &mut out), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(m.matvec_rows(0, &xq, &xs[..1], &mut out), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(m.dequantize_row(5, &mut row), Err(MathError::OutOfBounds { .. })));
+    assert!(matches!(m.dequantize_row(0, &mut row[..3]), Err(MathError::DimensionMismatch { .. })));
+    // from_parts validation
+    assert!(Q8Matrix::from_parts(vec![0; 64], vec![1.0, 1.0], 1, 64).is_ok());
+    assert!(matches!(Q8Matrix::from_parts(vec![0; 40], vec![1.0], 1, 40), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(Q8Matrix::from_parts(vec![], vec![], 1, 0), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(Q8Matrix::from_parts(vec![0; 63], vec![1.0, 1.0], 1, 64), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(Q8Matrix::from_parts(vec![0; 64], vec![1.0], 1, 64), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(Q8Matrix::from_parts(vec![0; 64], vec![1.0, -1.0], 1, 64), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(Q8Matrix::from_parts(vec![0; 64], vec![1.0, f32::NAN], 1, 64), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(Q8Matrix::from_parts(vec![], vec![], usize::MAX, 64), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(Q8Matrix::quantize(&w, rows, cols + BLOCK), Err(MathError::DimensionMismatch { .. })));
+}
+
+#[test]
+fn q4_quantization() {
+    use rust_math::quant::{quantize_q4, Q4Matrix, Q4_BLOCK_BYTES};
+    // the largest magnitude maps to −8 exactly; others to the nearest step
+    let mut v: Vec<f32> = (0..BLOCK).map(|i| i as f32 * 0.1).collect();
+    v[5] = -4.0;
+    let (mut p, mut s) = (Vec::new(), Vec::new());
+    quantize_q4(&v, &mut p, &mut s).unwrap();
+    assert_eq!(p.len(), Q4_BLOCK_BYTES);
+    assert_eq!(s, [0.5]);
+    let m = Q4Matrix::quantize(&v, 1, BLOCK).unwrap();
+    let mut back = vec![0.0; BLOCK];
+    m.dequantize_row(0, &mut back).unwrap();
+    assert_eq!(back[5], -4.0);
+    for (x, b) in v.iter().zip(&back) {
+        // values above 3.5 clip to 7 · 0.5
+        let expected = (x / 0.5).round().clamp(-8.0, 7.0) * 0.5;
+        assert_eq!(*b, expected, "{x}");
+    }
+    assert_eq!(m.bytes(), 16 + 4);
+    // a zero block, errors
+    quantize_q4(&[0.0; BLOCK], &mut p, &mut s).unwrap();
+    assert_eq!((p[0], s[0]), (0x88, -0.0));
+    assert!(quantize_q4(&[0.0; 33], &mut p, &mut s).is_err());
+    assert!(quantize_q4(&[f32::NAN; BLOCK], &mut p, &mut s).is_err());
+}
+
+#[test]
+fn q4_matvec_matches_the_dequantized_product() {
+    use rust_math::quant::Q4Matrix;
+    let (rows, cols) = (6, 3 * BLOCK);
+    let w = random(rows * cols, 8, 1.0);
+    let m = Q4Matrix::quantize(&w, rows, cols).unwrap();
+    assert_eq!((m.rows(), m.cols()), (6, 96));
+    let x = random(cols, 9, 1.0);
+    let (mut xq, mut xs) = (Vec::new(), Vec::new());
+    quantize_q8(&x, &mut xq, &mut xs).unwrap();
+    let mut out = vec![0.0; rows];
+    m.matvec_rows(0, &xq, &xs, &mut out).unwrap();
+    let mut row = vec![0.0; cols];
+    for (r, o) in out.iter().enumerate() {
+        m.dequantize_row(r, &mut row).unwrap();
+        // exact product of the two dequantised vectors
+        let reference: f64 = (0..cols).map(|i| f64::from(row[i]) * f64::from(xq[i]) * f64::from(xs[i / BLOCK])).sum();
+        assert!((f64::from(*o) - reference).abs() < 1e-4, "{o} vs {reference}");
+    }
+    m.matvec_rows(6, &xq, &xs, &mut []).unwrap();
+    assert!(matches!(m.matvec_rows(1, &xq, &xs, &mut out), Err(MathError::OutOfBounds { .. })));
+    assert!(matches!(m.matvec_rows(0, &xq[..32], &xs, &mut out[..1]), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(m.matvec_rows(0, &xq, &xs[..2], &mut out[..1]), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(m.dequantize_row(6, &mut row), Err(MathError::OutOfBounds { .. })));
+    assert!(matches!(m.dequantize_row(0, &mut row[..4]), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(Q4Matrix::from_parts(vec![0; 16], vec![1.0], 1, 33), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(Q4Matrix::from_parts(vec![0; 15], vec![1.0], 1, 32), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(Q4Matrix::from_parts(vec![0; 16], vec![], 1, 32), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(Q4Matrix::from_parts(vec![0; 16], vec![f32::INFINITY], 1, 32), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(Q4Matrix::from_parts(vec![], vec![], usize::MAX, 64), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(Q4Matrix::quantize(&w, rows, cols + BLOCK), Err(MathError::DimensionMismatch { .. })));
+}
+
+#[test]
+fn simd_and_portable_give_identical_bits() {
+    use rust_math::quant::Q4Matrix;
+    use rust_math::simd::set_enabled;
+    let (rows, cols) = (9, 8 * BLOCK);
+    // extreme values too: −127/127 quants and −8 nibbles
+    let mut w = random(rows * cols, 10, 2.0);
+    w[0] = -2.0;
+    w[1] = 2.0;
+    let q8 = Q8Matrix::quantize(&w, rows, cols).unwrap();
+    let q4 = Q4Matrix::quantize(&w, rows, cols).unwrap();
+    let x = random(cols, 11, 1.0);
+    let (mut xq, mut xs) = (Vec::new(), Vec::new());
+    quantize_q8(&x, &mut xq, &mut xs).unwrap();
+    let run = |enabled: bool| {
+        set_enabled(enabled);
+        let (mut a, mut b) = (vec![0.0; rows], vec![0.0; rows]);
+        q8.matvec_rows(0, &xq, &xs, &mut a).unwrap();
+        q4.matvec_rows(0, &xq, &xs, &mut b).unwrap();
+        let d = dot_q8(&xq, &xs, &xq, &xs).unwrap();
+        set_enabled(true);
+        (a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), d.to_bits())
+    };
+    assert_eq!(run(true), run(false));
+}

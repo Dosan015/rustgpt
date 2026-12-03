@@ -58,7 +58,13 @@ v0.1.0 deliberately had no arithmetic.
   (bf16/f16/f32), the `.rglm` v1 format and streaming `convert`, `rustllm convert | inspect`.
 - `rust-llm` v0.2.0 (L2) is done: `unicode` (UCD 16.0.0 tables), `tokenizer` (HF
   byte-level BPE, the hand-written Qwen pre-tokenizer, added tokens, NFC), `tokenizer::chat`
-  (Qwen3 ChatML), `rustllm tokenize`. Next: L3 (the Qwen3 forward pass).
+  (Qwen3 ChatML), `rustllm tokenize`.
+- `rust-llm` v0.3.0 (L3) is done: `qwen3` (decoder, KV cache, bf16/f32 weights, f32 maths),
+  `rustllm generate`. Matches a numpy f64 reference to 1.3e-5 on Qwen3-0.6B.
+- `rust-llm` v0.4.0 (L4) / `rust-math` v0.17.0: `parallel::for_each_chunk`, `quant` (Q8_0,
+  Q4_0, NEON kernels), `--threads`, GEMM prefill, `convert --dtype q8|q4`, `perplexity`.
+  Qwen3-0.6B Q8 on the phone: ≈ 10 tokens/s with 4 threads (memory-bound at ≈ 5.5 GB/s).
+  Next: L5 (`rustllm chat` with farabi-1.7b).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -175,6 +181,9 @@ The user works on two machines.
 - Real model files stay out of the repo; their tests are `#[ignore]` and read
   `RUSTLLM_QWEN3_DIR` (`cargo test -p rust-llm --release -- --ignored`).
 - User text inside prompts is encoded with `AddedTokens::AsText` (no control-token injection).
+- Model maths is checked against `tests/fixtures/qwen3_reference.py` (numpy, f64, its own
+  safetensors reader). Any change to `qwen3.rs` must keep `qwen3_model_test` (tiny model,
+  always run) and `qwen3_forward_test` (real 0.6B, `RUSTLLM_QWEN3_RGLM`, ignored) passing.
 
 ## Code conventions (rust-gpt)
 
@@ -264,6 +273,13 @@ The user works on two machines.
   GPT-2 init (N(0, 0.02), residual proj /√(2L)) 1.878, lm_head-only N(0, 0.02) 1.802.
   The high initial loss (5.2 vs ln 65 = 4.17) is harmless; keep Xavier unless a new
   measurement says otherwise.
+- Quantised dot products must stay bit-identical between NEON and portable code: exact
+  integer block sums, then `lane[k % 4] += sum · (sa · sb)` without FMA, then
+  `(l0 + l1) + (l2 + l3)` (`quant_test::simd_and_portable_give_identical_bits`).
+- Q4 hurts Kazakh far more than English (PPL +25% vs +5.6% on Qwen3-0.6B): measure
+  Kazakh perplexity before recommending a lower-bit format.
+- Generation on the phone is memory-bound with 4 threads (≈ 5.5 GB/s of weights read per
+  second; a pure 4-thread read reaches 5.7 GB/s). Faster kernels only help 1–2 threads.
 - Training step profile on the phone (4 layers, D=128, T=64, B=16, V=1024, 1 thread):
   forward 35%, backward 59%, AdamW 3%, clip 1%, graph drop 2%. The allocator takes < 7%
   (≈ 8000 allocations per step); gemm ≈ 65%.

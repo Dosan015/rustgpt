@@ -6,9 +6,14 @@
 //!
 //! header (all integers little-endian):
 //!   u32 metadata count, then per entry: u32 key length, key, u64 value length, value
-//!   u32 tensor count,   then per tensor: u32 name length, name, u8 dtype (0 = F32, 1 = BF16),
+//!   u32 tensor count,   then per tensor: u32 name length, name, u8 dtype (0 = F32, 1 = BF16, 2 = Q8, 3 = Q4),
 //!                       u8 rank, u64 × rank dims, u64 offset, u64 length, u64 FNV-1a of the data
 //! ```
+//!
+//! `Q8` (since rust-llm 0.4.0) is [`rust_math::quant`]'s `Q8_0`: all `i8` quants of the
+//! tensor, then one little-endian `f32` scale per block of 32 values along the last axis
+//! (whose size must be a multiple of 32). `Q4` is `Q4_0`: 16 bytes per block of 32 values
+//! (two 4-bit values per byte), then the scales the same way.
 //!
 //! Metadata carries text files the model needs, such as `config.json`. Every tensor has
 //! its own checksum, verified whenever it is read, so a damaged file is detected without
@@ -43,14 +48,26 @@ pub enum StoredDType {
     F32,
     /// bfloat16.
     BF16,
+    /// 8-bit blocks of 32 values with an `f32` scale each.
+    Q8,
+    /// 4-bit blocks of 32 values with an `f32` scale each.
+    Q4,
 }
 
 impl StoredDType {
-    /// Size of one element in bytes.
-    pub const fn size(self) -> usize {
+    /// Bytes of a tensor of this type with `shape`, or `None` if the size overflows or
+    /// the shape is not allowed (`Q8` needs a last axis that is a positive multiple of 32).
+    pub fn byte_len(self, shape: &[usize]) -> Option<u64> {
+        let numel = shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))?;
         match self {
-            Self::F32 => 4,
-            Self::BF16 => 2,
+            Self::F32 => numel.checked_mul(4),
+            Self::BF16 => numel.checked_mul(2),
+            Self::Q8 | Self::Q4 => {
+                let last = *shape.last()?;
+                (last > 0 && last.is_multiple_of(rust_math::quant::BLOCK)).then_some(())?;
+                let values = if self == Self::Q8 { numel } else { numel / 2 };
+                values.checked_add(numel / rust_math::quant::BLOCK as u64 * 4)
+            }
         }
     }
 
@@ -59,6 +76,8 @@ impl StoredDType {
         match self {
             Self::F32 => "F32",
             Self::BF16 => "BF16",
+            Self::Q8 => "Q8",
+            Self::Q4 => "Q4",
         }
     }
 
@@ -66,6 +85,8 @@ impl StoredDType {
         match self {
             Self::F32 => 0,
             Self::BF16 => 1,
+            Self::Q8 => 2,
+            Self::Q4 => 3,
         }
     }
 
@@ -73,6 +94,8 @@ impl StoredDType {
         match code {
             0 => Some(Self::F32),
             1 => Some(Self::BF16),
+            2 => Some(Self::Q8),
+            3 => Some(Self::Q4),
             _ => None,
         }
     }
@@ -206,9 +229,36 @@ impl Rglm {
     pub fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
         let dtype = self.get(name).map(|t| t.dtype);
         let bytes = self.read_bytes(name)?;
+        let t = self.get(name).expect("read_bytes found the tensor");
+        if t.dtype == StoredDType::Q4 {
+            let cols = *t.shape.last().expect("Q4 tensors have a last axis");
+            let rows = t.numel() / cols;
+            let (packed, scales) = bytes.split_at(t.numel() / 2);
+            let scales = scales.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])).collect();
+            let m = rust_math::quant::Q4Matrix::from_parts(packed.to_vec(), scales, rows, cols)
+                .map_err(|e| Error::Format(format!("tensor {name:?}: {e}")))?;
+            let mut out = vec![0.0; t.numel()];
+            for (r, row) in out.chunks_exact_mut(cols).enumerate() {
+                m.dequantize_row(r, row).expect("sizes match");
+            }
+            return Ok(out);
+        }
         Ok(match dtype.expect("read_bytes found the tensor") {
             StoredDType::F32 => bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
             StoredDType::BF16 => bytes.chunks_exact(2).map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+            StoredDType::Q8 => {
+                let n = bytes.len() * rust_math::quant::BLOCK / (rust_math::quant::BLOCK + 4);
+                let (quants, scales) = bytes.split_at(n);
+                quants
+                    .chunks_exact(rust_math::quant::BLOCK)
+                    .zip(scales.chunks_exact(4))
+                    .flat_map(|(q, s)| {
+                        let s = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                        q.iter().map(move |&v| f32::from(v as i8) * s)
+                    })
+                    .collect()
+            }
+            StoredDType::Q4 => unreachable!("handled above"),
         })
     }
 }
@@ -289,10 +339,9 @@ fn decode_header(header: &[u8], data_start: u64, file_len: u64) -> std::result::
             .map(|_| c.u64().and_then(|d| usize::try_from(d).map_err(|_| format!("dimension {d} too large"))))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let (offset, len, checksum) = (c.u64()?, c.u64()?, c.u64()?);
-        let expected = shape
-            .iter()
-            .try_fold(dtype.size() as u64, |acc, &d| acc.checked_mul(d as u64))
-            .ok_or_else(|| format!("tensor {name:?}: shape {shape:?} overflows"))?;
+        let expected = dtype
+            .byte_len(&shape)
+            .ok_or_else(|| format!("tensor {name:?}: shape {shape:?} overflows or does not suit {}", dtype.name()))?;
         if expected != len {
             return Err(format!("tensor {name:?}: {len} bytes, but {} {shape:?} needs {expected}", dtype.name()));
         }

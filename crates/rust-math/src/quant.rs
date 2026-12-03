@@ -1,0 +1,375 @@
+//! 8-bit block quantisation (`Q8_0`): vectors are cut into blocks of [`BLOCK`] values,
+//! each stored as `i8`s with one `f32` scale, `v ≈ q · scale`.
+//!
+//! A dot product of two quantised vectors sums each block's integer products exactly
+//! (in `i32`) and then adds the blocks' `sum · scale_a · scale_b` in block order, so the
+//! result does not depend on how the integer part is computed (portable or SIMD).
+
+use crate::{MathError, Result};
+
+/// Values per block.
+pub const BLOCK: usize = 32;
+
+/// Quantises `values` (whose length must be a multiple of [`BLOCK`]) into `quants` and
+/// `scales` (cleared first): `scale = max|v| / 127`, `q = round(v / scale)`. A block of
+/// zeros gets scale 0.
+///
+/// # Errors
+/// [`MathError::InvalidArgument`] if the length is not a multiple of [`BLOCK`] or a value is
+/// not finite.
+pub fn quantize_q8(values: &[f32], quants: &mut Vec<i8>, scales: &mut Vec<f32>) -> Result<()> {
+    if !values.len().is_multiple_of(BLOCK) {
+        return Err(MathError::InvalidArgument { reason: format!("length {} is not a multiple of {BLOCK}", values.len()) });
+    }
+    if let Some(bad) = values.iter().find(|v| !v.is_finite()) {
+        return Err(MathError::InvalidArgument { reason: format!("cannot quantise {bad}") });
+    }
+    quants.clear();
+    scales.clear();
+    quants.reserve(values.len());
+    scales.reserve(values.len() / BLOCK);
+    for block in values.chunks_exact(BLOCK) {
+        let max = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let scale = max / 127.0;
+        let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+        quants.extend(block.iter().map(|&v| (v * inv).round().clamp(-127.0, 127.0) as i8));
+        scales.push(scale);
+    }
+    Ok(())
+}
+
+/// Integer dot product of one block pair (exact).
+pub(crate) fn block_dot_portable(a: &[i8], b: &[i8]) -> i32 {
+    a.iter().zip(b).map(|(&x, &y)| i32::from(x) * i32::from(y)).sum()
+}
+
+/// Dot product of two quantised vectors of equal length: `Σ_blocks dot(qa, qb) · sa · sb`.
+/// The blocks' integer sums come from [`crate::simd`] when it is enabled; the result is
+/// the same either way.
+///
+/// # Errors
+/// [`MathError::DimensionMismatch`] if the lengths differ or do not match the scales.
+pub fn dot_q8(a: &[i8], a_scales: &[f32], b: &[i8], b_scales: &[f32]) -> Result<f32> {
+    if a.len() != b.len() {
+        return Err(MathError::DimensionMismatch { expected: a.len(), found: b.len() });
+    }
+    let blocks = a.len() / BLOCK;
+    if a.len() != blocks * BLOCK || a_scales.len() != blocks || b_scales.len() != blocks {
+        return Err(MathError::DimensionMismatch { expected: blocks, found: a_scales.len().max(b_scales.len()) });
+    }
+    Ok(dot_q8_unchecked(a, a_scales, b, b_scales))
+}
+
+/// [`dot_q8`] without the length checks (the caller guarantees them).
+pub(crate) fn dot_q8_unchecked(a: &[i8], a_scales: &[f32], b: &[i8], b_scales: &[f32]) -> f32 {
+    row_dot(QuantRow::Q8(a), a_scales, b, b_scales)
+}
+
+/// The quants of one row: `Q8_0` values, or packed `Q4_0` bytes.
+#[derive(Clone, Copy)]
+pub(crate) enum QuantRow<'a> {
+    Q8(&'a [i8]),
+    Q4(&'a [u8]),
+}
+
+/// Dot product of a quantised row with a `Q8_0` vector: each block's exact integer sum,
+/// times `a_k · b_k`, is added to lane `k mod 4` (multiply, then add: no FMA), and the
+/// result is `(l0 + l1) + (l2 + l3)`. The NEON kernel computes exactly this where
+/// available, so both give the same bits.
+fn row_dot(a: QuantRow<'_>, a_scales: &[f32], b: &[i8], b_scales: &[f32]) -> f32 {
+    if let Some(v) = crate::simd::row_dot_quant(a, a_scales, b, b_scales) {
+        return v;
+    }
+    let mut lanes = [0.0f32; 4];
+    for (k, (sa, sb)) in a_scales.iter().zip(b_scales).enumerate() {
+        let x = &b[k * BLOCK..(k + 1) * BLOCK];
+        let sum = match a {
+            QuantRow::Q8(q) => block_dot_portable(&q[k * BLOCK..(k + 1) * BLOCK], x),
+            QuantRow::Q4(p) => block_dot_portable(&unpack_q4(&p[k * Q4_BLOCK_BYTES..(k + 1) * Q4_BLOCK_BYTES]), x),
+        };
+        lanes[k % 4] += sum as f32 * (sa * sb);
+    }
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
+/// A row-major matrix of `Q8_0` rows (`cols` a multiple of [`BLOCK`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Q8Matrix {
+    quants: Vec<i8>,
+    scales: Vec<f32>,
+    rows: usize,
+    cols: usize,
+}
+
+impl Q8Matrix {
+    /// Builds a matrix from its parts: `rows · cols` quants and `rows · cols / BLOCK` scales.
+    ///
+    /// # Errors
+    /// [`MathError::InvalidArgument`] if `cols` is 0 or not a multiple of [`BLOCK`], or a
+    /// scale is negative or not finite; [`MathError::DimensionMismatch`] if a length is wrong.
+    pub fn from_parts(quants: Vec<i8>, scales: Vec<f32>, rows: usize, cols: usize) -> Result<Self> {
+        if cols == 0 || !cols.is_multiple_of(BLOCK) {
+            return Err(MathError::InvalidArgument { reason: format!("{cols} columns are not a positive multiple of {BLOCK}") });
+        }
+        let n = rows.checked_mul(cols).ok_or_else(|| MathError::InvalidArgument { reason: "matrix too large".into() })?;
+        if quants.len() != n {
+            return Err(MathError::DimensionMismatch { expected: n, found: quants.len() });
+        }
+        if scales.len() != n / BLOCK {
+            return Err(MathError::DimensionMismatch { expected: n / BLOCK, found: scales.len() });
+        }
+        if let Some(bad) = scales.iter().find(|s| !(s.is_finite() && **s >= 0.0)) {
+            return Err(MathError::InvalidArgument { reason: format!("invalid scale {bad}") });
+        }
+        Ok(Self { quants, scales, rows, cols })
+    }
+
+    /// Quantises a row-major `f32` matrix.
+    ///
+    /// # Errors
+    /// As [`quantize_q8`]; [`MathError::DimensionMismatch`] if `values.len() != rows · cols`.
+    pub fn quantize(values: &[f32], rows: usize, cols: usize) -> Result<Self> {
+        if values.len() != rows * cols {
+            return Err(MathError::DimensionMismatch { expected: rows * cols, found: values.len() });
+        }
+        let (mut q, mut s) = (Vec::new(), Vec::new());
+        quantize_q8(values, &mut q, &mut s)?;
+        Self::from_parts(q, s, rows, cols)
+    }
+
+    /// Rows.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Columns.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    fn row_quants(&self, r: usize) -> &[i8] {
+        &self.quants[r * self.cols..(r + 1) * self.cols]
+    }
+
+    fn row_scales(&self, r: usize) -> &[f32] {
+        let b = self.cols / BLOCK;
+        &self.scales[r * b..(r + 1) * b]
+    }
+
+    fn check_row(&self, r: usize) -> Result<()> {
+        if r < self.rows {
+            Ok(())
+        } else {
+            Err(MathError::OutOfBounds { index: vec![r], shape: crate::Shape::Matrix(self.rows, self.cols) })
+        }
+    }
+
+    /// Writes row `r`, dequantised, into `out` (`cols` long).
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `r ≥ rows`; [`MathError::DimensionMismatch`] if
+    /// `out.len() != cols`.
+    pub fn dequantize_row(&self, r: usize, out: &mut [f32]) -> Result<()> {
+        self.check_row(r)?;
+        if out.len() != self.cols {
+            return Err(MathError::DimensionMismatch { expected: self.cols, found: out.len() });
+        }
+        for ((o, q), s) in out.chunks_exact_mut(BLOCK).zip(self.row_quants(r).chunks_exact(BLOCK)).zip(self.row_scales(r)) {
+            for (v, &qi) in o.iter_mut().zip(q) {
+                *v = f32::from(qi) * s;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rows `first .. first + out.len()` times a quantised vector `x` (`cols` quants and
+    /// `cols / BLOCK` scales): `out[i] = row(first + i) · x`.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if the rows run past the matrix;
+    /// [`MathError::DimensionMismatch`] if `x` or its scales have the wrong length.
+    pub fn matvec_rows(&self, first: usize, x: &[i8], x_scales: &[f32], out: &mut [f32]) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.check_row(first + out.len() - 1)?;
+        if x.len() != self.cols {
+            return Err(MathError::DimensionMismatch { expected: self.cols, found: x.len() });
+        }
+        if x_scales.len() != self.cols / BLOCK {
+            return Err(MathError::DimensionMismatch { expected: self.cols / BLOCK, found: x_scales.len() });
+        }
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = row_dot(QuantRow::Q8(self.row_quants(first + i)), self.row_scales(first + i), x, x_scales);
+        }
+        Ok(())
+    }
+
+    /// Memory held by the quants and scales, in bytes.
+    pub fn bytes(&self) -> usize {
+        self.quants.len() + 4 * self.scales.len()
+    }
+}
+
+/// Bytes of one `Q4_0` block: 32 four-bit values, two per byte.
+pub const Q4_BLOCK_BYTES: usize = BLOCK / 2;
+
+/// Quantises `values` (length a multiple of [`BLOCK`]) to 4 bits (`Q4_0`): per block, the
+/// value of largest magnitude `m` gives `scale = |m| / 8`, and
+/// `q = clamp(round(v / scale), −8, 7)` with the sign chosen so that `m` maps to `−8`
+/// exactly. Byte `i` of a block holds `q[i] + 8` in its low nibble and `q[i + 16] + 8` in
+/// its high nibble. `scales` gets the signed step (`m / −8`), so `v ≈ q · scale`.
+///
+/// # Errors
+/// As [`quantize_q8`].
+pub fn quantize_q4(values: &[f32], packed: &mut Vec<u8>, scales: &mut Vec<f32>) -> Result<()> {
+    if !values.len().is_multiple_of(BLOCK) {
+        return Err(MathError::InvalidArgument { reason: format!("length {} is not a multiple of {BLOCK}", values.len()) });
+    }
+    if let Some(bad) = values.iter().find(|v| !v.is_finite()) {
+        return Err(MathError::InvalidArgument { reason: format!("cannot quantise {bad}") });
+    }
+    packed.clear();
+    scales.clear();
+    packed.reserve(values.len() / 2);
+    scales.reserve(values.len() / BLOCK);
+    for block in values.chunks_exact(BLOCK) {
+        let m = block.iter().fold(0.0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
+        let scale = m / -8.0;
+        let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+        let q = |v: f32| ((v * inv).round().clamp(-8.0, 7.0) as i8 + 8) as u8;
+        for i in 0..Q4_BLOCK_BYTES {
+            packed.push(q(block[i]) | (q(block[i + Q4_BLOCK_BYTES]) << 4));
+        }
+        scales.push(scale);
+    }
+    Ok(())
+}
+
+/// The 32 signed values of one packed `Q4_0` block.
+fn unpack_q4(block: &[u8]) -> [i8; BLOCK] {
+    let mut out = [0i8; BLOCK];
+    for (i, &b) in block.iter().enumerate() {
+        out[i] = (b & 0x0F) as i8 - 8;
+        out[i + Q4_BLOCK_BYTES] = (b >> 4) as i8 - 8;
+    }
+    out
+}
+
+/// A row-major matrix of `Q4_0` rows (`cols` a multiple of [`BLOCK`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Q4Matrix {
+    packed: Vec<u8>,
+    scales: Vec<f32>,
+    rows: usize,
+    cols: usize,
+}
+
+impl Q4Matrix {
+    /// Builds a matrix from its parts: `rows · cols / 2` packed bytes and
+    /// `rows · cols / BLOCK` scales.
+    ///
+    /// # Errors
+    /// [`MathError::InvalidArgument`] if `cols` is 0 or not a multiple of [`BLOCK`], or a
+    /// scale is not finite; [`MathError::DimensionMismatch`] if a length is wrong.
+    pub fn from_parts(packed: Vec<u8>, scales: Vec<f32>, rows: usize, cols: usize) -> Result<Self> {
+        if cols == 0 || !cols.is_multiple_of(BLOCK) {
+            return Err(MathError::InvalidArgument { reason: format!("{cols} columns are not a positive multiple of {BLOCK}") });
+        }
+        let n = rows.checked_mul(cols).ok_or_else(|| MathError::InvalidArgument { reason: "matrix too large".into() })?;
+        if packed.len() != n / 2 {
+            return Err(MathError::DimensionMismatch { expected: n / 2, found: packed.len() });
+        }
+        if scales.len() != n / BLOCK {
+            return Err(MathError::DimensionMismatch { expected: n / BLOCK, found: scales.len() });
+        }
+        if let Some(bad) = scales.iter().find(|s| !s.is_finite()) {
+            return Err(MathError::InvalidArgument { reason: format!("invalid scale {bad}") });
+        }
+        Ok(Self { packed, scales, rows, cols })
+    }
+
+    /// Quantises a row-major `f32` matrix.
+    ///
+    /// # Errors
+    /// As [`quantize_q4`]; [`MathError::DimensionMismatch`] if `values.len() != rows · cols`.
+    pub fn quantize(values: &[f32], rows: usize, cols: usize) -> Result<Self> {
+        if values.len() != rows * cols {
+            return Err(MathError::DimensionMismatch { expected: rows * cols, found: values.len() });
+        }
+        let (mut p, mut s) = (Vec::new(), Vec::new());
+        quantize_q4(values, &mut p, &mut s)?;
+        Self::from_parts(p, s, rows, cols)
+    }
+
+    /// Rows.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Columns.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Memory held by the packed values and scales, in bytes.
+    pub fn bytes(&self) -> usize {
+        self.packed.len() + 4 * self.scales.len()
+    }
+
+    fn check_row(&self, r: usize) -> Result<()> {
+        if r < self.rows {
+            Ok(())
+        } else {
+            Err(MathError::OutOfBounds { index: vec![r], shape: crate::Shape::Matrix(self.rows, self.cols) })
+        }
+    }
+
+    fn row(&self, r: usize) -> (&[u8], &[f32]) {
+        let b = self.cols / BLOCK;
+        (&self.packed[r * self.cols / 2..(r + 1) * self.cols / 2], &self.scales[r * b..(r + 1) * b])
+    }
+
+    /// Writes row `r`, dequantised, into `out` (`cols` long).
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if `r ≥ rows`; [`MathError::DimensionMismatch`] if
+    /// `out.len() != cols`.
+    pub fn dequantize_row(&self, r: usize, out: &mut [f32]) -> Result<()> {
+        self.check_row(r)?;
+        if out.len() != self.cols {
+            return Err(MathError::DimensionMismatch { expected: self.cols, found: out.len() });
+        }
+        let (packed, scales) = self.row(r);
+        for ((o, block), s) in out.chunks_exact_mut(BLOCK).zip(packed.chunks_exact(Q4_BLOCK_BYTES)).zip(scales) {
+            for (v, q) in o.iter_mut().zip(unpack_q4(block)) {
+                *v = f32::from(q) * s;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rows `first .. first + out.len()` times an 8-bit quantised vector `x` (see
+    /// [`quantize_q8`]): `out[i] = row(first + i) · x`, with exact integer block sums.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if the rows run past the matrix;
+    /// [`MathError::DimensionMismatch`] if `x` or its scales have the wrong length.
+    pub fn matvec_rows(&self, first: usize, x: &[i8], x_scales: &[f32], out: &mut [f32]) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.check_row(first + out.len() - 1)?;
+        if x.len() != self.cols {
+            return Err(MathError::DimensionMismatch { expected: self.cols, found: x.len() });
+        }
+        if x_scales.len() != self.cols / BLOCK {
+            return Err(MathError::DimensionMismatch { expected: self.cols / BLOCK, found: x_scales.len() });
+        }
+        for (i, o) in out.iter_mut().enumerate() {
+            let (packed, scales) = self.row(first + i);
+            *o = row_dot(QuantRow::Q4(packed), scales, x, x_scales);
+        }
+        Ok(())
+    }
+}

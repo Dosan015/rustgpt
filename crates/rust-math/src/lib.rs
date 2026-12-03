@@ -76,6 +76,7 @@ pub mod matrix;
 pub mod memory;
 pub mod numeric;
 pub mod parallel;
+pub mod quant;
 pub mod random;
 pub mod scalar;
 pub mod shape;

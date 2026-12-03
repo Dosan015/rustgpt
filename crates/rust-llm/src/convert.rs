@@ -31,6 +31,11 @@ pub enum Target {
     F32,
     /// Everything as `BF16` (rounded to nearest, ties to even).
     BF16,
+    /// Matrices (rank ≥ 2, last axis a multiple of 32) as `Q8`; other tensors as `F32`.
+    Q8,
+    /// Matrices as `Q4`, except embedding and output tables (`…embed_tokens.weight`,
+    /// `lm_head.weight`), which stay `Q8`; other tensors as `F32`.
+    Q4,
 }
 
 /// What to convert.
@@ -57,8 +62,12 @@ pub struct Report {
     pub bytes: u64,
 }
 
-fn stored_type(source: DType, target: Target) -> StoredDType {
+fn stored_type(source: DType, target: Target, shape: &[usize], name: &str) -> StoredDType {
+    let matrix = shape.len() >= 2 && StoredDType::Q8.byte_len(shape).is_some();
+    let table = name.ends_with("embed_tokens.weight") || name == "lm_head.weight";
     match (target, source) {
+        (Target::Q4, _) if matrix && !table => StoredDType::Q4,
+        (Target::Q8 | Target::Q4, _) if matrix => StoredDType::Q8,
         (Target::BF16, _) | (Target::Keep, DType::BF16) => StoredDType::BF16,
         _ => StoredDType::F32,
     }
@@ -86,8 +95,8 @@ pub fn convert(checkpoint: &Checkpoint, output: &Path, options: &Options) -> Res
                 info.dtype.name()
             )));
         }
-        let dtype = stored_type(info.dtype, options.target);
-        let len = info.numel() as u64 * dtype.size() as u64;
+        let dtype = stored_type(info.dtype, options.target, &info.shape, &info.name);
+        let len = dtype.byte_len(&info.shape).ok_or_else(|| Error::Config(format!("tensor {:?} is too large", info.name)))?;
         let tensor = RglmTensor { name: info.name.clone(), dtype, shape: info.shape.clone(), offset: 0, len, checksum: 0 };
         plan.push((file, info, tensor));
     }
@@ -136,7 +145,12 @@ fn write_file(tmp: &Path, header_len: u64, plan: &mut Plan<'_>, metadata: &[(Str
         out.write_all(&vec![0u8; (tensor.offset - written) as usize])?;
         let mut source = File::open(file.path())?;
         source.seek(SeekFrom::Start(info.offset))?;
-        tensor.checksum = copy_tensor(&mut source, info.dtype, info.numel(), tensor.dtype, &mut out)?;
+        tensor.checksum = if matches!(tensor.dtype, StoredDType::Q8 | StoredDType::Q4) {
+            let cols = *info.shape.last().expect("rank ≥ 2");
+            copy_quantized(&mut source, info.dtype, info.numel(), cols, tensor.dtype == StoredDType::Q4, &mut out)?
+        } else {
+            copy_tensor(&mut source, info.dtype, info.numel(), tensor.dtype, &mut out)?
+        };
         written = tensor.offset + tensor.len;
     }
     let total = align(written);
@@ -191,11 +205,47 @@ fn copy_tensor(source: &mut File, from: DType, numel: usize, to: StoredDType, ou
                     bytes.extend(f32_to_bf16(x).to_le_bytes());
                 }
             }
+            (_, StoredDType::Q8 | StoredDType::Q4) => unreachable!("quantised tensors use copy_quantized"),
         }
         hash.update(&bytes);
         out.write_all(&bytes)?;
         left -= n;
     }
+    Ok(hash.finish())
+}
+
+/// Quantises `numel` elements of `from` to `Q8` (or `Q4` if `four_bit`), in rows of `cols`,
+/// writing the quants as they are produced and the scales at the end; returns the FNV-1a
+/// of the bytes written.
+fn copy_quantized(source: &mut File, from: DType, numel: usize, cols: usize, four_bit: bool, out: &mut impl Write) -> Result<u64> {
+    let mut hash = Fnv::new();
+    let rows_per_chunk = (CHUNK_ELEMENTS / cols).max(1);
+    let (mut raw, mut floats, mut quants, mut block_scales) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut scales = Vec::with_capacity(numel / rust_math::quant::BLOCK * 4);
+    let mut left = numel;
+    while left > 0 {
+        let n = left.min(rows_per_chunk * cols);
+        raw.resize(n * from.size(), 0);
+        source.read_exact(&mut raw)?;
+        floats.clear();
+        decode_f32(from, &raw, &mut floats)?;
+        let bytes: Vec<u8> = if four_bit {
+            let mut packed = Vec::new();
+            rust_math::quant::quantize_q4(&floats, &mut packed, &mut block_scales)
+                .map_err(|e| Error::Config(format!("cannot quantise: {e}")))?;
+            packed
+        } else {
+            rust_math::quant::quantize_q8(&floats, &mut quants, &mut block_scales)
+                .map_err(|e| Error::Config(format!("cannot quantise: {e}")))?;
+            quants.iter().map(|&q| q as u8).collect()
+        };
+        hash.update(&bytes);
+        out.write_all(&bytes)?;
+        scales.extend(block_scales.iter().flat_map(|s| s.to_le_bytes()));
+        left -= n;
+    }
+    hash.update(&scales);
+    out.write_all(&scales)?;
     Ok(hash.finish())
 }
 

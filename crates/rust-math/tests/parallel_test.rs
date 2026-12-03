@@ -142,3 +142,43 @@ fn concurrent_callers_get_correct_results() {
     });
     set_num_threads(DEFAULT_THREADS);
 }
+
+#[test]
+fn for_each_chunk_is_independent_of_threads() {
+    use rust_math::parallel::for_each_chunk;
+    let _guard = lock();
+    let fill = |threads: usize, len: usize, chunk: usize| {
+        set_num_threads(threads);
+        let mut v = vec![0u64; len];
+        for_each_chunk(&mut v, chunk, |i, c| {
+            for (j, x) in c.iter_mut().enumerate() {
+                *x = (i * chunk.max(1) + j) as u64 * 7 + i as u64;
+            }
+        });
+        v
+    };
+    for (len, chunk) in [(0, 4), (1, 4), (10, 3), (1000, 7), (64, 64), (65, 64), (5, 0)] {
+        let serial = fill(1, len, chunk);
+        for threads in [2, 3, 4, 9] {
+            assert_eq!(fill(threads, len, chunk), serial, "len {len}, chunk {chunk}, threads {threads}");
+        }
+    }
+    set_num_threads(DEFAULT_THREADS);
+}
+
+#[test]
+fn for_each_chunk_propagates_panics() {
+    use rust_math::parallel::for_each_chunk;
+    let _guard = lock();
+    set_num_threads(4);
+    let result = std::panic::catch_unwind(|| {
+        let mut v = vec![0u8; 100];
+        for_each_chunk(&mut v, 1, |i, _| assert!(i != 57, "chunk 57 fails"));
+    });
+    assert!(result.is_err());
+    // the pool still works afterwards
+    let mut v = vec![0u8; 100];
+    for_each_chunk(&mut v, 10, |i, c| c.fill(i as u8));
+    assert_eq!(v[99], 9);
+    set_num_threads(DEFAULT_THREADS);
+}

@@ -16,7 +16,15 @@
 //! * [`tokenizer`]: Hugging Face `tokenizer.json` (byte-level BPE, the Qwen pre-tokenizer,
 //!   added tokens) and the Qwen3 chat format ([`tokenizer::chat`]).
 //!
-//! The `rustllm` binary exposes `convert`, `inspect` and `tokenize` ([`cli`]).
+//! v0.3.0 (stage L3) runs the model: [`qwen3`] is the Qwen3 decoder with a KV cache,
+//! `bf16` or `f32` weights and `f32` arithmetic.
+//!
+//! v0.4.0 (stage L4) makes it fast: matrix products run on several threads
+//! (`rust_math::parallel`), prompts go through blocked GEMM, and weights can be stored as
+//! 8-bit (`Q8`) or 4-bit (`Q4`) blocks.
+//!
+//! The `rustllm` binary exposes `convert`, `inspect`, `tokenize`, `generate` and
+//! `perplexity` ([`cli`]).
 
 #![warn(missing_docs)]
 
@@ -27,6 +35,7 @@ pub mod dtype;
 mod error;
 mod hash;
 pub mod rglm;
+pub mod qwen3;
 pub mod safetensors;
 pub mod tokenizer;
 pub mod unicode;
