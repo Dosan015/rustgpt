@@ -201,7 +201,8 @@ fn parses_generate() {
             tokens: 200,
             sampler: rust_gpt::sampling::Sampler::greedy(),
             seed: 0,
-            threads: 1
+            threads: 1,
+            adapter: None,
         }
     );
     let cmd = "generate --model m --prompt p --chat --think --tokens 5 --temperature 0.7 --top-k 40 --top-p 0.9 --seed 3 --threads 4";
@@ -292,4 +293,189 @@ fn perplexity_command() {
     assert!(limited.starts_with("5 tokens scored"), "{limited}");
     std::fs::write(&text, "h").unwrap();
     assert!(matches!(run_ppl(""), Err(Error::Config(e)) if e.contains("too short")));
+}
+
+#[test]
+fn parses_chat() {
+    use rust_llm::cli::ChatArgs;
+    use rust_llm::generation::GenerationConfig;
+    use rust_llm::tokenizer::chat::ChatTemplate;
+    let Command::Chat(a) = parse(&args("chat --model m.rglm")).unwrap() else { panic!() };
+    assert_eq!(a, ChatArgs::new("m.rglm"));
+    assert_eq!((a.tokens, a.context, a.repeat_window, a.think), (512, 2048, 256, false));
+    let cmd = "chat --model m --system Be-kind --think --template farabi --tokens 9 --context 99 --temperature 0.5 \
+               --top-k 0 --top-p 0.9 --repeat-penalty 1.1 --repeat-window 64 --seed 3 --threads 4";
+    let Command::Chat(a) = parse(&args(cmd)).unwrap() else { panic!() };
+    let expected = ChatArgs {
+        system: Some("Be-kind".into()),
+        think: true,
+        template: Some(ChatTemplate::Farabi),
+        tokens: 9,
+        context: 99,
+        temperature: Some(0.5),
+        top_k: Some(0),
+        top_p: Some(0.9),
+        repeat_penalty: Some(1.1),
+        repeat_window: 64,
+        seed: 3,
+        threads: 4,
+        ..ChatArgs::new("m")
+    };
+    assert_eq!(a, expected);
+    // flags, then the model's settings, then defaults
+    let model = GenerationConfig { temperature: Some(0.6), top_k: Some(40), top_p: Some(0.95), repetition_penalty: Some(1.2), ..Default::default() };
+    let (s, p) = a.sampling(&model);
+    assert_eq!((s.temperature, s.top_k, s.top_p, p), (0.5, None, Some(0.9), 1.1));
+    let (s, p) = ChatArgs::new("m").sampling(&model);
+    assert_eq!((s.temperature, s.top_k, s.top_p, p), (0.6, Some(40), Some(0.95), 1.2));
+    let (s, p) = ChatArgs::new("m").sampling(&GenerationConfig::default());
+    assert_eq!((s.temperature, s.top_k, s.top_p, p), (0.7, Some(20), Some(0.8), 1.0));
+    for (cmd, needle) in [
+        ("chat", "--model"),
+        ("chat --model", "needs a value"),
+        ("chat --model m --fast", "unknown flag"),
+        ("chat --model m --template llama", "template"),
+        ("chat --model m --tokens x", "whole number"),
+        ("chat --model m --seed x", "whole number"),
+        ("chat --model m --temperature hot", "number"),
+        ("chat --model m --temperature -1", "temperature"),
+        ("chat --model m --top-p 2", "top_p"),
+        ("chat --model m --repeat-penalty 0", "positive"),
+        ("chat --model m --tokens 0", "at least 1"),
+        ("chat --model m --tokens 50 --context 50", "less than"),
+    ] {
+        assert!(config_error(cmd).contains(needle), "{cmd}");
+    }
+}
+
+#[test]
+fn chat_end_to_end() {
+    use rust_llm::cli::{chat, ChatArgs};
+    let dir = TempDir::new("cli-chat");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen3_tiny");
+    let model = dir.join("tiny");
+    std::fs::create_dir(&model).unwrap();
+    std::fs::copy(format!("{src}/model.safetensors"), model.join("model.safetensors")).unwrap();
+    let config = std::fs::read_to_string(format!("{src}/config.json")).unwrap();
+    assert!(config.contains("\"max_position_embeddings\": 64"), "{config}");
+    std::fs::write(model.join("config.json"), config.replace("\"max_position_embeddings\": 64", "\"max_position_embeddings\": 4096")).unwrap();
+    std::fs::write(model.join("tokenizer.json"), common::Spec::new().json()).unwrap();
+    std::fs::write(model.join("generation_config.json"), r#"{"temperature":1.0,"eos_token_id":999}"#).unwrap();
+    std::fs::write(model.join("chat_template.jinja"), include_str!("fixtures/farabi.jinja")).unwrap();
+    let file = dir.join("tiny.rglm");
+    let convert = || run(parse(&args(&format!("convert --input {} --output {}", model.display(), file.display()))).unwrap(), &mut Vec::new());
+    convert().unwrap();
+    let talk = |input: &[u8], edit: &dyn Fn(&mut ChatArgs)| {
+        let mut a = ChatArgs { tokens: 4, context: 200, ..ChatArgs::new(&file) };
+        edit(&mut a);
+        let mut out = Vec::new();
+        chat(&a, &mut &input[..], &mut out).map(|()| String::from_utf8(out).unwrap())
+    };
+    let keep = |_: &mut ChatArgs| {};
+    let text = talk(b"hello\n\n/help\n/clear\nhel\\\nlo\n/exit\nnot read\n", &keep).unwrap();
+    assert_eq!(text.matches("> ").count(), 6, "six prompts, nothing after /exit: {text}");
+    assert!(text.contains("/clear  start a new conversation") && text.contains("(new conversation)"), "{text}");
+    assert_eq!(text, talk(b"hello\n\n/help\n/clear\nhel\\\nlo\n/exit\n", &keep).unwrap(), "the same seed");
+    // the end of the input leaves; invalid UTF-8 is accepted
+    assert!(talk(b"h\xff", &keep).unwrap().ends_with("> \n"));
+    assert!(talk(b"h\\", &keep).unwrap().ends_with("> \n"), "input ends inside a continued line");
+    // a message that is too long is reported, and the chat goes on
+    let long = [&[b'x'; 300][..], b"\nhi\n"].concat();
+    let text = talk(&long, &keep).unwrap();
+    assert!(text.contains("error: the message needs"), "{text}");
+    assert_eq!(text.matches("> ").count(), 3);
+    // bad options and files
+    assert!(matches!(talk(b"", &|a| a.context = 5000), Err(Error::Config(m)) if m.contains("4096")));
+    assert!(matches!(talk(b"", &|a| a.model = dir.join("nope")), Err(Error::Io(_))));
+    std::fs::write(model.join("chat_template.jinja"), "{{ x }}").unwrap();
+    convert().unwrap();
+    assert!(matches!(talk(b"", &keep), Err(Error::Config(m)) if m.contains("--template")));
+    talk(b"hi\n", &|a| a.template = Some(rust_llm::tokenizer::chat::ChatTemplate::Qwen3)).unwrap();
+    std::fs::write(model.join("generation_config.json"), r#"{"top_p":7}"#).unwrap();
+    convert().unwrap();
+    assert!(matches!(talk(b"", &|a| a.template = Some(Default::default())), Err(Error::Format(m)) if m.contains("top_p")));
+    // an output that fails
+    struct Broken;
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    std::fs::remove_file(model.join("generation_config.json")).unwrap();
+    std::fs::remove_file(model.join("chat_template.jinja")).unwrap();
+    convert().unwrap();
+    assert!(matches!(chat(&ChatArgs::new(&file), &mut &b"hi\n"[..], &mut Broken), Err(Error::Io(_))));
+}
+
+#[test]
+fn parses_finetune() {
+    use rust_llm::qwen3::LoraTarget;
+    let Command::Finetune(a) = parse(&args("finetune --model m --data d --out o")).unwrap() else { panic!() };
+    assert_eq!((a.resume, a.max_len, a.spec.rank, a.spec.alpha, a.options.steps, a.options.batch), (false, 256, 8, 16.0, 500, 8));
+    assert_eq!(a.spec.targets, [LoraTarget::Q, LoraTarget::V]);
+    let cmd = "finetune --model m --data d --out o --rank 4 --alpha 8 --targets up,q --steps 9 --batch 2 --micro-tokens 99 --lr 0.001 \
+               --warmup 3 --valid 5 --eval-interval 6 --save-interval 7 --seed 8 --max-len 64 --template farabi --threads 4";
+    let Command::Finetune(a) = parse(&args(cmd)).unwrap() else { panic!() };
+    let o = &a.options;
+    assert_eq!((o.steps, o.batch, o.micro_tokens, o.lr, o.warmup, o.valid), (9, 2, 99, 0.001, 3, 5));
+    assert_eq!((o.eval_interval, o.save_interval, o.seed, a.max_len, a.threads), (6, 7, 8, 64, 4));
+    assert_eq!((a.spec.rank, a.spec.alpha, a.spec.targets.as_slice()), (4, 8.0, &[LoraTarget::Q, LoraTarget::Up][..]));
+    let Command::Finetune(a) = parse(&args("finetune --resume o --model m --data d --threads 2")).unwrap() else { panic!() };
+    assert!(a.resume && a.out.as_os_str() == "o");
+    for (cmd, needle) in [
+        ("finetune --data d --out o", "--model"),
+        ("finetune --model m --out o", "--data"),
+        ("finetune --model m --data d", "--out"),
+        ("finetune --model m --data d --resume o --steps 5", "--resume"),
+        ("finetune --model m --data d --out o --targets z", "target"),
+        ("finetune --model m --data d --out o --rank 0", "rank"),
+        ("finetune --model m --data d --out o --lr x", "number"),
+        ("finetune --model m --data d --out o --steps 0", "at least 1"),
+        ("finetune --model m --data d --out o --fast", "unknown flag"),
+        ("finetune --model", "needs a value"),
+    ] {
+        assert!(config_error(cmd).contains(needle), "{cmd}");
+    }
+    let Command::Generate(a) = parse(&args("generate --model m --prompt p --adapter x")).unwrap() else { panic!() };
+    assert_eq!(a.adapter, Some(PathBuf::from("x")));
+    let Command::Chat(a) = parse(&args("chat --model m --adapter x")).unwrap() else { panic!() };
+    assert_eq!(a.adapter, Some(PathBuf::from("x")));
+    let Command::Perplexity { adapter, .. } = parse(&args("perplexity --model m --file f --adapter x")).unwrap() else { panic!() };
+    assert_eq!(adapter, Some(PathBuf::from("x")));
+}
+
+#[test]
+fn finetune_end_to_end() {
+    let dir = TempDir::new("cli-finetune");
+    let mut spec = common::Spec::new();
+    spec.added = r#"[{"id":261,"content":"<|im_start|>"},{"id":262,"content":"<think>"},{"id":263,"content":"<|im_end|>"}]"#.into();
+    let m = tiny_model(&dir, &spec.json());
+    let data = dir.join("d.jsonl");
+    let lines: String = (0..12).map(|i| format!("{{\"text\":\"abcabcabc{}\"}}\n", "abc".repeat(i % 3))).collect();
+    std::fs::write(&data, lines).unwrap();
+    let lora = dir.join("a.lora");
+    let common = format!("--model {} --data {}", m.display(), data.display());
+    let cmd = format!("finetune {common} --out {} --steps 30 --batch 4 --lr 0.01 --valid 2 --eval-interval 10 --targets q,v,down", lora.display());
+    let log = generate(&cmd).unwrap();
+    assert!(log.starts_with("12 examples (0 too long, 0 empty)\n10 for training, 2 for validation"), "{log}");
+    assert!(log.contains("step 30: validation loss") && log.contains("step 25: saved") && log.contains("wrote"), "{log}");
+    // the adapter helps on such a text, and generate and chat accept it
+    let text = dir.join("t.txt");
+    std::fs::write(&text, "abcabcabcabcabc").unwrap();
+    let ppl = |extra: &str| {
+        let out = generate(&format!("perplexity --model {} --file {} {extra}", m.display(), text.display())).unwrap();
+        out.trim().rsplit(' ').next().unwrap().parse::<f64>().unwrap()
+    };
+    let adapter = format!("--adapter {}", lora.display());
+    let (before, after) = (ppl(""), ppl(&adapter));
+    assert!(after < 0.7 * before, "{before} → {after}");
+    generate(&format!("generate --model {} --prompt abc --tokens 2 {adapter}", m.display())).unwrap();
+    // existing output, nothing to resume, a file that is not an adapter
+    assert!(matches!(generate(&cmd), Err(Error::Config(e)) if e.contains("already exists")));
+    assert!(matches!(generate(&format!("finetune {common} --resume {}", lora.display())), Err(Error::Io(_))));
+    let r = generate(&format!("generate --model {} --prompt a --adapter {}", m.display(), m.display()));
+    assert!(matches!(r, Err(Error::Config(e)) if e.contains("not a LoRA adapter")));
 }

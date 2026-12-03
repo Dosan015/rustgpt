@@ -151,7 +151,7 @@ impl Matrix {
     }
 
     /// Writes row `r` as `f32` into `out` (`cols` long).
-    fn row_into(&self, r: usize, out: &mut [f32]) {
+    pub(crate) fn row_into(&self, r: usize, out: &mut [f32]) {
         match self {
             Self::Bf16 { data, cols, .. } => {
                 for (o, &b) in out.iter_mut().zip(&data[r * cols..(r + 1) * cols]) {
@@ -304,18 +304,113 @@ fn rope(head: &mut [f32], pos: usize, inv_freq: &[f64]) {
     }
 }
 
-struct Layer {
-    input_norm: Vec<f32>,
-    post_norm: Vec<f32>,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
-    q: Matrix,
-    k: Matrix,
-    v: Matrix,
-    o: Matrix,
-    gate: Matrix,
-    up: Matrix,
-    down: Matrix,
+pub(crate) struct Layer {
+    pub(crate) input_norm: Vec<f32>,
+    pub(crate) post_norm: Vec<f32>,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) k_norm: Vec<f32>,
+    pub(crate) q: Matrix,
+    pub(crate) k: Matrix,
+    pub(crate) v: Matrix,
+    pub(crate) o: Matrix,
+    pub(crate) gate: Matrix,
+    pub(crate) up: Matrix,
+    pub(crate) down: Matrix,
+    /// LoRA corrections, indexed by [`LoraTarget`].
+    pub(crate) lora: [Option<LoraDelta>; 7],
+}
+
+/// The matrices of a layer that LoRA can adapt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LoraTarget {
+    /// Query projection.
+    Q,
+    /// Key projection.
+    K,
+    /// Value projection.
+    V,
+    /// Attention output projection.
+    O,
+    /// Feed-forward gate.
+    Gate,
+    /// Feed-forward input projection.
+    Up,
+    /// Feed-forward output projection.
+    Down,
+}
+
+impl LoraTarget {
+    /// Every target; `ALL[t as usize] == t`.
+    pub const ALL: [Self; 7] = [Self::Q, Self::K, Self::V, Self::O, Self::Gate, Self::Up, Self::Down];
+
+    /// Short name, as on the command line and in adapter files.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Q => "q",
+            Self::K => "k",
+            Self::V => "v",
+            Self::O => "o",
+            Self::Gate => "gate",
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+
+    /// The target called `name`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
+    }
+
+    /// `[out, in]` of this matrix in a model with configuration `c`.
+    pub fn shape(self, c: &Qwen3Config) -> (usize, usize) {
+        let (d, ff) = (c.hidden_size, c.intermediate_size);
+        let (q, kv) = (c.num_heads * c.head_dim, c.num_kv_heads * c.head_dim);
+        match self {
+            Self::Q => (q, d),
+            Self::K | Self::V => (kv, d),
+            Self::O => (d, q),
+            Self::Gate | Self::Up => (ff, d),
+            Self::Down => (d, ff),
+        }
+    }
+}
+
+/// A low-rank correction `scale · B · A` of a matrix, ready for inference.
+#[derive(Debug, Clone)]
+pub(crate) struct LoraDelta {
+    rank: usize,
+    /// `Aᵀ`, `in × rank`.
+    at: Vec<f32>,
+    /// `scale · Bᵀ`, `rank × out`.
+    bt: Vec<f32>,
+}
+
+impl LoraDelta {
+    /// From `A` (`rank × in`) and `B` (`out × rank`).
+    pub(crate) fn new(a: &[f32], b: &[f32], rank: usize, scale: f32) -> Self {
+        let transpose = |m: &[f32], rows: usize, factor: f32| {
+            let cols = m.len() / rows;
+            (0..cols).flat_map(|c| (0..rows).map(move |r| m[r * cols + c] * factor)).collect()
+        };
+        Self { rank, at: transpose(a, rank, 1.0), bt: transpose(b, b.len() / rank, scale) }
+    }
+
+    /// `out += scale · B · A · x` for every token of `xs`.
+    fn add(&self, xs: &[f32], out: &mut [f32]) {
+        let (cols, rows) = (self.at.len() / self.rank, self.bt.len() / self.rank);
+        let t = xs.len() / cols;
+        let mut low = vec![0.0; t * self.rank];
+        gemm_acc(xs, &self.at, &mut low, t, cols, self.rank).expect("shapes checked by set_adapter");
+        gemm_acc(&low, &self.bt, out, t, self.rank, rows).expect("shapes checked by set_adapter");
+    }
+}
+
+impl Layer {
+    fn add_lora(&self, target: LoraTarget, xs: &[f32], out: &mut [f32]) {
+        if let Some(delta) = &self.lora[target as usize] {
+            delta.add(xs, out);
+        }
+    }
 }
 
 /// Keys and values of the processed tokens, per layer (`positions × kv_heads·head_dim`).
@@ -324,6 +419,8 @@ pub struct KvCache {
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
     len: usize,
+    /// Values per position in each of `keys` and `values`.
+    width: usize,
 }
 
 impl KvCache {
@@ -337,6 +434,16 @@ impl KvCache {
         self.len == 0
     }
 
+    /// Keeps only the first `len` positions (no effect if there are not more). The next
+    /// tokens are processed as if the later ones had never been.
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            let n = len * self.width;
+            self.keys.iter_mut().chain(self.values.iter_mut()).for_each(|v| v.truncate(n));
+            self.len = len;
+        }
+    }
+
     /// Forgets everything (a new conversation).
     pub fn clear(&mut self) {
         self.keys.iter_mut().chain(self.values.iter_mut()).for_each(Vec::clear);
@@ -346,13 +453,13 @@ impl KvCache {
 
 /// A loaded Qwen3 model.
 pub struct Qwen3 {
-    config: Qwen3Config,
-    embed: Matrix,
-    layers: Vec<Layer>,
-    norm: Vec<f32>,
+    pub(crate) config: Qwen3Config,
+    pub(crate) embed: Matrix,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) norm: Vec<f32>,
     /// `None` when tied to `embed`.
-    lm_head: Option<Matrix>,
-    inv_freq: Vec<f64>,
+    pub(crate) lm_head: Option<Matrix>,
+    pub(crate) inv_freq: Vec<f64>,
 }
 
 impl std::fmt::Debug for Qwen3 {
@@ -408,6 +515,7 @@ impl Qwen3 {
             .map(|i| {
                 let p = |s: &str| format!("model.layers.{i}.{s}");
                 Ok(Layer {
+                    lora: Default::default(),
                     input_norm: vector(&p("input_layernorm.weight"), d)?,
                     post_norm: vector(&p("post_attention_layernorm.weight"), d)?,
                     q_norm: vector(&p("self_attn.q_norm.weight"), hd)?,
@@ -428,6 +536,21 @@ impl Qwen3 {
         Ok(Self { norm: vector("model.norm.weight", d)?, config, embed, layers, lm_head, inv_freq })
     }
 
+    /// Applies a LoRA adapter from now on, replacing any earlier one.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if the adapter was made for a model of another shape.
+    pub fn set_adapter(&mut self, adapter: &crate::finetune::Adapter) -> Result<()> {
+        adapter.check(&self.config)?;
+        for layer in &mut self.layers {
+            layer.lora = Default::default();
+        }
+        for (layer, target, a, b) in adapter.pairs() {
+            self.layers[layer].lora[target as usize] = Some(LoraDelta::new(a, b, adapter.spec.rank, adapter.spec.scale()));
+        }
+        Ok(())
+    }
+
     /// The configuration.
     pub fn config(&self) -> &Qwen3Config {
         &self.config
@@ -436,7 +559,7 @@ impl Qwen3 {
     /// An empty cache for this model.
     pub fn new_cache(&self) -> KvCache {
         let n = self.config.num_layers;
-        KvCache { keys: vec![Vec::new(); n], values: vec![Vec::new(); n], len: 0 }
+        KvCache { keys: vec![Vec::new(); n], values: vec![Vec::new(); n], len: 0, width: self.config.num_kv_heads * self.config.head_dim }
     }
 
     /// Runs `tokens` (at positions `cache.len()..`) through the model, appends their keys
@@ -496,8 +619,11 @@ impl Qwen3 {
             h.copy_from_slice(&x);
             h.chunks_exact_mut(d).for_each(|r| rms_norm(r, &layer.input_norm, c.rms_norm_eps));
             layer.q.matmul(&h, &mut q);
+            layer.add_lora(LoraTarget::Q, &h, &mut q);
             layer.k.matmul(&h, &mut k);
+            layer.add_lora(LoraTarget::K, &h, &mut k);
             layer.v.matmul(&h, &mut v);
+            layer.add_lora(LoraTarget::V, &h, &mut v);
             for (j, head) in q.chunks_exact_mut(hd).enumerate() {
                 rms_norm(head, &layer.q_norm, c.rms_norm_eps);
                 rope(head, start + j / nh, &self.inv_freq);
@@ -536,15 +662,19 @@ impl Qwen3 {
                 }
             }
             layer.o.matmul(&attn, &mut proj);
+            layer.add_lora(LoraTarget::O, &attn, &mut proj);
             x.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
             h.copy_from_slice(&x);
             h.chunks_exact_mut(d).for_each(|r| rms_norm(r, &layer.post_norm, c.rms_norm_eps));
             layer.gate.matmul(&h, &mut gate);
+            layer.add_lora(LoraTarget::Gate, &h, &mut gate);
             layer.up.matmul(&h, &mut up);
+            layer.add_lora(LoraTarget::Up, &h, &mut up);
             for (g, u) in gate.iter_mut().zip(&up) {
                 *g = *g / (1.0 + (-*g).exp()) * u; // SiLU(gate) ⊙ up
             }
             layer.down.matmul(&gate, &mut proj);
+            layer.add_lora(LoraTarget::Down, &gate, &mut proj);
             x.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
         }
         cache.len += t;

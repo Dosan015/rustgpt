@@ -20,6 +20,12 @@ impl From<std::io::Error> for Error {
     }
 }
 
+impl From<rust_math::MathError> for Error {
+    fn from(e: rust_math::MathError) -> Self {
+        Self::Config(e.to_string())
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

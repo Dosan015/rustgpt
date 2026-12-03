@@ -23,8 +23,15 @@
 //! (`rust_math::parallel`), prompts go through blocked GEMM, and weights can be stored as
 //! 8-bit (`Q8`) or 4-bit (`Q4`) blocks.
 //!
-//! The `rustllm` binary exposes `convert`, `inspect`, `tokenize`, `generate` and
-//! `perplexity` ([`cli`]).
+//! v0.5.0 (stage L5) holds conversations: [`session`] keeps the messages and reuses the
+//! KV cache between turns, [`generation`] reads `generation_config.json` and applies the
+//! repetition penalty, and [`tokenizer::chat`] knows the Qwen3 and farabi templates.
+//!
+//! v0.6.0 (stage L7) fine-tunes: [`finetune`] trains LoRA adapters on the frozen, quantised
+//! weights with `rust-grad`.
+//!
+//! The `rustllm` binary exposes `convert`, `inspect`, `tokenize`, `generate`, `chat`,
+//! `perplexity` and `finetune` ([`cli`]).
 
 #![warn(missing_docs)]
 
@@ -33,10 +40,13 @@ pub mod cli;
 pub mod convert;
 pub mod dtype;
 mod error;
+pub mod finetune;
+pub mod generation;
 mod hash;
 pub mod rglm;
 pub mod qwen3;
 pub mod safetensors;
+pub mod session;
 pub mod tokenizer;
 pub mod unicode;
 

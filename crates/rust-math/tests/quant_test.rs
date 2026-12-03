@@ -178,4 +178,26 @@ fn simd_and_portable_give_identical_bits() {
         (a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), d.to_bits())
     };
     assert_eq!(run(true), run(false));
+    // every block count (the kernels take four blocks at a time) and the extreme bytes,
+    // −128 included: only `quantize_q8` avoids it
+    let mut rng = Rng::new(12);
+    for blocks in 1..=9 {
+        let n = blocks * BLOCK;
+        let mut byte = || (rng.next_f64() * 256.0) as u8;
+        let (mut a, mut b): (Vec<i8>, Vec<i8>) = (0..n).map(|_| (byte() as i8, byte() as i8)).unzip();
+        a[..BLOCK].fill(-128);
+        b[..BLOCK].fill(-128);
+        let packed: Vec<u8> = (0..n / 2).map(|_| byte()).collect();
+        let (sa, sb) = (random(blocks, 13, 1.0).iter().map(|v| v.abs()).collect::<Vec<_>>(), random(blocks, 14, 1.0));
+        let q4 = Q4Matrix::from_parts(packed, sa.clone(), 1, n).unwrap();
+        let dots = |enabled: bool| {
+            set_enabled(enabled);
+            let mut out = [0.0];
+            q4.matvec_rows(0, &b, &sb, &mut out).unwrap();
+            let d = dot_q8(&a, &sa, &b, &sb).unwrap();
+            set_enabled(true);
+            (d.to_bits(), out[0].to_bits())
+        };
+        assert_eq!(dots(true), dots(false), "{blocks} blocks");
+    }
 }

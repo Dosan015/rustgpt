@@ -20,14 +20,14 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.16.0 is done (v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.18.0 is done (v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
   dot/matmul (including batched), transpose/permute/reshape/broadcast_to, the `Float` trait,
   reductions, exp/ln/sqrt/powf/tanh/abs, a deterministic `Rng` with initialisers, and
   concat/stack/narrow/split/chunk.
-- `rust-grad` v0.10.0 is done (v0.10.0: `AdamW`/`Dropout` state; v0.9.0: one-product weight gradients; v0.8.0: GELU/softmax on `exp_slice`, `gelu_slice`; v0.7.0 adds `gelu_scalar` and `LayerNorm::eps`) (stages 2–5, plus `set_grad`, `clip_grad_norm`, `no_grad`, fused
+- `rust-grad` v0.11.0 is done (v0.11.0: `Var::custom`; v0.10.0: `AdamW`/`Dropout` state; v0.9.0: one-product weight gradients; v0.8.0: GELU/softmax on `exp_slice`, `gelu_slice`; v0.7.0 adds `gelu_scalar` and `LayerNorm::eps`) (stages 2–5, plus `set_grad`, `clip_grad_norm`, `no_grad`, fused
   softmax/log_softmax/`layer_norm`, an exp-based GELU, `matmul_nt`, and a transpose-free
   matmul backward): autograd `Var` + `gradcheck`; nn (`Module`,
   `Linear`, `Embedding`, `LayerNorm`, `Dropout`, `Activation`, `causal_mask`,
@@ -64,7 +64,14 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-llm` v0.4.0 (L4) / `rust-math` v0.17.0: `parallel::for_each_chunk`, `quant` (Q8_0,
   Q4_0, NEON kernels), `--threads`, GEMM prefill, `convert --dtype q8|q4`, `perplexity`.
   Qwen3-0.6B Q8 on the phone: ≈ 10 tokens/s with 4 threads (memory-bound at ≈ 5.5 GB/s).
-  Next: L5 (`rustllm chat` with farabi-1.7b).
+- `rust-llm` v0.5.0 (L5, code complete) / `rust-math` v0.18.0 (AVX2 Q8/Q4 kernel) / `rust-gpt`
+  v0.5.2 (top-k without a full sort): `session::ChatSession`, `generation`, `ChatTemplate`,
+  `rustllm chat`. Fedora, 4 threads: Qwen3-1.7B Q8 12 tokens/s. **Open:** farabi-1.7b is gated
+  (`manual`), so it is untested until the user gets access; the phone has not run v0.5.0.
+- `rust-llm` v0.6.0 (L7) / `rust-grad` v0.11.0 (`Var::custom`): `finetune` (LoRA on frozen Q8
+  weights), `rustllm finetune [--resume]`, `--adapter`. 0.6B, 100 steps: Kazakh val loss
+  2.356 → 1.976. Training: 0.6B 40–47, 1.7B ≈ 15 tokens/s on Fedora with 2 threads.
+  Next: longer 1.7B runs in sessions, finish L5 with farabi, or L6.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -180,7 +187,17 @@ The user works on two machines.
   scratchpad, not a project dependency), a classic GPT-2 BPE loop for token ids.
 - Real model files stay out of the repo; their tests are `#[ignore]` and read
   `RUSTLLM_QWEN3_DIR` (`cargo test -p rust-llm --release -- --ignored`).
-- User text inside prompts is encoded with `AddedTokens::AsText` (no control-token injection).
+- User text inside prompts is encoded with `AddedTokens::AsText` (no control-token injection):
+  build prompts with `ChatTemplate::encode`, never by encoding rendered text with `Recognise`.
+- Chat templates are recognised by the hash of their exact Jinja source; unknown ones are an
+  error. A new template needs a `ChatTemplate` variant and a jinja2 fixture
+  (`gen_farabi_chat.py`). Qwen3 drops old reasoning, farabi keeps it.
+- `finetune` re-implements the Qwen3 forward pass as `Var` ops: when `qwen3.rs` changes, change
+  it too (`finetune_test::agrees_with_inference…` catches a mismatch). Every op there needs an
+  f64 gradcheck; parallel splits must be fixed sizes so bits do not depend on threads.
+- A resumed fine-tuning run must stay bit-identical (`training_learns_and_resumes_exactly`).
+  Any new training state or `TrainOptions` field must go into `train.json`.
+- `ChatSession` keeps `cached` equal to the tokens in the KV cache, also after errors.
 - Model maths is checked against `tests/fixtures/qwen3_reference.py` (numpy, f64, its own
   safetensors reader). Any change to `qwen3.rs` must keep `qwen3_model_test` (tiny model,
   always run) and `qwen3_forward_test` (real 0.6B, `RUSTLLM_QWEN3_RGLM`, ignored) passing.
@@ -273,7 +290,7 @@ The user works on two machines.
   GPT-2 init (N(0, 0.02), residual proj /√(2L)) 1.878, lm_head-only N(0, 0.02) 1.802.
   The high initial loss (5.2 vs ln 65 = 4.17) is harmless; keep Xavier unless a new
   measurement says otherwise.
-- Quantised dot products must stay bit-identical between NEON and portable code: exact
+- Quantised dot products must stay bit-identical between NEON, AVX2 and portable code: exact
   integer block sums, then `lane[k % 4] += sum · (sa · sb)` without FMA, then
   `(l0 + l1) + (l2 + l3)` (`quant_test::simd_and_portable_give_identical_bits`).
 - Q4 hurts Kazakh far more than English (PPL +25% vs +5.6% on Qwen3-0.6B): measure

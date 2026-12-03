@@ -269,6 +269,67 @@ pub fn is_rglm(path: &Path) -> bool {
     path.is_file() && File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == MAGIC
 }
 
+/// Writes `F32` tensors (name, shape, values) that are already in memory to an `.rglm`
+/// file, atomically (a temporary file is renamed when complete).
+///
+/// # Errors
+/// * [`Error::Config`] if a shape does not match its values or a name or key repeats.
+/// * [`Error::Io`] if writing fails (the temporary file is removed).
+pub fn write_f32(path: &Path, metadata: &[(String, String)], tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Result<()> {
+    let (mut names, mut keys) = (HashSet::new(), HashSet::new());
+    for (name, shape, values) in tensors {
+        if StoredDType::F32.byte_len(shape) != Some(4 * values.len() as u64) || shape.len() > MAX_RANK {
+            return Err(Error::Config(format!("tensor {name:?}: {} values do not fit the shape {shape:?}", values.len())));
+        }
+        if !names.insert(name) {
+            return Err(Error::Config(format!("tensor {name:?} given twice")));
+        }
+    }
+    if let Some((k, _)) = metadata.iter().find(|(k, _)| !keys.insert(k)) {
+        return Err(Error::Config(format!("metadata key {k:?} given twice")));
+    }
+    let bytes = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let mut entries: Vec<RglmTensor> = tensors
+        .iter()
+        .map(|(name, shape, values)| RglmTensor {
+            name: name.clone(),
+            dtype: StoredDType::F32,
+            shape: shape.clone(),
+            offset: 0,
+            len: 4 * values.len() as u64,
+            checksum: fnv(&bytes(values)),
+        })
+        .collect();
+    let mut pos = data_start(encode_header(metadata, &entries).len() as u64);
+    for e in &mut entries {
+        e.offset = pos;
+        pos = align(pos + e.len);
+    }
+    let header = encode_header(metadata, &entries);
+    let mut file = Vec::with_capacity(pos as usize);
+    file.extend(MAGIC);
+    file.extend(VERSION.to_le_bytes());
+    file.extend((header.len() as u64).to_le_bytes());
+    file.extend(fnv(&header).to_le_bytes());
+    file.extend(&header);
+    for (e, (_, _, values)) in entries.iter().zip(tensors) {
+        file.resize(e.offset as usize, 0);
+        file.extend(bytes(values));
+    }
+    file.resize(pos as usize, 0);
+    let tmp = crate::convert::temp_path(path);
+    let write = || -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, &file)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.into()
+    })
+}
+
 /// Rounds `n` up to a multiple of [`ALIGN`].
 pub(crate) const fn align(n: u64) -> u64 {
     n.div_ceil(ALIGN) * ALIGN

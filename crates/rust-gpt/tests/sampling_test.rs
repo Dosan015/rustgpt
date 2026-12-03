@@ -70,6 +70,23 @@ fn top_k_and_top_p_filter() {
 }
 
 #[test]
+fn top_k_equals_a_full_sort() {
+    // many ties: equal logits keep the lower id
+    let mut rng = Rng::new(7);
+    let logits: Vec<f32> = (0..500).map(|_| (rng.next_f64() * 20.0).floor() as f32).collect();
+    let mut order: Vec<usize> = (0..500).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a])); // stable
+    for k in [1, 2, 37, 250, 499, 500, 501] {
+        let p = Sampler::top_k(k, 1.0).probabilities(&logits).unwrap();
+        let mut kept: Vec<usize> = (0..500).filter(|&i| p[i] > 0.0).collect();
+        let mut expected = order[..k.min(500)].to_vec();
+        kept.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(kept, expected, "k = {k}");
+    }
+}
+
+#[test]
 fn sampler_validation() {
     for s in [
         Sampler::temperature(-1.0),

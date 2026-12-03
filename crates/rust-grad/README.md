@@ -3,6 +3,10 @@
 RustGPT-тың тензор деңгейіндегі autograd жүйесі (reverse-mode). Ол `rust-math` үстіне құрылған.
 **Тек Rust Standard Library** қолданылады.
 
+## v0.11.0 — `Var::custom`
+
+- Басқа crate-тің өз операциясын (мысалы, қатып тұрған Q8 матрицаға көбейту) графқа қосу. Backward қайтарған градиенттердің саны мен shape-і тексеріледі.
+
 ## v0.10.0 — оқыту күйін сақтау
 
 - `AdamW::state`/`load_state` (`AdamWState`), `Dropout::rng_state`/`set_rng_state`.

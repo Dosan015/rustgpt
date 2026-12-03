@@ -87,10 +87,13 @@ impl Sampler {
         }
         // candidates by descending logit; ties keep the lower id first
         let mut order: Vec<usize> = (0..logits.len()).collect();
-        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
-        if let Some(k) = self.top_k {
+        let by_logit = |a: &usize, b: &usize| logits[*b].total_cmp(&logits[*a]).then(a.cmp(b));
+        if let Some(k) = self.top_k.filter(|&k| k < order.len()) {
+            // a total order, so the kept set is the same as after a full sort
+            order.select_nth_unstable_by(k - 1, by_logit);
             order.truncate(k);
         }
+        order.sort_unstable_by(by_logit);
         let max = logits[order[0]];
         let weights: Vec<f64> = order.iter().map(|&i| ((logits[i] - max) / self.temperature).exp()).collect();
         let total: f64 = weights.iter().sum();

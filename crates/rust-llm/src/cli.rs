@@ -1,14 +1,19 @@
 //! The `rustllm` command line: pure argument parsing ([`parse`]) and execution ([`run`]).
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use crate::checkpoint::Checkpoint;
 use crate::convert::{self, Options, Target};
 use crate::rglm::{is_rglm, Rglm};
-use crate::tokenizer::chat::{qwen3_prompt, Message, Role};
-use crate::qwen3::Qwen3;
+use crate::finetune::data::parse_examples;
+use crate::finetune::trainer::{state_path, Event, SavedRun, TrainOptions, Trainer};
+use crate::finetune::{Adapter, Base, LoraSpec};
+use crate::generation::GenerationConfig;
+use crate::qwen3::{LoraTarget, Qwen3};
+use crate::session::{ChatOptions, ChatSession, Finish};
+use crate::tokenizer::chat::{qwen3_prompt, ChatTemplate, Message, Role};
 use crate::tokenizer::{AddedTokens, Tokenizer};
 use rust_gpt::sampling::Sampler;
 use rust_gpt::tokenizer::Utf8Stream;
@@ -24,13 +29,21 @@ USAGE:
   rustllm tokenize --tokenizer PATH (--text TEXT | --file FILE) [--chat] [--plain] [--ids]
   rustllm generate --model FILE.rglm --prompt TEXT [--chat] [--think] [--tokens N]
                    [--temperature F] [--top-k N] [--top-p F] [--seed N] [--threads N]
+  rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi]
+               [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
+               [--repeat-penalty F] [--repeat-window N] [--seed N] [--threads N]
   rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--threads N]
+  rustllm finetune --model FILE.rglm --data FILE.json --out ADAPTER [--steps N] [--batch N]
+                   [--rank N] [--alpha F] [--targets LIST] [--lr F] [--warmup N] [--valid N]
+                   [--max-len N] [--micro-tokens N] [--eval-interval N] [--save-interval N]
+                   [--template qwen3|farabi] [--seed N] [--threads N]
+  rustllm finetune --resume ADAPTER --model FILE.rglm --data FILE.json [--threads N] …
   rustllm help
 
 convert  reads a Hugging Face checkpoint (a .safetensors file, or a directory with
          model.safetensors or model.safetensors.index.json) and writes one .rglm file.
-         config.json, tokenizer.json, tokenizer_config.json and generation_config.json
-         from the same directory are stored inside it.
+         config.json, tokenizer.json, tokenizer_config.json, generation_config.json and
+         chat_template.jinja from the same directory are stored inside it.
          --dtype keep (default): F32 and BF16 as they are, F16/F64 as F32;
                  q8: 8-bit matrices (blocks of 32 with a scale), the rest F32;
                  q4: 4-bit matrices, but 8-bit embedding/output tables
@@ -49,10 +62,33 @@ generate runs a Qwen3 model and prints the text as it is produced.
          --tokens N (default 200); --temperature 0 (default) is greedy;
          --top-k/--top-p filter the distribution; --seed N (default 0)
          --threads N: matrix threads (default 1; 0 = all cores if that helps)
+chat     holds a conversation: reads messages from standard input, one per line (a line
+         ending in \\ continues on the next). /clear starts over, /help lists the
+         commands, /exit or the end of the input leaves.
+         --system TEXT: instructions for the model; --think lets it reason first
+         --tokens N: most tokens per reply (default 512)
+         --context N: most tokens kept (default 2048); the oldest exchanges are dropped
+         sampling: from the model's generation_config.json, or else temperature 0.7,
+         top-k 20, top-p 0.8; --temperature 0 is greedy, --top-k 0 removes the limit
+         --repeat-penalty F over the last --repeat-window N (default 256) reply tokens
+         --template: needed only if the model's own chat template is not recognised
+finetune trains a LoRA adapter; the model itself stays as it is. --data is JSON or JSONL with
+         instruction/input/output, messages, or text records. The run is saved to
+         ADAPTER.state every --save-interval steps (default 25): after an interruption,
+         --resume continues it exactly (with the same --model, --data, --max-len and
+         --template; everything else is read from the state).
+         --steps N (default 500) of --batch N examples (default 8); --lr F (default 2e-4)
+         --rank N (default 8), --alpha F (default 16)
+         --targets: matrices to adapt, of q,k,v,o,gate,up,down (default q,v)
+         --max-len N: longest example in tokens (default 256)
+         --micro-tokens N: most tokens computed together (default 256; bounds the memory)
+         --valid N: examples held out for validation (default 64)
+generate, chat and perplexity use an adapter with --adapter FILE.
 ";
 
 /// Text files of a model directory that `convert` stores in the `.rglm` file.
-pub const MODEL_FILES: [&str; 4] = ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json"];
+pub const MODEL_FILES: [&str; 5] =
+    ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"];
 
 /// A parsed command.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +126,8 @@ pub enum Command {
     },
     /// Generate text with a model.
     Generate(GenerateArgs),
+    /// Hold a conversation.
+    Chat(ChatArgs),
     /// Measure a model's perplexity on a text file.
     Perplexity {
         /// The `.rglm` model.
@@ -102,9 +140,36 @@ pub enum Command {
         max_tokens: Option<usize>,
         /// Matrix threads.
         threads: usize,
+        /// LoRA adapter to apply.
+        adapter: Option<PathBuf>,
     },
+    /// Train a LoRA adapter.
+    Finetune(FinetuneArgs),
     /// Print usage.
     Help,
+}
+
+/// Options of `finetune`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinetuneArgs {
+    /// The `.rglm` model.
+    pub model: PathBuf,
+    /// Training examples.
+    pub data: PathBuf,
+    /// The adapter to write.
+    pub out: PathBuf,
+    /// Continue the run that writes `out`.
+    pub resume: bool,
+    /// Shape of the adapter (ignored on resume).
+    pub spec: LoraSpec,
+    /// Settings of the run (ignored on resume).
+    pub options: TrainOptions,
+    /// Longest example in tokens.
+    pub max_len: usize,
+    /// Chat template, if not the model's own.
+    pub template: Option<ChatTemplate>,
+    /// Matrix threads.
+    pub threads: usize,
 }
 
 /// Options of `generate`.
@@ -126,6 +191,73 @@ pub struct GenerateArgs {
     pub seed: u64,
     /// Matrix threads (see [`rust_math::parallel::set_num_threads`]).
     pub threads: usize,
+    /// LoRA adapter to apply.
+    pub adapter: Option<PathBuf>,
+}
+
+/// Options of `chat`. `None` takes the model's `generation_config.json`, or else a default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatArgs {
+    /// The `.rglm` model.
+    pub model: PathBuf,
+    /// Instructions for the model.
+    pub system: Option<String>,
+    /// Let the model reason first.
+    pub think: bool,
+    /// Chat template, if not the model's own.
+    pub template: Option<ChatTemplate>,
+    /// Most tokens per reply.
+    pub tokens: usize,
+    /// Most tokens kept in the context.
+    pub context: usize,
+    /// Sampling temperature.
+    pub temperature: Option<f64>,
+    /// Most likely tokens kept (0 = all).
+    pub top_k: Option<usize>,
+    /// Nucleus mass.
+    pub top_p: Option<f64>,
+    /// Repetition penalty.
+    pub repeat_penalty: Option<f64>,
+    /// Reply tokens the penalty looks at.
+    pub repeat_window: usize,
+    /// Random seed.
+    pub seed: u64,
+    /// Matrix threads.
+    pub threads: usize,
+    /// LoRA adapter to apply.
+    pub adapter: Option<PathBuf>,
+}
+
+impl ChatArgs {
+    /// The defaults, for a model file.
+    pub fn new(model: impl Into<PathBuf>) -> Self {
+        Self {
+            model: model.into(),
+            system: None,
+            think: false,
+            template: None,
+            tokens: 512,
+            context: 2048,
+            temperature: None,
+            top_k: None,
+            top_p: None,
+            repeat_penalty: None,
+            repeat_window: 256,
+            seed: 0,
+            threads: rust_math::parallel::DEFAULT_THREADS,
+            adapter: None,
+        }
+    }
+
+    /// The sampler and repetition penalty: these options, else the model's, else defaults.
+    pub fn sampling(&self, model: &GenerationConfig) -> (Sampler, f32) {
+        let sampler = Sampler {
+            temperature: self.temperature.or(model.temperature).unwrap_or(0.7),
+            top_k: self.top_k.or(model.top_k).or(Some(20)).filter(|&k| k > 0),
+            top_p: Some(self.top_p.or(model.top_p).unwrap_or(0.8)),
+        };
+        (sampler, self.repeat_penalty.or(model.repetition_penalty).unwrap_or(1.0) as f32)
+    }
 }
 
 /// Where `tokenize` reads its text.
@@ -216,6 +348,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 sampler: Sampler::greedy(),
                 seed: 0,
                 threads: rust_math::parallel::DEFAULT_THREADS,
+                adapter: None,
             };
             let (mut model, mut prompt) = (None, None);
             let mut it = rest.iter();
@@ -233,6 +366,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--top-k" => a.sampler.top_k = Some(count(value()?)?),
                     "--top-p" => a.sampler.top_p = Some(number(value()?)?),
                     "--threads" => a.threads = count(value()?)?,
+                    "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
                     "--seed" => a.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for generate"))),
                 }
@@ -245,8 +379,46 @@ pub fn parse(args: &[String]) -> Result<Command> {
             a.sampler.validate().map_err(|e| Error::Config(e.to_string()))?;
             Ok(Command::Generate(a))
         }
+        "chat" => {
+            let mut a = ChatArgs::new("");
+            let mut model = None;
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
+                let number = |s: String| s.parse::<f64>().map_err(|_| Error::Config(format!("{flag} needs a number, not {s:?}")));
+                let count = |s: String| s.parse::<usize>().map_err(|_| Error::Config(format!("{flag} needs a whole number, not {s:?}")));
+                match flag.as_str() {
+                    "--model" => model = Some(PathBuf::from(value()?)),
+                    "--system" => a.system = Some(value()?),
+                    "--think" => a.think = true,
+                    "--template" => a.template = Some(ChatTemplate::from_name(&value()?)?),
+                    "--tokens" => a.tokens = count(value()?)?,
+                    "--context" => a.context = count(value()?)?,
+                    "--temperature" => a.temperature = Some(number(value()?)?),
+                    "--top-k" => a.top_k = Some(count(value()?)?),
+                    "--top-p" => a.top_p = Some(number(value()?)?),
+                    "--repeat-penalty" => a.repeat_penalty = Some(number(value()?)?),
+                    "--repeat-window" => a.repeat_window = count(value()?)?,
+                    "--threads" => a.threads = count(value()?)?,
+                    "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
+                    "--seed" => a.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
+                    other => return Err(Error::Config(format!("unknown flag {other:?} for chat"))),
+                }
+            }
+            a.model = model.ok_or_else(|| Error::Config("chat needs --model".into()))?;
+            // the rest is checked before the (slow) loading of the model
+            let (sampler, penalty) = a.sampling(&GenerationConfig::default());
+            sampler.validate().map_err(|e| Error::Config(e.to_string()))?;
+            if !(penalty.is_finite() && penalty > 0.0) {
+                return Err(Error::Config(format!("--repeat-penalty must be positive, not {penalty}")));
+            }
+            if a.tokens == 0 || a.context <= a.tokens {
+                return Err(Error::Config("--tokens must be at least 1 and less than --context".into()));
+            }
+            Ok(Command::Chat(a))
+        }
         "perplexity" => {
-            let (mut model, mut file, mut context, mut max_tokens, mut threads) = (None, None, 256, None, 1);
+            let (mut model, mut file, mut context, mut max_tokens, mut threads, mut adapter) = (None, None, 256, None, 1, None);
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
@@ -257,6 +429,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--context" => context = count(value()?)?,
                     "--max-tokens" => max_tokens = Some(count(value()?)?),
                     "--threads" => threads = count(value()?)?,
+                    "--adapter" => adapter = Some(PathBuf::from(value()?)),
                     other => return Err(Error::Config(format!("unknown flag {other:?} for perplexity"))),
                 }
             }
@@ -265,7 +438,69 @@ pub fn parse(args: &[String]) -> Result<Command> {
             }
             let model = model.ok_or_else(|| Error::Config("perplexity needs --model".into()))?;
             let file = file.ok_or_else(|| Error::Config("perplexity needs --file".into()))?;
-            Ok(Command::Perplexity { model, file, context, max_tokens, threads })
+            Ok(Command::Perplexity { model, file, context, max_tokens, threads, adapter })
+        }
+        "finetune" => {
+            let (mut model, mut data, mut out, mut resume, mut template) = (None, None, None, None, None);
+            let (mut rank, mut alpha, mut targets) = (8, 16.0, vec![LoraTarget::Q, LoraTarget::V]);
+            let (mut max_len, mut threads) = (256, rust_math::parallel::DEFAULT_THREADS);
+            let mut o = TrainOptions {
+                steps: 500,
+                batch: 8,
+                micro_tokens: 256,
+                lr: 2e-4,
+                warmup: 10,
+                weight_decay: 0.01,
+                clip: 1.0,
+                seed: 0,
+                valid: 64,
+                eval_interval: 50,
+                save_interval: 25,
+            };
+            let mut fixed = Vec::new();
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
+                let number = |s: String| s.parse::<f64>().map_err(|_| Error::Config(format!("{flag} needs a number, not {s:?}")));
+                let count = |s: String| s.parse::<usize>().map_err(|_| Error::Config(format!("{flag} needs a whole number, not {s:?}")));
+                match flag.as_str() {
+                    "--model" => model = Some(PathBuf::from(value()?)),
+                    "--data" => data = Some(PathBuf::from(value()?)),
+                    "--resume" => resume = Some(PathBuf::from(value()?)),
+                    "--template" => template = Some(ChatTemplate::from_name(&value()?)?),
+                    "--max-len" => max_len = count(value()?)?,
+                    "--threads" => threads = count(value()?)?,
+                    _ => {
+                        fixed.push(flag.clone());
+                        match flag.as_str() {
+                            "--out" => out = Some(PathBuf::from(value()?)),
+                            "--rank" => rank = count(value()?)?,
+                            "--alpha" => alpha = number(value()?)?,
+                            "--targets" => targets = LoraSpec::parse_targets(&value()?)?,
+                            "--steps" => o.steps = count(value()?)?,
+                            "--batch" => o.batch = count(value()?)?,
+                            "--micro-tokens" => o.micro_tokens = count(value()?)?,
+                            "--lr" => o.lr = number(value()?)?,
+                            "--warmup" => o.warmup = count(value()?)?,
+                            "--valid" => o.valid = count(value()?)?,
+                            "--eval-interval" => o.eval_interval = count(value()?)?,
+                            "--save-interval" => o.save_interval = count(value()?)?,
+                            "--seed" => o.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
+                            other => return Err(Error::Config(format!("unknown flag {other:?} for finetune"))),
+                        }
+                    }
+                }
+            }
+            if let (Some(_), Some(flag)) = (&resume, fixed.first()) {
+                return Err(Error::Config(format!("{flag} cannot be given with --resume")));
+            }
+            let spec = LoraSpec::new(rank, alpha, &targets)?;
+            o.validate()?;
+            let model = model.ok_or_else(|| Error::Config("finetune needs --model".into()))?;
+            let data = data.ok_or_else(|| Error::Config("finetune needs --data".into()))?;
+            let is_resume = resume.is_some();
+            let out = resume.or(out).ok_or_else(|| Error::Config("finetune needs --out or --resume".into()))?;
+            Ok(Command::Finetune(FinetuneArgs { model, data, out, resume: is_resume, spec, options: o, max_len, template, threads }))
         }
         other => Err(Error::Config(format!("unknown command {other:?}; see `rustllm help`"))),
     }
@@ -304,10 +539,12 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
         }
         Command::Inspect { path, tensors } => inspect(&path, tensors, out)?,
         Command::Generate(a) => generate(&a, out)?,
-        Command::Perplexity { model, file, context, max_tokens, threads } => {
+        Command::Chat(a) => chat(&a, &mut std::io::stdin().lock(), out)?,
+        Command::Finetune(a) => finetune(&a, out)?,
+        Command::Perplexity { model, file, context, max_tokens, threads, adapter } => {
             rust_math::parallel::set_num_threads(threads);
             let tok = Tokenizer::from_model_path(&model)?;
-            let m = Qwen3::load(&Rglm::open(&model)?)?;
+            let m = load_model(&Rglm::open(&model)?, adapter.as_deref())?;
             let mut ids = tok.encode(&std::fs::read_to_string(file)?, AddedTokens::AsText);
             if let Some(n) = max_tokens {
                 // n scored tokens need n + 1 in total (the first of each window is not scored)
@@ -378,7 +615,7 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write) -> Result<()> {
     let start = std::time::Instant::now();
     let file = Rglm::open(&a.model)?;
     let tok = Tokenizer::from_model_path(&a.model)?;
-    let model = Qwen3::load(&file)?;
+    let model = load_model(&file, a.adapter.as_deref())?;
     if tok.len() > model.config().vocab_size {
         return Err(Error::Config(format!(
             "the tokenizer has {} tokens but the model only {} embeddings",
@@ -388,20 +625,15 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write) -> Result<()> {
     }
     let loaded = start.elapsed();
     let ids = if a.chat {
-        // The template's control tokens are recognised; the user's text is plain text.
-        let wrapped = qwen3_prompt(&[Message::new(Role::User, "\u{0}")], true, a.think);
-        let (before, after) = wrapped.split_once('\u{0}').expect("placeholder");
-        let mut ids = tok.encode(before, AddedTokens::Recognise);
-        ids.extend(tok.encode(&a.prompt, AddedTokens::AsText));
-        ids.extend(tok.encode(after, AddedTokens::Recognise));
-        ids
+        // Only the template's own control tokens are recognised, none in the user's text.
+        ChatTemplate::Qwen3.encode(&tok, &[Message::new(Role::User, a.prompt.as_str())], true, a.think)
     } else {
         tok.encode(&a.prompt, AddedTokens::AsText)
     };
     if ids.is_empty() {
         return Err(Error::Config("the prompt is empty".into()));
     }
-    let stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tok.added_token_id(t)).collect();
+    let stops = generation_config(&file)?.stop_tokens(&tok);
     let mut cache = model.new_cache();
     let start = std::time::Instant::now();
     let mut logits = model.forward(&ids, &mut cache)?;
@@ -432,6 +664,181 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write) -> Result<()> {
         produced as f64 / took.max(1e-9)
     );
     Ok(())
+}
+
+/// Loads a model, with an adapter if one is given.
+fn load_model(file: &Rglm, adapter: Option<&Path>) -> Result<Qwen3> {
+    let mut model = Qwen3::load(file)?;
+    if let Some(path) = adapter {
+        let adapter = Adapter::load(path, model.config())?;
+        model.set_adapter(&adapter)?;
+    }
+    Ok(model)
+}
+
+fn finetune(a: &FinetuneArgs, out: &mut dyn Write) -> Result<()> {
+    rust_math::parallel::set_num_threads(a.threads);
+    let state = state_path(&a.out);
+    let saved = if a.resume {
+        Some(SavedRun::open(&state)?)
+    } else if state.exists() || a.out.exists() {
+        return Err(Error::Config(format!("{} or its .state already exists; use --resume, or remove them", a.out.display())));
+    } else {
+        None
+    };
+    let file = Rglm::open(&a.model)?;
+    let template = match a.template {
+        Some(t) => t,
+        None => ChatTemplate::detect(|name| file.meta(name))?,
+    };
+    let tok = Tokenizer::from_model_path(&a.model)?;
+    let data = parse_examples(&std::fs::read_to_string(&a.data)?, &tok, template, a.max_len)?;
+    writeln!(out, "{} examples ({} too long, {} empty)", data.examples.len(), data.too_long, data.empty)?;
+    let base = Base::new(Qwen3::load(&file)?);
+    let mut trainer = match &saved {
+        Some(s) => Trainer::resume(&file, base, data.examples, s)?,
+        None => Trainer::new(&file, base, data.examples, a.spec.clone(), a.options.clone())?,
+    };
+    let (train, valid) = trainer.sizes();
+    let parameters = trainer.adapter().num_parameters();
+    writeln!(out, "{train} for training, {valid} for validation; {parameters} trainable parameters; at step {}", trainer.step())?;
+    trainer.run(&a.out, &mut |event| {
+        match event {
+            Event::Step { step, loss, grad_norm, tokens, took } => writeln!(
+                out,
+                "step {step}: loss {loss:.4}, gradient norm {grad_norm:.3}, {tokens} tokens in {:.1}s",
+                took.as_secs_f64()
+            )?,
+            Event::Validation { step, loss } => writeln!(out, "step {step}: validation loss {loss:.4} (perplexity {:.2})", loss.exp())?,
+            Event::Saved { step } => writeln!(out, "step {step}: saved")?,
+        }
+        out.flush()?;
+        Ok(())
+    })?;
+    writeln!(out, "wrote {}", a.out.display())?;
+    Ok(())
+}
+
+fn generation_config(file: &Rglm) -> Result<GenerationConfig> {
+    file.meta("generation_config.json").map_or_else(|| Ok(GenerationConfig::default()), GenerationConfig::from_json)
+}
+
+/// Commands of the chat loop.
+const CHAT_HELP: &str = "/clear  start a new conversation
+/help   this list
+/exit   leave (so does the end of the input)
+A line ending in \\ continues on the next line.
+";
+
+/// Runs `chat`: reads messages from `input` and writes the replies to `out`. Status lines
+/// go to standard error. A message that cannot be answered (too long) is reported and the
+/// conversation goes on.
+///
+/// # Errors
+/// Errors from opening the model and from the options; [`Error::Io`] from `input` or `out`.
+pub fn chat(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
+    rust_math::parallel::set_num_threads(a.threads);
+    let start = std::time::Instant::now();
+    let file = Rglm::open(&a.model)?;
+    let template = match a.template {
+        Some(t) => t,
+        None => ChatTemplate::detect(|name| file.meta(name))?,
+    };
+    let config = generation_config(&file)?;
+    let tok = Tokenizer::from_model_path(&a.model)?;
+    let model = load_model(&file, a.adapter.as_deref())?;
+    let (sampler, repetition_penalty) = a.sampling(&config);
+    let options = ChatOptions {
+        template,
+        system: a.system.clone(),
+        think: a.think,
+        max_reply: a.tokens,
+        context: a.context,
+        sampler,
+        repetition_penalty,
+        penalty_window: a.repeat_window,
+        stops: config.stop_tokens(&tok),
+        seed: a.seed,
+    };
+    let mut session = ChatSession::new(&model, &tok, options)?;
+    eprintln!(
+        "[loaded in {:.1?}; {} threads; {template:?} template; temperature {}, top-k {}, top-p {}, repeat penalty {repetition_penalty}; /help]",
+        start.elapsed(),
+        rust_math::parallel::effective_threads(),
+        sampler.temperature,
+        sampler.top_k.unwrap_or(0),
+        sampler.top_p.unwrap_or(1.0)
+    );
+    loop {
+        write!(out, "> ")?;
+        out.flush()?;
+        let Some(message) = read_message(input)? else {
+            writeln!(out)?;
+            return Ok(());
+        };
+        match message.trim() {
+            "" => continue,
+            "/exit" => return Ok(()),
+            "/help" => {
+                write!(out, "{CHAT_HELP}")?;
+                continue;
+            }
+            "/clear" => {
+                session.clear();
+                writeln!(out, "(new conversation)")?;
+                continue;
+            }
+            _ => {}
+        }
+        let reply = session.reply(message.trim(), &mut |piece| {
+            write!(out, "{piece}")?;
+            out.flush()?;
+            Ok(())
+        });
+        match reply {
+            Ok(r) => {
+                writeln!(out, "\n")?;
+                let dropped = if r.dropped_messages > 0 { format!("; {} old messages dropped", r.dropped_messages) } else { String::new() };
+                eprintln!(
+                    "[prompt {} tokens ({} cached) in {:.2?}; {} tokens, {:.2} tokens/s{}{dropped}]",
+                    r.prompt_tokens,
+                    r.reused_tokens,
+                    r.prefill,
+                    r.tokens,
+                    r.tokens as f64 / r.decode.as_secs_f64().max(1e-9),
+                    if r.finish == Finish::Length { "; cut at --tokens" } else { "" }
+                );
+            }
+            Err(Error::Config(e)) => writeln!(out, "error: {e}")?,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// One message: a line, joined with the next while it ends in a backslash. `None` at the
+/// end of the input. Invalid UTF-8 becomes U+FFFD.
+fn read_message(input: &mut dyn BufRead) -> Result<Option<String>> {
+    let mut message = String::new();
+    let mut any = false;
+    loop {
+        let mut line = Vec::new();
+        if input.read_until(b'\n', &mut line)? == 0 {
+            return Ok(any.then_some(message));
+        }
+        any = true;
+        let line = String::from_utf8_lossy(&line);
+        let line = line.trim_end_matches(['\n', '\r']);
+        match line.strip_suffix('\\') {
+            Some(part) => {
+                message.push_str(part);
+                message.push('\n');
+            }
+            None => {
+                message.push_str(line);
+                return Ok(Some(message));
+            }
+        }
+    }
 }
 
 fn inspect(path: &Path, list: bool, out: &mut dyn Write) -> Result<()> {

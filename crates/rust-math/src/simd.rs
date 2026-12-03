@@ -8,8 +8,8 @@
 //!
 //! Quantised dot products ([`quant`](crate::quant)): on `aarch64` the integer block sums
 //! of `Q8_0`/`Q4_0` rows use NEON widening multiplies (`smull` + `sadalp`; the CPUs this
-//! was written on have no `sdot`). Integer sums are exact, so the results are identical to
-//! the portable code.
+//! was written on have no `sdot`), and on `x86_64` with AVX2 they use sign extension and
+//! `pmaddwd`. Integer sums are exact, so the results are identical to the portable code.
 //!
 //! `f64` always uses the portable kernel.
 //!
@@ -473,7 +473,88 @@ pub(crate) fn row_dot_quant(a: crate::quant::QuantRow<'_>, a_scales: &[f32], b: 
     Some((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+/// Dot product of a quantised row with a `Q8_0` vector, AVX2 version: the same operations
+/// in the same order as the portable `row_dot`, so the same bits (see the NEON version).
+/// Returns `None` without AVX2 or with SIMD disabled.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn row_dot_quant(a: crate::quant::QuantRow<'_>, a_scales: &[f32], b: &[i8], b_scales: &[f32]) -> Option<f32> {
+    use crate::quant::QuantRow;
+    if !enabled() {
+        return None;
+    }
+    let n = a_scales.len();
+    assert!(b.len() == 32 * n && b_scales.len() == n, "block lengths");
+    Some(match a {
+        QuantRow::Q8(q) => {
+            assert!(q.len() == 32 * n, "block lengths");
+            // SAFETY: `enabled()` implies AVX2 and FMA; the lengths are checked above.
+            unsafe { row_dot_avx2::<false>(q.as_ptr().cast(), a_scales, b, b_scales) }
+        }
+        QuantRow::Q4(p) => {
+            assert!(p.len() == 16 * n, "block lengths");
+            // SAFETY: as above, with 16 packed bytes per block.
+            unsafe { row_dot_avx2::<true>(p.as_ptr(), a_scales, b, b_scales) }
+        }
+    })
+}
+
+/// The body of [`row_dot_quant`]. Every `i8` is sign-extended to `i16` and pairs of products
+/// are summed in `i32` (`pmaddwd`), which is exact for all inputs, −128 included.
+///
+/// # Safety
+/// The CPU must support AVX2; with `n = a_scales.len()`, `a` must be valid for reads of
+/// `32 n` bytes (`16 n` if `PACKED`), and `b` and `b_scales` must hold `32 n` and `n` values.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn row_dot_avx2<const PACKED: bool>(a: *const u8, a_scales: &[f32], b: &[i8], b_scales: &[f32]) -> f32 {
+    use std::arch::x86_64::{
+        __m128i, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_cvtepi8_epi16, _mm256_extracti128_si256, _mm256_madd_epi16,
+        _mm_add_epi32, _mm_add_ps, _mm_and_si128, _mm_cvtepi32_ps, _mm_cvtsi128_si32, _mm_hadd_epi32, _mm_loadu_ps,
+        _mm_loadu_si128, _mm_mul_ps, _mm_set1_epi8, _mm_setzero_ps, _mm_srli_epi16, _mm_storeu_ps, _mm_sub_epi8,
+    };
+    let n = a_scales.len();
+    let mut lanes = [0.0f32; 4];
+    // SAFETY: block k < n reads b[32k ..][..32] and the caller-promised bytes of `a` at block
+    // k; the scales are read at k .. k + 4 only for k + 4 ≤ n. All loads may be unaligned.
+    unsafe {
+        let block = |k: usize| -> __m128i {
+            let pb = b.as_ptr().add(32 * k).cast::<__m128i>();
+            let (b0, b1) = (_mm_loadu_si128(pb), _mm_loadu_si128(pb.add(1)));
+            let (a0, a1) = if PACKED {
+                let bytes = _mm_loadu_si128(a.add(16 * k).cast());
+                let (low, eight) = (_mm_set1_epi8(0x0F), _mm_set1_epi8(8));
+                let high = _mm_and_si128(_mm_srli_epi16::<4>(bytes), low);
+                (_mm_sub_epi8(_mm_and_si128(bytes, low), eight), _mm_sub_epi8(high, eight))
+            } else {
+                let pa = a.add(32 * k).cast::<__m128i>();
+                (_mm_loadu_si128(pa), _mm_loadu_si128(pa.add(1)))
+            };
+            let s0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(a0), _mm256_cvtepi8_epi16(b0));
+            let s1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(a1), _mm256_cvtepi8_epi16(b1));
+            let s = _mm256_add_epi32(s0, s1);
+            _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s))
+        };
+        let mut total = _mm_setzero_ps();
+        let mut k = 0;
+        while k + 4 <= n {
+            let sums = _mm_hadd_epi32(_mm_hadd_epi32(block(k), block(k + 1)), _mm_hadd_epi32(block(k + 2), block(k + 3)));
+            let scales = _mm_mul_ps(_mm_loadu_ps(a_scales.as_ptr().add(k)), _mm_loadu_ps(b_scales.as_ptr().add(k)));
+            total = _mm_add_ps(total, _mm_mul_ps(_mm_cvtepi32_ps(sums), scales));
+            k += 4;
+        }
+        _mm_storeu_ps(lanes.as_mut_ptr(), total);
+        while k < n {
+            let s = block(k);
+            let s = _mm_hadd_epi32(s, s);
+            let sum = _mm_cvtsi128_si32(_mm_hadd_epi32(s, s));
+            lanes[k % 4] += sum as f32 * (a_scales[k] * b_scales[k]);
+            k += 1;
+        }
+    }
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
+#[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
 pub(crate) fn row_dot_quant(_: crate::quant::QuantRow<'_>, _: &[f32], _: &[i8], _: &[f32]) -> Option<f32> {
     None
 }

@@ -74,8 +74,8 @@ pub(crate) enum QuantRow<'a> {
 
 /// Dot product of a quantised row with a `Q8_0` vector: each block's exact integer sum,
 /// times `a_k · b_k`, is added to lane `k mod 4` (multiply, then add: no FMA), and the
-/// result is `(l0 + l1) + (l2 + l3)`. The NEON kernel computes exactly this where
-/// available, so both give the same bits.
+/// result is `(l0 + l1) + (l2 + l3)`. The SIMD kernels compute exactly this where
+/// available, so all give the same bits.
 fn row_dot(a: QuantRow<'_>, a_scales: &[f32], b: &[i8], b_scales: &[f32]) -> f32 {
     if let Some(v) = crate::simd::row_dot_quant(a, a_scales, b, b_scales) {
         return v;

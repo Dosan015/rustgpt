@@ -2,6 +2,64 @@
 
 Ашық салмақты тіл модельдерін (алдымен Qwen3) **таза Rust-та, тек std-мен** іске қосу. Жоспары: [`SPEC.md` §5c](../../SPEC.md).
 
+## v0.6.0 — LoRA fine-tuning (L7)
+
+```sh
+rustllm finetune --model models/qwen3-0.6b-q8.rglm --data data/kk-instruct/kaz_instructions.json \
+                 --out models/lora/kk-0.6b.lora --steps 100 --lr 5e-4 --threads 2
+rustllm finetune --resume models/lora/kk-0.6b.lora --model … --data …      # үзілген жерден
+rustllm chat --model models/qwen3-0.6b-q8.rglm --adapter models/lora/kk-0.6b.lora --threads 4
+```
+
+- **`finetune::ops`**: Qwen3 операциялары `rust-grad` графында (`Var::custom`). Базалық салмақтар сақталған түрінде (Q8) қатып тұрады. `FrozenMatrix::backward` (`Wᵀ·g`) жолдарды блоктап f32-ге аударып, GEMM-мен көбейтеді. `lm_loss` бір уақытта 64 жол logits қана ұстайды.
+- **`LoraModel<T>`**: `W + (α/r)·B·A`, мақсаттары `q,k,v,o,gate,up,down` (әдепкі `q,v`). `T` бойынша generic, сондықтан **бүкіл модельдің градиенті f64-те** шекті айырмамен тексеріледі (28 параметр, < 1e-7). Loss inference қозғалтқышымен сәйкес (кішкентай модельде < 1e-5, нақты 0.6B және 1.7B Q8-де < 1e-2 қосынды айырма).
+- **`data`**: instruction/input/output, messages, text жазбалары (JSON/JSONL). Тек соңғы жауап пен `<|im_end|>` оқытылады. Ұзын мысал кесілмейді, тасталады.
+- **`trainer`**: AdamW, warm-up + cosine, gradient accumulation, validation. `ADAPTER.state` атомды сақталады; `--resume` **бит-бітімен бірдей** (тест, ағын саны басқа болса да). Нақты модельде `kill -9`-дан кейін 31–33-қадамдардың loss-ы дәл қайталанды.
+- **`--adapter`**: generate, chat, perplexity.
+
+**Тәжірибе** (Fedora i3, 2 ағын, Qwen3-0.6B Q8, r=8, q+v, 1.15M параметр, 100 қадам × 8 мысал, lr 5e-4, ≈ 45 мин; `AmanMussa/kazakh-instruction-v2`, MIT, Alpaca-ның машиналық аудармасы):
+
+| | LoRA-сыз | LoRA-мен |
+|---|---|---|
+| Validation (64 мысал), loss / PPL | 2.356 / 10.55 | **1.976 / 7.22** |
+| Қазақша Wikipedia PPL (оқытуда жоқ, 1020 токен) | 11.64 | **10.23** |
+
+Чатта жауаптар қысқарып, көбі тұзаққа түспейді, орысшаға ауысып кетуі тоқтады, «бір жылда 12 ай» дұрысталды. Бірақ білімі көбеймейді, аударма нашар, бір жауап әлі қайталанады. 800 мысал — тілдің стилін ғана үйретеді.
+
+| Оқыту жылдамдығы, 2 ағын | токен/с | Жад (512 токендік топ) |
+|---|---|---|
+| 0.6B Q8 | 40–47 | 2.6 ГБ |
+| 1.7B Q8 | ≈ 15 | 4.6 ГБ |
+
+4 ағын (hyper-threading) жылдамдатпайды. Негізгі ағынның ≈ 72% уақыты gemm-де. Әдепкі `--max-len 256` деректердің 36%-ын тастайды (қазақша токендеу ұзын).
+
+## v0.5.0 — чат (L5)
+
+```sh
+rustllm convert --input models/hf/Qwen3-1.7B --output models/qwen3-1.7b-q8.rglm --dtype q8 --skip lm_head.weight
+rustllm chat --model models/qwen3-1.7b-q8.rglm --threads 4
+rustllm chat --model … --tokens 150 < crates/rust-llm/examples/kk_questions.txt   # сұрақтар жиынтығы
+```
+
+- **`session::ChatSession`**: көп кезекті әңгіме. Prompt әр кезекте шаблон бойынша қайта құрылады, ал KV cache-тің ортақ басы қайта есептелмейді (`KvCache::truncate`). Cache-сіз толық есептеумен greedy жауаптары бірдей (тест). Контекст толса, ең ескі сұрақ-жауаптар алынады, ал system хабарламасы қалады.
+- **`generation`**: `generation_config.json` (temperature, top-k/p, penalty, eos) және repetition penalty. Penalty тек ағымдағы жауаптың соңғы `--repeat-window` токеніне қолданылады (transformers бүкіл prompt-ты қосады).
+- **`tokenizer::chat::ChatTemplate`**: Qwen3 және farabi шаблондары. Әрқайсысы jinja2-мен 30 жағдайда сәйкес. Шаблон мәтіні бойынша танылады, белгісізі — қате (`--template qwen3|farabi`). `encode` тек шаблонның өз control токендерін таниды, сондықтан хабарлама ішіндегі `<|im_end|>` кезекті жаба алмайды.
+- **`rustllm chat`**: ағынды шығару, `/clear`, `/help`, `/exit`, `\` арқылы көп жолды хабарлама. `convert` енді `chat_template.jinja`-ны да сақтайды.
+
+**Fedora (i3-1115G4, 2 ядро/4 ағын), генерация, токен/с** (AVX2 Q8/Q4 ядросымен, rust-math v0.18.0):
+
+| Модель | Файл | 1 ағын | 2 ағын | 4 ағын | Қазақша PPL (1020 токен) |
+|---|---|---|---|---|---|
+| Qwen3-0.6B bf16 | 1.2 ГБ | 6.6 | 12.0 | 13.3 | — |
+| Qwen3-0.6B Q8 | 682 МБ | 15.5 | 25.5 | 27–29 | 11.64 |
+| Qwen3-0.6B Q4 | 462 МБ | 19.2 | 30.4 | 31–33 | — |
+| Qwen3-1.7B Q8 | 1.9 ГБ | 5.7 | 9.9 | 12.0 | 7.50 |
+| Qwen3-1.7B Q4 | 1.2 ГБ | 7.5 | 12.8 | 13.9 | 8.38 (+12%) |
+
+Жад: 1.7B Q8 чаты ≈ 2.3 ГБ (RSS). KV cache 1.7B-де токеніне ≈ 229 КБ, яғни 2048 токен ≈ 470 МБ.
+
+**Сапа (`examples/kk_questions.txt`, ресми Qwen3-1.7B):** арифметика мен қарапайым аударма дұрыс, есімді есте сақтайды. Бірақ қазақша білімі нашар (астананы қате айтады) және жиі қайталап кетеді. `--repeat-penalty 1.1` 0.6B мен 1.7B-дегі қайталауды азайтады, бірақ толық жоймайды, білімді жақсартпайды. Чатқа farabi-1.7b керек, ол **әлі тексерілген жоқ**: салмақтары HF-те авторлардың қолмен рұқсатын талап етеді (`gated: manual`). Телефонда v0.5.0 әлі іске қосылған жоқ.
+
 ## v0.4.0 — жылдамдық (L4)
 
 - **Көп ағын** (`--threads N`): matvec жолдары `rust_math::parallel::for_each_chunk` арқылы ағындарға бөлінеді. Нәтиже ағындар санына тәуелсіз, бит-бітімен бірдей.

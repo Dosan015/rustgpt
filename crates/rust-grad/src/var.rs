@@ -115,6 +115,37 @@ impl<T: Float> Var<T> {
         }))
     }
 
+    /// Creates the result of an operation defined outside this crate (e.g. a product with
+    /// a frozen, quantised matrix). `value` is the forward result; `backward` receives the
+    /// gradient of the output, the parents' values and the output value, and returns one
+    /// gradient per parent, with that parent's shape. Without a parent that requires a
+    /// gradient, or inside [`no_grad`], the result is a constant.
+    ///
+    /// `backward` must not capture a `Var` (that could make the graph cyclic); capture plain
+    /// data and read the parents' values from its arguments.
+    ///
+    /// During the backward pass, [`MathError::DimensionMismatch`] is returned if `backward`
+    /// yields the wrong number of gradients, and [`MathError::ShapeMismatch`] if one has the
+    /// wrong shape.
+    pub fn custom(
+        value: Tensor<T>,
+        parents: Vec<Var<T>>,
+        backward: impl Fn(&Tensor<T>, &[&Tensor<T>], &Tensor<T>) -> Result<Vec<Tensor<T>>> + 'static,
+    ) -> Self {
+        Self::from_op(value, parents, move |grad, inputs, output| {
+            let grads = backward(grad, inputs, output)?;
+            if grads.len() != inputs.len() {
+                return Err(MathError::DimensionMismatch { expected: inputs.len(), found: grads.len() });
+            }
+            for (g, x) in grads.iter().zip(inputs) {
+                if g.shape() != x.shape() {
+                    return Err(MathError::ShapeMismatch { expected: x.shape().clone(), found: g.shape().clone() });
+                }
+            }
+            Ok(grads)
+        })
+    }
+
     fn id(&self) -> usize {
         self.0.id
     }

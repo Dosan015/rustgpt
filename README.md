@@ -10,10 +10,10 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 
 | Crate | Мазмұны | Күйі |
 |---|---|---|
-| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.17.0 (+ NEON және AVX2 FMA matmul/GEMV, slice BLAS, ағындар пулы, Q8/Q4 квантизация) |
-| `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW, `clip_grad_norm`) | ✅ v0.10.0 (2–5-этаптар, `no_grad`, fused операциялар) |
-| `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.5.1 (6–20-этаптар, `Decoder`, byte-level BPE) |
-| `crates/rust-llm`  | ашық модельдерді (Qwen3) таза Rust-та іске қосу: safetensors, `.rglm` форматы, `rustllm` CLI | 🚧 v0.4.0 (L1 салмақтар, L2 tokenizer, L3 Qwen3, L4 ағындар + Q8/Q4) |
+| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.18.0 (+ NEON және AVX2 FMA matmul/GEMV, slice BLAS, ағындар пулы, Q8/Q4 квантизация) |
+| `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW, `clip_grad_norm`) | ✅ v0.11.0 (2–5-этаптар, `no_grad`, `Var::custom`, fused операциялар) |
+| `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.5.2 (6–20-этаптар, `Decoder`, byte-level BPE) |
+| `crates/rust-llm`  | ашық модельдерді (Qwen3) таза Rust-та іске қосу: safetensors, `.rglm` форматы, `rustllm` CLI | 🚧 v0.6.0 (L1 салмақтар, L2 tokenizer, L3 Qwen3, L4 ағындар + Q8/Q4, L5 `rustllm chat`, L7 LoRA) |
 
 ## Жол картасы
 

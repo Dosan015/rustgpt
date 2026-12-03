@@ -250,7 +250,7 @@ fn copy_quantized(source: &mut File, from: DType, numel: usize, cols: usize, fou
 }
 
 /// `output` with `.tmp` appended to its file name.
-fn temp_path(output: &Path) -> PathBuf {
+pub(crate) fn temp_path(output: &Path) -> PathBuf {
     let mut name = output.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".tmp");
     output.with_file_name(name)

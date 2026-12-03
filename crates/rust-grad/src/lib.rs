@@ -1,4 +1,4 @@
-//! # rust-grad — v0.7.0 Autograd, layers, losses, optimisers
+//! # rust-grad — Autograd, layers, losses, optimisers
 //!
 //! Tensor-level reverse-mode automatic differentiation on top of `rust-math`,
 //! written with the standard library only.
@@ -37,7 +37,8 @@
 //! * v0.5.0: fused kernels for last-axis `softmax`/`log_softmax` and
 //!   [`Var::layer_norm`], and an `exp`-based GELU (≈ 4.8× faster on `f32`);
 //! * v0.6.0: [`Var::matmul_nt`], and a `matmul` backward that uses transpose-free kernels;
-//! * v0.7.0: [`nn::functional::gelu_scalar`] and [`nn::LayerNorm::eps`], for slice-based inference.
+//! * v0.7.0: [`nn::functional::gelu_scalar`] and [`nn::LayerNorm::eps`], for slice-based inference;
+//! * v0.11.0: [`Var::custom`], for operations defined in other crates.
 //!
 //! ## Semantics
 //!
