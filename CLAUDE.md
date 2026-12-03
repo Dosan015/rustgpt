@@ -70,8 +70,10 @@ v0.1.0 deliberately had no arithmetic.
   (`manual`), so it is untested until the user gets access; the phone has not run v0.5.0.
 - `rust-llm` v0.6.0 (L7) / `rust-grad` v0.11.0 (`Var::custom`): `finetune` (LoRA on frozen Q8
   weights), `rustllm finetune [--resume]`, `--adapter`. 0.6B, 100 steps: Kazakh val loss
-  2.356 → 1.976. Training: 0.6B 40–47, 1.7B ≈ 15 tokens/s on Fedora with 2 threads.
-  Next: longer 1.7B runs in sessions, finish L5 with farabi, or L6.
+  2.356 → 1.976. 1.7B, 300 steps (5.1 h): 2.511 → 1.549, Kazakh wiki PPL 7.50 → 6.32; most of
+  the gain came in the first 50 steps, facts and translation stay unreliable, and answers
+  still loop at T=0.7. Training: 0.6B 40–47, 1.7B ≈ 16 tokens/s on Fedora with 2 threads.
+  Next: better (untranslated) Kazakh data, a repetition penalty, farabi (L5), or L6.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
