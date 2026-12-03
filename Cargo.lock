@@ -18,5 +18,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rust-llm"
+version = "0.1.0"
+dependencies = [
+ "rust-gpt",
+]
+
+[[package]]
 name = "rust-math"
 version = "0.16.0"

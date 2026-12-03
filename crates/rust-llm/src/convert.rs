@@ -1,0 +1,207 @@
+//! Streams a [`Checkpoint`] into an [`.rglm`](crate::rglm) file in constant memory.
+//!
+//! Tensors are copied in chunks of [`CHUNK_ELEMENTS`] elements, so converting a model
+//! never holds more than a few megabytes of weights, however large a tensor is (an
+//! embedding table alone can be hundreds of megabytes). Everything is validated before
+//! the first byte is written, and the result is written to a temporary file that is
+//! renamed only when complete: an interrupted conversion never leaves a half-written
+//! `.rglm` under the final name.
+
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::checkpoint::Checkpoint;
+use crate::dtype::{bf16_to_f32, decode_f32, f32_to_bf16, DType};
+use crate::hash::Fnv;
+use crate::rglm::{align, data_start, encode_header, RglmTensor, StoredDType, MAGIC, VERSION};
+use crate::{Error, Result};
+
+/// Elements converted per chunk.
+pub const CHUNK_ELEMENTS: usize = 1 << 20;
+
+/// The element type to store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Target {
+    /// `F32` stays `F32`, `BF16` stays `BF16`; `F16` and `F64` become `F32` (exact for
+    /// `F16`).
+    #[default]
+    Keep,
+    /// Everything as `F32`.
+    F32,
+    /// Everything as `BF16` (rounded to nearest, ties to even).
+    BF16,
+}
+
+/// What to convert.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Element type of the stored tensors.
+    pub target: Target,
+    /// Tensors whose name starts with one of these are left out (e.g. a vision tower).
+    pub skip_prefixes: Vec<String>,
+    /// Metadata to store, e.g. `("config.json", contents)`.
+    pub metadata: Vec<(String, String)>,
+}
+
+/// Summary of a conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+    /// Tensors written.
+    pub tensors: usize,
+    /// Tensors left out by [`Options::skip_prefixes`].
+    pub skipped: usize,
+    /// Elements written.
+    pub elements: u64,
+    /// Size of the output file in bytes.
+    pub bytes: u64,
+}
+
+fn stored_type(source: DType, target: Target) -> StoredDType {
+    match (target, source) {
+        (Target::BF16, _) | (Target::Keep, DType::BF16) => StoredDType::BF16,
+        _ => StoredDType::F32,
+    }
+}
+
+/// Converts `checkpoint` to an `.rglm` file at `output`. Tensors are stored in name order.
+///
+/// # Errors
+/// * [`Error::Config`] if a tensor that is not skipped has a non-float dtype, if every
+///   tensor is skipped, or if a metadata key repeats.
+/// * [`Error::Io`] if reading or writing fails (the temporary file is removed).
+pub fn convert(checkpoint: &Checkpoint, output: &Path, options: &Options) -> Result<Report> {
+    let skip = |name: &str| options.skip_prefixes.iter().any(|p| name.starts_with(p.as_str()));
+    let mut plan = Vec::new();
+    let mut skipped = 0;
+    for (file, info) in checkpoint.tensors() {
+        if skip(&info.name) {
+            skipped += 1;
+            continue;
+        }
+        if !info.dtype.is_float() {
+            return Err(Error::Config(format!(
+                "tensor {:?} has dtype {}, which cannot be stored; leave it out with a skip prefix",
+                info.name,
+                info.dtype.name()
+            )));
+        }
+        let dtype = stored_type(info.dtype, options.target);
+        let len = info.numel() as u64 * dtype.size() as u64;
+        let tensor = RglmTensor { name: info.name.clone(), dtype, shape: info.shape.clone(), offset: 0, len, checksum: 0 };
+        plan.push((file, info, tensor));
+    }
+    if plan.is_empty() {
+        return Err(Error::Config("no tensors left to convert".into()));
+    }
+    for (i, (k, _)) in options.metadata.iter().enumerate() {
+        if options.metadata[..i].iter().any(|(other, _)| other == k) {
+            return Err(Error::Config(format!("metadata key {k:?} given twice")));
+        }
+    }
+    // Lay out the file: the header's size does not depend on offsets or checksums.
+    let header_len = encode_header(&options.metadata, &plan.iter().map(|p| p.2.clone()).collect::<Vec<_>>()).len() as u64;
+    let mut pos = data_start(header_len);
+    for (_, _, t) in &mut plan {
+        t.offset = pos;
+        pos = align(pos + t.len);
+    }
+    let tmp = temp_path(output);
+    let result = write_file(&tmp, header_len, &mut plan, &options.metadata).and_then(|bytes| {
+        std::fs::rename(&tmp, output)?;
+        Ok(bytes)
+    });
+    match result {
+        Ok(bytes) => Ok(Report {
+            tensors: plan.len(),
+            skipped,
+            elements: plan.iter().map(|p| p.1.numel() as u64).sum(),
+            bytes,
+        }),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+type Plan<'a> = Vec<(&'a crate::safetensors::SafeTensors, &'a crate::safetensors::TensorInfo, RglmTensor)>;
+
+fn write_file(tmp: &Path, header_len: u64, plan: &mut Plan<'_>, metadata: &[(String, String)]) -> Result<u64> {
+    let mut out = BufWriter::with_capacity(1 << 20, File::create(tmp)?);
+    // Placeholder header (zero checksums); rewritten once the checksums are known.
+    out.write_all(&vec![0u8; data_start(header_len) as usize])?;
+    let mut written = data_start(header_len);
+    for (file, info, tensor) in plan.iter_mut() {
+        out.write_all(&vec![0u8; (tensor.offset - written) as usize])?;
+        let mut source = File::open(file.path())?;
+        source.seek(SeekFrom::Start(info.offset))?;
+        tensor.checksum = copy_tensor(&mut source, info.dtype, info.numel(), tensor.dtype, &mut out)?;
+        written = tensor.offset + tensor.len;
+    }
+    let total = align(written);
+    out.write_all(&vec![0u8; (total - written) as usize])?;
+    let tensors: Vec<RglmTensor> = plan.iter().map(|p| p.2.clone()).collect();
+    let header = encode_header(metadata, &tensors);
+    debug_assert_eq!(header.len() as u64, header_len);
+    let mut hash = Fnv::new();
+    hash.update(&header);
+    let mut file = out.into_inner().map_err(|e| Error::Io(e.to_string()))?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(MAGIC)?;
+    file.write_all(&VERSION.to_le_bytes())?;
+    file.write_all(&header_len.to_le_bytes())?;
+    file.write_all(&hash.finish().to_le_bytes())?;
+    file.write_all(&header)?;
+    file.sync_all()?;
+    Ok(total)
+}
+
+/// Copies `numel` elements of `from` to `out` as `to`, chunk by chunk, and returns the
+/// FNV-1a of the bytes written.
+fn copy_tensor(source: &mut File, from: DType, numel: usize, to: StoredDType, out: &mut impl Write) -> Result<u64> {
+    let mut hash = Fnv::new();
+    let mut raw = Vec::new();
+    let mut floats = Vec::new();
+    let mut bytes = Vec::new();
+    let mut left = numel;
+    while left > 0 {
+        let n = left.min(CHUNK_ELEMENTS);
+        raw.resize(n * from.size(), 0);
+        source.read_exact(&mut raw)?;
+        bytes.clear();
+        match (from, to) {
+            (DType::F32, StoredDType::F32) | (DType::BF16, StoredDType::BF16) => bytes.extend_from_slice(&raw),
+            (DType::BF16, StoredDType::F32) => {
+                for c in raw.chunks_exact(2) {
+                    bytes.extend(bf16_to_f32(u16::from_le_bytes([c[0], c[1]])).to_le_bytes());
+                }
+            }
+            (_, StoredDType::F32) => {
+                floats.clear();
+                decode_f32(from, &raw, &mut floats)?;
+                for x in &floats {
+                    bytes.extend(x.to_le_bytes());
+                }
+            }
+            (_, StoredDType::BF16) => {
+                floats.clear();
+                decode_f32(from, &raw, &mut floats)?;
+                for &x in &floats {
+                    bytes.extend(f32_to_bf16(x).to_le_bytes());
+                }
+            }
+        }
+        hash.update(&bytes);
+        out.write_all(&bytes)?;
+        left -= n;
+    }
+    Ok(hash.finish())
+}
+
+/// `output` with `.tmp` appended to its file name.
+fn temp_path(output: &Path) -> PathBuf {
+    let mut name = output.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".tmp");
+    output.with_file_name(name)
+}

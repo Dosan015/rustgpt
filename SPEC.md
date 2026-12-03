@@ -334,7 +334,7 @@ Corpus → Tokenizer → Vocabulary → Token Embedding + Position Embedding
 
 | Кезең | Мазмұны | Тексеру |
 |---|---|---|
-| L1. Салмақ файлдары | safetensors парсері (8 байт ұзындық + JSON header, бұрынғы JSON парсері), `model.safetensors.index.json` бөліктері, bf16 → f32. Файлды тұтас жадқа оқымай, тензорды бір-бірлеп оқып, өз форматымызға (`RGLM`) **ағынмен** түрлендіру: 4–10 ГБ файл телефонның жадына сыймайды. | Header-дегі shape/offset-тің бәрі тексеріледі, бүлінген файл модельге тимейді |
+| L1. Салмақ файлдары ✅ v0.1.0 | safetensors парсері (8 байт ұзындық + JSON header, бұрынғы JSON парсері), `model.safetensors.index.json` бөліктері, bf16 → f32. Файлды тұтас жадқа оқымай, тензорды бір-бірлеп оқып, өз форматымызға (`RGLM`) **ағынмен** түрлендіру: 4–10 ГБ файл телефонның жадына сыймайды. | Header-дегі shape/offset-тің бәрі тексеріледі, бүлінген файл модельге тимейді |
 | L2. Токенизатор | HF `tokenizer.json`: byte-level BPE (`merges`, `added_tokens`), Qwen pre-tokenizer-ін (regex-ті) қолдан жазу, ChatML (`<\|im_start\|>` …) шаблоны. | `encode`/`decode` айналымы, карточкадағы мысалдармен салыстыру |
 | L3. Qwen3 forward (f32) | RMSNorm, RoPE (θ config-тен), GQA, Q/K RMSNorm, SwiGLU, tied embedding, KV cache, `Decoder` сияқты slice-тарда. Алдымен Qwen3-0.6B. | (1) Pytorch-сыз, **таза Python-да жазылған тәуелсіз эталон** бірнеше токеннің logits-ін береді (бір реттік, баяу, бірақ тәуелсіз); (2) қазақ/ағылшын мәтіндегі perplexity; (3) greedy чаттың мағыналы болуы |
 | L4. Квантизация | int8 (жол бойынша масштаб), сосын 4-бит (32 салмақтық блоктар). NEON және AVX2 int8 dot ядролары `simd.rs`-те (рұқсат етілген жалғыз `unsafe` орны). | f32 нұсқасымен logits айырмасы және perplexity-дің өсуі шектеулі (мысалы < 2%) |
@@ -342,6 +342,11 @@ Corpus → Tokenizer → Vocabulary → Token Embedding + Position Embedding
 | L6. Qwen3.5 гибрид | Gated DeltaNet (causal conv1d, delta-rule рекуррентті күйі) және шығыс gate-і бар attention, partial RoPE. `issai/Qwen3.5-4B-Kazakh`, vision бөлігі оқылмайды. Сызықтық attention CPU-ға тиімді: күйі тұрақты өлшемде. | L3 сияқты тәуелсіз эталон, KazMMLU-дың шағын бөлігі |
 | L7. Rust-та fine-tuning | `rust-grad` арқылы LoRA: базалық салмақтар қатып тұрады (int8), тек шағын адаптерлер оқытылады. Қазақша сұрақ-жауап деректерімен, CPU-да. | LoRA-сыз/LoRA-мен val loss, gradcheck |
 | L8. Нөлден оқыту (ұзақ мерзім) | SozKZ деңгейіндегі шағын Llama (50–150M) өз деректерімізбен, тиімді CPU оқытуымен. | SozKZ-дің жарияланған нәтижелерімен салыстыру |
+
+### L1 нәтижесі ✅ (rust-llm v0.1.0)
+- `safetensors`, `checkpoint` (shard-тар), `dtype`, `rglm` (v1), `convert` (ағынмен, 1M элементтік бөліктер, атомды жазу), `rustllm convert | inspect | help`. 27 тест.
+- Нақты Qwen3-0.6B header-і тексерілді: 311 BF16 тензор, 1.5 ГБ. Header HTTP Range арқылы sparse файлға жазылды, себебі телефонда бос орын 816 МБ еді. Нақты деректермен толық түрлендіру әлі жасалған жоқ, ол үшін ≈ 3 ГБ бос орын керек.
+- L3 үшін ескерту: `tie_word_embeddings: true` болғанымен, файлда `lm_head.weight` бөлек тұр (155.6M). Оның embedding-пен бірдей екенін тексеріп, түрлендіргенде тастап кетуге болады (311 МБ үнемделеді). HF `Linear` салмағы `[out, in]` түрінде сақталады.
 
 ### Ресурстар (бағалау, өлшеу керек)
 - Жад: 0.6B int8 ≈ 0.7 ГБ; 1.7B int8 ≈ 2 ГБ, q4 ≈ 1.1 ГБ; 4B q4 ≈ 2.5–3 ГБ (embedding кестесі 264K × 2560 = 676M параметр). Телефонда бос жад ≈ 2 ГБ, сондықтан 1.7B-ге q4 керек, ал 4B тек Fedora-да.

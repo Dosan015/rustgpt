@@ -54,11 +54,14 @@ v0.1.0 deliberately had no arithmetic.
   mid-run checkpoints and `train --resume`.
 - `rust-gpt` v0.5.1: incremental BPE training (≈50×) and cached encoding. Merges must stay
   identical to `learn_merges_reference` in `bpe.rs`: saved vocabularies depend on it.
+- `rust-llm` v0.1.0 (L1) is done: `safetensors`, `checkpoint` (shards), `dtype`
+  (bf16/f16/f32), the `.rglm` v1 format and streaming `convert`, `rustllm convert | inspect`.
+  Next: L2 (the HF `tokenizer.json` byte-level BPE and Qwen's pre-tokenizer).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
   accept "impossible" for pure-Rust, resource-efficient models: plan within Rust.
-  Next stage to implement: L1 (safetensors reader, streaming conversion).
+
 
 ## Commands
 
@@ -145,6 +148,21 @@ The user works on two machines.
   return `MathError`s.
 - Optimisers validate hyper-parameters (`InvalidArgument`), skip parameters without a
   gradient, and update through `Var::set_value`.
+
+## Code conventions (rust-llm)
+
+- Errors are `rust_llm::Error`: `Io`, `Format` (malformed or corrupt files, message starts
+  with the path), `Config` (bad arguments, missing tensors, unsupported dtypes).
+- Every file is validated completely before use: header fields, sizes, offsets, coverage.
+  Never trust a size field for an allocation before checking it against the file length.
+- Weight files can be larger than RAM (phone): read tensors on demand and convert in
+  chunks (`convert::CHUNK_ELEMENTS`); never read a whole checkpoint into memory.
+- Outputs are written to `<name>.tmp` and renamed when complete; errors remove the temp file.
+- `.rglm` is versioned (v1). Changing the layout needs a version bump and a loader for v1.
+- Tests build synthetic files with `tests/common/mod.rs` (`write_safetensors`, `write_raw`,
+  an independent `fnv`). Real model files are not in the repo; to check a real header
+  without disk space, fetch it with an HTTP range request into a sparse file (`truncate -s`).
+- JSON comes from `rust_gpt::dataset::json`; `as_usize` is exact up to 2⁵³.
 
 ## Code conventions (rust-gpt)
 
