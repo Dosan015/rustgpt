@@ -67,7 +67,10 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-llm` v0.5.0 (L5, code complete) / `rust-math` v0.18.0 (AVX2 Q8/Q4 kernel) / `rust-gpt`
   v0.5.2 (top-k without a full sort): `session::ChatSession`, `generation`, `ChatTemplate`,
   `rustllm chat`. Fedora, 4 threads: Qwen3-1.7B Q8 12 tokens/s. **Open:** farabi-1.7b is gated
-  (`manual`), so it is untested until the user gets access; the phone has not run v0.5.0.
+  (`manual`), so it is untested until the user gets access. The phone ran v0.6.0 on 2026-12-04:
+  tests pass; 1.7B Q8 ≈ 4, Q4 ≈ 5.5 tokens/s (4 threads), and the `kk-1.7b` adapter lowers Kazakh
+  PPL there too (Q8 5.14 → 4.57, Q4 6.30 → 5.37). Odd chat output (Persian after "city") was
+  the model and its history, not a bug: use full questions, a system prompt, and `/clear`.
 - `rust-llm` v0.6.0 (L7) / `rust-grad` v0.11.0 (`Var::custom`): `finetune` (LoRA on frozen Q8
   weights), `rustllm finetune [--resume]`, `--adapter`. 0.6B, 100 steps: Kazakh val loss
   2.356 → 1.976. 1.7B, 300 steps (5.1 h): 2.511 → 1.549, Kazakh wiki PPL 7.50 → 6.32; most of
