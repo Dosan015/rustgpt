@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::checkpoint::Checkpoint;
 use crate::convert::{self, Options, Target};
+use crate::eval::{parse_items, Tally};
+use crate::mix::{mix, Selection};
 use crate::rglm::{is_rglm, Rglm};
 use crate::finetune::data::parse_examples;
 use crate::finetune::trainer::{state_path, Event, SavedRun, TrainOptions, Trainer};
@@ -24,7 +26,9 @@ use crate::{Error, Result};
 pub const USAGE: &str = "rustllm — open-weight language models in pure Rust
 
 USAGE:
-  rustllm convert --input PATH --output FILE.rglm [--dtype keep|f32|bf16|q8|q4] [--skip PREFIX]...
+  rustllm convert --input PATH --output FILE.rglm [--dtype keep|f32|bf16|q8|q4|mixed] [--q4 SELECTION]
+                  [--skip PREFIX]...
+  rustllm mix --base A.rglm --with B.rglm --take SELECTION --output FILE.rglm
   rustllm inspect PATH [--tensors]
   rustllm tokenize --tokenizer PATH (--text TEXT | --file FILE) [--chat] [--plain] [--ids]
   rustllm generate --model FILE.rglm --prompt TEXT [--chat] [--think] [--tokens N]
@@ -33,6 +37,8 @@ USAGE:
                [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
                [--repeat-penalty F] [--repeat-window N] [--seed N] [--threads N]
   rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--threads N]
+  rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi]
+               [--tokens N] [--repeat-penalty F] [--threads N] [--verbose]
   rustllm finetune --model FILE.rglm --data FILE.json --out ADAPTER [--steps N] [--batch N]
                    [--rank N] [--alpha F] [--targets LIST] [--lr F] [--warmup N] [--valid N]
                    [--max-len N] [--micro-tokens N] [--eval-interval N] [--save-interval N]
@@ -47,7 +53,13 @@ convert  reads a Hugging Face checkpoint (a .safetensors file, or a directory wi
          --dtype keep (default): F32 and BF16 as they are, F16/F64 as F32;
                  q8: 8-bit matrices (blocks of 32 with a scale), the rest F32;
                  q4: 4-bit matrices, but 8-bit embedding/output tables
+                 mixed: the layer matrices of --q4 SELECTION in 4 bits, other matrices in 8
          --skip PREFIX: leave out tensors whose name starts with PREFIX (repeatable)
+mix      writes A with the tensors of SELECTION taken from B, as they are stored: mixing the
+         q8 and q4 conversions of a model gives the same file as --dtype mixed, without
+         the original checkpoint.
+SELECTION is a comma-separated list of q, k, v, o, gate, up, down or all, each optionally
+         with layers :N or :FIRST-LAST (from 0), e.g. gate,up or all:2-25,down
 inspect  summarises a checkpoint or an .rglm file; --tensors lists every tensor.
 tokenize encodes text with a tokenizer.json, a model directory, or an .rglm file.
          --chat wraps the text as a user message in the Qwen3 chat format (no thinking)
@@ -57,6 +69,12 @@ perplexity measures how well a model predicts a text: the text is cut into windo
          --context tokens (default 256), each predicted from its own start; reports
          the mean negative log-likelihood (nats) and exp of it. --max-tokens limits
          the tokens scored (default all).
+eval     asks every question of a JSONL file (one new conversation each, greedy, no
+         thinking) and counts the correct replies: a reply must contain one of the
+         item's \"answers\" (at the start of a word, any case) and none of its \"reject\"
+         words. Also counts the replies in Kazakh (see examples/kk_eval.jsonl).
+         --system TEXT (default: a short Kazakh instruction; \"\" for none)
+         --tokens N: most tokens per reply (default 64); --verbose prints whole replies
 generate runs a Qwen3 model and prints the text as it is produced.
          --chat wraps the prompt as a user message; --think lets the model reason first
          --tokens N (default 200); --temperature 0 (default) is greedy;
@@ -83,7 +101,7 @@ finetune trains a LoRA adapter; the model itself stays as it is. --data is JSON 
          --max-len N: longest example in tokens (default 256)
          --micro-tokens N: most tokens computed together (default 256; bounds the memory)
          --valid N: examples held out for validation (default 64)
-generate, chat and perplexity use an adapter with --adapter FILE.
+generate, chat, perplexity and eval use an adapter with --adapter FILE.
 ";
 
 /// Text files of a model directory that `convert` stores in the `.rglm` file.
@@ -103,6 +121,19 @@ pub enum Command {
         target: Target,
         /// Name prefixes to leave out.
         skip: Vec<String>,
+        /// With `--dtype mixed`: the matrices to store in 4 bits.
+        q4: Selection,
+    },
+    /// Combine two conversions of one model.
+    Mix {
+        /// Where most tensors come from.
+        base: PathBuf,
+        /// Where the selected tensors come from.
+        with: PathBuf,
+        /// The tensors taken from `with`.
+        take: Selection,
+        /// Output `.rglm` file.
+        output: PathBuf,
     },
     /// Summarise a checkpoint or `.rglm` file.
     Inspect {
@@ -145,6 +176,8 @@ pub enum Command {
     },
     /// Train a LoRA adapter.
     Finetune(FinetuneArgs),
+    /// Score a model on a question set.
+    Eval(EvalArgs),
     /// Print usage.
     Help,
 }
@@ -170,6 +203,49 @@ pub struct FinetuneArgs {
     pub template: Option<ChatTemplate>,
     /// Matrix threads.
     pub threads: usize,
+}
+
+/// The default `--system` of `eval`.
+pub const EVAL_SYSTEM: &str = "Сен қазақ тілінде қысқа жауап беретін көмекшісің.";
+
+/// Options of `eval`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalArgs {
+    /// The `.rglm` model.
+    pub model: PathBuf,
+    /// The questions (JSONL, see [`crate::eval::parse_items`]).
+    pub file: PathBuf,
+    /// Instructions for the model; empty for none.
+    pub system: String,
+    /// Chat template, if not the model's own.
+    pub template: Option<ChatTemplate>,
+    /// Most tokens per reply.
+    pub tokens: usize,
+    /// Repetition penalty (1 = none).
+    pub repeat_penalty: f64,
+    /// Matrix threads.
+    pub threads: usize,
+    /// LoRA adapter to apply.
+    pub adapter: Option<PathBuf>,
+    /// Print whole replies, not just their start.
+    pub verbose: bool,
+}
+
+impl EvalArgs {
+    /// The defaults, for a model and a question file.
+    pub fn new(model: impl Into<PathBuf>, file: impl Into<PathBuf>) -> Self {
+        Self {
+            model: model.into(),
+            file: file.into(),
+            system: EVAL_SYSTEM.into(),
+            template: None,
+            tokens: 64,
+            repeat_penalty: 1.0,
+            threads: rust_math::parallel::DEFAULT_THREADS,
+            adapter: None,
+            verbose: false,
+        }
+    }
 }
 
 /// Options of `generate`.
@@ -281,7 +357,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
     match cmd.as_str() {
         "help" | "--help" | "-h" => Ok(Command::Help),
         "convert" => {
-            let (mut input, mut output, mut target, mut skip) = (None, None, Target::Keep, Vec::new());
+            let (mut input, mut output, mut target, mut skip, mut q4) = (None, None, Target::Keep, Vec::new(), Selection::default());
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
@@ -295,16 +371,42 @@ pub fn parse(args: &[String]) -> Result<Command> {
                             "bf16" => Target::BF16,
                             "q8" => Target::Q8,
                             "q4" => Target::Q4,
-                            other => return Err(Error::Config(format!("--dtype must be keep, f32, bf16, q8 or q4, not {other:?}"))),
+                            "mixed" => Target::Mixed,
+                            other => return Err(Error::Config(format!("--dtype must be keep, f32, bf16, q8, q4 or mixed, not {other:?}"))),
                         }
                     }
+                    "--q4" => q4 = Selection::parse(&value()?)?,
                     "--skip" => skip.push(value()?),
                     other => return Err(Error::Config(format!("unknown flag {other:?} for convert"))),
                 }
             }
             let input = input.ok_or_else(|| Error::Config("convert needs --input".into()))?;
             let output = output.ok_or_else(|| Error::Config("convert needs --output".into()))?;
-            Ok(Command::Convert { input, output, target, skip })
+            if (target == Target::Mixed) == q4.is_empty() {
+                return Err(Error::Config("--dtype mixed needs --q4, and --q4 needs --dtype mixed".into()));
+            }
+            Ok(Command::Convert { input, output, target, skip, q4 })
+        }
+        "mix" => {
+            let (mut base, mut with, mut take, mut output) = (None, None, None, None);
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
+                match flag.as_str() {
+                    "--base" => base = Some(PathBuf::from(value()?)),
+                    "--with" => with = Some(PathBuf::from(value()?)),
+                    "--take" => take = Some(Selection::parse(&value()?)?),
+                    "--output" => output = Some(PathBuf::from(value()?)),
+                    other => return Err(Error::Config(format!("unknown flag {other:?} for mix"))),
+                }
+            }
+            let need = |flag: &str| Error::Config(format!("mix needs {flag}"));
+            Ok(Command::Mix {
+                base: base.ok_or_else(|| need("--base"))?,
+                with: with.ok_or_else(|| need("--with"))?,
+                take: take.ok_or_else(|| need("--take"))?,
+                output: output.ok_or_else(|| need("--output"))?,
+            })
         }
         "inspect" => {
             let (mut path, mut tensors) = (None, false);
@@ -440,6 +542,37 @@ pub fn parse(args: &[String]) -> Result<Command> {
             let file = file.ok_or_else(|| Error::Config("perplexity needs --file".into()))?;
             Ok(Command::Perplexity { model, file, context, max_tokens, threads, adapter })
         }
+        "eval" => {
+            let mut a = EvalArgs::new("", "");
+            let (mut model, mut file) = (None, None);
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
+                let number = |s: String| s.parse::<f64>().map_err(|_| Error::Config(format!("{flag} needs a number, not {s:?}")));
+                let count = |s: String| s.parse::<usize>().map_err(|_| Error::Config(format!("{flag} needs a whole number, not {s:?}")));
+                match flag.as_str() {
+                    "--model" => model = Some(PathBuf::from(value()?)),
+                    "--file" => file = Some(PathBuf::from(value()?)),
+                    "--system" => a.system = value()?,
+                    "--template" => a.template = Some(ChatTemplate::from_name(&value()?)?),
+                    "--tokens" => a.tokens = count(value()?)?,
+                    "--repeat-penalty" => a.repeat_penalty = number(value()?)?,
+                    "--threads" => a.threads = count(value()?)?,
+                    "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
+                    "--verbose" => a.verbose = true,
+                    other => return Err(Error::Config(format!("unknown flag {other:?} for eval"))),
+                }
+            }
+            a.model = model.ok_or_else(|| Error::Config("eval needs --model".into()))?;
+            a.file = file.ok_or_else(|| Error::Config("eval needs --file".into()))?;
+            if a.tokens == 0 {
+                return Err(Error::Config("--tokens must be at least 1".into()));
+            }
+            if !(a.repeat_penalty.is_finite() && a.repeat_penalty > 0.0) {
+                return Err(Error::Config(format!("--repeat-penalty must be positive, not {}", a.repeat_penalty)));
+            }
+            Ok(Command::Eval(a))
+        }
         "finetune" => {
             let (mut model, mut data, mut out, mut resume, mut template) = (None, None, None, None, None);
             let (mut rank, mut alpha, mut targets) = (8, 16.0, vec![LoraTarget::Q, LoraTarget::V]);
@@ -514,7 +647,11 @@ pub fn parse(args: &[String]) -> Result<Command> {
 pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
     match cmd {
         Command::Help => write!(out, "{USAGE}")?,
-        Command::Convert { input, output, target, skip } => {
+        Command::Mix { base, with, take, output } => {
+            let r = mix(&Rglm::open(&base)?, &Rglm::open(&with)?, &take, &output)?;
+            writeln!(out, "wrote {}: {} tensors, {} taken from {}, {}", output.display(), r.tensors, r.taken, with.display(), human_bytes(r.bytes))?;
+        }
+        Command::Convert { input, output, target, skip, q4 } => {
             let checkpoint = Checkpoint::open(&input)?;
             let mut metadata = Vec::new();
             if let Some(dir) = checkpoint.directory() {
@@ -525,7 +662,7 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
                     }
                 }
             }
-            let options = Options { target, skip_prefixes: skip, metadata };
+            let options = Options { target, skip_prefixes: skip, metadata, q4 };
             let r = convert::convert(&checkpoint, &output, &options)?;
             writeln!(
                 out,
@@ -541,6 +678,7 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
         Command::Generate(a) => generate(&a, out)?,
         Command::Chat(a) => chat(&a, &mut std::io::stdin().lock(), out)?,
         Command::Finetune(a) => finetune(&a, out)?,
+        Command::Eval(a) => eval(&a, out)?,
         Command::Perplexity { model, file, context, max_tokens, threads, adapter } => {
             rust_math::parallel::set_num_threads(threads);
             let tok = Tokenizer::from_model_path(&model)?;
@@ -716,6 +854,68 @@ fn finetune(a: &FinetuneArgs, out: &mut dyn Write) -> Result<()> {
         Ok(())
     })?;
     writeln!(out, "wrote {}", a.out.display())?;
+    Ok(())
+}
+
+/// Room for the system message and a question, beside the reply.
+const EVAL_PROMPT_ROOM: usize = 512;
+
+/// Runs `eval`: one line per question, then the summary.
+///
+/// # Errors
+/// [`Error::Format`] (starting with the file's path) for a bad question file; errors from
+/// opening the model and from the options; [`Error::Config`] if a question does not fit;
+/// [`Error::Io`] from `out`.
+pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
+    let items = parse_items(&std::fs::read_to_string(&a.file)?).map_err(|e| match e {
+        Error::Format(m) => Error::Format(format!("{}: {m}", a.file.display())),
+        other => other,
+    })?;
+    rust_math::parallel::set_num_threads(a.threads);
+    let start = std::time::Instant::now();
+    let file = Rglm::open(&a.model)?;
+    let template = match a.template {
+        Some(t) => t,
+        None => ChatTemplate::detect(|name| file.meta(name))?,
+    };
+    let tok = Tokenizer::from_model_path(&a.model)?;
+    let model = load_model(&file, a.adapter.as_deref())?;
+    let context = (a.tokens + EVAL_PROMPT_ROOM).min(model.config().max_position_embeddings);
+    let options = ChatOptions {
+        template,
+        system: Some(a.system.clone()).filter(|s| !s.is_empty()),
+        think: false,
+        max_reply: a.tokens,
+        context,
+        sampler: Sampler::greedy(),
+        repetition_penalty: a.repeat_penalty as f32,
+        penalty_window: a.tokens,
+        stops: generation_config(&file)?.stop_tokens(&tok),
+        seed: 0,
+    };
+    let mut session = ChatSession::new(&model, &tok, options)?;
+    writeln!(out, "{} questions; loaded in {:.1?}; {} threads; {template:?} template", items.len(), start.elapsed(), rust_math::parallel::effective_threads())?;
+    let start = std::time::Instant::now();
+    let mut tally = Tally::default();
+    for (n, item) in items.iter().enumerate() {
+        session.clear();
+        let reply = session.reply(&item.question, &mut |_| Ok(()))?;
+        let verdict = item.judge(&reply.text);
+        tally.add(item, &verdict);
+        let language = if verdict.kazakh == Some(false) { " [not Kazakh]" } else { "" };
+        writeln!(out, "[{}/{}] {verdict}{language} | {} | {}", n + 1, items.len(), item.category, item.question)?;
+        let text = reply.text.trim();
+        if a.verbose {
+            writeln!(out, "    {}", text.replace('\n', "\n    "))?;
+        } else {
+            let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let short: String = line.chars().take(100).collect();
+            writeln!(out, "    {short}{}", if short.len() < line.len() { "…" } else { "" })?;
+        }
+        out.flush()?;
+    }
+    write!(out, "{tally}")?;
+    writeln!(out, "took {:.1?}", start.elapsed())?;
     Ok(())
 }
 

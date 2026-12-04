@@ -32,7 +32,14 @@ fn parses_commands() {
             output: PathBuf::from("out.rglm"),
             target: Target::BF16,
             skip: vec!["visual.".into(), "mtp.".into()],
+            q4: Default::default(),
         }
+    );
+    let Command::Convert { target, q4, .. } = parse(&args("convert --input a --output b --dtype mixed --q4 gate,up:0-3")).unwrap() else { panic!() };
+    assert_eq!((target, q4.to_string().as_str()), (Target::Mixed, "gate,up:0-3"));
+    assert_eq!(
+        parse(&args("mix --base a.rglm --with b.rglm --take down --output c.rglm")).unwrap(),
+        Command::Mix { base: "a.rglm".into(), with: "b.rglm".into(), take: rust_llm::mix::Selection::parse("down").unwrap(), output: "c.rglm".into() }
     );
     for (flag, target) in [("keep", Target::Keep), ("f32", Target::F32)] {
         let Command::Convert { target: t, .. } = parse(&args(&format!("convert --input a --output b --dtype {flag}"))).unwrap() else {
@@ -54,6 +61,20 @@ fn parse_errors() {
         assert_eq!(t, target);
     }
     assert!(config_error("convert --input").contains("needs a value"));
+    assert!(config_error("convert --input i --output o --dtype mixed").contains("--dtype mixed needs --q4"));
+    assert!(config_error("convert --input i --output o --q4 up").contains("--q4 needs --dtype mixed"));
+    assert!(config_error("convert --input i --output o --dtype mixed --q4 upp").contains("unknown kind"));
+    for (cmd, needle) in [
+        ("mix --with b --take up --output o", "mix needs --base"),
+        ("mix --base a --take up --output o", "mix needs --with"),
+        ("mix --base a --with b --output o", "mix needs --take"),
+        ("mix --base a --with b --take up", "mix needs --output"),
+        ("mix --base a --with b --take up:9-1 --output o", "is empty"),
+        ("mix --base", "needs a value"),
+        ("mix --base a --fast", "unknown flag"),
+    ] {
+        assert!(config_error(cmd).contains(needle), "{cmd}");
+    }
     assert!(config_error("convert --input i --output o --fast").contains("unknown flag"));
     assert!(config_error("inspect").contains("PATH"));
     assert!(config_error("inspect a b").contains("unexpected argument"));
@@ -478,4 +499,80 @@ fn finetune_end_to_end() {
     assert!(matches!(generate(&format!("finetune {common} --resume {}", lora.display())), Err(Error::Io(_))));
     let r = generate(&format!("generate --model {} --prompt a --adapter {}", m.display(), m.display()));
     assert!(matches!(r, Err(Error::Config(e)) if e.contains("not a LoRA adapter")));
+}
+
+#[test]
+fn parses_eval() {
+    use rust_llm::cli::{EvalArgs, EVAL_SYSTEM};
+    use rust_llm::tokenizer::chat::ChatTemplate;
+    let Command::Eval(a) = parse(&args("eval --model m --file q.jsonl")).unwrap() else { panic!() };
+    assert_eq!(a, EvalArgs::new("m", "q.jsonl"));
+    assert_eq!((a.system.as_str(), a.tokens, a.repeat_penalty, a.verbose), (EVAL_SYSTEM, 64, 1.0, false));
+    let cmd = "eval --model m --file f --system Be-brief --template farabi --tokens 9 --repeat-penalty 1.1 --threads 4 --adapter a --verbose";
+    let Command::Eval(a) = parse(&args(cmd)).unwrap() else { panic!() };
+    let expected = EvalArgs {
+        system: "Be-brief".into(),
+        template: Some(ChatTemplate::Farabi),
+        tokens: 9,
+        repeat_penalty: 1.1,
+        threads: 4,
+        adapter: Some("a".into()),
+        verbose: true,
+        ..EvalArgs::new("m", "f")
+    };
+    assert_eq!(a, expected);
+    let empty = parse(&["eval", "--model", "m", "--file", "f", "--system", ""].map(String::from)).unwrap();
+    assert!(matches!(empty, Command::Eval(a) if a.system.is_empty()));
+    for (cmd, needle) in [
+        ("eval --file f", "--model"),
+        ("eval --model m", "--file"),
+        ("eval --model", "needs a value"),
+        ("eval --model m --file f --fast", "unknown flag"),
+        ("eval --model m --file f --template llama", "template"),
+        ("eval --model m --file f --tokens x", "whole number"),
+        ("eval --model m --file f --tokens 0", "at least 1"),
+        ("eval --model m --file f --repeat-penalty x", "number"),
+        ("eval --model m --file f --repeat-penalty 0", "positive"),
+        ("eval --model m --file f --repeat-penalty NaN", "positive"),
+    ] {
+        assert!(config_error(cmd).contains(needle), "{cmd}");
+    }
+}
+
+#[test]
+fn eval_end_to_end() {
+    use rust_llm::cli::{eval, EvalArgs};
+    let dir = TempDir::new("cli-eval");
+    let m = tiny_model(&dir, &common::Spec::new().json());
+    let questions = dir.join("q.jsonl");
+    // the tiny model replies with random tokens, never "zzzz"
+    std::fs::write(
+        &questions,
+        "{\"category\": \"x\", \"question\": \"hi\", \"answers\": [\"zzzz\"]}\n{\"category\": \"y\", \"question\": \"ho\", \"answers\": [\"zzzz\"], \"kazakh\": false}\n",
+    )
+    .unwrap();
+    let run_eval = |edit: &dyn Fn(&mut EvalArgs)| {
+        // the tiny model allows only 64 positions: no system message, short replies
+        let mut a = EvalArgs { system: String::new(), tokens: 4, ..EvalArgs::new(&m, &questions) };
+        edit(&mut a);
+        let mut out = Vec::new();
+        eval(&a, &mut out).map(|()| String::from_utf8(out).unwrap())
+    };
+    let keep = |_: &mut EvalArgs| {};
+    let text = run_eval(&keep).unwrap();
+    assert!(text.starts_with("2 questions; loaded in "), "{text}");
+    assert!(text.contains("[1/2] wrong") && text.contains("| x | hi\n") && text.contains("[2/2] wrong"), "{text}");
+    assert!(text.contains("correct: 0/2 (0.0%)\n  x: 0/1 (0.0%)\n  y: 0/1 (0.0%)\n"), "{text}");
+    assert!(text.contains("\ntook "), "{text}");
+    let strip_times = |s: &str| s.lines().filter(|l| !l.contains("loaded in") && !l.starts_with("took")).collect::<Vec<_>>().join("\n");
+    assert_eq!(strip_times(&text), strip_times(&run_eval(&keep).unwrap()), "greedy is deterministic");
+    run_eval(&|a| a.verbose = true).unwrap();
+    // through run(), with the default system message, which does not fit 64 positions
+    let r = generate(&format!("eval --model {} --file {} --tokens 4", m.display(), questions.display()));
+    assert!(matches!(&r, Err(Error::Config(e)) if e.contains("context")), "{r:?}");
+    // bad question files carry their path
+    std::fs::write(&questions, "{}").unwrap();
+    let r = run_eval(&keep);
+    assert!(matches!(&r, Err(Error::Format(e)) if e.starts_with(&format!("{}: line 1: ", questions.display()))), "{r:?}");
+    assert!(matches!(run_eval(&|a| a.file = dir.join("nope")), Err(Error::Io(_))));
 }

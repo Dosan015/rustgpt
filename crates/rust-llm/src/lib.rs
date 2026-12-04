@@ -30,8 +30,13 @@
 //! v0.6.0 (stage L7) fine-tunes: [`finetune`] trains LoRA adapters on the frozen, quantised
 //! weights with `rust-grad`.
 //!
-//! The `rustllm` binary exposes `convert`, `inspect`, `tokenize`, `generate`, `chat`,
-//! `perplexity` and `finetune` ([`cli`]).
+//! v0.7.0 measures: [`eval`] scores a model on a question set with accepted answers.
+//!
+//! v0.8.0 mixes precisions: [`mix`] selects matrices to store in 4 bits (`convert --dtype
+//! mixed`) and builds such a file from existing `Q8` and `Q4` conversions.
+//!
+//! The `rustllm` binary exposes `convert`, `mix`, `inspect`, `tokenize`, `generate`, `chat`,
+//! `perplexity`, `finetune` and `eval` ([`cli`]).
 
 #![warn(missing_docs)]
 
@@ -40,9 +45,11 @@ pub mod cli;
 pub mod convert;
 pub mod dtype;
 mod error;
+pub mod eval;
 pub mod finetune;
 pub mod generation;
 mod hash;
+pub mod mix;
 pub mod rglm;
 pub mod qwen3;
 pub mod safetensors;

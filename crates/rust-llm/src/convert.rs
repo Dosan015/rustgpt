@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use crate::checkpoint::Checkpoint;
 use crate::dtype::{bf16_to_f32, decode_f32, f32_to_bf16, DType};
 use crate::hash::Fnv;
-use crate::rglm::{align, data_start, encode_header, RglmTensor, StoredDType, MAGIC, VERSION};
+use crate::mix::Selection;
+use crate::rglm::{align, data_start, encode_header, write_preamble, RglmTensor, StoredDType};
 use crate::{Error, Result};
 
 /// Elements converted per chunk.
@@ -36,6 +37,9 @@ pub enum Target {
     /// Matrices as `Q4`, except embedding and output tables (`…embed_tokens.weight`,
     /// `lm_head.weight`), which stay `Q8`; other tensors as `F32`.
     Q4,
+    /// The layer matrices in [`Options::q4`] as `Q4`, other matrices as `Q8`, other
+    /// tensors as `F32`.
+    Mixed,
 }
 
 /// What to convert.
@@ -47,6 +51,8 @@ pub struct Options {
     pub skip_prefixes: Vec<String>,
     /// Metadata to store, e.g. `("config.json", contents)`.
     pub metadata: Vec<(String, String)>,
+    /// With [`Target::Mixed`]: the matrices to store as `Q4`.
+    pub q4: Selection,
 }
 
 /// Summary of a conversion.
@@ -62,12 +68,13 @@ pub struct Report {
     pub bytes: u64,
 }
 
-fn stored_type(source: DType, target: Target, shape: &[usize], name: &str) -> StoredDType {
+fn stored_type(source: DType, target: Target, shape: &[usize], name: &str, q4: &Selection) -> StoredDType {
     let matrix = shape.len() >= 2 && StoredDType::Q8.byte_len(shape).is_some();
     let table = name.ends_with("embed_tokens.weight") || name == "lm_head.weight";
     match (target, source) {
         (Target::Q4, _) if matrix && !table => StoredDType::Q4,
-        (Target::Q8 | Target::Q4, _) if matrix => StoredDType::Q8,
+        (Target::Mixed, _) if matrix && q4.contains(name) => StoredDType::Q4,
+        (Target::Q8 | Target::Q4 | Target::Mixed, _) if matrix => StoredDType::Q8,
         (Target::BF16, _) | (Target::Keep, DType::BF16) => StoredDType::BF16,
         _ => StoredDType::F32,
     }
@@ -77,10 +84,14 @@ fn stored_type(source: DType, target: Target, shape: &[usize], name: &str) -> St
 ///
 /// # Errors
 /// * [`Error::Config`] if a tensor that is not skipped has a non-float dtype, if every
-///   tensor is skipped, or if a metadata key repeats.
+///   tensor is skipped, or if a metadata key repeats; with [`Target::Mixed`], if
+///   [`Options::q4`] selects no matrix; with another target, if it is not empty.
 /// * [`Error::Io`] if reading or writing fails (the temporary file is removed).
 pub fn convert(checkpoint: &Checkpoint, output: &Path, options: &Options) -> Result<Report> {
     let skip = |name: &str| options.skip_prefixes.iter().any(|p| name.starts_with(p.as_str()));
+    if options.target != Target::Mixed && !options.q4.is_empty() {
+        return Err(Error::Config("a Q4 selection needs the mixed target".into()));
+    }
     let mut plan = Vec::new();
     let mut skipped = 0;
     for (file, info) in checkpoint.tensors() {
@@ -95,13 +106,16 @@ pub fn convert(checkpoint: &Checkpoint, output: &Path, options: &Options) -> Res
                 info.dtype.name()
             )));
         }
-        let dtype = stored_type(info.dtype, options.target, &info.shape, &info.name);
+        let dtype = stored_type(info.dtype, options.target, &info.shape, &info.name, &options.q4);
         let len = dtype.byte_len(&info.shape).ok_or_else(|| Error::Config(format!("tensor {:?} is too large", info.name)))?;
         let tensor = RglmTensor { name: info.name.clone(), dtype, shape: info.shape.clone(), offset: 0, len, checksum: 0 };
         plan.push((file, info, tensor));
     }
     if plan.is_empty() {
         return Err(Error::Config("no tensors left to convert".into()));
+    }
+    if options.target == Target::Mixed && !plan.iter().any(|p| p.2.dtype == StoredDType::Q4) {
+        return Err(Error::Config(format!("the Q4 selection {:?} matches no matrix", options.q4.to_string())));
     }
     for (i, (k, _)) in options.metadata.iter().enumerate() {
         if options.metadata[..i].iter().any(|(other, _)| other == k) {
@@ -158,15 +172,8 @@ fn write_file(tmp: &Path, header_len: u64, plan: &mut Plan<'_>, metadata: &[(Str
     let tensors: Vec<RglmTensor> = plan.iter().map(|p| p.2.clone()).collect();
     let header = encode_header(metadata, &tensors);
     debug_assert_eq!(header.len() as u64, header_len);
-    let mut hash = Fnv::new();
-    hash.update(&header);
     let mut file = out.into_inner().map_err(|e| Error::Io(e.to_string()))?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(MAGIC)?;
-    file.write_all(&VERSION.to_le_bytes())?;
-    file.write_all(&header_len.to_le_bytes())?;
-    file.write_all(&hash.finish().to_le_bytes())?;
-    file.write_all(&header)?;
+    write_preamble(&mut file, &header)?;
     file.sync_all()?;
     Ok(total)
 }

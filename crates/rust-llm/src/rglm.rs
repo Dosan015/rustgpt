@@ -340,6 +340,18 @@ pub(crate) const fn data_start(header_len: u64) -> u64 {
     align(PREAMBLE + header_len)
 }
 
+/// Writes the preamble and `header` at the start of `file`, whose data section has already
+/// been written after a placeholder of [`data_start`]`(header.len())` bytes.
+pub(crate) fn write_preamble(file: &mut File, header: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(MAGIC)?;
+    file.write_all(&VERSION.to_le_bytes())?;
+    file.write_all(&(header.len() as u64).to_le_bytes())?;
+    file.write_all(&fnv(header).to_le_bytes())?;
+    file.write_all(header)
+}
+
 /// Serialises a header. Its length depends only on the names, ranks and metadata, not on
 /// offsets or checksums, so a writer can size the file before computing checksums.
 pub(crate) fn encode_header(metadata: &[(String, String)], tensors: &[RglmTensor]) -> Vec<u8> {

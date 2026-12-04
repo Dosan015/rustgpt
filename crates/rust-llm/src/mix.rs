@@ -1,0 +1,216 @@
+//! Mixed precision: choosing which matrices of a model to store in 4 bits.
+//!
+//! A [`Selection`] names matrices by kind and layer, e.g. `gate,up,down:2-25`. It is used
+//! by `convert` ([`Target::Mixed`](crate::convert::Target::Mixed): the selected matrices as
+//! `Q4`, the others as `Q8`) and by [`mix`], which builds the same file from an existing
+//! `Q8` and `Q4` conversion of a model by copying tensors, without the original checkpoint.
+//! That makes it cheap to measure how much each kind of matrix suffers from 4 bits.
+
+use std::fmt;
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+use crate::convert::temp_path;
+use crate::hash::Fnv;
+use crate::qwen3::LoraTarget;
+use crate::rglm::{align, data_start, encode_header, write_preamble, Rglm, RglmTensor};
+use crate::{Error, Result};
+
+/// The file name of each matrix kind inside a layer (`model.layers.N.…`).
+const MATRICES: [(LoraTarget, &str); 7] = [
+    (LoraTarget::Q, "self_attn.q_proj.weight"),
+    (LoraTarget::K, "self_attn.k_proj.weight"),
+    (LoraTarget::V, "self_attn.v_proj.weight"),
+    (LoraTarget::O, "self_attn.o_proj.weight"),
+    (LoraTarget::Gate, "mlp.gate_proj.weight"),
+    (LoraTarget::Up, "mlp.up_proj.weight"),
+    (LoraTarget::Down, "mlp.down_proj.weight"),
+];
+
+/// The layer and kind of a layer matrix such as `model.layers.3.mlp.up_proj.weight`;
+/// `None` for anything else (embeddings, norms, `lm_head`).
+pub fn layer_matrix(name: &str) -> Option<(usize, LoraTarget)> {
+    let rest = name.strip_prefix("model.layers.")?;
+    let (layer, part) = rest.split_once('.')?;
+    if layer.is_empty() || !layer.bytes().all(|b| b.is_ascii_digit()) || (layer.len() > 1 && layer.starts_with('0')) {
+        return None;
+    }
+    let target = MATRICES.iter().find(|(_, p)| *p == part)?.0;
+    Some((layer.parse().ok()?, target))
+}
+
+/// A set of layer matrices: kinds, each in all layers or in a range of layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// `(kind, first layer, last layer)`; `None` for all layers.
+    rules: Vec<(LoraTarget, Option<(usize, usize)>)>,
+}
+
+impl Selection {
+    /// Parses a comma-separated list of `KIND` or `KIND:FIRST-LAST` (or `KIND:LAYER`), where
+    /// `KIND` is `q`, `k`, `v`, `o`, `gate`, `up`, `down`, or `all` (every kind). Layers
+    /// count from 0 and the range includes both ends: `gate,up,down:2-25`, `all:0-3`.
+    ///
+    /// # Errors
+    /// [`Error::Config`] for an empty list or item, an unknown kind, or a bad layer range.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let bad = |what: String| Error::Config(format!("bad matrix selection {spec:?}: {what}"));
+        let mut rules = Vec::new();
+        for item in spec.split(',') {
+            let item = item.trim();
+            let (kind, layers) = match item.split_once(':') {
+                Some((k, l)) => (k, Some(l)),
+                None => (item, None),
+            };
+            let kinds: Vec<LoraTarget> = match kind {
+                "" => return Err(bad("an empty item".into())),
+                "all" => LoraTarget::ALL.to_vec(),
+                k => vec![LoraTarget::from_name(k).ok_or_else(|| bad(format!("unknown kind {k:?} (q, k, v, o, gate, up, down, all)")))?],
+            };
+            let range = match layers {
+                None => None,
+                Some(l) => {
+                    let number = |s: &str| s.trim().parse::<usize>().map_err(|_| bad(format!("{l:?} is not a layer or a range FIRST-LAST")));
+                    let (first, last) = match l.split_once('-') {
+                        Some((a, b)) => (number(a)?, number(b)?),
+                        None => (number(l)?, number(l)?),
+                    };
+                    if first > last {
+                        return Err(bad(format!("the range {l:?} is empty")));
+                    }
+                    Some((first, last))
+                }
+            };
+            rules.extend(kinds.into_iter().map(|k| (k, range)));
+        }
+        Ok(Self { rules })
+    }
+
+    /// Whether nothing is selected.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Whether the tensor called `name` is selected.
+    pub fn contains(&self, name: &str) -> bool {
+        layer_matrix(name).is_some_and(|(layer, kind)| {
+            self.rules.iter().any(|&(k, range)| k == kind && range.is_none_or(|(a, b)| (a..=b).contains(&layer)))
+        })
+    }
+}
+
+impl fmt::Display for Selection {
+    /// One item per kind and range, e.g. `gate,up,down:2-25`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, (kind, range)) in self.rules.iter().enumerate() {
+            let sep = if i == 0 { "" } else { "," };
+            match range {
+                None => write!(f, "{sep}{}", kind.name())?,
+                Some((a, b)) if a == b => write!(f, "{sep}{}:{a}", kind.name())?,
+                Some((a, b)) => write!(f, "{sep}{}:{a}-{b}", kind.name())?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Summary of a [`mix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MixReport {
+    /// Tensors written.
+    pub tensors: usize,
+    /// Of these, taken from the second file.
+    pub taken: usize,
+    /// Size of the output file in bytes.
+    pub bytes: u64,
+}
+
+/// Bytes copied at a time.
+const COPY_CHUNK: usize = 1 << 20;
+
+/// Writes `output`: `base` with the tensors in `take` replaced by those of `with`, copied
+/// as they are stored. Metadata and tensor order come from `base`. Mixing a `Q8` and a `Q4`
+/// conversion of one model gives the same bytes as converting it with
+/// [`Target::Mixed`](crate::convert::Target::Mixed) and the same selection.
+///
+/// # Errors
+/// * [`Error::Config`] if the files do not hold the same tensors with the same shapes or
+///   have different `config.json`s, or `take` selects no tensor.
+/// * [`Error::Format`] if a copied tensor does not match its checksum (the output is not
+///   written).
+/// * [`Error::Io`] if reading or writing fails (the temporary file is removed).
+pub fn mix(base: &Rglm, with: &Rglm, take: &Selection, output: &Path) -> Result<MixReport> {
+    let (a, b) = (base.tensors(), with.tensors());
+    let differ = |what: String| Error::Config(format!("{} and {} are not the same model: {what}", base.path().display(), with.path().display()));
+    if a.len() != b.len() {
+        return Err(differ(format!("{} tensors against {}", a.len(), b.len())));
+    }
+    if base.meta("config.json") != with.meta("config.json") {
+        return Err(differ("config.json differs".into()));
+    }
+    let mut plan: Vec<(&Rglm, RglmTensor)> = Vec::with_capacity(a.len());
+    for t in a {
+        let other = with.get(&t.name).ok_or_else(|| differ(format!("{:?} is missing from the second", t.name)))?;
+        if other.shape != t.shape {
+            return Err(differ(format!("{:?} has shape {:?} against {:?}", t.name, t.shape, other.shape)));
+        }
+        let (file, chosen) = if take.contains(&t.name) { (with, other) } else { (base, t) };
+        plan.push((file, chosen.clone()));
+    }
+    let taken = plan.iter().filter(|(f, _)| std::ptr::eq(*f, with)).count();
+    if taken == 0 {
+        return Err(Error::Config(format!("the selection {take} matches no tensor")));
+    }
+    let metadata = base.metadata().to_vec();
+    let mut tensors: Vec<RglmTensor> = plan.iter().map(|(_, t)| t.clone()).collect();
+    let header_len = encode_header(&metadata, &tensors).len() as u64;
+    let mut pos = data_start(header_len);
+    for t in &mut tensors {
+        t.offset = pos;
+        pos = align(pos + t.len);
+    }
+    let tmp = temp_path(output);
+    let result = write_mix(&tmp, header_len, &plan, &tensors, &metadata).and_then(|bytes| {
+        std::fs::rename(&tmp, output)?;
+        Ok(bytes)
+    });
+    match result {
+        Ok(bytes) => Ok(MixReport { tensors: tensors.len(), taken, bytes }),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn write_mix(tmp: &Path, header_len: u64, plan: &[(&Rglm, RglmTensor)], tensors: &[RglmTensor], metadata: &[(String, String)]) -> Result<u64> {
+    let mut out = BufWriter::with_capacity(COPY_CHUNK, File::create(tmp)?);
+    out.write_all(&vec![0u8; data_start(header_len) as usize])?;
+    let mut written = data_start(header_len);
+    let mut buf = vec![0u8; COPY_CHUNK];
+    for ((file, source), target) in plan.iter().zip(tensors) {
+        out.write_all(&vec![0u8; (target.offset - written) as usize])?;
+        let mut input = File::open(file.path())?;
+        input.seek(SeekFrom::Start(source.offset))?;
+        let mut hash = Fnv::new();
+        let mut left = source.len;
+        while left > 0 {
+            let n = (left as usize).min(COPY_CHUNK);
+            input.read_exact(&mut buf[..n])?;
+            hash.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
+        if hash.finish() != source.checksum {
+            return Err(Error::Format(format!("{}: tensor {:?} does not match its checksum", file.path().display(), source.name)));
+        }
+        written = target.offset + target.len;
+    }
+    let total = align(written);
+    out.write_all(&vec![0u8; (total - written) as usize])?;
+    let mut file = out.into_inner().map_err(|e| Error::Io(e.to_string()))?;
+    write_preamble(&mut file, &encode_header(metadata, tensors))?;
+    file.sync_all()?;
+    Ok(total)
+}

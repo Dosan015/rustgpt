@@ -30,6 +30,7 @@ fn options(target: Target) -> Options {
         target,
         skip_prefixes: vec!["visual.".into(), "position_ids".into()],
         metadata: vec![("config.json".into(), "{\"a\":1}".into())],
+        ..Options::default()
     }
 }
 

@@ -77,6 +77,13 @@ v0.1.0 deliberately had no arithmetic.
   the gain came in the first 50 steps, facts and translation stay unreliable, and answers
   still loop at T=0.7. Training: 0.6B 40–47, 1.7B ≈ 16 tokens/s on Fedora with 2 threads.
   Next: better (untranslated) Kazakh data, a repetition penalty, farabi (L5), or L6.
+- `rust-llm` v0.7.0: `eval` (answers/reject words at a word start, Kazakh-letter language check)
+  and `rustllm eval`, `examples/kk_eval.jsonl` (41 questions). Phone, 1.7B Q8: base 19/41, with
+  the `kk-1.7b` LoRA 14/41 (it breaks facts: Paris → Berlin). Compare models with `eval` first.
+- `rust-llm` v0.8.0: `mix::Selection`, `convert --dtype mixed --q4 SEL`, `rustllm mix` (byte copy
+  from Q8 + Q4 files; equal bytes to `--dtype mixed`). Phone, 1.7B: `all:4-23` 1.44 GB, Kazakh PPL
+  +6.6% vs Q8 (Q4 +20.8%); `down` and the outer layers are the most sensitive. Not yet checked on
+  an independent text. `eval` (41 questions) is too small to rank quantisations: use PPL.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -202,6 +209,9 @@ The user works on two machines.
   f64 gradcheck; parallel splits must be fixed sizes so bits do not depend on threads.
 - A resumed fine-tuning run must stay bit-identical (`training_learns_and_resumes_exactly`).
   Any new training state or `TrainOptions` field must go into `train.json`.
+- `examples/kk_eval.jsonl` is a benchmark: changing a question changes the scores, so note it in
+  SPEC. An answer or reject word must never appear in its own question (`eval_test` checks it),
+  else echoing the question would pass.
 - `ChatSession` keeps `cached` equal to the tokens in the KV cache, also after errors.
 - Model maths is checked against `tests/fixtures/qwen3_reference.py` (numpy, f64, its own
   safetensors reader). Any change to `qwen3.rs` must keep `qwen3_model_test` (tiny model,
