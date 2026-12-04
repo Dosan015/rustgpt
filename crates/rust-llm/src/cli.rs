@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use crate::calibrate::{quantize, ActivationStats};
 use crate::checkpoint::Checkpoint;
 use crate::convert::{self, Options, Target};
 use crate::eval::{parse_items, Tally};
@@ -29,6 +30,9 @@ USAGE:
   rustllm convert --input PATH --output FILE.rglm [--dtype keep|f32|bf16|q8|q4|mixed] [--q4 SELECTION]
                   [--skip PREFIX]...
   rustllm mix --base A.rglm --with B.rglm --take SELECTION --output FILE.rglm
+  rustllm calibrate --model FILE.rglm --file TEXT --output STATS.rglm [--context N] [--max-tokens N]
+                    [--threads N]
+  rustllm quantize --model FILE.rglm --q4 SELECTION [--stats STATS.rglm] --output FILE.rglm
   rustllm inspect PATH [--tensors]
   rustllm tokenize --tokenizer PATH (--text TEXT | --file FILE) [--chat] [--plain] [--ids]
   rustllm generate --model FILE.rglm --prompt TEXT [--chat] [--think] [--tokens N]
@@ -58,6 +62,12 @@ convert  reads a Hugging Face checkpoint (a .safetensors file, or a directory wi
 mix      writes A with the tensors of SELECTION taken from B, as they are stored: mixing the
          q8 and q4 conversions of a model gives the same file as --dtype mixed, without
          the original checkpoint.
+calibrate reads a text with the model and saves, for the input of every layer matrix, the
+         mean square of each column (how much the weights there matter). The text is
+         cut into windows of --context tokens (default 512); --max-tokens limits it.
+quantize re-quantises the layer matrices of SELECTION to 4 bits from the values stored in
+         the model (Q8 or better), with each block's scale fitted to --stats (plain
+         rounding without). The rest is copied. The format is the ordinary Q4.
 SELECTION is a comma-separated list of q, k, v, o, gate, up, down or all, each optionally
          with layers :N or :FIRST-LAST (from 0), e.g. gate,up or all:2-25,down
 inspect  summarises a checkpoint or an .rglm file; --tensors lists every tensor.
@@ -123,6 +133,32 @@ pub enum Command {
         skip: Vec<String>,
         /// With `--dtype mixed`: the matrices to store in 4 bits.
         q4: Selection,
+    },
+    /// Collect activation statistics.
+    Calibrate {
+        /// The `.rglm` model.
+        model: PathBuf,
+        /// The text.
+        file: PathBuf,
+        /// The statistics file to write.
+        output: PathBuf,
+        /// Tokens per window.
+        context: usize,
+        /// Most tokens to read.
+        max_tokens: Option<usize>,
+        /// Matrix threads.
+        threads: usize,
+    },
+    /// Re-quantise matrices to Q4.
+    Quantize {
+        /// The `.rglm` model.
+        model: PathBuf,
+        /// The matrices to re-quantise.
+        q4: Selection,
+        /// Statistics from `calibrate`.
+        stats: Option<PathBuf>,
+        /// Output `.rglm` file.
+        output: PathBuf,
     },
     /// Combine two conversions of one model.
     Mix {
@@ -387,6 +423,56 @@ pub fn parse(args: &[String]) -> Result<Command> {
             }
             Ok(Command::Convert { input, output, target, skip, q4 })
         }
+        "calibrate" => {
+            let (mut model, mut file, mut output, mut context, mut max_tokens, mut threads) = (None, None, None, 512, None, rust_math::parallel::DEFAULT_THREADS);
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
+                let count = |s: String| s.parse::<usize>().map_err(|_| Error::Config(format!("{flag} needs a whole number, not {s:?}")));
+                match flag.as_str() {
+                    "--model" => model = Some(PathBuf::from(value()?)),
+                    "--file" => file = Some(PathBuf::from(value()?)),
+                    "--output" => output = Some(PathBuf::from(value()?)),
+                    "--context" => context = count(value()?)?,
+                    "--max-tokens" => max_tokens = Some(count(value()?)?),
+                    "--threads" => threads = count(value()?)?,
+                    other => return Err(Error::Config(format!("unknown flag {other:?} for calibrate"))),
+                }
+            }
+            if context == 0 || max_tokens == Some(0) {
+                return Err(Error::Config("--context and --max-tokens must be at least 1".into()));
+            }
+            let need = |flag: &str| Error::Config(format!("calibrate needs {flag}"));
+            Ok(Command::Calibrate {
+                model: model.ok_or_else(|| need("--model"))?,
+                file: file.ok_or_else(|| need("--file"))?,
+                output: output.ok_or_else(|| need("--output"))?,
+                context,
+                max_tokens,
+                threads,
+            })
+        }
+        "quantize" => {
+            let (mut model, mut q4, mut stats, mut output) = (None, None, None, None);
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
+                match flag.as_str() {
+                    "--model" => model = Some(PathBuf::from(value()?)),
+                    "--q4" => q4 = Some(Selection::parse(&value()?)?),
+                    "--stats" => stats = Some(PathBuf::from(value()?)),
+                    "--output" => output = Some(PathBuf::from(value()?)),
+                    other => return Err(Error::Config(format!("unknown flag {other:?} for quantize"))),
+                }
+            }
+            let need = |flag: &str| Error::Config(format!("quantize needs {flag}"));
+            Ok(Command::Quantize {
+                model: model.ok_or_else(|| need("--model"))?,
+                q4: q4.ok_or_else(|| need("--q4"))?,
+                stats,
+                output: output.ok_or_else(|| need("--output"))?,
+            })
+        }
         "mix" => {
             let (mut base, mut with, mut take, mut output) = (None, None, None, None);
             let mut it = rest.iter();
@@ -647,6 +733,37 @@ pub fn parse(args: &[String]) -> Result<Command> {
 pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
     match cmd {
         Command::Help => write!(out, "{USAGE}")?,
+        Command::Calibrate { model, file, output, context, max_tokens, threads } => {
+            rust_math::parallel::set_num_threads(threads);
+            let rglm = Rglm::open(&model)?;
+            let tok = Tokenizer::from_model_path(&model)?;
+            let m = Qwen3::load(&rglm)?;
+            let mut ids = tok.encode(&std::fs::read_to_string(&file)?, AddedTokens::AsText);
+            if let Some(n) = max_tokens {
+                ids.truncate(n);
+            }
+            if ids.is_empty() {
+                return Err(Error::Config("the text is empty".into()));
+            }
+            let mut stats = ActivationStats::new(m.config());
+            let start = std::time::Instant::now();
+            for window in ids.chunks(context) {
+                m.forward_stats(window, &mut m.new_cache(), &mut stats)?;
+                writeln!(out, "{} of {} tokens", stats.tokens(), ids.len())?;
+                out.flush()?;
+            }
+            stats.save(&output, rglm.meta("config.json").unwrap_or_default())?;
+            writeln!(out, "wrote {}: {} tokens in {:.1?}", output.display(), stats.tokens(), start.elapsed())?;
+        }
+        Command::Quantize { model, q4, stats, output } => {
+            let rglm = Rglm::open(&model)?;
+            let text = rglm.meta("config.json").ok_or_else(|| Error::Config(format!("{} does not contain config.json", model.display())))?;
+            let config = crate::qwen3::Qwen3Config::from_json(text)?;
+            let stats = stats.map(|p| ActivationStats::load(&p, &config)).transpose()?;
+            let r = quantize(&rglm, &config, stats.as_ref(), &q4, &output)?;
+            let how = if stats.is_some() { "calibrated" } else { "plain" };
+            writeln!(out, "wrote {}: {} tensors, {} re-quantised to Q4 ({how}), {}", output.display(), r.tensors, r.taken, human_bytes(r.bytes))?;
+        }
         Command::Mix { base, with, take, output } => {
             let r = mix(&Rglm::open(&base)?, &Rglm::open(&with)?, &take, &output)?;
             writeln!(out, "wrote {}: {} tensors, {} taken from {}, {}", output.display(), r.tensors, r.taken, with.display(), human_bytes(r.bytes))?;

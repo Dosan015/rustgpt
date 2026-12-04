@@ -201,3 +201,68 @@ fn simd_and_portable_give_identical_bits() {
         assert_eq!(dots(true), dots(false), "{blocks} blocks");
     }
 }
+
+/// `Σ w (v − dequantised)²` of a `Q4_0` encoding.
+fn q4_error(v: &[f32], w: &[f32], packed: &[u8], scales: &[f32]) -> f64 {
+    use rust_math::quant::Q4Matrix;
+    let m = Q4Matrix::from_parts(packed.to_vec(), scales.to_vec(), 1, v.len()).unwrap();
+    let mut back = vec![0.0; v.len()];
+    m.dequantize_row(0, &mut back).unwrap();
+    v.iter().zip(w).zip(&back).map(|((&x, &wi), &b)| wi as f64 * (x as f64 - b as f64).powi(2)).sum()
+}
+
+#[test]
+fn weighted_q4_quantization() {
+    use rust_math::quant::{quantize_q4, quantize_q4_weighted};
+    let n = 64 * BLOCK;
+    let v = random(n, 11, 1.0);
+    // per-value weights spanning four orders of magnitude, some zero
+    let w: Vec<f32> = random(n, 12, 1.0).iter().enumerate().map(|(i, x)| if i % 29 == 0 { 0.0 } else { 10f32.powf(x * 2.0) }).collect();
+    let (mut p, mut s) = (Vec::new(), Vec::new());
+    quantize_q4(&v, &mut p, &mut s).unwrap();
+    let (mut pw, mut sw) = (Vec::new(), Vec::new());
+    quantize_q4_weighted(&v, &w, &mut pw, &mut sw).unwrap();
+    assert_eq!((pw.len(), sw.len()), (p.len(), s.len()), "the same layout");
+    // never worse than the plain rounding in any block, and clearly better overall
+    for b in 0..n / BLOCK {
+        let r = b * BLOCK..(b + 1) * BLOCK;
+        let pr = b * BLOCK / 2..(b + 1) * BLOCK / 2;
+        let plain = q4_error(&v[r.clone()], &w[r.clone()], &p[pr.clone()], &s[b..b + 1]);
+        let weighted = q4_error(&v[r.clone()], &w[r], &pw[pr], &sw[b..b + 1]);
+        assert!(weighted <= plain * (1.0 + 1e-6), "block {b}: {weighted} > {plain}");
+    }
+    let (plain, weighted) = (q4_error(&v, &w, &p, &s), q4_error(&v, &w, &pw, &sw));
+    assert!(weighted < 0.8 * plain, "{weighted} vs {plain}");
+    // equal weights: the plain mean square error is not beaten by chance only
+    let ones = vec![1.0; n];
+    quantize_q4_weighted(&v, &ones, &mut pw, &mut sw).unwrap();
+    assert!(q4_error(&v, &ones, &pw, &sw) < q4_error(&v, &ones, &p, &s));
+    // deterministic
+    let (mut p2, mut s2) = (Vec::new(), Vec::new());
+    quantize_q4_weighted(&v, &ones, &mut p2, &mut s2).unwrap();
+    assert_eq!((p2, s2), (pw.clone(), sw.clone()));
+    // zero blocks and zero weights keep the plain result
+    quantize_q4_weighted(&[0.0; BLOCK], &[1.0; BLOCK], &mut pw, &mut sw).unwrap();
+    assert_eq!((pw[0], sw[0]), (0x88, -0.0));
+    let block = &v[..BLOCK];
+    quantize_q4(block, &mut p, &mut s).unwrap();
+    quantize_q4_weighted(block, &[0.0; BLOCK], &mut pw, &mut sw).unwrap();
+    assert_eq!((&pw, &sw), (&p, &s));
+}
+
+#[test]
+fn weighted_q4_errors() {
+    use rust_math::quant::quantize_q4_weighted;
+    let (mut p, mut s) = (Vec::new(), Vec::new());
+    let v = [0.5; BLOCK];
+    assert_eq!(quantize_q4_weighted(&v, &[1.0; 31], &mut p, &mut s), Err(MathError::DimensionMismatch { expected: 32, found: 31 }));
+    for bad in [-1.0, f32::NAN, f32::INFINITY] {
+        let mut w = [1.0; BLOCK];
+        w[7] = bad;
+        assert!(matches!(quantize_q4_weighted(&v, &w, &mut p, &mut s), Err(MathError::InvalidArgument { .. })), "{bad}");
+    }
+    assert!(matches!(quantize_q4_weighted(&[0.5; 33], &[1.0; 33], &mut p, &mut s), Err(MathError::InvalidArgument { .. })));
+    let mut nan = [0.5; BLOCK];
+    nan[0] = f32::NAN;
+    assert!(matches!(quantize_q4_weighted(&nan, &[1.0; BLOCK], &mut p, &mut s), Err(MathError::InvalidArgument { .. })));
+}

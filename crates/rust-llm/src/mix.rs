@@ -14,7 +14,7 @@ use std::path::Path;
 use crate::convert::temp_path;
 use crate::hash::Fnv;
 use crate::qwen3::LoraTarget;
-use crate::rglm::{align, data_start, encode_header, write_preamble, Rglm, RglmTensor};
+use crate::rglm::{align, data_start, encode_header, write_preamble, Rglm, RglmTensor, StoredDType};
 use crate::{Error, Result};
 
 /// The file name of each matrix kind inside a layer (`model.layers.N.…`).
@@ -126,6 +126,25 @@ pub struct MixReport {
     pub bytes: u64,
 }
 
+/// `tensor` of `file` as `Q4` bytes (all quants, then the scales).
+fn quantize_q4(file: &Rglm, tensor: &RglmTensor, weights: Option<&[f32]>) -> Result<Vec<u8>> {
+    let values = file.read_f32(&tensor.name)?;
+    let cols = *tensor.shape.last().expect("a matrix");
+    let bad = |e: rust_math::MathError| Error::Config(format!("cannot quantise {:?}: {e}", tensor.name));
+    let (mut packed, mut scales) = (Vec::with_capacity(values.len() / 2), Vec::with_capacity(values.len() / 8));
+    let (mut row_packed, mut row_scales) = (Vec::new(), Vec::new());
+    for row in values.chunks_exact(cols) {
+        match weights {
+            Some(w) => rust_math::quant::quantize_q4_weighted(row, w, &mut row_packed, &mut row_scales).map_err(bad)?,
+            None => rust_math::quant::quantize_q4(row, &mut row_packed, &mut row_scales).map_err(bad)?,
+        }
+        packed.extend_from_slice(&row_packed);
+        scales.extend(row_scales.iter().flat_map(|s| s.to_le_bytes()));
+    }
+    packed.extend(scales);
+    Ok(packed)
+}
+
 /// Bytes copied at a time.
 const COPY_CHUNK: usize = 1 << 20;
 
@@ -149,21 +168,58 @@ pub fn mix(base: &Rglm, with: &Rglm, take: &Selection, output: &Path) -> Result<
     if base.meta("config.json") != with.meta("config.json") {
         return Err(differ("config.json differs".into()));
     }
-    let mut plan: Vec<(&Rglm, RglmTensor)> = Vec::with_capacity(a.len());
+    let mut plan: Vec<Part<'_>> = Vec::with_capacity(a.len());
     for t in a {
         let other = with.get(&t.name).ok_or_else(|| differ(format!("{:?} is missing from the second", t.name)))?;
         if other.shape != t.shape {
             return Err(differ(format!("{:?} has shape {:?} against {:?}", t.name, t.shape, other.shape)));
         }
         let (file, chosen) = if take.contains(&t.name) { (with, other) } else { (base, t) };
-        plan.push((file, chosen.clone()));
+        plan.push(Part::Copy(file, chosen.clone()));
     }
-    let taken = plan.iter().filter(|(f, _)| std::ptr::eq(*f, with)).count();
+    let taken = plan.iter().filter(|p| matches!(p, Part::Copy(f, _) if std::ptr::eq(*f, with))).count();
     if taken == 0 {
         return Err(Error::Config(format!("the selection {take} matches no tensor")));
     }
-    let metadata = base.metadata().to_vec();
-    let mut tensors: Vec<RglmTensor> = plan.iter().map(|(_, t)| t.clone()).collect();
+    let report = write_parts(&plan, base.metadata(), output)?;
+    Ok(MixReport { taken, ..report })
+}
+
+/// Where a tensor of a written file comes from.
+pub(crate) enum Part<'a> {
+    /// Copied as it is stored.
+    Copy(&'a Rglm, RglmTensor),
+    /// Read as `f32` and quantised to `Q4`, rows weighted by these column weights (or
+    /// plainly).
+    Q4 {
+        /// The file to read.
+        file: &'a Rglm,
+        /// The tensor (a matrix).
+        tensor: RglmTensor,
+        /// One weight per column.
+        weights: Option<Vec<f32>>,
+    },
+}
+
+impl Part<'_> {
+    /// The tensor as it will be written (offset and checksum still to be set).
+    fn planned(&self) -> RglmTensor {
+        match self {
+            Self::Copy(_, t) => t.clone(),
+            Self::Q4 { tensor, .. } => RglmTensor {
+                dtype: StoredDType::Q4,
+                len: StoredDType::Q4.byte_len(&tensor.shape).expect("checked by the caller"),
+                ..tensor.clone()
+            },
+        }
+    }
+}
+
+/// Writes `parts` with `metadata` to `output` (through a temporary file). `taken` in the
+/// report is 0.
+pub(crate) fn write_parts(plan: &[Part<'_>], metadata: &[(String, String)], output: &Path) -> Result<MixReport> {
+    let metadata = metadata.to_vec();
+    let mut tensors: Vec<RglmTensor> = plan.iter().map(Part::planned).collect();
     let header_len = encode_header(&metadata, &tensors).len() as u64;
     let mut pos = data_start(header_len);
     for t in &mut tensors {
@@ -171,12 +227,12 @@ pub fn mix(base: &Rglm, with: &Rglm, take: &Selection, output: &Path) -> Result<
         pos = align(pos + t.len);
     }
     let tmp = temp_path(output);
-    let result = write_mix(&tmp, header_len, &plan, &tensors, &metadata).and_then(|bytes| {
+    let result = write_mix(&tmp, header_len, plan, &mut tensors, &metadata).and_then(|bytes| {
         std::fs::rename(&tmp, output)?;
         Ok(bytes)
     });
     match result {
-        Ok(bytes) => Ok(MixReport { tensors: tensors.len(), taken, bytes }),
+        Ok(bytes) => Ok(MixReport { tensors: tensors.len(), taken: 0, bytes }),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -184,13 +240,24 @@ pub fn mix(base: &Rglm, with: &Rglm, take: &Selection, output: &Path) -> Result<
     }
 }
 
-fn write_mix(tmp: &Path, header_len: u64, plan: &[(&Rglm, RglmTensor)], tensors: &[RglmTensor], metadata: &[(String, String)]) -> Result<u64> {
+fn write_mix(tmp: &Path, header_len: u64, plan: &[Part<'_>], tensors: &mut [RglmTensor], metadata: &[(String, String)]) -> Result<u64> {
     let mut out = BufWriter::with_capacity(COPY_CHUNK, File::create(tmp)?);
     out.write_all(&vec![0u8; data_start(header_len) as usize])?;
     let mut written = data_start(header_len);
     let mut buf = vec![0u8; COPY_CHUNK];
-    for ((file, source), target) in plan.iter().zip(tensors) {
+    for (part, target) in plan.iter().zip(tensors.iter_mut()) {
         out.write_all(&vec![0u8; (target.offset - written) as usize])?;
+        let (file, source) = match part {
+            Part::Copy(file, source) => (file, source),
+            Part::Q4 { file, tensor, weights } => {
+                let bytes = quantize_q4(file, tensor, weights.as_deref())?;
+                debug_assert_eq!(bytes.len() as u64, target.len);
+                target.checksum = crate::hash::fnv(&bytes);
+                out.write_all(&bytes)?;
+                written = target.offset + target.len;
+                continue;
+            }
+        };
         let mut input = File::open(file.path())?;
         input.seek(SeekFrom::Start(source.offset))?;
         let mut hash = Fnv::new();

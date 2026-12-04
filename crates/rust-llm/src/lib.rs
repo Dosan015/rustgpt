@@ -35,11 +35,15 @@
 //! v0.8.0 mixes precisions: [`mix`] selects matrices to store in 4 bits (`convert --dtype
 //! mixed`) and builds such a file from existing `Q8` and `Q4` conversions.
 //!
-//! The `rustllm` binary exposes `convert`, `mix`, `inspect`, `tokenize`, `generate`, `chat`,
-//! `perplexity`, `finetune` and `eval` ([`cli`]).
+//! v0.9.0 calibrates: [`calibrate`] learns from a text how much each weight matters and
+//! re-quantises matrices to `Q4` with each block's scale fitted to that (same format).
+//!
+//! The `rustllm` binary exposes `convert`, `mix`, `calibrate`, `quantize`, `inspect`,
+//! `tokenize`, `generate`, `chat`, `perplexity`, `finetune` and `eval` ([`cli`]).
 
 #![warn(missing_docs)]
 
+pub mod calibrate;
 pub mod checkpoint;
 pub mod cli;
 pub mod convert;

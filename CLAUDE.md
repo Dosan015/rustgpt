@@ -20,7 +20,7 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.18.0 is done (v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.19.0 is done (v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
@@ -84,6 +84,10 @@ v0.1.0 deliberately had no arithmetic.
   from Q8 + Q4 files; equal bytes to `--dtype mixed`). Phone, 1.7B: `all:4-23` 1.44 GB, Kazakh PPL
   +6.6% vs Q8 (Q4 +20.8%); `down` and the outer layers are the most sensitive. Not yet checked on
   an independent text. `eval` (41 questions) is too small to rank quantisations: use PPL.
+- `rust-llm` v0.9.0 / `rust-math` v0.19.0: `calibrate` (`ActivationStats`, `Qwen3::forward_stats`),
+  `rustllm calibrate | quantize --stats` (weighted Q4_0 scales, same format). Phone, 1.7B, held-out
+  wiki text: Q4 +15.0% → calibrated +8.5%; calibrated `all:4-23` +0.4% vs Q8 at 1.44 GB.
+  Re-quantising from Q8 equals Q4 from bf16, so the phone needs no original checkpoint.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -209,6 +213,8 @@ The user works on two machines.
   f64 gradcheck; parallel splits must be fixed sizes so bits do not depend on threads.
 - A resumed fine-tuning run must stay bit-identical (`training_learns_and_resumes_exactly`).
   Any new training state or `TrainOptions` field must go into `train.json`.
+- Quantisation experiments need separate calibration and test texts (different articles): a
+  selection or calibration tuned on the test text flatters itself.
 - `examples/kk_eval.jsonl` is a benchmark: changing a question changes the scores, so note it in
   SPEC. An answer or reject word must never appear in its own question (`eval_test` checks it),
   else echoing the question would pass.

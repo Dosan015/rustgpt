@@ -246,6 +246,78 @@ pub fn quantize_q4(values: &[f32], packed: &mut Vec<u8>, scales: &mut Vec<f32>) 
     Ok(())
 }
 
+/// Candidate steps of [`quantize_q4_weighted`]: the largest-magnitude value `m` of a block
+/// maps to `m / scale = d` for `d` in these (in tenths: −9.0 … −6.5 and 6.5 … 7.5).
+const Q4_CANDIDATES: [i32; 37] = [
+    -90, -89, -88, -87, -86, -85, -84, -83, -82, -81, -80, -79, -78, -77, -76, -75, -74, -73, -72, -71, -70, -69, -68, -67,
+    -66, -65, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
+];
+
+/// Like [`quantize_q4`] (the same `Q4_0` layout), but each block's scale is chosen to make
+/// the **weighted** error `Σ wᵢ (vᵢ − qᵢ · scale)²` small, with `weights` (one per value,
+/// ≥ 0) saying how much each value matters, e.g. the mean square of the activation it is
+/// multiplied with.
+///
+/// Per block, several roundings are tried (the largest-magnitude value mapped to −9 … −6.5
+/// or 6.5 … 7.5 steps, clipped to −8 … 7). For each, the scale is the weighted
+/// least-squares fit `Σ wvq / Σ wq²` of those quants. [`quantize_q4`]'s own result is a
+/// candidate too, so the weighted error is never larger than its. Deterministic.
+///
+/// # Errors
+/// [`MathError::DimensionMismatch`] if `weights` and `values` differ in length;
+/// [`MathError::InvalidArgument`] as [`quantize_q4`], or if a weight is negative or not
+/// finite.
+pub fn quantize_q4_weighted(values: &[f32], weights: &[f32], packed: &mut Vec<u8>, scales: &mut Vec<f32>) -> Result<()> {
+    if weights.len() != values.len() {
+        return Err(MathError::DimensionMismatch { expected: values.len(), found: weights.len() });
+    }
+    if let Some(bad) = weights.iter().find(|w| !(w.is_finite() && **w >= 0.0)) {
+        return Err(MathError::InvalidArgument { reason: format!("weight {bad} must be finite and non-negative") });
+    }
+    // the plain quantisation, which also validates the values and fills the layout
+    quantize_q4(values, packed, scales)?;
+    let mut q = [0i8; BLOCK];
+    let mut best_q = [0i8; BLOCK];
+    for (b, (block, w)) in values.chunks_exact(BLOCK).zip(weights.chunks_exact(BLOCK)).enumerate() {
+        let m = block.iter().fold(0.0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
+        if m == 0.0 {
+            continue; // all zero: the plain result is exact
+        }
+        let error = |q: &[i8; BLOCK], scale: f32| -> f64 {
+            block.iter().zip(w).zip(q).map(|((&v, &wi), &qi)| wi as f64 * (v as f64 - qi as f64 * scale as f64).powi(2)).sum()
+        };
+        // the plain candidate, as quantize_q4 stored it
+        let plain = unpack_q4(&packed[b * Q4_BLOCK_BYTES..][..Q4_BLOCK_BYTES]);
+        let mut best_scale = scales[b];
+        let mut best = error(&plain, best_scale);
+        best_q.copy_from_slice(&plain);
+        for &tenths in &Q4_CANDIDATES {
+            let inv = tenths as f32 / 10.0 / m;
+            for (qi, &v) in q.iter_mut().zip(block) {
+                *qi = (v * inv).round().clamp(-8.0, 7.0) as i8;
+            }
+            let (num, den) = block.iter().zip(w).zip(&q).fold((0.0f64, 0.0f64), |(n, d), ((&v, &wi), &qi)| {
+                (n + wi as f64 * v as f64 * qi as f64, d + wi as f64 * (qi as f64).powi(2))
+            });
+            if den == 0.0 {
+                continue;
+            }
+            let scale = (num / den) as f32;
+            let e = error(&q, scale);
+            if e < best {
+                (best, best_scale) = (e, scale);
+                best_q = q;
+            }
+        }
+        scales[b] = best_scale;
+        let out = &mut packed[b * Q4_BLOCK_BYTES..][..Q4_BLOCK_BYTES];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = (best_q[i] + 8) as u8 | (((best_q[i + Q4_BLOCK_BYTES] + 8) as u8) << 4);
+        }
+    }
+    Ok(())
+}
+
 /// The 32 signed values of one packed `Q4_0` block.
 fn unpack_q4(block: &[u8]) -> [i8; BLOCK] {
     let mut out = [0i8; BLOCK];

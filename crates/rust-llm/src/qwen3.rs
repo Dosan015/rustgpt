@@ -13,6 +13,7 @@
 //! Weights stay in their stored type (`bf16` halves the memory and the bandwidth of
 //! every token); arithmetic is `f32`. Linear weights are `[out, in]` as in Hugging Face.
 
+use crate::calibrate::{ActivationStats, MatrixInput};
 use crate::rglm::{Rglm, StoredDType};
 use rust_math::blas::gemm_acc;
 use rust_math::parallel::for_each_chunk;
@@ -571,7 +572,7 @@ impl Qwen3 {
     /// the context would exceed `max_position_embeddings`, or `cache` belongs to a model
     /// with another number of layers. Nothing is changed on error.
     pub fn forward(&self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<f32>> {
-        self.run(tokens, cache, false)
+        self.run(tokens, cache, false, None)
     }
 
     /// Like [`Qwen3::forward`], but returns the logits of **every** token
@@ -580,10 +581,20 @@ impl Qwen3 {
     /// # Errors
     /// As [`Qwen3::forward`].
     pub fn forward_all(&self, tokens: &[u32], cache: &mut KvCache) -> Result<Vec<f32>> {
-        self.run(tokens, cache, true)
+        self.run(tokens, cache, true, None)
     }
 
-    fn run(&self, tokens: &[u32], cache: &mut KvCache, all: bool) -> Result<Vec<f32>> {
+    /// Like [`Qwen3::forward_all`], and adds the inputs of every layer matrix to `stats`
+    /// (for calibrated quantisation). The logits are the same.
+    ///
+    /// # Errors
+    /// As [`Qwen3::forward`]; [`Error::Config`] if `stats` was made for another model.
+    pub fn forward_stats(&self, tokens: &[u32], cache: &mut KvCache, stats: &mut ActivationStats) -> Result<Vec<f32>> {
+        stats.check(&self.config)?;
+        self.run(tokens, cache, true, Some(stats))
+    }
+
+    fn run(&self, tokens: &[u32], cache: &mut KvCache, all: bool, mut stats: Option<&mut ActivationStats>) -> Result<Vec<f32>> {
         let c = &self.config;
         if tokens.is_empty() {
             return Err(Error::Config("no tokens to process".into()));
@@ -618,6 +629,9 @@ impl Qwen3 {
         for (li, layer) in self.layers.iter().enumerate() {
             h.copy_from_slice(&x);
             h.chunks_exact_mut(d).for_each(|r| rms_norm(r, &layer.input_norm, c.rms_norm_eps));
+            if let Some(s) = stats.as_deref_mut() {
+                s.add(li, MatrixInput::Attention, &h);
+            }
             layer.q.matmul(&h, &mut q);
             layer.add_lora(LoraTarget::Q, &h, &mut q);
             layer.k.matmul(&h, &mut k);
@@ -661,11 +675,17 @@ impl Qwen3 {
                     out.iter_mut().for_each(|o| *o *= inv);
                 }
             }
+            if let Some(s) = stats.as_deref_mut() {
+                s.add(li, MatrixInput::Output, &attn);
+            }
             layer.o.matmul(&attn, &mut proj);
             layer.add_lora(LoraTarget::O, &attn, &mut proj);
             x.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
             h.copy_from_slice(&x);
             h.chunks_exact_mut(d).for_each(|r| rms_norm(r, &layer.post_norm, c.rms_norm_eps));
+            if let Some(s) = stats.as_deref_mut() {
+                s.add(li, MatrixInput::FeedForward, &h);
+            }
             layer.gate.matmul(&h, &mut gate);
             layer.add_lora(LoraTarget::Gate, &h, &mut gate);
             layer.up.matmul(&h, &mut up);
@@ -673,11 +693,17 @@ impl Qwen3 {
             for (g, u) in gate.iter_mut().zip(&up) {
                 *g = *g / (1.0 + (-*g).exp()) * u; // SiLU(gate) ⊙ up
             }
+            if let Some(s) = stats.as_deref_mut() {
+                s.add(li, MatrixInput::Down, &gate);
+            }
             layer.down.matmul(&gate, &mut proj);
             layer.add_lora(LoraTarget::Down, &gate, &mut proj);
             x.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
         }
         cache.len += t;
+        if let Some(s) = stats {
+            s.tokens += t;
+        }
         let rows = if all { &mut x[..] } else { &mut x[(t - 1) * d..] };
         rows.chunks_exact_mut(d).for_each(|r| rms_norm(r, &self.norm, c.rms_norm_eps));
         let mut logits = vec![0.0f32; rows.len() / d * c.vocab_size];
