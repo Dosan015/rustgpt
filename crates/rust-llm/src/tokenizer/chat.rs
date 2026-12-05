@@ -1,5 +1,6 @@
-//! The Qwen3 chat format (ChatML) and farabi's variant of it ([`ChatTemplate`]), as rendered by the `chat_template` in Qwen3's
-//! `tokenizer_config.json` for conversations without tool definitions.
+//! The Qwen3 chat format (ChatML), farabi's and Qwen3.5's variants of it, and Llama 3.2's
+//! format ([`ChatTemplate`]), as rendered by the models' `chat_template`s for conversations
+//! without tool definitions.
 //!
 //! ```text
 //! <|im_start|>system
@@ -14,7 +15,22 @@
 //! ```
 //!
 //! The last two lines are added only with `enable_thinking = false`, which tells the
-//! model to answer without reasoning first.
+//! model to answer without reasoning first. Qwen3.5 opens the reasoning block itself when
+//! thinking is on (`<think>` and a newline) and trims every message.
+//!
+//! Llama 3.2 always starts with a system turn that holds the date:
+//!
+//! ```text
+//! <|begin_of_text|><|start_header_id|>system<|end_header_id|>
+//!
+//! Cutting Knowledge Date: December 2023
+//! Today Date: 05 Dec 2026
+//!
+//! You are helpful.<|eot_id|><|start_header_id|>user<|end_header_id|>
+//!
+//! Hi<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+//!
+//! ```
 
 use rust_gpt::dataset::json::{self, Json};
 
@@ -72,8 +88,8 @@ fn strip_nl(s: &str) -> &str {
     s.trim_matches('\n')
 }
 
-/// Which chat template a model was trained with. Both are ChatML; they differ in how the
-/// reasoning of earlier assistant messages is rendered.
+/// Which chat template a model was trained with. Qwen3 and farabi are ChatML and differ in
+/// how the reasoning of earlier assistant messages is rendered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChatTemplate {
     /// Qwen3: reasoning is kept only after the last user message.
@@ -81,14 +97,26 @@ pub enum ChatTemplate {
     Qwen3,
     /// nur-dev/farabi-1.7b: reasoning is always kept, and never invented when absent.
     Farabi,
+    /// Llama 3.2 Instruct: header tokens, `<|eot_id|>`, a dated system turn; no reasoning.
+    Llama3,
+    /// Qwen3.5 (issai/Qwen3.5-4B-Kazakh): messages trimmed, reasoning kept only after the
+    /// last user message (an empty block there too), `<think>` opened by the prompt.
+    Qwen35,
 }
 
 /// FNV-1a of the known Jinja templates, trailing white space removed.
-const KNOWN_TEMPLATES: [(u64, ChatTemplate); 2] =
-    [(0x959a_4551_391a_6549, ChatTemplate::Qwen3), (0x0f41_84e5_f9ef_ec32, ChatTemplate::Farabi)];
+const KNOWN_TEMPLATES: [(u64, ChatTemplate); 4] = [
+    (0x959a_4551_391a_6549, ChatTemplate::Qwen3),
+    (0x0f41_84e5_f9ef_ec32, ChatTemplate::Farabi),
+    (0x368f_4c34_b855_4414, ChatTemplate::Llama3),
+    (0xf07c_510f_47fb_aca0, ChatTemplate::Qwen35),
+];
+
+/// The names [`ChatTemplate::from_name`] accepts, for messages.
+const NAMES: &str = "qwen3|farabi|llama3|qwen3.5";
 
 impl ChatTemplate {
-    /// Parses a template name (`qwen3` or `farabi`).
+    /// Parses a template name (`qwen3`, `farabi`, `llama3` or `qwen3.5`).
     ///
     /// # Errors
     /// [`Error::Config`] for any other name.
@@ -96,7 +124,17 @@ impl ChatTemplate {
         match name {
             "qwen3" => Ok(Self::Qwen3),
             "farabi" => Ok(Self::Farabi),
-            other => Err(Error::Config(format!("the chat template must be qwen3 or farabi, not {other:?}"))),
+            "llama3" => Ok(Self::Llama3),
+            "qwen3.5" => Ok(Self::Qwen35),
+            other => Err(Error::Config(format!("the chat template must be one of {NAMES}, not {other:?}"))),
+        }
+    }
+
+    /// The token that ends a turn: `<|im_end|>`, or `<|eot_id|>` for Llama 3.
+    pub const fn end_of_turn(self) -> &'static str {
+        match self {
+            Self::Qwen3 | Self::Farabi | Self::Qwen35 => "<|im_end|>",
+            Self::Llama3 => "<|eot_id|>",
         }
     }
 
@@ -111,7 +149,7 @@ impl ChatTemplate {
             .iter()
             .find(|(h, _)| *h == hash)
             .map(|(_, t)| *t)
-            .ok_or_else(|| Error::Config("unknown chat template; choose one with --template qwen3|farabi".into()))
+            .ok_or_else(|| Error::Config(format!("unknown chat template; choose one with --template {NAMES}")))
     }
 
     /// The template of a model, from its `chat_template.jinja` (which wins, as in
@@ -132,17 +170,29 @@ impl ChatTemplate {
         match root.get("chat_template") {
             None | Some(Json::Null) => Ok(Self::default()),
             Some(Json::String(source)) => Self::from_jinja(source),
-            Some(_) => Err(Error::Config("unsupported chat_template (not a string); choose one with --template qwen3|farabi".into())),
+            Some(_) => Err(Error::Config(format!("unsupported chat_template (not a string); choose one with --template {NAMES}"))),
         }
     }
 
     /// Renders `messages` as text. With `add_generation_prompt` it ends with the start of
-    /// an assistant turn; `enable_thinking = false` then adds an empty reasoning block so
-    /// the model answers directly. A system message that is not first is rendered like a
-    /// user turn with role `system`, as the templates do.
+    /// an assistant turn; for Qwen3 and farabi `enable_thinking = false` then adds an
+    /// empty reasoning block so the model answers directly. A system message that is not
+    /// first is rendered like a user turn with role `system`, as the templates do. Llama 3
+    /// writes today's date (UTC) into its system turn, as transformers'
+    /// `strftime_now("%d %b %Y")` does.
+    ///
+    /// Qwen3.5's Jinja template refuses a conversation without a user question (a message
+    /// that is not a tool response) or with a system message that is not first; here the
+    /// last message then counts as the question, and a late system message is a turn of
+    /// its own.
     pub fn render(self, messages: &[Message], add_generation_prompt: bool, enable_thinking: bool) -> String {
+        self.render_on(&today(), messages, add_generation_prompt, enable_thinking)
+    }
+
+    /// [`render`](Self::render) with a given date for Llama 3 (e.g. `"05 Dec 2026"`).
+    pub fn render_on(self, date: &str, messages: &[Message], add_generation_prompt: bool, enable_thinking: bool) -> String {
         let mut p = Parts::default();
-        self.write(messages, add_generation_prompt, enable_thinking, &mut p);
+        self.write(date, messages, add_generation_prompt, enable_thinking, &mut p);
         p.0.into_iter().map(|part| part.text).collect()
     }
 
@@ -150,8 +200,13 @@ impl ChatTemplate {
     /// everything else, message contents included, is encoded as plain text, so a message
     /// that contains `<|im_end|>` cannot end its turn.
     pub fn encode(self, tok: &Tokenizer, messages: &[Message], add_generation_prompt: bool, enable_thinking: bool) -> Vec<u32> {
+        self.encode_on(&today(), tok, messages, add_generation_prompt, enable_thinking)
+    }
+
+    /// [`encode`](Self::encode) with a given date for Llama 3.
+    pub fn encode_on(self, date: &str, tok: &Tokenizer, messages: &[Message], add_generation_prompt: bool, enable_thinking: bool) -> Vec<u32> {
         let mut p = Parts::default();
-        self.write(messages, add_generation_prompt, enable_thinking, &mut p);
+        self.write(date, messages, add_generation_prompt, enable_thinking, &mut p);
         let (mut ids, mut pending) = (Vec::new(), String::new());
         for part in p.0 {
             match part.control.then(|| tok.added_token_id(&part.text)).flatten() {
@@ -168,7 +223,12 @@ impl ChatTemplate {
         ids
     }
 
-    fn write(self, messages: &[Message], add_generation_prompt: bool, enable_thinking: bool, out: &mut Parts) {
+    fn write(self, date: &str, messages: &[Message], add_generation_prompt: bool, enable_thinking: bool, out: &mut Parts) {
+        match self {
+            Self::Llama3 => return write_llama3(date, messages, add_generation_prompt, out),
+            Self::Qwen35 => return write_qwen35(messages, add_generation_prompt, enable_thinking, out),
+            Self::Qwen3 | Self::Farabi => {}
+        }
         // The last user message that is not a tool response.
         let last_query = messages
             .iter()
@@ -194,7 +254,7 @@ impl ChatTemplate {
                     let last = i + 1 == messages.len();
                     let keep = match self {
                         Self::Qwen3 => i > last_query && (last || !reasoning.is_empty()),
-                        Self::Farabi => !reasoning.is_empty(),
+                        Self::Farabi | Self::Llama3 | Self::Qwen35 => !reasoning.is_empty(),
                     };
                     out.control("<|im_start|>");
                     out.text("assistant\n");
@@ -236,6 +296,158 @@ impl ChatTemplate {
             }
         }
     }
+}
+
+/// The reasoning and the answer of an assistant message, as the Qwen templates split them:
+/// the reasoning is between the last `<think>` before the first `</think>` and that
+/// `</think>`, the answer follows the last `</think>`.
+fn split_reasoning(content: &str) -> (&str, &str) {
+    let Some(end) = content.find("</think>") else { return ("", content) };
+    let before = content[..end].trim_end_matches('\n');
+    let reasoning = before.rsplit("<think>").next().unwrap_or(before).trim_start_matches('\n');
+    let last_close = content.rfind("</think>").expect("found above");
+    (reasoning, content[last_close + "</think>".len()..].trim_start_matches('\n'))
+}
+
+/// Qwen3.5's template without tool definitions.
+fn write_qwen35(messages: &[Message], add_generation_prompt: bool, enable_thinking: bool, out: &mut Parts) {
+    let start = |out: &mut Parts, role: &str| {
+        out.control("<|im_start|>");
+        out.text(role);
+    };
+    let end = |out: &mut Parts| {
+        out.control("<|im_end|>");
+        out.text("\n");
+    };
+    // The last user message that is not a tool response (contents trimmed first).
+    let last_query = messages
+        .iter()
+        .rposition(|m| m.role == Role::User && !is_tool_response(py_strip(&m.content)))
+        .unwrap_or(messages.len().saturating_sub(1));
+    for (i, m) in messages.iter().enumerate() {
+        let content = py_strip(&m.content);
+        match m.role {
+            Role::System | Role::User => {
+                start(out, &format!("{}\n{content}", m.role.name()));
+                end(out);
+            }
+            Role::Assistant => {
+                let (reasoning, answer) = split_reasoning(content);
+                start(out, "assistant\n");
+                if i > last_query {
+                    out.control("<think>");
+                    out.text(&format!("\n{}\n", py_strip(reasoning)));
+                    out.control("</think>");
+                    out.text(&format!("\n\n{answer}"));
+                } else {
+                    out.text(answer);
+                }
+                end(out);
+            }
+            Role::Tool => {
+                if i > 0 && messages[i - 1].role != Role::Tool {
+                    start(out, "user");
+                }
+                out.text("\n");
+                out.control("<tool_response>");
+                out.text(&format!("\n{content}\n"));
+                out.control("</tool_response>");
+                if i + 1 == messages.len() || messages[i + 1].role != Role::Tool {
+                    end(out);
+                }
+            }
+        }
+    }
+    if add_generation_prompt {
+        start(out, "assistant\n");
+        out.control("<think>");
+        out.text("\n");
+        if !enable_thinking {
+            out.text("\n");
+            out.control("</think>");
+            out.text("\n\n");
+        }
+    }
+}
+
+/// Llama 3.2's template without tools: the first system message (trimmed) goes into the
+/// dated system turn; tool results become `ipython` turns holding their JSON string.
+fn write_llama3(date: &str, messages: &[Message], add_generation_prompt: bool, out: &mut Parts) {
+    let header = |out: &mut Parts, role: &str| {
+        out.control("<|start_header_id|>");
+        out.text(role);
+        out.control("<|end_header_id|>");
+        out.text("\n\n");
+    };
+    let (system, rest) = match messages.split_first() {
+        Some((first, rest)) if first.role == Role::System => (py_strip(&first.content), rest),
+        _ => ("", messages),
+    };
+    out.control("<|begin_of_text|>");
+    header(out, "system");
+    out.text(&format!("Cutting Knowledge Date: December 2023\nToday Date: {date}\n\n{system}"));
+    out.control("<|eot_id|>");
+    for m in rest {
+        if m.role == Role::Tool {
+            header(out, "ipython");
+            out.text(&json_string(&m.content));
+        } else {
+            header(out, m.role.name());
+            out.text(py_strip(&m.content));
+        }
+        out.control("<|eot_id|>");
+    }
+    if add_generation_prompt {
+        header(out, "assistant");
+    }
+}
+
+/// Python's `str.strip()` (Jinja's `trim`): Unicode white space plus U+001C…U+001F.
+fn py_strip(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+}
+
+/// `json.dumps(s, ensure_ascii=False)`, transformers' `tojson` for a string.
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Today's date (UTC) as `strftime("%d %b %Y")` writes it, e.g. `05 Dec 2026`.
+pub fn today() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    format_date(secs / 86_400)
+}
+
+/// `%d %b %Y` of the day `days` after 1970-01-01 (proleptic Gregorian calendar).
+pub fn format_date(days: u64) -> String {
+    // Howard Hinnant's civil_from_days
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("{day:02} {} {year}", MONTHS[month as usize - 1])
 }
 
 /// A piece of a rendered prompt: a control token of the template, or text.

@@ -1,14 +1,35 @@
-//! The Qwen3 decoder (dense models: Qwen3-0.6B … 32B and fine-tunes such as farabi-1.7b).
+//! The Qwen3 decoder (dense models: Qwen3-0.6B … 32B and fine-tunes such as farabi-1.7b),
+//! the Llama decoder, which is the same without the per-head norms, and the Qwen3.5 hybrid
+//! ([`Architecture`]).
 //!
 //! ```text
 //! x = embed[token]
 //! per layer:  h = RMSNorm(x)
 //!             q, k, v = Wq·h, Wk·h, Wv·h            (GQA: fewer K/V heads than Q heads)
-//!             q, k = RMSNorm per head (q_norm, k_norm), then RoPE (rotate-half)
+//!             q, k = RMSNorm per head (q_norm, k_norm; Qwen3 only), then RoPE (rotate-half)
 //!             x += Wo · softmax(q·kᵀ / √d, causal) · v
 //!             h = RMSNorm(x);  x += W_down · (SiLU(W_gate·h) ⊙ W_up·h)
 //! logits = lm_head · RMSNorm(x)                     (lm_head = embed when tied)
 //! ```
+//!
+//! Llama 3.1+ stretches the RoPE wavelengths ([`RopeScaling`]).
+//!
+//! Qwen3.5 (text part of `Qwen3_5ForConditionalGeneration`; the vision tower is not read)
+//! mixes two kinds of layers ([`LayerKind`]):
+//!
+//! ```text
+//! attention:  as Qwen3, but Wq gives a query and a gate per head, RoPE turns only the
+//!             first rotary_dim values of a head, and the output is ⊙ sigmoid(gate)
+//! DeltaNet:   q, k, v = SiLU(causal depthwise conv(Wqkv·h)),  q, k L2-normalised per head
+//!             β = sigmoid(Wb·h),  g = −exp(A_log) · softplus(Wa·h + dt_bias)
+//!             per value head (k head = value head / (value heads / key heads)):
+//!               S ← exp(g)·S;  S ← S + k ⊗ β(v − Sᵀk);  o = Sᵀ q / √dk
+//!             x += Wout · (RMSNorm(o) ⊙ SiLU(Wz·h))   per value head
+//! ```
+//!
+//! Its RMSNorm weights are stored as offsets from 1 (except the gated norm in DeltaNet);
+//! they are loaded as `1 + w`. A DeltaNet layer keeps a fixed-size state instead of keys
+//! and values ([`KvCache`]).
 //!
 //! Weights stay in their stored type (`bf16` halves the memory and the bandwidth of
 //! every token); arithmetic is `f32`. Linear weights are `[out, in]` as in Hugging Face.
@@ -21,9 +42,98 @@ use rust_math::quant::{quantize_q8, Q4Matrix, Q8Matrix};
 use crate::{Error, Result};
 use rust_gpt::dataset::json::{self, Json};
 
-/// The hyper-parameters of a Qwen3 model, from its `config.json`.
+/// The model family, from `model_type` in `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Architecture {
+    /// `qwen3`: RMSNorm of every query and key head before RoPE.
+    Qwen3,
+    /// `llama`: no per-head norms.
+    Llama,
+    /// `qwen3_5`: Gated DeltaNet and gated-attention layers ([`LayerKind`]).
+    Qwen35,
+}
+
+/// The token mixer of a layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerKind {
+    /// Softmax attention over the cached keys and values (`full_attention`).
+    Attention,
+    /// Gated DeltaNet, a linear attention with a fixed-size state (`linear_attention`).
+    DeltaNet,
+}
+
+/// The sizes of Qwen3.5's Gated DeltaNet layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeltaNetConfig {
+    /// Query/key heads.
+    pub key_heads: usize,
+    /// Value heads (a multiple of `key_heads`).
+    pub value_heads: usize,
+    /// Width of a query/key head.
+    pub key_dim: usize,
+    /// Width of a value head.
+    pub value_dim: usize,
+    /// Taps of the causal convolution.
+    pub conv_kernel: usize,
+}
+
+impl DeltaNetConfig {
+    /// Channels of the convolution: queries, keys and values.
+    pub fn conv_channels(&self) -> usize {
+        2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim
+    }
+
+    /// Values of the recurrent state of one layer.
+    pub fn state_len(&self) -> usize {
+        self.value_heads * self.key_dim * self.value_dim
+    }
+}
+
+/// Llama 3's RoPE scaling (`rope_type: "llama3"`): long wavelengths are divided by
+/// `factor`, short ones kept, and those in between interpolated.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RopeScaling {
+    /// Divisor of the low frequencies.
+    pub factor: f64,
+    /// Wavelengths above `original_max_position_embeddings / low_freq_factor` are scaled.
+    pub low_freq_factor: f64,
+    /// Wavelengths below `original_max_position_embeddings / high_freq_factor` are kept.
+    pub high_freq_factor: f64,
+    /// The context length of pre-training.
+    pub original_max_position_embeddings: f64,
+}
+
+impl RopeScaling {
+    /// Applies the scaling to RoPE frequencies, as `_compute_llama3_parameters` in
+    /// transformers does.
+    pub fn apply(&self, inv_freq: &mut [f64]) {
+        let low_wavelen = self.original_max_position_embeddings / self.low_freq_factor;
+        let high_wavelen = self.original_max_position_embeddings / self.high_freq_factor;
+        for f in inv_freq {
+            let wavelen = 2.0 * std::f64::consts::PI / *f;
+            if wavelen > low_wavelen {
+                *f /= self.factor;
+            } else if wavelen >= high_wavelen {
+                let smooth = (self.original_max_position_embeddings / wavelen - self.low_freq_factor) / (self.high_freq_factor - self.low_freq_factor);
+                *f = (1.0 - smooth) * *f / self.factor + smooth * *f;
+            }
+        }
+    }
+}
+
+/// The hyper-parameters of a Qwen3, Llama or Qwen3.5 model, from its `config.json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen3Config {
+    /// The model family.
+    pub architecture: Architecture,
+    /// The mixer of each layer (all [`LayerKind::Attention`] except in Qwen3.5).
+    pub layer_kinds: Vec<LayerKind>,
+    /// Sizes of the DeltaNet layers (Qwen3.5 only).
+    pub delta_net: Option<DeltaNetConfig>,
+    /// Values of a head that RoPE turns (`head_dim` except in Qwen3.5).
+    pub rotary_dim: usize,
+    /// RoPE scaling (Llama 3.1+), if any.
+    pub rope_scaling: Option<RopeScaling>,
     /// Rows of the embedding table (may exceed the tokenizer's vocabulary).
     pub vocab_size: usize,
     /// Model width.
@@ -54,55 +164,169 @@ impl Qwen3Config {
     /// # Errors
     /// * [`Error::Format`] for invalid JSON or a missing or mistyped field.
     /// * [`Error::Config`] for a model or option this crate does not implement (another
-    ///   architecture, `rope_scaling`, a sliding window, attention biases, an activation
-    ///   other than SiLU) or inconsistent sizes.
+    ///   architecture, a `rope_scaling` other than Llama 3's, a sliding window, attention
+    ///   or MLP biases, an activation other than SiLU) or inconsistent sizes.
     pub fn from_json(text: &str) -> Result<Self> {
-        let root = json::parse(text).map_err(|e| Error::Format(format!("config.json: not valid JSON: {e}")))?;
+        let outer = json::parse(text).map_err(|e| Error::Format(format!("config.json: not valid JSON: {e}")))?;
+        // Qwen3.5 keeps the language model's settings in "text_config".
+        let root = match outer.get("model_type").and_then(Json::as_str) {
+            Some("qwen3_5") => outer.get("text_config").filter(|t| matches!(t, Json::Object(_))).ok_or_else(|| Error::Format("config.json: qwen3_5 needs a text_config object".into()))?,
+            _ => &outer,
+        };
         let usize_field = |k: &str| {
             root.get(k).and_then(Json::as_usize).filter(|&v| v > 0).ok_or_else(|| Error::Format(format!("config.json: {k} must be a positive integer")))
         };
-        let float_field = |k: &str| {
-            root.get(k).and_then(Json::as_f64).filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| Error::Format(format!("config.json: {k} must be a positive number")))
-        };
+        let positive = |v: Option<&Json>| v.and_then(Json::as_f64).filter(|v| v.is_finite() && *v > 0.0);
+        let float_field = |k: &str| positive(root.get(k)).ok_or_else(|| Error::Format(format!("config.json: {k} must be a positive number")));
         let unsupported = |what: String| Error::Config(format!("unsupported model: {what}"));
-        let model_type = root.get("model_type").and_then(Json::as_str);
-        if model_type != Some("qwen3") {
-            return Err(unsupported(format!("model_type {model_type:?} (expected \"qwen3\")")));
-        }
+        let architecture = match root.get("model_type").and_then(Json::as_str) {
+            Some("qwen3") => Architecture::Qwen3,
+            Some("llama") => Architecture::Llama,
+            Some("qwen3_5_text") => Architecture::Qwen35,
+            other => return Err(unsupported(format!("model_type {other:?} (expected \"qwen3\", \"llama\" or \"qwen3_5\")"))),
+        };
         if root.get("hidden_act").and_then(Json::as_str).is_some_and(|a| a != "silu") {
             return Err(unsupported(format!("hidden_act {}", root.get("hidden_act").expect("present"))));
         }
-        for flag in ["attention_bias", "use_sliding_window"] {
+        for flag in ["attention_bias", "mlp_bias", "use_sliding_window"] {
             if matches!(root.get(flag), Some(Json::Bool(true))) {
                 return Err(unsupported(format!("{flag} = true")));
             }
         }
-        if !matches!(root.get("rope_scaling"), None | Some(Json::Null)) {
-            return Err(unsupported(format!("rope_scaling {}", root.get("rope_scaling").expect("present"))));
-        }
+        let rope_scaling = match root.get("rope_scaling") {
+            None | Some(Json::Null) => None,
+            Some(s) => {
+                let kind = s.get("rope_type").or_else(|| s.get("type")).and_then(Json::as_str);
+                if architecture != Architecture::Llama || kind != Some("llama3") {
+                    return Err(unsupported(format!("rope_scaling {s}")));
+                }
+                let field = |k: &str| positive(s.get(k)).ok_or_else(|| Error::Format(format!("config.json: rope_scaling.{k} must be a positive number")));
+                let scaling = RopeScaling {
+                    factor: field("factor")?,
+                    low_freq_factor: field("low_freq_factor")?,
+                    high_freq_factor: field("high_freq_factor")?,
+                    original_max_position_embeddings: field("original_max_position_embeddings")?,
+                };
+                if scaling.high_freq_factor <= scaling.low_freq_factor {
+                    return Err(Error::Config(format!("rope_scaling: high_freq_factor must exceed low_freq_factor in {s}")));
+                }
+                Some(scaling)
+            }
+        };
+        let qwen35 = architecture == Architecture::Qwen35;
+        let num_layers = usize_field("num_hidden_layers")?;
+        let (layer_kinds, delta_net) = if qwen35 { hybrid_layers(root, num_layers, &usize_field)? } else { (vec![LayerKind::Attention; num_layers], None) };
+        // Qwen3.5 keeps rope_theta and partial_rotary_factor in "rope_parameters".
+        let rope = if qwen35 {
+            let r = root.get("rope_parameters").filter(|r| matches!(r, Json::Object(_))).ok_or_else(|| Error::Format("config.json: rope_parameters must be an object".into()))?;
+            if r.get("rope_type").and_then(Json::as_str).is_some_and(|t| t != "default") {
+                return Err(unsupported(format!("rope_parameters {r}")));
+            }
+            if !matches!(root.get("attn_output_gate"), None | Some(Json::Bool(true))) {
+                return Err(unsupported("attn_output_gate = false".into()));
+            }
+            r
+        } else {
+            root
+        };
         let num_heads = usize_field("num_attention_heads")?;
         let num_kv_heads = usize_field("num_key_value_heads")?;
         if !num_heads.is_multiple_of(num_kv_heads) {
             return Err(Error::Config(format!("{num_heads} attention heads are not a multiple of {num_kv_heads} key/value heads")));
         }
-        let head_dim = usize_field("head_dim")?;
+        let hidden_size = usize_field("hidden_size")?;
+        // Llama may leave head_dim out: it is then hidden_size / num_attention_heads.
+        let head_dim = match (architecture, root.get("head_dim")) {
+            (Architecture::Llama, None | Some(Json::Null)) if hidden_size.is_multiple_of(num_heads) => hidden_size / num_heads,
+            (Architecture::Llama, None | Some(Json::Null)) => {
+                return Err(Error::Config(format!("hidden_size {hidden_size} is not a multiple of {num_heads} heads")));
+            }
+            _ => usize_field("head_dim")?,
+        };
         if !head_dim.is_multiple_of(2) {
             return Err(Error::Config(format!("head_dim {head_dim} must be even for RoPE")));
         }
+        let rotary_dim = match rope.get("partial_rotary_factor") {
+            None | Some(Json::Null) => head_dim,
+            Some(f) => {
+                let f = positive(Some(f)).filter(|&f| f <= 1.0).ok_or_else(|| Error::Format(format!("config.json: partial_rotary_factor must be in (0, 1], not {f}")))?;
+                (head_dim as f64 * f) as usize // Python's int(): truncation
+            }
+        };
+        if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
+            return Err(Error::Config(format!("RoPE needs an even, positive number of values per head, not {rotary_dim}")));
+        }
+        let rope_theta = positive(rope.get("rope_theta")).ok_or_else(|| Error::Format("config.json: rope_theta must be a positive number".into()))?;
+        let tie = root.get("tie_word_embeddings").or_else(|| outer.get("tie_word_embeddings"));
         Ok(Self {
+            architecture,
+            layer_kinds,
+            delta_net,
+            rotary_dim,
+            rope_scaling,
             vocab_size: usize_field("vocab_size")?,
-            hidden_size: usize_field("hidden_size")?,
+            hidden_size,
             intermediate_size: usize_field("intermediate_size")?,
-            num_layers: usize_field("num_hidden_layers")?,
+            num_layers,
             num_heads,
             num_kv_heads,
             head_dim,
             rms_norm_eps: float_field("rms_norm_eps")? as f32,
-            rope_theta: float_field("rope_theta")?,
-            tie_word_embeddings: matches!(root.get("tie_word_embeddings"), Some(Json::Bool(true))),
+            rope_theta,
+            tie_word_embeddings: matches!(tie, Some(Json::Bool(true))),
             max_position_embeddings: usize_field("max_position_embeddings")?,
         })
     }
+
+    /// The RoPE frequency of each turned pair of a head, `θ^(−2i/d)` with `d` =
+    /// [`rotary_dim`](Self::rotary_dim), scaled if the model asks.
+    pub fn inv_freq(&self) -> Vec<f64> {
+        let hd = self.rotary_dim;
+        let mut f: Vec<f64> = (0..hd / 2).map(|i| self.rope_theta.powf(-((2 * i) as f64) / hd as f64)).collect();
+        if let Some(s) = &self.rope_scaling {
+            s.apply(&mut f);
+        }
+        f
+    }
+
+    /// The prefix of the language model's tensor names (`model.`, or
+    /// `model.language_model.` in Qwen3.5).
+    pub fn tensor_prefix(&self) -> &'static str {
+        match self.architecture {
+            Architecture::Qwen35 => "model.language_model.",
+            _ => "model.",
+        }
+    }
+}
+
+/// Qwen3.5's `layer_types` and DeltaNet sizes.
+fn hybrid_layers(root: &Json, num_layers: usize, usize_field: &dyn Fn(&str) -> Result<usize>) -> Result<(Vec<LayerKind>, Option<DeltaNetConfig>)> {
+    let types = root.get("layer_types").and_then(Json::as_array).ok_or_else(|| Error::Format("config.json: layer_types must be an array".into()))?;
+    if types.len() != num_layers {
+        return Err(Error::Config(format!("layer_types has {} entries for {num_layers} layers", types.len())));
+    }
+    let kinds = types
+        .iter()
+        .map(|t| match t.as_str() {
+            Some("full_attention") => Ok(LayerKind::Attention),
+            Some("linear_attention") => Ok(LayerKind::DeltaNet),
+            _ => Err(Error::Config(format!("unsupported model: layer type {t}"))),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if root.get("mlp_only_layers").and_then(Json::as_array).is_some_and(|l| !l.is_empty()) {
+        return Err(Error::Config("unsupported model: mlp_only_layers".into()));
+    }
+    let delta = DeltaNetConfig {
+        key_heads: usize_field("linear_num_key_heads")?,
+        value_heads: usize_field("linear_num_value_heads")?,
+        key_dim: usize_field("linear_key_head_dim")?,
+        value_dim: usize_field("linear_value_head_dim")?,
+        conv_kernel: usize_field("linear_conv_kernel_dim")?,
+    };
+    if !delta.value_heads.is_multiple_of(delta.key_heads) {
+        return Err(Error::Config(format!("{} DeltaNet value heads are not a multiple of {} key heads", delta.value_heads, delta.key_heads)));
+    }
+    Ok((kinds, Some(delta)))
 }
 
 /// A weight matrix `[rows, cols]`, row-major, in its stored type.
@@ -326,15 +550,64 @@ fn rope(head: &mut [f32], pos: usize, inv_freq: &[f64]) {
     }
 }
 
-pub(crate) struct Layer {
-    pub(crate) input_norm: Vec<f32>,
-    pub(crate) post_norm: Vec<f32>,
-    pub(crate) q_norm: Vec<f32>,
-    pub(crate) k_norm: Vec<f32>,
+/// `x ← x / √(Σx² + 1e-6)`, with the sum in `f64` (DeltaNet's query/key normalisation).
+fn l2_norm(x: &mut [f32]) {
+    let sum = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>();
+    let scale = (1.0 / (sum + 1e-6).sqrt()) as f32;
+    x.iter_mut().for_each(|v| *v *= scale);
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Softmax attention: Qwen3, Llama, and Qwen3.5's gated attention.
+pub(crate) struct Attention {
+    /// Per-head query and key norms (Qwen3, Qwen3.5).
+    pub(crate) qk_norm: Option<(Vec<f32>, Vec<f32>)>,
+    /// `[heads · head_dim, d]`; in Qwen3.5 `[heads · 2 · head_dim, d]`: each head's query,
+    /// then its output gate.
     pub(crate) q: Matrix,
     pub(crate) k: Matrix,
     pub(crate) v: Matrix,
     pub(crate) o: Matrix,
+}
+
+/// Qwen3.5's Gated DeltaNet.
+pub(crate) struct DeltaNet {
+    /// `[conv channels, d]`: queries, keys, values.
+    qkv: Matrix,
+    /// `[value heads · value_dim, d]`: the output gate.
+    z: Matrix,
+    /// `[value heads, d]`: the update strength β (through a sigmoid).
+    b: Matrix,
+    /// `[value heads, d]`: the decay (through softplus).
+    a: Matrix,
+    /// `[d, value heads · value_dim]`.
+    out: Matrix,
+    /// `[channels][kernel]` taps of the causal convolution.
+    conv: Vec<f32>,
+    /// `−exp(A_log)` per value head.
+    neg_a: Vec<f64>,
+    dt_bias: Vec<f32>,
+    /// Weight of the gated RMSNorm (used as stored, not as an offset from 1).
+    norm: Vec<f32>,
+}
+
+/// The token mixer of a layer.
+pub(crate) enum Mixer {
+    Attention(Attention),
+    DeltaNet(DeltaNet),
+}
+
+pub(crate) struct Layer {
+    pub(crate) input_norm: Vec<f32>,
+    pub(crate) post_norm: Vec<f32>,
+    pub(crate) mixer: Mixer,
     pub(crate) gate: Matrix,
     pub(crate) up: Matrix,
     pub(crate) down: Matrix,
@@ -435,7 +708,20 @@ impl Layer {
     }
 }
 
-/// Keys and values of the processed tokens, per layer (`positions × kv_heads·head_dim`).
+/// The state of a DeltaNet layer after some tokens.
+#[derive(Debug, Clone, Default)]
+struct DeltaState {
+    /// The last `kernel − 1` convolution inputs, oldest first (`× channels`).
+    conv: Vec<f32>,
+    /// Per value head, `key_dim × value_dim`.
+    recurrent: Vec<f32>,
+}
+
+/// States kept for [`KvCache::truncate`] in a model with DeltaNet layers.
+const SAVED_STATES: usize = 2;
+
+/// What the model remembers of the processed tokens: per attention layer their keys and
+/// values (`positions × kv_heads·head_dim`), per DeltaNet layer a fixed-size state.
 #[derive(Debug, Clone, Default)]
 pub struct KvCache {
     keys: Vec<Vec<f32>>,
@@ -443,6 +729,10 @@ pub struct KvCache {
     len: usize,
     /// Values per position in each of `keys` and `values`.
     width: usize,
+    /// Per layer (empty for attention layers).
+    delta: Vec<DeltaState>,
+    /// DeltaNet states after the last multi-token calls (prompts), oldest first.
+    saved: Vec<(usize, Vec<DeltaState>)>,
 }
 
 impl KvCache {
@@ -456,24 +746,56 @@ impl KvCache {
         self.len == 0
     }
 
-    /// Keeps only the first `len` positions (no effect if there are not more). The next
+    /// Keeps at most the first `len` positions and returns how many it kept; the next
     /// tokens are processed as if the later ones had never been.
-    pub fn truncate(&mut self, len: usize) {
-        if len < self.len {
-            let n = len * self.width;
-            self.keys.iter_mut().chain(self.values.iter_mut()).for_each(|v| v.truncate(n));
-            self.len = len;
+    ///
+    /// Attention caches keep exactly `len` (or all, if there are fewer). A DeltaNet state
+    /// cannot be undone token by token: a model with DeltaNet layers goes back to the
+    /// latest state saved at or before `len` (one is saved after each call with several
+    /// tokens, the last few are kept), or to the start. The caller then processes again
+    /// the tokens from the returned length on.
+    pub fn truncate(&mut self, len: usize) -> usize {
+        if len >= self.len {
+            return self.len;
         }
+        let keep = if self.delta.is_empty() {
+            len
+        } else {
+            self.saved.retain(|(at, _)| *at <= len);
+            match self.saved.last() {
+                Some((at, states)) => {
+                    self.delta.clone_from(states);
+                    *at
+                }
+                None => {
+                    self.delta.iter_mut().for_each(DeltaState::reset);
+                    0
+                }
+            }
+        };
+        let n = keep * self.width;
+        self.keys.iter_mut().chain(self.values.iter_mut()).for_each(|v| v.truncate(n));
+        self.len = keep;
+        keep
     }
 
     /// Forgets everything (a new conversation).
     pub fn clear(&mut self) {
         self.keys.iter_mut().chain(self.values.iter_mut()).for_each(Vec::clear);
+        self.delta.iter_mut().for_each(DeltaState::reset);
+        self.saved.clear();
         self.len = 0;
     }
 }
 
-/// A loaded Qwen3 model.
+impl DeltaState {
+    fn reset(&mut self) {
+        self.conv.fill(0.0);
+        self.recurrent.fill(0.0);
+    }
+}
+
+/// A loaded Qwen3, Llama or Qwen3.5 model.
 pub struct Qwen3 {
     pub(crate) config: Qwen3Config,
     pub(crate) embed: Matrix,
@@ -534,37 +856,77 @@ impl Qwen3 {
             }
             file.read_f32(name)
         };
+        // Qwen3.5 stores RMSNorm weights as offsets from 1.
+        let qwen35 = c.architecture == Architecture::Qwen35;
+        let norm = |name: &str, len: usize| -> Result<Vec<f32>> {
+            let mut w = vector(name, len)?;
+            if qwen35 {
+                w.iter_mut().for_each(|v| *v += 1.0);
+            }
+            Ok(w)
+        };
         let (d, hd) = (c.hidden_size, c.head_dim);
+        let prefix = c.tensor_prefix();
         let layers = (0..c.num_layers)
             .map(|i| {
-                let p = |s: &str| format!("model.layers.{i}.{s}");
+                let p = |s: &str| format!("{prefix}layers.{i}.{s}");
+                let mixer = match (c.layer_kinds[i], c.delta_net) {
+                    (LayerKind::DeltaNet, Some(dn)) => {
+                        let ch = dn.conv_channels();
+                        let vd = dn.value_heads * dn.value_dim;
+                        let conv = file.get(&p("linear_attn.conv1d.weight")).ok_or_else(|| Error::Config(format!("missing tensor {}", p("linear_attn.conv1d.weight"))))?;
+                        if conv.shape != [ch, 1, dn.conv_kernel] {
+                            return Err(Error::Format(format!("tensor {} has shape {:?}, expected [{ch}, 1, {}]", p("linear_attn.conv1d.weight"), conv.shape, dn.conv_kernel)));
+                        }
+                        Mixer::DeltaNet(DeltaNet {
+                            qkv: matrix(&p("linear_attn.in_proj_qkv.weight"), ch, d)?,
+                            z: matrix(&p("linear_attn.in_proj_z.weight"), vd, d)?,
+                            b: matrix(&p("linear_attn.in_proj_b.weight"), dn.value_heads, d)?,
+                            a: matrix(&p("linear_attn.in_proj_a.weight"), dn.value_heads, d)?,
+                            out: matrix(&p("linear_attn.out_proj.weight"), d, vd)?,
+                            conv: file.read_f32(&p("linear_attn.conv1d.weight"))?,
+                            neg_a: vector(&p("linear_attn.A_log"), dn.value_heads)?.iter().map(|&v| -f64::from(v).exp()).collect(),
+                            dt_bias: vector(&p("linear_attn.dt_bias"), dn.value_heads)?,
+                            norm: vector(&p("linear_attn.norm.weight"), dn.value_dim)?,
+                        })
+                    }
+                    _ => Mixer::Attention(Attention {
+                        qk_norm: match c.architecture {
+                            Architecture::Qwen3 | Architecture::Qwen35 => Some((norm(&p("self_attn.q_norm.weight"), hd)?, norm(&p("self_attn.k_norm.weight"), hd)?)),
+                            Architecture::Llama => None,
+                        },
+                        q: matrix(&p("self_attn.q_proj.weight"), c.num_heads * hd * if qwen35 { 2 } else { 1 }, d)?,
+                        k: matrix(&p("self_attn.k_proj.weight"), c.num_kv_heads * hd, d)?,
+                        v: matrix(&p("self_attn.v_proj.weight"), c.num_kv_heads * hd, d)?,
+                        o: matrix(&p("self_attn.o_proj.weight"), d, c.num_heads * hd)?,
+                    }),
+                };
                 Ok(Layer {
                     lora: Default::default(),
-                    input_norm: vector(&p("input_layernorm.weight"), d)?,
-                    post_norm: vector(&p("post_attention_layernorm.weight"), d)?,
-                    q_norm: vector(&p("self_attn.q_norm.weight"), hd)?,
-                    k_norm: vector(&p("self_attn.k_norm.weight"), hd)?,
-                    q: matrix(&p("self_attn.q_proj.weight"), c.num_heads * hd, d)?,
-                    k: matrix(&p("self_attn.k_proj.weight"), c.num_kv_heads * hd, d)?,
-                    v: matrix(&p("self_attn.v_proj.weight"), c.num_kv_heads * hd, d)?,
-                    o: matrix(&p("self_attn.o_proj.weight"), d, c.num_heads * hd)?,
+                    input_norm: norm(&p("input_layernorm.weight"), d)?,
+                    post_norm: norm(&p("post_attention_layernorm.weight"), d)?,
+                    mixer,
                     gate: matrix(&p("mlp.gate_proj.weight"), c.intermediate_size, d)?,
                     up: matrix(&p("mlp.up_proj.weight"), c.intermediate_size, d)?,
                     down: matrix(&p("mlp.down_proj.weight"), d, c.intermediate_size)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let embed = matrix("model.embed_tokens.weight", c.vocab_size, d)?;
+        let embed = matrix(&format!("{prefix}embed_tokens.weight"), c.vocab_size, d)?;
         let lm_head = if c.tie_word_embeddings { None } else { Some(matrix("lm_head.weight", c.vocab_size, d)?) };
-        let inv_freq = (0..hd / 2).map(|i| c.rope_theta.powf(-((2 * i) as f64) / hd as f64)).collect();
-        Ok(Self { norm: vector("model.norm.weight", d)?, config, embed, layers, lm_head, inv_freq, output: None })
+        let inv_freq = c.inv_freq();
+        Ok(Self { norm: norm(&format!("{prefix}norm.weight"), d)?, config, embed, layers, lm_head, inv_freq, output: None })
     }
 
     /// Applies a LoRA adapter from now on, replacing any earlier one.
     ///
     /// # Errors
-    /// [`Error::Config`] if the adapter was made for a model of another shape.
+    /// [`Error::Config`] if the adapter was made for a model of another shape, or the model
+    /// is a Qwen3.5 hybrid.
     pub fn set_adapter(&mut self, adapter: &crate::finetune::Adapter) -> Result<()> {
+        if self.config.architecture == Architecture::Qwen35 {
+            return Err(Error::Config("LoRA adapters are supported for Qwen3 and Llama only".into()));
+        }
         adapter.check(&self.config)?;
         for layer in &mut self.layers {
             layer.lora = Default::default();
@@ -614,8 +976,20 @@ impl Qwen3 {
 
     /// An empty cache for this model.
     pub fn new_cache(&self) -> KvCache {
-        let n = self.config.num_layers;
-        KvCache { keys: vec![Vec::new(); n], values: vec![Vec::new(); n], len: 0, width: self.config.num_kv_heads * self.config.head_dim }
+        let c = &self.config;
+        let n = c.num_layers;
+        let delta = match c.delta_net {
+            Some(dn) => c
+                .layer_kinds
+                .iter()
+                .map(|k| match k {
+                    LayerKind::DeltaNet => DeltaState { conv: vec![0.0; (dn.conv_kernel - 1) * dn.conv_channels()], recurrent: vec![0.0; dn.state_len()] },
+                    LayerKind::Attention => DeltaState::default(),
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        KvCache { keys: vec![Vec::new(); n], values: vec![Vec::new(); n], len: 0, width: c.num_kv_heads * c.head_dim, delta, saved: Vec::new() }
     }
 
     /// Runs `tokens` (at positions `cache.len()..`) through the model, appends their keys
@@ -643,7 +1017,8 @@ impl Qwen3 {
     /// (for calibrated quantisation). The logits are the same.
     ///
     /// # Errors
-    /// As [`Qwen3::forward`]; [`Error::Config`] if `stats` was made for another model.
+    /// As [`Qwen3::forward`]; [`Error::Config`] if `stats` was made for another model, or the
+    /// model is a Qwen3.5 hybrid.
     pub fn forward_stats(&self, tokens: &[u32], cache: &mut KvCache, stats: &mut ActivationStats) -> Result<Vec<f32>> {
         stats.check(&self.config)?;
         self.run(tokens, cache, true, Some(stats))
@@ -663,78 +1038,26 @@ impl Qwen3 {
         if cache.keys.len() != c.num_layers {
             return Err(Error::Config("the cache belongs to another model".into()));
         }
-        let (t, d, hd) = (tokens.len(), c.hidden_size, c.head_dim);
-        let (nh, nkv) = (c.num_heads, c.num_kv_heads);
-        let group = nh / nkv;
+        if cache.delta.len() != if c.delta_net.is_some() { c.num_layers } else { 0 } {
+            return Err(Error::Config("the cache belongs to another model".into()));
+        }
+        let (t, d) = (tokens.len(), c.hidden_size);
         let start = cache.len;
         let mut x = vec![0.0f32; t * d];
         for (row, &tok) in x.chunks_exact_mut(d).zip(tokens) {
             self.embed.row_into(tok as usize, row);
         }
         let mut h = vec![0.0f32; t * d];
-        let mut q = vec![0.0f32; t * nh * hd];
-        let mut k = vec![0.0f32; t * nkv * hd];
-        let mut v = vec![0.0f32; t * nkv * hd];
-        let mut attn = vec![0.0f32; t * nh * hd];
         let mut proj = vec![0.0f32; t * d];
         let mut gate = vec![0.0f32; t * c.intermediate_size];
         let mut up = vec![0.0f32; t * c.intermediate_size];
-        let scale = 1.0 / (hd as f32).sqrt();
-        let mut scores = Vec::new();
         for (li, layer) in self.layers.iter().enumerate() {
             h.copy_from_slice(&x);
             h.chunks_exact_mut(d).for_each(|r| rms_norm(r, &layer.input_norm, c.rms_norm_eps));
-            if let Some(s) = stats.as_deref_mut() {
-                s.add(li, MatrixInput::Attention, &h);
+            match &layer.mixer {
+                Mixer::Attention(a) => self.attention(li, layer, a, &h, start, cache, &mut proj, stats.as_deref_mut()),
+                Mixer::DeltaNet(n) => self.delta_net(n, &h, &mut cache.delta[li], &mut proj),
             }
-            layer.q.matmul(&h, &mut q);
-            layer.add_lora(LoraTarget::Q, &h, &mut q);
-            layer.k.matmul(&h, &mut k);
-            layer.add_lora(LoraTarget::K, &h, &mut k);
-            layer.v.matmul(&h, &mut v);
-            layer.add_lora(LoraTarget::V, &h, &mut v);
-            for (j, head) in q.chunks_exact_mut(hd).enumerate() {
-                rms_norm(head, &layer.q_norm, c.rms_norm_eps);
-                rope(head, start + j / nh, &self.inv_freq);
-            }
-            for (j, head) in k.chunks_exact_mut(hd).enumerate() {
-                rms_norm(head, &layer.k_norm, c.rms_norm_eps);
-                rope(head, start + j / nkv, &self.inv_freq);
-            }
-            let (keys, values) = (&mut cache.keys[li], &mut cache.values[li]);
-            keys.extend_from_slice(&k);
-            values.extend_from_slice(&v);
-            let kv_width = nkv * hd;
-            for i in 0..t {
-                let visible = start + i + 1; // causal: positions 0..=start+i
-                for head in 0..nh {
-                    let kvh = head / group;
-                    let qh = &q[(i * nh + head) * hd..][..hd];
-                    scores.clear();
-                    scores.extend((0..visible).map(|p| dot(qh, &keys[p * kv_width + kvh * hd..][..hd]) * scale));
-                    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut sum = 0.0f32;
-                    for s in scores.iter_mut() {
-                        *s = (*s - max).exp();
-                        sum += *s;
-                    }
-                    let out = &mut attn[(i * nh + head) * hd..][..hd];
-                    out.fill(0.0);
-                    for (p, &w) in scores.iter().enumerate() {
-                        let vp = &values[p * kv_width + kvh * hd..][..hd];
-                        for (o, &vv) in out.iter_mut().zip(vp) {
-                            *o += w * vv;
-                        }
-                    }
-                    let inv = 1.0 / sum;
-                    out.iter_mut().for_each(|o| *o *= inv);
-                }
-            }
-            if let Some(s) = stats.as_deref_mut() {
-                s.add(li, MatrixInput::Output, &attn);
-            }
-            layer.o.matmul(&attn, &mut proj);
-            layer.add_lora(LoraTarget::O, &attn, &mut proj);
             x.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
             h.copy_from_slice(&x);
             h.chunks_exact_mut(d).for_each(|r| rms_norm(r, &layer.post_norm, c.rms_norm_eps));
@@ -746,7 +1069,7 @@ impl Qwen3 {
             layer.up.matmul(&h, &mut up);
             layer.add_lora(LoraTarget::Up, &h, &mut up);
             for (g, u) in gate.iter_mut().zip(&up) {
-                *g = *g / (1.0 + (-*g).exp()) * u; // SiLU(gate) ⊙ up
+                *g = silu(*g) * u;
             }
             if let Some(s) = stats.as_deref_mut() {
                 s.add(li, MatrixInput::Down, &gate);
@@ -756,6 +1079,12 @@ impl Qwen3 {
             x.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
         }
         cache.len += t;
+        if t > 1 && !cache.delta.is_empty() {
+            if cache.saved.len() == SAVED_STATES {
+                cache.saved.remove(0);
+            }
+            cache.saved.push((cache.len, cache.delta.clone()));
+        }
         if let Some(s) = stats {
             s.tokens += t;
         }
@@ -776,5 +1105,171 @@ impl Qwen3 {
             }
         }
         Ok(logits)
+    }
+
+    /// Softmax attention of the `h` rows (positions `start..`), appending their keys and
+    /// values to the cache; the projected output goes to `proj`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention(&self, li: usize, layer: &Layer, a: &Attention, h: &[f32], start: usize, cache: &mut KvCache, proj: &mut [f32], mut stats: Option<&mut ActivationStats>) {
+        let c = &self.config;
+        let (d, hd, nh, nkv) = (c.hidden_size, c.head_dim, c.num_heads, c.num_kv_heads);
+        let t = h.len() / d;
+        let group = nh / nkv;
+        let gated = c.architecture == Architecture::Qwen35;
+        if let Some(s) = stats.as_deref_mut() {
+            s.add(li, MatrixInput::Attention, h);
+        }
+        let mut q = vec![0.0f32; t * nh * hd];
+        // Qwen3.5: each head's query is followed by its output gate.
+        let mut gates = Vec::new();
+        if gated {
+            let mut qg = vec![0.0f32; t * nh * 2 * hd];
+            a.q.matmul(h, &mut qg);
+            gates = vec![0.0f32; t * nh * hd];
+            for ((pair, qh), gh) in qg.chunks_exact(2 * hd).zip(q.chunks_exact_mut(hd)).zip(gates.chunks_exact_mut(hd)) {
+                qh.copy_from_slice(&pair[..hd]);
+                gh.copy_from_slice(&pair[hd..]);
+            }
+        } else {
+            a.q.matmul(h, &mut q);
+            layer.add_lora(LoraTarget::Q, h, &mut q);
+        }
+        let mut k = vec![0.0f32; t * nkv * hd];
+        let mut v = vec![0.0f32; t * nkv * hd];
+        a.k.matmul(h, &mut k);
+        layer.add_lora(LoraTarget::K, h, &mut k);
+        a.v.matmul(h, &mut v);
+        layer.add_lora(LoraTarget::V, h, &mut v);
+        let rot = c.rotary_dim;
+        for (j, head) in q.chunks_exact_mut(hd).enumerate() {
+            if let Some((q_norm, _)) = &a.qk_norm {
+                rms_norm(head, q_norm, c.rms_norm_eps);
+            }
+            rope(&mut head[..rot], start + j / nh, &self.inv_freq);
+        }
+        for (j, head) in k.chunks_exact_mut(hd).enumerate() {
+            if let Some((_, k_norm)) = &a.qk_norm {
+                rms_norm(head, k_norm, c.rms_norm_eps);
+            }
+            rope(&mut head[..rot], start + j / nkv, &self.inv_freq);
+        }
+        let (keys, values) = (&mut cache.keys[li], &mut cache.values[li]);
+        keys.extend_from_slice(&k);
+        values.extend_from_slice(&v);
+        let kv_width = nkv * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut attn = vec![0.0f32; t * nh * hd];
+        let mut scores = Vec::new();
+        for i in 0..t {
+            let visible = start + i + 1; // causal: positions 0..=start+i
+            for head in 0..nh {
+                let kvh = head / group;
+                let qh = &q[(i * nh + head) * hd..][..hd];
+                scores.clear();
+                scores.extend((0..visible).map(|p| dot(qh, &keys[p * kv_width + kvh * hd..][..hd]) * scale));
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for s in scores.iter_mut() {
+                    *s = (*s - max).exp();
+                    sum += *s;
+                }
+                let out = &mut attn[(i * nh + head) * hd..][..hd];
+                out.fill(0.0);
+                for (p, &w) in scores.iter().enumerate() {
+                    let vp = &values[p * kv_width + kvh * hd..][..hd];
+                    for (o, &vv) in out.iter_mut().zip(vp) {
+                        *o += w * vv;
+                    }
+                }
+                let inv = 1.0 / sum;
+                out.iter_mut().for_each(|o| *o *= inv);
+            }
+        }
+        if gated {
+            attn.iter_mut().zip(&gates).for_each(|(o, &g)| *o *= sigmoid(g));
+        }
+        if let Some(s) = stats {
+            s.add(li, MatrixInput::Output, &attn);
+        }
+        a.o.matmul(&attn, proj);
+        layer.add_lora(LoraTarget::O, &attn, proj);
+    }
+
+    /// Gated DeltaNet over the `h` rows, token by token from `state`; the projected output
+    /// goes to `proj`.
+    fn delta_net(&self, n: &DeltaNet, h: &[f32], state: &mut DeltaState, proj: &mut [f32]) {
+        let c = &self.config;
+        let dn = c.delta_net.expect("DeltaNet layers exist only with their sizes");
+        let t = h.len() / c.hidden_size;
+        let (ch, kern) = (dn.conv_channels(), dn.conv_kernel);
+        let (nk, nv, dk, dv) = (dn.key_heads, dn.value_heads, dn.key_dim, dn.value_dim);
+        // The convolution reads the kept inputs, then the new ones.
+        let mut hist = state.conv.clone();
+        hist.resize((kern - 1 + t) * ch, 0.0);
+        n.qkv.matmul(h, &mut hist[(kern - 1) * ch..]);
+        let mut qkv = vec![0.0f32; t * ch];
+        for (i, row) in qkv.chunks_exact_mut(ch).enumerate() {
+            for (cc, o) in row.iter_mut().enumerate() {
+                let taps = &n.conv[cc * kern..][..kern];
+                let mut sum = 0.0f32;
+                for (j, &w) in taps.iter().enumerate() {
+                    sum += w * hist[(i + j) * ch + cc];
+                }
+                *o = silu(sum);
+            }
+        }
+        state.conv.copy_from_slice(&hist[t * ch..]);
+        let mut z = vec![0.0f32; t * nv * dv];
+        n.z.matmul(h, &mut z);
+        let mut b = vec![0.0f32; t * nv];
+        n.b.matmul(h, &mut b);
+        let mut a = vec![0.0f32; t * nv];
+        n.a.matmul(h, &mut a);
+
+        let q_scale = 1.0 / (dk as f32).sqrt();
+        let mut out = vec![0.0f32; t * nv * dv];
+        let mut kv = vec![0.0f32; dv];
+        for i in 0..t {
+            let row = &mut qkv[i * ch..][..ch];
+            let (qs, rest) = row.split_at_mut(nk * dk);
+            let (ks, vs) = rest.split_at_mut(nk * dk);
+            qs.chunks_exact_mut(dk).for_each(|q| {
+                l2_norm(q);
+                q.iter_mut().for_each(|v| *v *= q_scale);
+            });
+            ks.chunks_exact_mut(dk).for_each(l2_norm);
+            for head in 0..nv {
+                let kh = head / (nv / nk);
+                let (q, k, v) = (&qs[kh * dk..][..dk], &ks[kh * dk..][..dk], &vs[head * dv..][..dv]);
+                let beta = sigmoid(b[i * nv + head]);
+                let x = f64::from(a[i * nv + head] + n.dt_bias[head]);
+                let softplus = if x > 20.0 { x } else { x.exp().ln_1p() };
+                let decay = (n.neg_a[head] * softplus).exp() as f32;
+                let s = &mut state.recurrent[head * dk * dv..][..dk * dv];
+                // S ← decay·S, and kv = Sᵀk with the decayed S
+                kv.fill(0.0);
+                for (srow, &ki) in s.chunks_exact_mut(dv).zip(k) {
+                    for (sv, m) in srow.iter_mut().zip(kv.iter_mut()) {
+                        *sv *= decay;
+                        *m += *sv * ki;
+                    }
+                }
+                // S ← S + k ⊗ β(v − kv), and o = Sᵀq with the new S
+                kv.iter_mut().zip(v).for_each(|(m, &vv)| *m = (vv - *m) * beta);
+                let o = &mut out[(i * nv + head) * dv..][..dv];
+                o.fill(0.0);
+                for ((srow, &ki), &qi) in s.chunks_exact_mut(dv).zip(k).zip(q) {
+                    for ((sv, &delta), ov) in srow.iter_mut().zip(kv.iter()).zip(o.iter_mut()) {
+                        *sv += ki * delta;
+                        *ov += *sv * qi;
+                    }
+                }
+            }
+        }
+        for (o, zh) in out.chunks_exact_mut(dv).zip(z.chunks_exact(dv)) {
+            rms_norm(o, &n.norm, c.rms_norm_eps);
+            o.iter_mut().zip(zh).for_each(|(v, &g)| *v *= silu(g));
+        }
+        n.out.matmul(&out, proj);
     }
 }

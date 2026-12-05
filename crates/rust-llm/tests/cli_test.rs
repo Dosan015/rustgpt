@@ -315,6 +315,21 @@ fn perplexity_command() {
     assert!(limited.starts_with("5 tokens scored"), "{limited}");
     std::fs::write(&text, "h").unwrap();
     assert!(matches!(run_ppl(""), Err(Error::Config(e)) if e.contains("too short")));
+
+    // With a BOS token (Llama) every window starts with it and every text token is scored.
+    let words = "hello world, hello world, hello world";
+    std::fs::write(&text, words).unwrap();
+    let mut spec = common::Spec::new();
+    let n = spec.load().unwrap().encode(words, rust_llm::tokenizer::AddedTokens::AsText).len();
+    assert!(full.starts_with(&format!("{} tokens scored", n - n.div_ceil(8))), "{full}");
+    spec.post = r#"{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<|im_start|>","type_id":0}},{"Sequence":{"id":"A","type_id":0}}],"special_tokens":{"<|im_start|>":{"id":"<|im_start|>","ids":[261],"tokens":["<|im_start|>"]}}}"#.into();
+    let dir = TempDir::new("cli-ppl-bos");
+    let m = tiny_model(&dir, &spec.json());
+    let run_ppl = |extra: &str| generate(&format!("perplexity --model {} --file {} {extra}", m.display(), text.display()));
+    assert!(run_ppl("--context 8").unwrap().starts_with(&format!("{n} tokens scored")));
+    assert!(run_ppl("--context 8 --max-tokens 5").unwrap().starts_with("5 tokens scored"));
+    std::fs::write(&text, "h").unwrap();
+    assert!(run_ppl("").unwrap().starts_with("1 tokens scored"), "one text token is enough after BOS");
 }
 
 #[test]

@@ -6,7 +6,7 @@
 //! cargo run -p rust-llm --example gen_unicode_tables -- DIR_WITH_THOSE_FILES 16.0.0 > crates/rust-llm/src/unicode/tables.rs
 //! ```
 //!
-//! Tables: letter ranges (general category L*), canonical combining classes, canonical
+//! Tables: letter ranges (general category L*), mark ranges (M*), canonical combining classes, canonical
 //! decompositions (one level) and the canonical compositions NFC may perform (pairs not
 //! excluded by Full_Composition_Exclusion). Hangul syllables are algorithmic and are not
 //! in the tables.
@@ -27,6 +27,7 @@ fn main() {
     let exclusions_text = std::fs::read_to_string(format!("{dir}/CompositionExclusions.txt")).expect("CompositionExclusions.txt");
 
     let mut letters: Vec<(u32, u32)> = Vec::new();
+    let mut marks: Vec<(u32, u32)> = Vec::new();
     let mut ccc: BTreeMap<u32, u8> = BTreeMap::new();
     let mut decomp: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut range_start: Option<u32> = None;
@@ -44,10 +45,12 @@ fn main() {
         } else {
             (cp, cp)
         };
-        if category.starts_with('L') {
-            match letters.last_mut() {
-                Some(last) if last.1 + 1 == lo => last.1 = hi,
-                _ => letters.push((lo, hi)),
+        for (prefix, ranges) in [('L', &mut letters), ('M', &mut marks)] {
+            if category.starts_with(prefix) {
+                match ranges.last_mut() {
+                    Some(last) if last.1 + 1 == lo => last.1 = hi,
+                    _ => ranges.push((lo, hi)),
+                }
             }
         }
         let class: u8 = class.parse().unwrap();
@@ -99,6 +102,13 @@ fn main() {
     }
     writeln!(out, "];").unwrap();
     writeln!(out).unwrap();
+    writeln!(out, "/// Ranges of general category M (marks), sorted, inclusive.").unwrap();
+    writeln!(out, "pub(crate) static MARKS: &[(u32, u32)] = &[").unwrap();
+    for (lo, hi) in &marks {
+        writeln!(out, "    (0x{lo:X}, 0x{hi:X}),").unwrap();
+    }
+    writeln!(out, "];").unwrap();
+    writeln!(out).unwrap();
     writeln!(out, "/// Ranges with the same non-zero canonical combining class, sorted, inclusive.").unwrap();
     writeln!(out, "pub(crate) static COMBINING_CLASS: &[(u32, u32, u8)] = &[").unwrap();
     for (lo, hi, c) in &ccc_ranges {
@@ -121,8 +131,9 @@ fn main() {
     writeln!(out, "];").unwrap();
     print!("{out}");
     eprintln!(
-        "{} letter ranges, {} combining-class ranges, {} decompositions, {} compositions",
+        "{} letter ranges, {} mark ranges, {} combining-class ranges, {} decompositions, {} compositions",
         letters.len(),
+        marks.len(),
         ccc_ranges.len(),
         decomp.len(),
         compose.len()

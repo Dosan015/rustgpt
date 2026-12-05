@@ -263,6 +263,41 @@ fn agrees_with_inference_with_and_without_an_adapter() {
     assert!((f64::from(together) - apart).abs() < 1e-4);
 }
 
+/// The tiny Llama (no per-head norms, tied embeddings, scaled RoPE), as f32.
+fn tiny_llama(dir: &TempDir) -> Qwen3 {
+    let out = dir.join("llama.rglm");
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/llama_tiny");
+    let config = include_str!("fixtures/llama_tiny/config.json");
+    let options = Options { target: Target::F32, metadata: vec![("config.json".into(), config.into())], ..Options::default() };
+    convert(&Checkpoint::open(source).unwrap(), &out, &options).unwrap();
+    Qwen3::load(&Rglm::open(&out).unwrap()).unwrap()
+}
+
+#[test]
+fn llama_agrees_with_inference() {
+    let dir = TempDir::new("lora-llama");
+    let mut plain = tiny_llama(&dir);
+    // 90 tokens: past the original context (64) where the RoPE scaling matters
+    let long: Vec<u32> = (0..90).map(|i| (i * 37 + 11) % 264).collect();
+    let data = [example(&long, 1), example(&[8, 8, 200, 1], 1)];
+    let model = LoraModel::new(Base::new(tiny_llama(&dir)), all_targets(3), 1).unwrap();
+    let each = |m: &LoraModel<f32>, e: &Example| f64::from(m.loss(&[e], 1.0 / e.targets() as f64).unwrap().item().unwrap());
+    for e in &data {
+        assert!((each(&model, e) - inference_loss(&plain, e)).abs() < 1e-5, "a fresh adapter changes nothing");
+    }
+    let mut rng = Rng::new(9);
+    for (_, p) in model.parameters() {
+        p.set_value(Tensor::randn(p.shape(), 0.0, 0.2, &mut rng).unwrap()).unwrap();
+    }
+    let before = inference_loss(&plain, &data[0]);
+    plain.set_adapter(&model.adapter()).unwrap();
+    assert!((inference_loss(&plain, &data[0]) - before).abs() > 1e-3, "the adapter has an effect");
+    for e in &data {
+        let (train, infer) = (each(&model, e), inference_loss(&plain, e));
+        assert!((train - infer).abs() < 1e-5, "{train} vs {infer}");
+    }
+}
+
 #[test]
 fn model_errors() {
     let model = LoraModel::new(Base::new(tiny("lora-errors")), all_targets(1), 1).unwrap();

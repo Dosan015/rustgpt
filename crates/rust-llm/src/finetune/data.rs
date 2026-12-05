@@ -36,17 +36,20 @@ pub struct Examples {
 /// Reads examples from JSON: an array of records, or one record per line (JSONL). A record is
 /// * `{"messages": [{"role": …, "content": …}, …]}`, ending with an assistant message;
 /// * `{"instruction": …, "input": …, "output": …}` (`input` may be absent or empty); or
-/// * `{"text": …}`: plain text, cut into windows of `max_len` tokens, all of which count.
+/// * `{"text": …}`: plain text, cut into windows of `max_len` tokens, all of which count
+///   (after the BOS token, if the tokenizer has one).
 ///
-/// In conversations only the last answer and its `<|im_end|>` count, after exactly the prompt
+/// In conversations only the last answer and its end-of-turn token (`<|im_end|>`, Llama 3's
+/// `<|eot_id|>`) count, after exactly the prompt
 /// that `rustllm chat` uses without thinking. Conversations longer than `max_len` tokens are
 /// left out, not cut: a cut answer would teach the model to stop early or not at all.
 ///
 /// # Errors
 /// [`Error::Format`] (with the record's number) for invalid JSON or an unknown record;
-/// [`Error::Config`] if the tokenizer has no `<|im_end|>` or `max_len < 2`.
+/// [`Error::Config`] if the tokenizer has no end-of-turn token or `max_len < 2`.
 pub fn parse_examples(text: &str, tok: &Tokenizer, template: ChatTemplate, max_len: usize) -> Result<Examples> {
-    let end = tok.added_token_id("<|im_end|>").ok_or_else(|| Error::Config("the tokenizer has no <|im_end|>".into()))?;
+    let end_name = template.end_of_turn();
+    let end = tok.added_token_id(end_name).ok_or_else(|| Error::Config(format!("the tokenizer has no {end_name}")))?;
     if max_len < 2 {
         return Err(Error::Config("the maximum length must be at least 2 tokens".into()));
     }
@@ -65,8 +68,9 @@ pub fn parse_examples(text: &str, tok: &Tokenizer, template: ChatTemplate, max_l
     for (n, record) in records.iter().enumerate() {
         if let Some(text) = record.get("text").and_then(Json::as_str) {
             let ids = tok.encode(text, AddedTokens::AsText);
-            let windows = ids.chunks(max_len).filter(|w| w.len() >= 2);
-            out.examples.extend(windows.map(|w| Example { tokens: w.to_vec(), first_target: 1 }));
+            let bos = tok.bos_token();
+            let windows = ids.chunks(max_len - usize::from(bos.is_some())).map(|w| bos.into_iter().chain(w.iter().copied()).collect::<Vec<u32>>());
+            out.examples.extend(windows.filter(|w| w.len() >= 2).map(|tokens| Example { tokens, first_target: 1 }));
             continue;
         }
         let mut messages = messages(record).map_err(|e| bad(n, e))?;

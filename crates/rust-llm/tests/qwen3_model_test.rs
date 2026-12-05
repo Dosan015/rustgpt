@@ -146,7 +146,7 @@ fn config_validation() {
     assert_eq!((c.hidden_size, c.num_layers, c.head_dim, c.vocab_size), (16, 2, 8, 264));
     assert_eq!(c.rope_theta, 10000.0);
     let config_errors = [
-        ("model_type", "\"llama\"", "model_type"),
+        ("model_type", "\"mistral\"", "model_type"),
         ("hidden_act", "\"gelu\"", "hidden_act"),
         ("attention_bias", "true", "attention_bias"),
         ("use_sliding_window", "true", "use_sliding_window"),

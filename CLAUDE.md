@@ -91,13 +91,27 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-llm` v0.10.0 / `rust-math` v0.20.0 (`select_rows`): `vocab` (`TokenCounts`, `choose`,
   `OutputVocab`), `Qwen3::set_output_vocab`, `rustllm vocab`, `--vocab FILE`. Single-byte and added
   tokens are always kept. Phone: Kazakh wiki uses only 1684 token ids; generation +20–23%. Russian
-  and English need their own corpus (47% outside). Next on Fedora: a big mixed corpus, coverage,
-  PPL/eval with `--vocab`.
+  and English need their own corpus (47% outside).
+- Fedora ran v0.10.0 on 2026-12-05: all checks clean (also the ignored real-model tests). A mixed
+  vocabulary (kk wiki + kk-instruct + ru/en wiki, `data/mix/`, `data/extract_lang.py`) at
+  `--coverage 0.999` keeps 31K tokens: generation +15%, `eval` unchanged 51/141. A Kazakh-wiki-only
+  vocabulary drops `eval` to 37/141 (no markdown tokens such as `**`): build vocabularies from text
+  in the model's own reply style. `train --threads 2` is best on Fedora (1.1–1.4×; 4 HT threads are
+  slower), weights bit-identical.
+- `rust-llm` v0.11.0: Llama architecture (`Architecture::Llama`, Llama 3 RoPE scaling, Llama 3
+  pre-tokenizer, BOS via `Tokenizer::bos_token`/`encode_document`, `ChatTemplate::Llama3` with today's
+  date). Llama-3.2-1B-Instruct (`models/hf/`, from the ungated `unsloth/` mirror) matches numpy f64 to
+  2.3e-5. It is better than Qwen3 in English but weaker than Qwen3-0.6B in Kazakh (per-character NLL).
+- `rust-llm` v0.12.0 (L6): Qwen3.5 hybrid (`Architecture::Qwen35`: Gated DeltaNet + gated attention,
+  partial RoPE), state-saving `KvCache`, normalized added tokens, `ChatTemplate::Qwen35`.
+  `issai/Qwen3.5-4B-Kazakh` (`models/hf/`, `models/qwen3.5-4b-{q8,q4}.rglm`, slice `models/qwen3.5-slice8.rglm`)
+  matches numpy f64 (8 layers bf16: 1.4e-5). Fedora: Kazakh NLL/char 0.595 (Qwen3-1.7B 1.244), `eval`
+  130/141 (Q4 126), 3.9/4.8 tokens/s Q8/Q4 = 18/21 chars/s. The best Kazakh model so far; Fedora only.
 - `examples/kk_eval_test.jsonl` (141, the first 41 = `kk_eval.jsonl`; measure only) and
   `kk_eval_dev.jsonl` (48; for training). Phone, 1.7B Q8: test 51/141, Kazakh 122/122. The user is
   checking the facts of the 148 new questions.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
-  (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh) with a pure-Rust, std-only engine,
+  (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
   accept "impossible" for pure-Rust, resource-efficient models: plan within Rust.
 
@@ -213,6 +227,9 @@ The user works on two machines.
   `RUSTLLM_QWEN3_DIR` (`cargo test -p rust-llm --release -- --ignored`).
 - User text inside prompts is encoded with `AddedTokens::AsText` (no control-token injection):
   build prompts with `ChatTemplate::encode`, never by encoding rendered text with `Recognise`.
+  `AsText` still cuts out `normalized`, non-special added tokens (Qwen3.5-Kazakh's 16 000 words):
+  they are vocabulary, matched on NFC text anywhere (even inside words), leftmost-longest, as
+  Hugging Face does (checked against the `tokenizers` package in the scratchpad venv).
 - Chat templates are recognised by the hash of their exact Jinja source; unknown ones are an
   error. A new template needs a `ChatTemplate` variant and a jinja2 fixture
   (`gen_farabi_chat.py`). Qwen3 drops old reasoning, farabi keeps it.
@@ -229,9 +246,23 @@ The user works on two machines.
 - A limited output vocabulary sets other logits to `−∞`: samplers, the repetition penalty and
   `perplexity` (skips and counts such targets) must keep handling `−∞`.
 - `ChatSession` keeps `cached` equal to the tokens in the KV cache, also after errors.
+- Qwen3.5's DeltaNet state cannot be cut back token by token: `KvCache::truncate` returns how
+  much it kept (the last state saved after a multi-token call, or 0). Callers must feed again
+  from that length. `ChatSession` feeds history and generation prompt in separate calls so the
+  next turn can return to the end of the history.
 - Model maths is checked against `tests/fixtures/qwen3_reference.py` (numpy, f64, its own
-  safetensors reader). Any change to `qwen3.rs` must keep `qwen3_model_test` (tiny model,
-  always run) and `qwen3_forward_test` (real 0.6B, `RUSTLLM_QWEN3_RGLM`, ignored) passing.
+  safetensors reader; Qwen3, Llama and Qwen3.5). Any change to `qwen3.rs` must keep
+  `qwen3_model_test`, `llama_model_test` and `qwen35_model_test` (tiny models, always run),
+  `qwen3_forward_test` (real 0.6B, `RUSTLLM_QWEN3_RGLM`), `llama_forward_test` (real Llama 3.2 1B
+  bf16, `RUSTLLM_LLAMA3_RGLM`) and `qwen35_forward_test` (`RUSTLLM_QWEN35_SLICE_RGLM`: the first 8
+  layers in bf16 from `make_slice.py`, since 4B bf16 does not fit in 8 GB; `RUSTLLM_QWEN35_RGLM`:
+  the whole model in Q8) passing. Tokenizer tests read `RUSTLLM_LLAMA3_DIR` and `RUSTLLM_QWEN35_DIR`.
+- Qwen3.5 RMSNorm weights are offsets from 1 (loaded as `1 + w`), except DeltaNet's gated norm.
+  LoRA, `finetune` and `calibrate` support Qwen3 and Llama only and reject Qwen3.5 with
+  `Error::Config`. Convert it with `--skip model.visual.` (the vision tower is not used).
+- `Tokenizer::encode` never adds the BOS token (Llama). Whole documents (perplexity windows,
+  calibration, plain `generate`, fine-tuning `text`) start with `bos_token()`; chat templates write
+  it themselves. Llama's Jinja template is not in the repo (Meta's licence); it is recognised by hash.
 
 ## Code conventions (rust-gpt)
 
@@ -264,7 +295,8 @@ The user works on two machines.
   `cores - 1` workers; more spinning threads than cores only take turns.
   With the pool, 4 threads train a 4-layer D=128 model 1.9× faster on the phone
   (bit-identical weights). `DEFAULT_THREADS` is still 1: change it only after measuring
-  real `train` runs on both machines (Fedora has not run v0.16.0 yet).
+  real `train` runs on both machines (Fedora 2026-12-05: 2 threads best, 1.1–1.4×; the phone has not
+  measured `--threads 2`).
 - The phone (Kryo 260, 4 big + 4 little cores) schedules a single thread on a big core;
   the little cores are 2× slower. `available_parallelism()` reports 6 or 8 there,
   varying between runs.

@@ -1,8 +1,10 @@
-"""Independent f64 reference for the Qwen3 forward pass (tests/qwen3_forward_test.rs).
+"""Independent f64 reference for the Qwen3 and Llama forward passes
+(tests/qwen3_forward_test.rs, tests/llama_forward_test.rs).
 
 Uses qwen3_reference.py (numpy, no PyTorch) and writes the last-position logits for a fixed
 prompt: the top 20, 100 probe ids, the log-sum-exp, and 6 greedy continuation tokens.
     python3 gen_qwen3_forward.py /path/to/Qwen3-0.6B
+    python3 gen_qwen3_forward.py /path/to/Llama-3.2-1B-Instruct llama3_forward_prompt.json llama3_1b_logits.json
 """
 import json
 import os
@@ -16,9 +18,10 @@ from qwen3_reference import Reference  # noqa: E402
 ref = Reference(sys.argv[1])
 logits_for = ref.logits
 
-# "What is the capital of France? Answer in one sentence." in the Qwen3 chat format
-# (thinking off), as encoded by Qwen3's tokenizer.
-prompt = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "qwen3_forward_prompt.json")))
+# "What is the capital of France? Answer in one sentence." in the model's chat format
+# (Qwen3: thinking off; Llama 3: dated 05 Dec 2026), as encoded by its tokenizer.
+prompt_file, out_file = (sys.argv[2], sys.argv[3]) if len(sys.argv) > 3 else ("qwen3_forward_prompt.json", "qwen3_0.6b_logits.json")
+prompt = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), prompt_file)))
 logits = logits_for(prompt)
 order = np.argsort(-logits)
 lse = float(logits.max() + np.log(np.exp(logits - logits.max()).sum()))
@@ -36,5 +39,5 @@ out = {
     "logsumexp": lse,
     "greedy": greedy,
 }
-json.dump(out, open("qwen3_0.6b_logits.json", "w"), indent=0)
+json.dump(out, open(out_file, "w"), indent=0)
 print("top", out["top"][:5], "greedy", greedy)

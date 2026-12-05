@@ -1,4 +1,4 @@
-//! Qwen3 with trainable LoRA corrections.
+//! Qwen3 (or Llama) with trainable LoRA corrections.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -10,14 +10,17 @@ use rust_math::{Float, Rng, Tensor};
 use super::adapter::{tensor_name, Adapter, LoraSpec};
 use super::data::Example;
 use super::ops::{attention, frozen_linear, lm_loss, rms_norm, rope, swiglu, Dense, FrozenMatrix, Heads, RopeTable};
-use crate::qwen3::{LoraTarget, Matrix, Qwen3, Qwen3Config};
+use crate::qwen3::{LoraTarget, Matrix, Mixer, Qwen3, Qwen3Config};
 use crate::{Error, Result};
+
+/// A pair of per-head norm weights: queries, keys.
+type HeadNorms<T> = (Rc<[T]>, Rc<[T]>);
 
 struct BaseLayer<T> {
     input_norm: Rc<[T]>,
     post_norm: Rc<[T]>,
-    q_norm: Rc<[T]>,
-    k_norm: Rc<[T]>,
+    /// Per-head query and key norms (Qwen3 only).
+    qk_norm: Option<HeadNorms<T>>,
     /// Indexed by [`LoraTarget`].
     matrices: [Rc<dyn FrozenMatrix<T>>; 7],
 }
@@ -34,6 +37,9 @@ pub struct Base<T: Float> {
 
 impl Base<f32> {
     /// The weights of `model`, in their stored type.
+    ///
+    /// # Panics
+    /// If `model` has DeltaNet layers (Qwen3.5): fine-tuning supports Qwen3 and Llama only.
     pub fn new(model: Qwen3) -> Self {
         Self::build(model, |m| Rc::new(m))
     }
@@ -41,6 +47,9 @@ impl Base<f32> {
 
 impl Base<f64> {
     /// The weights of `model` in double precision, to check gradients on small models.
+    ///
+    /// # Panics
+    /// As [`Base::new`].
     pub fn double(model: Qwen3) -> Self {
         Self::build(model, |m| Rc::new(Dense::from_matrix(&m)))
     }
@@ -54,12 +63,14 @@ impl<T: Float> Base<T> {
         let layers = model
             .layers
             .into_iter()
-            .map(|l| BaseLayer {
-                input_norm: vector(l.input_norm),
-                post_norm: vector(l.post_norm),
-                q_norm: vector(l.q_norm),
-                k_norm: vector(l.k_norm),
-                matrices: [l.q, l.k, l.v, l.o, l.gate, l.up, l.down].map(&wrap),
+            .map(|l| {
+                let Mixer::Attention(a) = l.mixer else { panic!("fine-tuning supports Qwen3 and Llama only") };
+                BaseLayer {
+                    input_norm: vector(l.input_norm),
+                    post_norm: vector(l.post_norm),
+                    qk_norm: a.qk_norm.map(|(q, k)| (vector(q), vector(k))),
+                    matrices: [a.q, a.k, a.v, a.o, l.gate, l.up, l.down].map(&wrap),
+                }
             })
             .collect();
         Self { config: model.config, embed, layers, norm: vector(model.norm), head, inv_freq: model.inv_freq }
@@ -171,8 +182,12 @@ impl<T: Float> LoraModel<T> {
         let mut x = Var::constant(Tensor::new([tokens.len(), c.hidden_size], x)?);
         for (i, layer) in b.layers.iter().enumerate() {
             let h = rms_norm(&x, &layer.input_norm, eps)?;
-            let q = rope(&rms_norm(&self.linear(i, LoraTarget::Q, &h)?, &layer.q_norm, eps)?, &table)?;
-            let k = rope(&rms_norm(&self.linear(i, LoraTarget::K, &h)?, &layer.k_norm, eps)?, &table)?;
+            let (mut q, mut k) = (self.linear(i, LoraTarget::Q, &h)?, self.linear(i, LoraTarget::K, &h)?);
+            if let Some((q_norm, k_norm)) = &layer.qk_norm {
+                q = rms_norm(&q, q_norm, eps)?;
+                k = rms_norm(&k, k_norm, eps)?;
+            }
+            let (q, k) = (rope(&q, &table)?, rope(&k, &table)?);
             let v = self.linear(i, LoraTarget::V, &h)?;
             let attn = attention(&q, &k, &v, &segments, heads)?;
             x = x.add(&self.linear(i, LoraTarget::O, &attn)?)?;

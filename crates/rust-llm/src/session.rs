@@ -151,10 +151,25 @@ impl<'a> ChatSession<'a> {
         };
         // At least the last token is processed again: its logits are needed.
         let common = ids.iter().zip(&self.cached).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
-        self.cache.truncate(common);
+        // A model with DeltaNet layers may go back further (to a saved state).
+        let common = self.cache.truncate(common);
         self.cached.truncate(common);
         let start = Instant::now();
-        let mut logits = self.feed(&ids[common..])?;
+        // Such a model saves its state after each call with several tokens: the history
+        // and the generation prompt go in separately, so the next turn, whose prompt
+        // renders this reply differently, can return to the end of the history.
+        let history = if self.model.config().delta_net.is_some() {
+            let h = self.options.template.encode(self.tok, &messages, false, self.options.think);
+            if ids.starts_with(&h) { h.len() } else { common }
+        } else {
+            common
+        };
+        let mut logits = if history >= common + 2 && history + 2 <= ids.len() {
+            self.feed(&ids[common..history])?;
+            self.feed(&ids[history..])?
+        } else {
+            self.feed(&ids[common..])?
+        };
         let prefill = start.elapsed();
 
         let start = Instant::now();

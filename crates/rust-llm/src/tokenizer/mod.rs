@@ -1,15 +1,25 @@
-//! Hugging Face `tokenizer.json` tokenizers: byte-level BPE with the Qwen pre-tokenizer.
+//! Hugging Face `tokenizer.json` tokenizers: byte-level BPE with the Qwen, Llama 3 or
+//! Qwen3.5 pre-tokenizer.
 //!
 //! Encoding follows the Hugging Face pipeline:
-//! 1. added tokens (`<|im_start|>`, …) are cut out of the raw text first;
-//! 2. the rest is NFC-normalised (if the file asks for it) and pre-tokenized
-//!    ([`pretokenize::split`]);
-//! 3. each piece's UTF-8 bytes become byte-level symbols ([`byte_level`]) and are merged
+//! 1. added tokens matched on the raw text (`<|im_start|>`, …: `normalized: false`) are
+//!    cut out first;
+//! 2. each remaining piece is NFC-normalised (if the file asks for it), and added tokens
+//!    matched on normalised text (`normalized: true`, such as the 16 000 Kazakh words of
+//!    Qwen3.5-Kazakh) are cut out of it, anywhere, even inside a word, as Hugging Face does;
+//! 3. the rest is pre-tokenized ([`pretokenize::split_with`]);
+//! 4. each piece's UTF-8 bytes become byte-level symbols ([`byte_level`]) and are merged
 //!    by BPE in rank order.
 //!
-//! Only the configuration Qwen2/Qwen3 use is accepted; anything else (a different
-//! pre-tokenizer pattern, byte fallback, an unknown-token, a template post-processor, …)
-//! is rejected with [`Error::Config`] instead of being tokenized differently.
+//! Both cuts take the leftmost match, and the longest one at that position.
+//!
+//! Only the configurations Qwen2/Qwen3, Llama 3 and Qwen3.5 use are accepted; anything else (a
+//! different pre-tokenizer pattern, byte fallback, an unknown-token, a post-processor that
+//! does more than put one token first, …) is rejected with [`Error::Config`] instead of
+//! being tokenized differently.
+//!
+//! [`Tokenizer::encode`] never adds that first token (Llama 3's `<|begin_of_text|>`), like
+//! `add_special_tokens = False`; [`Tokenizer::encode_document`] does.
 
 pub mod byte_level;
 mod bpe;
@@ -24,6 +34,7 @@ use rust_gpt::dataset::json::{self, Json};
 use crate::unicode::nfc;
 use crate::{Error, Result};
 use bpe::Merges;
+use pretokenize::Pattern;
 
 /// A token added on top of the BPE vocabulary, matched literally in the input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,15 +45,74 @@ pub struct AddedToken {
     pub content: String,
     /// Whether it is a control token (dropped by `decode(…, skip_special = true)`).
     pub special: bool,
+    /// Whether it is matched on normalised text: an ordinary word added to the vocabulary,
+    /// not a control token.
+    pub normalized: bool,
 }
 
-/// Whether [`Tokenizer::encode`] recognises added tokens in the text.
+/// Whether [`Tokenizer::encode`] recognises control tokens in the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddedTokens {
     /// `<|im_start|>` in the text becomes that token (for prompts built by the program).
     Recognise,
-    /// Added tokens are encoded as ordinary text (for untrusted user input).
+    /// Control tokens are encoded as ordinary text (for untrusted user input): only added
+    /// tokens that are vocabulary words (`normalized` and not `special`) are recognised.
     AsText,
+}
+
+/// A trie node: the sorted outgoing bytes and their nodes, and the token ending here.
+type TrieNode = (Vec<(u8, u32)>, Option<u32>);
+
+/// A byte trie over added tokens, for leftmost-longest matching.
+#[derive(Debug, Clone, Default)]
+struct Trie {
+    nodes: Vec<TrieNode>,
+}
+
+impl Trie {
+    /// A trie of `(index, content)` pairs.
+    fn new<'a>(tokens: impl Iterator<Item = (usize, &'a str)>) -> Self {
+        let mut nodes: Vec<TrieNode> = vec![(Vec::new(), None)];
+        for (index, content) in tokens {
+            let mut node = 0usize;
+            for &b in content.as_bytes() {
+                node = match nodes[node].0.binary_search_by_key(&b, |e| e.0) {
+                    Ok(k) => nodes[node].0[k].1 as usize,
+                    Err(k) => {
+                        let next = nodes.len();
+                        nodes[node].0.insert(k, (b, next as u32));
+                        nodes.push((Vec::new(), None));
+                        next
+                    }
+                };
+            }
+            nodes[node].1 = Some(index as u32);
+        }
+        Self { nodes }
+    }
+
+    /// The leftmost token in `text` that `allow` accepts, the longest one at that
+    /// position: `(byte position, byte length, index)`.
+    fn find(&self, text: &str, allow: impl Fn(usize) -> bool) -> Option<(usize, usize, usize)> {
+        if self.nodes[0].0.is_empty() {
+            return None;
+        }
+        let bytes = text.as_bytes();
+        for (start, _) in text.char_indices() {
+            let (mut node, mut best) = (0usize, None);
+            for (k, b) in bytes[start..].iter().enumerate() {
+                let Ok(e) = self.nodes[node].0.binary_search_by_key(b, |e| e.0) else { break };
+                node = self.nodes[node].0[e].1 as usize;
+                if let Some(index) = self.nodes[node].1.filter(|&i| allow(i as usize)) {
+                    best = Some((k + 1, index as usize));
+                }
+            }
+            if let Some((len, index)) = best {
+                return Some((start, len, index));
+            }
+        }
+        None
+    }
 }
 
 /// A byte-level BPE tokenizer loaded from `tokenizer.json`.
@@ -61,8 +131,15 @@ pub struct Tokenizer {
     byte_chars: [char; 256],
     /// Added tokens, longest content first.
     added: Vec<AddedToken>,
+    /// Indices into `added` of the tokens matched on raw text.
+    raw_trie: Trie,
+    /// Indices into `added` of the tokens matched on normalised text.
+    normalized_trie: Trie,
     nfc: bool,
     ignore_merges: bool,
+    pattern: Pattern,
+    /// The token the post-processor puts before every text.
+    bos: Option<u32>,
 }
 
 fn unsupported(what: String) -> Error {
@@ -127,16 +204,12 @@ impl Tokenizer {
             Some(n) if type_of(n) == Some("NFC") => true,
             Some(n) => return Err(unsupported(format!("normalizer {n}"))),
         };
-        check_pre_tokenizer(root.get("pre_tokenizer"))?;
+        let pattern = check_pre_tokenizer(root.get("pre_tokenizer"))?;
         match root.get("decoder") {
             Some(d) if type_of(d) == Some("ByteLevel") => {}
             other => return Err(unsupported(format!("decoder {}", other.map_or("null".into(), Json::to_string)))),
         }
-        match root.get("post_processor") {
-            None | Some(Json::Null) => {}
-            Some(p) if type_of(p) == Some("ByteLevel") => {}
-            Some(p) => return Err(unsupported(format!("post_processor {p}"))),
-        }
+        let bos_name = post_processor_prefix(root.get("post_processor"))?;
         let model = root.get("model").ok_or_else(|| malformed("missing \"model\"".into()))?;
         if type_of(model) != Some("BPE") {
             return Err(unsupported(format!("model type {:?}", type_of(model))));
@@ -172,7 +245,7 @@ impl Tokenizer {
             if content.is_empty() {
                 return Err(malformed(format!("added token {id} is empty")));
             }
-            for flag in ["single_word", "lstrip", "rstrip", "normalized"] {
+            for flag in ["single_word", "lstrip", "rstrip"] {
                 if matches!(item.get(flag), Some(Json::Bool(true))) {
                     return Err(unsupported(format!("added token {content:?} with {flag} = true")));
                 }
@@ -190,7 +263,12 @@ impl Tokenizer {
                 return Err(malformed(format!("added token {content:?} appears twice")));
             }
             let special = matches!(item.get("special"), Some(Json::Bool(true)));
-            added.push(AddedToken { id, content: content.to_string(), special });
+            let normalized = matches!(item.get("normalized"), Some(Json::Bool(true)));
+            // Hugging Face matches these on normalised text, so it normalises them too.
+            if normalized && nfc && crate::unicode::nfc(content) != content {
+                return Err(unsupported(format!("added token {content:?} is not in NFC")));
+            }
+            added.push(AddedToken { id, content: content.to_string(), special, normalized });
         }
         let len = by_id.len();
         if (0..len as u32).any(|id| !by_id.contains_key(&id)) {
@@ -232,9 +310,18 @@ impl Tokenizer {
                 return Err(malformed(format!("merge {a:?} {b:?} appears twice")));
             }
         }
+        let bos = match bos_name {
+            None => None,
+            Some((name, id)) => match added.iter().find(|a| a.content == name) {
+                Some(a) if a.id == id => Some(id),
+                _ => return Err(malformed(format!("post_processor: {name:?} is not added token {id}"))),
+            },
+        };
         added.sort_by(|x, y| y.content.len().cmp(&x.content.len()).then(x.id.cmp(&y.id)));
         let byte_chars = byte_level::byte_to_char();
-        Ok(Self { vocab, bytes, special, merges, byte_ids, byte_chars, added, nfc, ignore_merges })
+        let trie = |normalized: bool| Trie::new(added.iter().enumerate().filter(|(_, a)| a.normalized == normalized).map(|(i, a)| (i, a.content.as_str())));
+        let (raw_trie, normalized_trie) = (trie(false), trie(true));
+        Ok(Self { vocab, bytes, special, merges, byte_ids, byte_chars, added, raw_trie, normalized_trie, nfc, ignore_merges, pattern, bos })
     }
 
     /// Number of token ids (`0..len`).
@@ -245,6 +332,21 @@ impl Tokenizer {
     /// Whether there are no tokens (never true for a loaded tokenizer).
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    /// The token put before every text by Hugging Face's `tokenizer(text)` (Llama 3's
+    /// `<|begin_of_text|>`), if any.
+    pub fn bos_token(&self) -> Option<u32> {
+        self.bos
+    }
+
+    /// Encodes a whole document as Hugging Face's `tokenizer(text)` does: the
+    /// [`bos_token`](Self::bos_token) if there is one, then `text` with control tokens as
+    /// plain text ([`AddedTokens::AsText`]).
+    pub fn encode_document(&self, text: &str) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.bos.into_iter().collect();
+        self.encode_piece(text, AddedTokens::AsText, &mut ids);
+        ids
     }
 
     /// The added tokens, longest content first.
@@ -272,31 +374,37 @@ impl Tokenizer {
         let mut ids = Vec::new();
         let mut rest = text;
         if added == AddedTokens::Recognise {
-            while let Some((pos, token)) = self.find_added(rest) {
-                self.encode_ordinary(&rest[..pos], &mut ids);
-                ids.push(token.id);
-                rest = &rest[pos + token.content.len()..];
+            while let Some((pos, len, index)) = self.raw_trie.find(rest, |_| true) {
+                self.encode_piece(&rest[..pos], added, &mut ids);
+                ids.push(self.added[index].id);
+                rest = &rest[pos + len..];
             }
         }
-        self.encode_ordinary(rest, &mut ids);
+        self.encode_piece(rest, added, &mut ids);
         ids
     }
 
-    /// The leftmost added token in `text` (the longest one at that position).
-    fn find_added(&self, text: &str) -> Option<(usize, &AddedToken)> {
-        if self.added.is_empty() {
-            return None;
-        }
-        text.char_indices().find_map(|(i, _)| self.added.iter().find(|a| text[i..].starts_with(a.content.as_str())).map(|a| (i, a)))
-    }
-
-    fn encode_ordinary(&self, text: &str, ids: &mut Vec<u32>) {
+    /// A piece without raw-matched added tokens: normalised, then split at the added
+    /// tokens matched on normalised text.
+    fn encode_piece(&self, text: &str, added: AddedTokens, ids: &mut Vec<u32>) {
         if text.is_empty() {
             return;
         }
         let normalized = if self.nfc { nfc(text) } else { std::borrow::Cow::Borrowed(text) };
+        let allow = |i: usize| added == AddedTokens::Recognise || !self.added[i].special;
+        let mut rest: &str = &normalized;
+        while let Some((pos, len, index)) = self.normalized_trie.find(rest, allow) {
+            self.encode_normalized(&rest[..pos], ids);
+            ids.push(self.added[index].id);
+            rest = &rest[pos + len..];
+        }
+        self.encode_normalized(rest, ids);
+    }
+
+    /// Pre-tokenizes and merges already normalised text.
+    fn encode_normalized(&self, text: &str, ids: &mut Vec<u32>) {
         let mut symbols = Vec::new();
-        for piece in pretokenize::split(&normalized) {
+        for piece in pretokenize::split_with(text, self.pattern) {
             if self.ignore_merges {
                 let chars: String = piece.bytes().map(|b| self.byte_chars[b as usize]).collect();
                 if let Some(&id) = self.vocab.get(&chars) {
@@ -327,18 +435,54 @@ impl Tokenizer {
     }
 }
 
-/// Accepts exactly the Qwen pre-tokenizer: the split pattern, then byte-level mapping.
-fn check_pre_tokenizer(value: Option<&Json>) -> Result<()> {
+/// Accepts exactly the Qwen or Llama 3 pre-tokenizer: the split pattern, then byte-level
+/// mapping.
+fn check_pre_tokenizer(value: Option<&Json>) -> Result<Pattern> {
     let describe = || value.map_or("null".to_string(), Json::to_string);
     let steps = value.filter(|v| type_of(v) == Some("Sequence")).and_then(|v| v.get("pretokenizers")).and_then(Json::as_array);
     let Some([split, byte_level]) = steps else {
         return Err(unsupported(format!("pre_tokenizer {}", describe())));
     };
-    let pattern = split.get("pattern").and_then(|p| p.get("Regex")).and_then(Json::as_str);
+    let pattern = split.get("pattern").and_then(|p| p.get("Regex")).and_then(Json::as_str).and_then(Pattern::from_regex);
     let split_ok = type_of(split) == Some("Split")
-        && pattern == Some(pretokenize::QWEN_PATTERN)
         && split.get("behavior").and_then(Json::as_str) == Some("Isolated")
         && is_unset(split.get("invert"));
     let byte_ok = type_of(byte_level) == Some("ByteLevel") && is_unset(byte_level.get("add_prefix_space")) && is_unset(byte_level.get("use_regex"));
-    if split_ok && byte_ok { Ok(()) } else { Err(unsupported(format!("pre_tokenizer {}", describe()))) }
+    match pattern {
+        Some(p) if split_ok && byte_ok => Ok(p),
+        _ => Err(unsupported(format!("pre_tokenizer {}", describe()))),
+    }
+}
+
+/// Accepts a post-processor that changes no token or puts one special token first (Llama
+/// 3: `Sequence[ByteLevel, TemplateProcessing]`); returns that token's name and id. The
+/// `ByteLevel` post-processor only adjusts offsets, and pair templates are never used.
+fn post_processor_prefix(value: Option<&Json>) -> Result<Option<(String, u32)>> {
+    let bad = || unsupported(format!("post_processor {}", value.map_or("null".to_string(), Json::to_string)));
+    let steps: Vec<&Json> = match value {
+        None | Some(Json::Null) => return Ok(None),
+        Some(p) if type_of(p) == Some("Sequence") => p.get("processors").and_then(Json::as_array).ok_or_else(bad)?.iter().collect(),
+        Some(p) => vec![p],
+    };
+    let mut prefix = None;
+    for step in steps {
+        match type_of(step) {
+            Some("ByteLevel") => {}
+            Some("TemplateProcessing") if prefix.is_none() => {
+                let single = step.get("single").and_then(Json::as_array).ok_or_else(bad)?;
+                let is_sequence_a = |item: &Json| item.get("Sequence").and_then(|s| s.get("id")).and_then(Json::as_str) == Some("A");
+                let name = match single {
+                    [only] if is_sequence_a(only) => continue,
+                    [first, second] if is_sequence_a(second) => first.get("SpecialToken").and_then(|t| t.get("id")).and_then(Json::as_str).ok_or_else(bad)?,
+                    _ => return Err(bad()),
+                };
+                let ids = step.get("special_tokens").and_then(|t| t.get(name)).and_then(|t| t.get("ids")).and_then(Json::as_array).ok_or_else(bad)?;
+                let [id] = ids else { return Err(bad()) };
+                let id = id.as_usize().and_then(|i| u32::try_from(i).ok()).ok_or_else(bad)?;
+                prefix = Some((name.to_string(), id));
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(prefix)
 }

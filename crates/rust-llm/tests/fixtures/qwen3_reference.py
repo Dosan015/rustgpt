@@ -1,6 +1,14 @@
-"""A plain numpy (f64) Qwen3 forward pass over a safetensors checkpoint, read with its own
-header parser, one layer at a time. Independent of the Rust code; used by the fixture
-generators."""
+"""A plain numpy (f64) Qwen3, Llama or Qwen3.5 forward pass over a safetensors checkpoint
+(one file or shards with model.safetensors.index.json), read with its own header parser, one
+layer at a time. Independent of the Rust code; used by the fixture generators. Llama has no
+q_norm/k_norm; Llama 3.1+ scales RoPE (rope_type "llama3").
+
+Qwen3.5 (model_type "qwen3_5", written after transformers' modeling_qwen3_5.py): the text
+model's settings are in "text_config", tensors under "model.language_model."; layers are
+Gated DeltaNet ("linear_attention") or attention with an output gate ("full_attention");
+RoPE turns only the first partial_rotary_factor of each head; RMSNorm weights are offsets
+from 1 except the gated norm inside DeltaNet. Text positions are equal in all three M-RoPE
+sections, so M-RoPE is plain RoPE here."""
 import json
 import os
 import struct
@@ -8,68 +16,156 @@ import struct
 import numpy as np
 
 
+def llama3_scaled(inv_freq, s):
+    """transformers' _compute_llama3_parameters, vectorised the same way, in f64."""
+    old = s["original_max_position_embeddings"]
+    low_wavelen, high_wavelen = old / s["low_freq_factor"], old / s["high_freq_factor"]
+    wavelen = 2 * np.pi / inv_freq
+    scaled = np.where(wavelen > low_wavelen, inv_freq / s["factor"], inv_freq)
+    smooth = (old / wavelen - s["low_freq_factor"]) / (s["high_freq_factor"] - s["low_freq_factor"])
+    smoothed = (1 - smooth) * scaled / s["factor"] + smooth * scaled
+    medium = ~(wavelen < high_wavelen) & ~(wavelen > low_wavelen)
+    return np.where(medium, smoothed, scaled)
+
+
 class Reference:
     def __init__(self, model_dir):
-        self.cfg = cfg = json.load(open(os.path.join(model_dir, "config.json")))
-        path = os.path.join(model_dir, "model.safetensors")
-        with open(path, "rb") as f:
-            n = struct.unpack("<Q", f.read(8))[0]
-            self.header = json.loads(f.read(n))
-        self.raw = np.memmap(path, dtype=np.uint8, mode="r", offset=8 + n)
-        self.D, self.HD = cfg["hidden_size"], cfg["head_dim"]
+        cfg = json.load(open(os.path.join(model_dir, "config.json")))
+        self.qwen35 = cfg["model_type"] == "qwen3_5"
+        if self.qwen35:
+            cfg = cfg["text_config"]
+        self.cfg = cfg
+        self.prefix = "model.language_model." if self.qwen35 else "model."
+        index = os.path.join(model_dir, "model.safetensors.index.json")
+        files = sorted(set(json.load(open(index))["weight_map"].values())) if os.path.exists(index) else ["model.safetensors"]
+        self.header, self.raw = {}, {}
+        for name in files:
+            path = os.path.join(model_dir, name)
+            with open(path, "rb") as f:
+                n = struct.unpack("<Q", f.read(8))[0]
+                header = json.loads(f.read(n))
+            header.pop("__metadata__", None)
+            self.raw[name] = np.memmap(path, dtype=np.uint8, mode="r", offset=8 + n)
+            for k, v in header.items():
+                self.header[k] = (name, v)
+        self.D = cfg["hidden_size"]
+        self.HD = cfg.get("head_dim") or self.D // cfg["num_attention_heads"]
         self.NH, self.NKV, self.L = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["num_hidden_layers"]
         self.EPS = cfg["rms_norm_eps"]
-        self.inv_freq = cfg["rope_theta"] ** (-np.arange(0, self.HD, 2, dtype=np.float64) / self.HD)
+        theta = cfg["rope_parameters"]["rope_theta"] if self.qwen35 else cfg["rope_theta"]
+        self.ROT = int(self.HD * cfg["rope_parameters"]["partial_rotary_factor"]) if self.qwen35 else self.HD
+        self.inv_freq = theta ** (-np.arange(0, self.ROT, 2, dtype=np.float64) / self.ROT)
+        self.qk_norm = cfg["model_type"] in ("qwen3", "qwen3_5_text")
+        scaling = cfg.get("rope_scaling")
+        if scaling:
+            assert scaling["rope_type"] == "llama3"
+            self.inv_freq = llama3_scaled(self.inv_freq, scaling)
 
     def tensor(self, name, rows=None):
-        info = self.header[name]
+        file, info = self.header[name]
         b, e = info["data_offsets"]
+        raw = self.raw[file]
+        # rows are picked before converting: a whole embedding table may not fit in RAM
         if info["dtype"] == "BF16":
-            bits = np.frombuffer(self.raw[b:e], dtype="<u2").astype(np.uint32) << 16
-            x = bits.view(np.float32)
-        else:
-            assert info["dtype"] == "F32"
-            x = np.frombuffer(self.raw[b:e], dtype="<f4")
-        x = x.reshape(info["shape"])
+            bits = np.frombuffer(raw[b:e], dtype="<u2").reshape(info["shape"])
+            bits = bits if rows is None else bits[rows]
+            return ((bits.astype(np.uint32) << 16).view(np.float32)).astype(np.float64)
+        assert info["dtype"] == "F32"
+        x = np.frombuffer(raw[b:e], dtype="<f4").reshape(info["shape"])
         return (x if rows is None else x[rows]).astype(np.float64)
+
+    def norm_weight(self, name):
+        """An RMSNorm weight; Qwen3.5 stores it as an offset from 1."""
+        w = self.tensor(self.prefix + name)
+        return 1 + w if self.qwen35 else w
 
     def rms(self, x, w):
         return x / np.sqrt((x * x).mean(-1, keepdims=True) + self.EPS) * w
 
-    def rope(self, x, pos):  # x: [T, heads, HD]
-        HD = self.HD
+    def rope(self, x, pos):  # x: [T, heads, HD]; only the first ROT values turn
+        R = self.ROT
         ang = pos[:, None] * self.inv_freq[None, :]
         cos, sin = np.cos(ang)[:, None, :], np.sin(ang)[:, None, :]
-        a, b = x[..., : HD // 2], x[..., HD // 2:]
-        return np.concatenate([a * cos - b * sin, b * cos + a * sin], -1)
+        a, b, rest = x[..., : R // 2], x[..., R // 2: R], x[..., R:]
+        return np.concatenate([a * cos - b * sin, b * cos + a * sin, rest], -1)
+
+    def attention(self, p, h, pos, mask):
+        T, HD, NH, NKV = h.shape[0], self.HD, self.NH, self.NKV
+        t = lambda n: self.tensor(p + n)  # noqa: E731
+        q = h @ t("self_attn.q_proj.weight").T
+        gate = None
+        if self.qwen35:  # per head: HD query values, then HD gate values
+            q = q.reshape(T, NH, 2 * HD)
+            q, gate = q[..., :HD], q[..., HD:].reshape(T, NH * HD)
+        q = q.reshape(T, NH, HD)
+        k = (h @ t("self_attn.k_proj.weight").T).reshape(T, NKV, HD)
+        v = (h @ t("self_attn.v_proj.weight").T).reshape(T, NKV, HD)
+        if self.qk_norm:
+            q = self.rms(q, self.norm_weight(p[len(self.prefix):] + "self_attn.q_norm.weight"))
+            k = self.rms(k, self.norm_weight(p[len(self.prefix):] + "self_attn.k_norm.weight"))
+        q, k = self.rope(q, pos), self.rope(k, pos)
+        k, v = np.repeat(k, NH // NKV, axis=1), np.repeat(v, NH // NKV, axis=1)
+        s = np.einsum("thd,uhd->htu", q, k) / np.sqrt(HD) + mask
+        s = np.exp(s - s.max(-1, keepdims=True))
+        s /= s.sum(-1, keepdims=True)
+        o = np.einsum("htu,uhd->thd", s, v).reshape(T, NH * HD)
+        if gate is not None:
+            o = o / (1 + np.exp(-gate))
+        return o @ t("self_attn.o_proj.weight").T
+
+    def delta_net(self, p, h):
+        """Gated DeltaNet, token by token (transformers' torch_recurrent_gated_delta_rule)."""
+        c = self.cfg
+        T = h.shape[0]
+        NK, NV, DK, DV = c["linear_num_key_heads"], c["linear_num_value_heads"], c["linear_key_head_dim"], c["linear_value_head_dim"]
+        t = lambda n: self.tensor(p + "linear_attn." + n)  # noqa: E731
+        silu = lambda x: x / (1 + np.exp(-x))  # noqa: E731
+        qkv = h @ t("in_proj_qkv.weight").T  # [T, 2·NK·DK + NV·DV]
+        w = t("conv1d.weight")[:, 0, :]  # [channels, K]: causal depthwise convolution
+        K = w.shape[1]
+        padded = np.concatenate([np.zeros((K - 1, qkv.shape[1])), qkv])
+        qkv = silu(sum(padded[j:j + T] * w[:, j] for j in range(K)))
+        q = qkv[:, :NK * DK].reshape(T, NK, DK)
+        k = qkv[:, NK * DK:2 * NK * DK].reshape(T, NK, DK)
+        v = qkv[:, 2 * NK * DK:].reshape(T, NV, DV)
+        l2 = lambda x: x / np.sqrt((x * x).sum(-1, keepdims=True) + 1e-6)  # noqa: E731
+        q, k = np.repeat(l2(q), NV // NK, axis=1) / np.sqrt(DK), np.repeat(l2(k), NV // NK, axis=1)
+        beta = 1 / (1 + np.exp(-(h @ t("in_proj_b.weight").T)))  # [T, NV]
+        a = h @ t("in_proj_a.weight").T + t("dt_bias")
+        softplus = np.where(a > 20, a, np.log1p(np.exp(np.minimum(a, 20))))
+        g = -np.exp(t("A_log")) * softplus  # [T, NV], log of the decay
+        state = np.zeros((NV, DK, DV))
+        out = np.zeros((T, NV, DV))
+        for i in range(T):
+            state *= np.exp(g[i])[:, None, None]
+            kv = np.einsum("hkv,hk->hv", state, k[i])
+            delta = (v[i] - kv) * beta[i][:, None]
+            state += k[i][:, :, None] * delta[:, None, :]
+            out[i] = np.einsum("hkv,hk->hv", state, q[i])
+        z = (h @ t("in_proj_z.weight").T).reshape(T, NV, DV)
+        out = self.rms(out, t("norm.weight")) * silu(z)  # gated RMSNorm: weight used as is
+        return out.reshape(T, NV * DV) @ t("out_proj.weight").T
 
     def logits(self, ids):
         """Logits of the last position."""
-        T, HD, NH, NKV = len(ids), self.HD, self.NH, self.NKV
-        t, rms = self.tensor, self.rms
+        T = len(ids)
+        t, rms, P = self.tensor, self.rms, self.prefix
         pos = np.arange(T, dtype=np.float64)
-        x = t("model.embed_tokens.weight", rows=np.array(ids))
+        x = t(P + "embed_tokens.weight", rows=np.array(ids))
         mask = np.triu(np.full((T, T), -np.inf), 1)
         for i in range(self.L):
-            p = f"model.layers.{i}."
-            h = rms(x, t(p + "input_layernorm.weight"))
-            q = (h @ t(p + "self_attn.q_proj.weight").T).reshape(T, NH, HD)
-            k = (h @ t(p + "self_attn.k_proj.weight").T).reshape(T, NKV, HD)
-            v = (h @ t(p + "self_attn.v_proj.weight").T).reshape(T, NKV, HD)
-            q = self.rope(rms(q, t(p + "self_attn.q_norm.weight")), pos)
-            k = self.rope(rms(k, t(p + "self_attn.k_norm.weight")), pos)
-            k, v = np.repeat(k, NH // NKV, axis=1), np.repeat(v, NH // NKV, axis=1)
-            s = np.einsum("thd,uhd->htu", q, k) / np.sqrt(HD) + mask
-            s = np.exp(s - s.max(-1, keepdims=True))
-            s /= s.sum(-1, keepdims=True)
-            o = np.einsum("htu,uhd->thd", s, v).reshape(T, NH * HD)
-            x = x + o @ t(p + "self_attn.o_proj.weight").T
-            h = rms(x, t(p + "post_attention_layernorm.weight"))
+            p = f"{P}layers.{i}."
+            h = rms(x, self.norm_weight(f"layers.{i}.input_layernorm.weight"))
+            if self.qwen35 and self.cfg["layer_types"][i] == "linear_attention":
+                x = x + self.delta_net(p, h)
+            else:
+                x = x + self.attention(p, h, pos, mask)
+            h = rms(x, self.norm_weight(f"layers.{i}.post_attention_layernorm.weight"))
             g, u = h @ t(p + "mlp.gate_proj.weight").T, h @ t(p + "mlp.up_proj.weight").T
             x = x + (g / (1 + np.exp(-g)) * u) @ t(p + "mlp.down_proj.weight").T
-        last = rms(x[-1], t("model.norm.weight"))
-        head = "model.embed_tokens.weight" if self.cfg.get("tie_word_embeddings") else "lm_head.weight"
-        V = self.header[head]["shape"][0]
+        last = rms(x[-1], self.norm_weight("norm.weight"))
+        head = P + "embed_tokens.weight" if self.cfg.get("tie_word_embeddings") else "lm_head.weight"
+        V = self.header[head][1]["shape"][0]
         out = np.empty(V)
         for r in range(0, V, 16384):  # in chunks: the full table in f64 may not fit
             out[r:r + 16384] = t(head, rows=slice(r, r + 16384)) @ last

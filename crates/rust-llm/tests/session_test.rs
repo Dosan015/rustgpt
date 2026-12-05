@@ -190,3 +190,41 @@ fn truncated_cache_continues_correctly() {
     cache.truncate(0);
     assert!(cache.is_empty());
 }
+
+/// The Qwen3.5 hybrid: DeltaNet states cannot be cut back token by token, so each turn
+/// returns to the state saved at the end of the previous turn's history.
+#[test]
+fn hybrid_model_returns_to_the_saved_history() {
+    let dir = TempDir::new("session-qwen35");
+    let out = dir.join("m.rglm");
+    let config = include_str!("fixtures/qwen35_tiny/config.json").replace("\"max_position_embeddings\": 256", "\"max_position_embeddings\": 2000");
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen35_tiny");
+    let convert_options = Options { metadata: vec![("config.json".into(), config)], skip_prefixes: vec!["model.visual.".into()], ..Options::default() };
+    convert(&Checkpoint::open(src).unwrap(), &out, &convert_options).unwrap();
+    let model = Qwen3::load(&Rglm::open(&out).unwrap()).unwrap();
+    let (_, tok) = setup("session-qwen35-tok");
+    let template = ChatTemplate::Qwen35;
+    for think in [false, true] {
+        let mut s = ChatSession::new(&model, &tok, ChatOptions { template, think, ..options() }).unwrap();
+        let mut history = vec![Message::new(Role::System, "be kind")];
+        for (turn, text) in ["hello", "world?", "hello again"].into_iter().enumerate() {
+            let r = say(&mut s, text);
+            history.push(Message::new(Role::User, text));
+            // the end of the previous history: system, earlier questions and answers
+            let previous = template.encode(&tok, &history[..history.len() - 1], false, think).len();
+            assert_eq!(r.reused_tokens, if turn == 0 { 0 } else { template.encode(&tok, &history[..history.len() - 2], false, think).len() }, "turn {turn}");
+            assert!(turn == 0 || r.reused_tokens > 20, "{r:?}");
+            assert!(r.reused_tokens < previous);
+            // reference: no cache, the whole prompt every step
+            let mut ids = template.encode(&tok, &history, true, think);
+            assert_eq!(ids.len(), r.prompt_tokens);
+            let prompt = ids.len();
+            for _ in 0..r.tokens {
+                let logits = model.forward(&ids, &mut model.new_cache()).unwrap();
+                ids.push((0..tok.len()).fold(0, |b, i| if logits[i] > logits[b] { i } else { b }) as u32);
+            }
+            assert_eq!(r.text, tok.decode(&ids[prompt..], false).unwrap(), "turn {turn}");
+            history.push(Message::new(Role::Assistant, r.text));
+        }
+    }
+}

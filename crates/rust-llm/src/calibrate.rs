@@ -108,6 +108,9 @@ impl ActivationStats {
 
     /// [`Error::Config`] unless these statistics fit a model with configuration `c`.
     pub(crate) fn check(&self, c: &Qwen3Config) -> Result<()> {
+        if c.delta_net.is_some() {
+            return Err(Error::Config("calibration supports Qwen3 and Llama only".into()));
+        }
         let fits = self.sums.len() == c.num_layers && self.sums.iter().all(|l| MatrixInput::ALL.iter().all(|&i| l[i as usize].len() == i.width(c)));
         if fits { Ok(()) } else { Err(Error::Config("the statistics belong to a model of another shape".into())) }
     }

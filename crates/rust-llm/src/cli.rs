@@ -16,7 +16,7 @@ use crate::finetune::{Adapter, Base, LoraSpec};
 use crate::generation::GenerationConfig;
 use crate::qwen3::{LoraTarget, Qwen3};
 use crate::session::{ChatOptions, ChatSession, Finish};
-use crate::tokenizer::chat::{qwen3_prompt, ChatTemplate, Message, Role};
+use crate::tokenizer::chat::{ChatTemplate, Message, Role};
 use crate::tokenizer::{AddedTokens, Tokenizer};
 use crate::vocab::{choose, Limit, OutputVocab, TokenCounts};
 use rust_gpt::sampling::Sampler;
@@ -39,16 +39,16 @@ USAGE:
   rustllm tokenize --tokenizer PATH (--text TEXT | --file FILE) [--chat] [--plain] [--ids]
   rustllm generate --model FILE.rglm --prompt TEXT [--chat] [--think] [--tokens N]
                    [--temperature F] [--top-k N] [--top-p F] [--seed N] [--threads N]
-  rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi]
+  rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
                [--repeat-penalty F] [--repeat-window N] [--seed N] [--threads N]
   rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--threads N]
-  rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi]
+  rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--repeat-penalty F] [--threads N] [--verbose]
   rustllm finetune --model FILE.rglm --data FILE.json --out ADAPTER [--steps N] [--batch N]
                    [--rank N] [--alpha F] [--targets LIST] [--lr F] [--warmup N] [--valid N]
                    [--max-len N] [--micro-tokens N] [--eval-interval N] [--save-interval N]
-                   [--template qwen3|farabi] [--seed N] [--threads N]
+                   [--template qwen3|farabi|llama3|qwen3.5] [--seed N] [--threads N]
   rustllm finetune --resume ADAPTER --model FILE.rglm --data FILE.json [--threads N] …
   rustllm help
 
@@ -78,7 +78,7 @@ SELECTION is a comma-separated list of q, k, v, o, gate, up, down or all, each o
          with layers :N or :FIRST-LAST (from 0), e.g. gate,up or all:2-25,down
 inspect  summarises a checkpoint or an .rglm file; --tensors lists every tensor.
 tokenize encodes text with a tokenizer.json, a model directory, or an .rglm file.
-         --chat wraps the text as a user message in the Qwen3 chat format (no thinking)
+         --chat wraps the text as a user message in the model's chat format (no thinking)
          --plain treats <|im_start|> and other added tokens in the text as plain text
          --ids prints every id (by default only for up to 100 tokens)
 perplexity measures how well a model predicts a text: the text is cut into windows of
@@ -814,11 +814,20 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
             if ids.is_empty() {
                 return Err(Error::Config("the text is empty".into()));
             }
+            if m.config().delta_net.is_some() {
+                return Err(Error::Config("calibration supports Qwen3 and Llama only".into()));
+            }
             let mut stats = ActivationStats::new(m.config());
             let start = std::time::Instant::now();
-            for window in ids.chunks(context) {
-                m.forward_stats(window, &mut m.new_cache(), &mut stats)?;
-                writeln!(out, "{} of {} tokens", stats.tokens(), ids.len())?;
+            // as the model runs in use: after the BOS token if the tokenizer has one (Llama)
+            let bos = tok.bos_token();
+            let text_per_window = if bos.is_some() { context.saturating_sub(1).max(1) } else { context };
+            let mut done = 0;
+            for chunk in ids.chunks(text_per_window) {
+                let window: Vec<u32> = bos.into_iter().chain(chunk.iter().copied()).collect();
+                m.forward_stats(&window, &mut m.new_cache(), &mut stats)?;
+                done += chunk.len();
+                writeln!(out, "{done} of {} tokens", ids.len())?;
                 out.flush()?;
             }
             stats.save(&output, rglm.meta("config.json").unwrap_or_default())?;
@@ -891,14 +900,19 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
             let tok = Tokenizer::from_model_path(&model)?;
             let m = load_model(&Rglm::open(&model)?, adapter.as_deref(), vocab.as_deref())?;
             let mut ids = tok.encode(&std::fs::read_to_string(file)?, AddedTokens::AsText);
+            // With a BOS token (Llama) every window starts with it and all its text tokens
+            // are scored; without, the first token of each window is not scored.
+            let bos = tok.bos_token();
+            let text_per_window = if bos.is_some() { context - 1 } else { context };
             if let Some(n) = max_tokens {
-                // n scored tokens need n + 1 in total (the first of each window is not scored)
-                ids.truncate(n + n.div_ceil(context - 1));
+                ids.truncate(if bos.is_some() { n } else { n + n.div_ceil(context - 1) });
             }
             let vocab = m.config().vocab_size;
             let (mut nll, mut scored, mut outside) = (0.0f64, 0usize, 0usize);
             let start = std::time::Instant::now();
-            for window in ids.chunks(context).filter(|w| w.len() >= 2) {
+            let windows = ids.chunks(text_per_window).map(|chunk| bos.into_iter().chain(chunk.iter().copied()).collect::<Vec<u32>>());
+            for window in windows.filter(|w| w.len() >= 2) {
+                let window = window.as_slice();
                 let logits = m.forward_all(window, &mut m.new_cache())?;
                 for (i, &target) in window.iter().enumerate().skip(1) {
                     let row = &logits[(i - 1) * vocab..i * vocab];
@@ -932,11 +946,20 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
                 Input::Text(t) => t,
                 Input::File(f) => std::fs::read_to_string(f)?,
             };
-            let text = if chat { qwen3_prompt(&[Message::new(Role::User, text)], true, false) } else { text };
-            // In chat mode the template's own control tokens must be recognised.
-            let mode = if plain && !chat { AddedTokens::AsText } else { AddedTokens::Recognise };
+            let template = if chat { Some(detect_template(&tokenizer)?) } else { None };
             let start = std::time::Instant::now();
-            let encoded = tok.encode(&text, mode);
+            let (text, encoded) = match template {
+                // only the template's own control tokens become control tokens
+                Some(t) => {
+                    let messages = [Message::new(Role::User, text)];
+                    (t.render(&messages, true, false), t.encode(&tok, &messages, true, false))
+                }
+                None => {
+                    let mode = if plain { AddedTokens::AsText } else { AddedTokens::Recognise };
+                    let encoded = tok.encode(&text, mode);
+                    (text, encoded)
+                }
+            };
             let took = start.elapsed();
             let chars = text.chars().count();
             writeln!(
@@ -960,6 +983,25 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+/// The chat template of the model at `path`: a model directory, an `.rglm` file, or (for a
+/// bare `tokenizer.json`) Qwen3.
+fn detect_template(path: &Path) -> Result<ChatTemplate> {
+    if path.is_dir() {
+        let read = |name: &str| std::fs::read_to_string(path.join(name)).ok();
+        let (jinja, config) = (read("chat_template.jinja"), read("tokenizer_config.json"));
+        return ChatTemplate::detect(|name| match name {
+            "chat_template.jinja" => jinja.as_deref(),
+            "tokenizer_config.json" => config.as_deref(),
+            _ => None,
+        });
+    }
+    if crate::rglm::is_rglm(path) {
+        let file = Rglm::open(path)?;
+        return ChatTemplate::detect(|name| file.meta(name));
+    }
+    Ok(ChatTemplate::default())
+}
+
 fn generate(a: &GenerateArgs, out: &mut dyn Write) -> Result<()> {
     rust_math::parallel::set_num_threads(a.threads);
     let start = std::time::Instant::now();
@@ -976,9 +1018,9 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write) -> Result<()> {
     let loaded = start.elapsed();
     let ids = if a.chat {
         // Only the template's own control tokens are recognised, none in the user's text.
-        ChatTemplate::Qwen3.encode(&tok, &[Message::new(Role::User, a.prompt.as_str())], true, a.think)
+        ChatTemplate::detect(|name| file.meta(name))?.encode(&tok, &[Message::new(Role::User, a.prompt.as_str())], true, a.think)
     } else {
-        tok.encode(&a.prompt, AddedTokens::AsText)
+        tok.encode_document(&a.prompt)
     };
     if ids.is_empty() {
         return Err(Error::Config("the prompt is empty".into()));
@@ -1047,7 +1089,11 @@ fn finetune(a: &FinetuneArgs, out: &mut dyn Write) -> Result<()> {
     let tok = Tokenizer::from_model_path(&a.model)?;
     let data = parse_examples(&std::fs::read_to_string(&a.data)?, &tok, template, a.max_len)?;
     writeln!(out, "{} examples ({} too long, {} empty)", data.examples.len(), data.too_long, data.empty)?;
-    let base = Base::new(Qwen3::load(&file)?);
+    let model = Qwen3::load(&file)?;
+    if model.config().delta_net.is_some() {
+        return Err(Error::Config("fine-tuning supports Qwen3 and Llama only".into()));
+    }
+    let base = Base::new(model);
     let mut trainer = match &saved {
         Some(s) => Trainer::resume(&file, base, data.examples, s)?,
         None => Trainer::new(&file, base, data.examples, a.spec.clone(), a.options.clone())?,

@@ -10,7 +10,7 @@ mod tables;
 use std::borrow::Cow;
 
 pub use tables::UNICODE_VERSION;
-use tables::{COMBINING_CLASS, COMPOSITION, DECOMPOSITION, LETTERS};
+use tables::{COMBINING_CLASS, COMPOSITION, DECOMPOSITION, LETTERS, MARKS};
 
 /// Whether `c` has general category L (`\p{L}`: Lu, Ll, Lt, Lm or Lo).
 pub fn is_letter(c: char) -> bool {
@@ -18,7 +18,17 @@ pub fn is_letter(c: char) -> bool {
     if cp < 0x80 {
         return c.is_ascii_alphabetic();
     }
-    LETTERS.binary_search_by(|&(lo, hi)| if hi < cp { std::cmp::Ordering::Less } else if lo > cp { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).is_ok()
+    in_ranges(LETTERS, cp)
+}
+
+/// Whether `c` has general category M (`\p{M}`: Mn, Mc or Me).
+pub fn is_mark(c: char) -> bool {
+    let cp = c as u32;
+    cp >= 0x300 && in_ranges(MARKS, cp)
+}
+
+fn in_ranges(ranges: &[(u32, u32)], cp: u32) -> bool {
+    ranges.binary_search_by(|&(lo, hi)| if hi < cp { std::cmp::Ordering::Less } else if lo > cp { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).is_ok()
 }
 
 /// Whether `c` has general category N (`\p{N}`: Nd, Nl or No).
