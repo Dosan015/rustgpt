@@ -7,7 +7,10 @@
 //! chosen rows. The input side is unchanged: any text can still be read.
 //!
 //! [`choose`] always keeps the single-byte tokens, so any text can still be written byte by
-//! byte, and the added tokens (`<|im_end|>`, `<think>`, …), so replies still end.
+//! byte, and the control tokens (`<|im_end|>`, `<think>`, …: added tokens that are special
+//! or matched on raw text), so replies still end. Added *words* (`normalized` added tokens,
+//! such as Qwen3.5-Kazakh's 16 000 Kazakh words) are ordinary vocabulary and are chosen by
+//! frequency like any other token.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -71,8 +74,8 @@ pub struct OutputVocab {
     pub coverage: f64,
 }
 
-/// Chooses the output vocabulary: the single-byte and added tokens of `tok`, then the most
-/// frequent tokens of `counts` (ties: lower id first) until `limit`.
+/// Chooses the output vocabulary: the single-byte and control tokens of `tok` (added tokens
+/// that are special or not `normalized`), then the most frequent tokens of `counts` (ties: lower id first) until `limit`.
 ///
 /// # Errors
 /// [`Error::Config`] if nothing was counted, a size is smaller than the required tokens, or
@@ -82,10 +85,10 @@ pub fn choose(tok: &Tokenizer, counts: &TokenCounts, limit: Limit) -> Result<Out
         return Err(Error::Config("the corpus has no tokens".into()));
     }
     let mut kept: BTreeSet<u32> = (0..tok.len() as u32).filter(|&id| tok.token_bytes(id).is_some_and(|b| b.len() == 1)).collect();
-    kept.extend(tok.added_tokens().iter().map(|t| t.id));
+    kept.extend(tok.added_tokens().iter().filter(|t| t.special || !t.normalized).map(|t| t.id));
     match limit {
         Limit::Size(n) if n < kept.len() => {
-            return Err(Error::Config(format!("the size must be at least {} (the single-byte and added tokens)", kept.len())));
+            return Err(Error::Config(format!("the size must be at least {} (the single-byte and control tokens)", kept.len())));
         }
         Limit::Coverage(f) if !(f > 0.0 && f <= 1.0) => return Err(Error::Config(format!("the coverage must be in (0, 1], not {f}"))),
         _ => {}

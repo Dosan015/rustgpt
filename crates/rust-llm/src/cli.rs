@@ -41,10 +41,11 @@ USAGE:
                    [--temperature F] [--top-k N] [--top-p F] [--seed N] [--threads N]
   rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
-               [--repeat-penalty F] [--repeat-window N] [--seed N] [--threads N]
+               [--repeat-penalty F] [--repeat-window N] [--presence-penalty F] [--seed N] [--threads N]
   rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--threads N]
   rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi|llama3|qwen3.5]
-               [--tokens N] [--repeat-penalty F] [--threads N] [--verbose]
+               [--tokens N] [--repeat-penalty F] [--presence-penalty F] [--temperature F]
+               [--top-k N] [--top-p F] [--seed N] [--threads N] [--verbose]
   rustllm finetune --model FILE.rglm --data FILE.json --out ADAPTER [--steps N] [--batch N]
                    [--rank N] [--alpha F] [--targets LIST] [--lr F] [--warmup N] [--valid N]
                    [--max-len N] [--micro-tokens N] [--eval-interval N] [--save-interval N]
@@ -72,8 +73,8 @@ quantize re-quantises the layer matrices of SELECTION to 4 bits from the values 
          rounding without). The rest is copied. The format is the ordinary Q4.
 vocab    counts the tokens of the texts and keeps the most frequent ones, up to --size N
          tokens or until they cover the fraction --coverage F of the texts. Single-byte
-         and added tokens are always kept, so any text can still be written and replies
-         still end.
+         and control tokens are always kept, so any text can still be written and replies
+         still end; added words (Qwen3.5-Kazakh's) are chosen by frequency.
 SELECTION is a comma-separated list of q, k, v, o, gate, up, down or all, each optionally
          with layers :N or :FIRST-LAST (from 0), e.g. gate,up or all:2-25,down
 inspect  summarises a checkpoint or an .rglm file; --tensors lists every tensor.
@@ -85,12 +86,13 @@ perplexity measures how well a model predicts a text: the text is cut into windo
          --context tokens (default 256), each predicted from its own start; reports
          the mean negative log-likelihood (nats) and exp of it. --max-tokens limits
          the tokens scored (default all).
-eval     asks every question of a JSONL file (one new conversation each, greedy, no
-         thinking) and counts the correct replies: a reply must contain one of the
+eval     asks every question of a JSONL file (one new conversation each, greedy unless
+         --temperature is given, no thinking) and counts the correct replies: a reply must contain one of the
          item's \"answers\" (at the start of a word, any case) and none of its \"reject\"
          words. Also counts the replies in Kazakh (see examples/kk_eval.jsonl).
          --system TEXT (default: a short Kazakh instruction; \"\" for none)
          --tokens N: most tokens per reply (default 64); --verbose prints whole replies
+         --temperature F (default 0, greedy), --top-k N, --top-p F, --seed N: sampling
 generate runs a Qwen3 model and prints the text as it is produced.
          --chat wraps the prompt as a user message; --think lets the model reason first
          --tokens N (default 200); --temperature 0 (default) is greedy;
@@ -105,6 +107,8 @@ chat     holds a conversation: reads messages from standard input, one per line 
          sampling: from the model's generation_config.json, or else temperature 0.7,
          top-k 20, top-p 0.8; --temperature 0 is greedy, --top-k 0 removes the limit
          --repeat-penalty F over the last --repeat-window N (default 256) reply tokens
+         --presence-penalty F: subtracted from the logit of every token already in the
+         reply (default 1, 0 = none; Qwen3.5-Kazakh's authors use 1.5 with temperature 1)
          --template: needed only if the model's own chat template is not recognised
 finetune trains a LoRA adapter; the model itself stays as it is. --data is JSON or JSONL with
          instruction/input/output, messages, or text records. The run is saved to
@@ -280,6 +284,12 @@ pub struct EvalArgs {
     pub tokens: usize,
     /// Repetition penalty (1 = none).
     pub repeat_penalty: f64,
+    /// Presence penalty (0 = none).
+    pub presence_penalty: f64,
+    /// Sampling settings (greedy by default).
+    pub sampler: Sampler,
+    /// Random seed for sampling.
+    pub seed: u64,
     /// Matrix threads.
     pub threads: usize,
     /// LoRA adapter to apply.
@@ -300,6 +310,9 @@ impl EvalArgs {
             template: None,
             tokens: 64,
             repeat_penalty: 1.0,
+            presence_penalty: 0.0,
+            sampler: Sampler::greedy(),
+            seed: 0,
             threads: rust_math::parallel::DEFAULT_THREADS,
             adapter: None,
             vocab: None,
@@ -358,6 +371,8 @@ pub struct ChatArgs {
     pub repeat_penalty: Option<f64>,
     /// Reply tokens the penalty looks at.
     pub repeat_window: usize,
+    /// Presence penalty over the whole reply (0 = none; default 1).
+    pub presence_penalty: f64,
     /// Random seed.
     pub seed: u64,
     /// Matrix threads.
@@ -383,6 +398,7 @@ impl ChatArgs {
             top_p: None,
             repeat_penalty: None,
             repeat_window: 256,
+            presence_penalty: 1.0,
             seed: 0,
             threads: rust_math::parallel::DEFAULT_THREADS,
             adapter: None,
@@ -653,6 +669,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--top-p" => a.top_p = Some(number(value()?)?),
                     "--repeat-penalty" => a.repeat_penalty = Some(number(value()?)?),
                     "--repeat-window" => a.repeat_window = count(value()?)?,
+                    "--presence-penalty" => a.presence_penalty = number(value()?)?,
                     "--threads" => a.threads = count(value()?)?,
                     "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
                     "--vocab" => a.vocab = Some(PathBuf::from(value()?)),
@@ -666,6 +683,9 @@ pub fn parse(args: &[String]) -> Result<Command> {
             sampler.validate().map_err(|e| Error::Config(e.to_string()))?;
             if !(penalty.is_finite() && penalty > 0.0) {
                 return Err(Error::Config(format!("--repeat-penalty must be positive, not {penalty}")));
+            }
+            if !a.presence_penalty.is_finite() {
+                return Err(Error::Config(format!("--presence-penalty must be finite, not {}", a.presence_penalty)));
             }
             if a.tokens == 0 || a.context <= a.tokens {
                 return Err(Error::Config("--tokens must be at least 1 and less than --context".into()));
@@ -711,6 +731,11 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--template" => a.template = Some(ChatTemplate::from_name(&value()?)?),
                     "--tokens" => a.tokens = count(value()?)?,
                     "--repeat-penalty" => a.repeat_penalty = number(value()?)?,
+                    "--presence-penalty" => a.presence_penalty = number(value()?)?,
+                    "--temperature" => a.sampler.temperature = number(value()?)?,
+                    "--top-k" => a.sampler.top_k = Some(count(value()?)?).filter(|&k| k > 0),
+                    "--top-p" => a.sampler.top_p = Some(number(value()?)?),
+                    "--seed" => a.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
                     "--threads" => a.threads = count(value()?)?,
                     "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
                     "--vocab" => a.vocab = Some(PathBuf::from(value()?)),
@@ -726,6 +751,10 @@ pub fn parse(args: &[String]) -> Result<Command> {
             if !(a.repeat_penalty.is_finite() && a.repeat_penalty > 0.0) {
                 return Err(Error::Config(format!("--repeat-penalty must be positive, not {}", a.repeat_penalty)));
             }
+            if !a.presence_penalty.is_finite() {
+                return Err(Error::Config(format!("--presence-penalty must be finite, not {}", a.presence_penalty)));
+            }
+            a.sampler.validate().map_err(|e| Error::Config(e.to_string()))?;
             Ok(Command::Eval(a))
         }
         "finetune" => {
@@ -1148,14 +1177,27 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
         think: false,
         max_reply: a.tokens,
         context,
-        sampler: Sampler::greedy(),
+        sampler: a.sampler,
         repetition_penalty: a.repeat_penalty as f32,
         penalty_window: a.tokens,
+        presence_penalty: a.presence_penalty as f32,
         stops: generation_config(&file)?.stop_tokens(&tok),
-        seed: 0,
+        seed: a.seed,
     };
     let mut session = ChatSession::new(&model, &tok, options)?;
-    writeln!(out, "{} questions; loaded in {:.1?}; {} threads; {template:?} template", items.len(), start.elapsed(), rust_math::parallel::effective_threads())?;
+    let s = &a.sampler;
+    writeln!(
+        out,
+        "{} questions; loaded in {:.1?}; {} threads; {template:?} template; temperature {}, top-k {}, top-p {}, presence penalty {}, seed {}",
+        items.len(),
+        start.elapsed(),
+        rust_math::parallel::effective_threads(),
+        s.temperature,
+        s.top_k.unwrap_or(0),
+        s.top_p.unwrap_or(1.0),
+        a.presence_penalty,
+        a.seed
+    )?;
     let start = std::time::Instant::now();
     let mut tally = Tally::default();
     for (n, item) in items.iter().enumerate() {
@@ -1218,17 +1260,19 @@ pub fn chat(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write) -> Resul
         sampler,
         repetition_penalty,
         penalty_window: a.repeat_window,
+        presence_penalty: a.presence_penalty as f32,
         stops: config.stop_tokens(&tok),
         seed: a.seed,
     };
     let mut session = ChatSession::new(&model, &tok, options)?;
     eprintln!(
-        "[loaded in {:.1?}; {} threads; {template:?} template; temperature {}, top-k {}, top-p {}, repeat penalty {repetition_penalty}; /help]",
+        "[loaded in {:.1?}; {} threads; {template:?} template; temperature {}, top-k {}, top-p {}, repeat penalty {repetition_penalty}, presence penalty {}; /help]",
         start.elapsed(),
         rust_math::parallel::effective_threads(),
         sampler.temperature,
         sampler.top_k.unwrap_or(0),
-        sampler.top_p.unwrap_or(1.0)
+        sampler.top_p.unwrap_or(1.0),
+        a.presence_penalty
     );
     loop {
         write!(out, "> ")?;

@@ -34,6 +34,8 @@ rustllm chat --model qwen3.5-4b-q4.rglm --threads 2
 | генерация, таңба/с | 18 | **21** | 11 |
 | файл | 4.8 ГБ | 3.0 ГБ | 1.95 ГБ |
 
+**`--vocab` (v0.12.1):** `rustllm vocab --coverage 0.999` (kk/ru/en корпусы) 264K-ның 60 863 токенін қалдырады. Генерация Q4 +16% (5.8 токен/с), Q8 +13% (4.35), `eval` Q4 127/141 (сөздіксіз 126). Басқа мақалаларда сөздіктен тыс токендер: kk ≈ 0.1%, en 2.7%.
+
 ## v0.11.0 — Llama архитектурасы
 
 ```sh
@@ -68,7 +70,7 @@ rustllm vocab --model qwen3-1.7b-mix-kk.rglm --file kk.txt --file ru.txt --file 
 rustllm chat --model qwen3-1.7b-mix-kk.rglm --vocab vocab.json --threads 4
 ```
 
-- **`vocab`**: корпустағы токендерді санап, жиілерін `--size N`-ге дейін немесе `--coverage F` қамтуға дейін алады. 256 байт-токен мен барлық added токен (`<|im_end|>`, `<think>` …) **әрқашан** қалады: кез келген мәтінді байтпен әлі де жазуға болады, жауаптар әлі де аяқталады.
+- **`vocab`**: корпустағы токендерді санап, жиілерін `--size N`-ге дейін немесе `--coverage F` қамтуға дейін алады. 256 байт-токен мен басқару токендері (`<|im_end|>`, `<think>` …: special немесе `normalized: false` added токендер) **әрқашан** қалады: кез келген мәтінді байтпен әлі де жазуға болады, жауаптар әлі де аяқталады. Added *сөздер* (`normalized`, мысалы Qwen3.5-Kazakh-тың 16 000 қазақ сөзі) жиілігі бойынша таңдалады (v0.12.1).
 - **`--vocab FILE`** (`generate`, `chat`, `perplexity`, `eval`): `Qwen3::set_output_vocab` шығыс кестесінің тек таңдалған жолдарын көбейтеді, басқа logits — `−∞`. Кіріс embedding пен токенизатор өзгермейді. Бір токенде logits толық кестемен **бит-бітімен** бірдей (тест), prompt (GEMM) — дөңгелектеу шегінде. Файл қайта жазылмайды.
 - `perplexity --vocab` сөздіктен тыс токендерді бағаламайды, бірақ санын айтады.
 
@@ -138,7 +140,7 @@ rustllm eval --model models/qwen3-1.7b-q8.rglm --file crates/rust-llm/examples/k
 rustllm eval --model … --adapter models/lora/kk-1.7b.lora --file … --verbose   # толық жауаптар
 ```
 
-- **`eval`**: JSONL сұрақтар (`category`, `question`, `answers`, міндетті емес `reject` пен `kazakh`). Әр сұрақ жаңа сөйлесуде қойылады (greedy, thinking-сіз, әдепкі system prompt қазақша).
+- **`eval`**: JSONL сұрақтар (`category`, `question`, `answers`, міндетті емес `reject` пен `kazakh`). Әр сұрақ жаңа сөйлесуде қойылады (greedy, thinking-сіз, әдепкі system prompt қазақша). v0.12.1: `--temperature`, `--top-k`, `--top-p`, `--seed` (sampling баптауларын салыстыру үшін) және `--presence-penalty`.
 - Жауап дұрыс саналады, егер онда `answers`-тің біреуі сөздің басынан кездессе (бас-кішісі ескерілмейді, жалғау рұқсат) және `reject`-тің ешқайсысы кездеспесе. Санның артынан цифр келмеуі керек (`12` ≠ `120`).
 - Тіл: жауапта `ә ғ қ ң ө ұ ү һ і` әріптерінің бірі болуы керек, ал украин әріптері (`ї є ґ`) мен араб жазуы болмауы керек. Әріпсіз жауаптар (`42`) саналмайды.
 - `examples/kk_eval.jsonl`: 41 сұрақ (география, тарих, есеп, аударма, ғылым, тіл). Тест мынаны тексереді: жауап сөзі сұрақтың өзінде кездеспеуі керек, яғни сұрақты қайталаған жауап өтіп кетпейді.
@@ -204,7 +206,7 @@ rustllm chat --model … --tokens 150 < crates/rust-llm/examples/kk_questions.tx
 ```
 
 - **`session::ChatSession`**: көп кезекті әңгіме. Prompt әр кезекте шаблон бойынша қайта құрылады, ал KV cache-тің ортақ басы қайта есептелмейді (`KvCache::truncate`). Cache-сіз толық есептеумен greedy жауаптары бірдей (тест). Контекст толса, ең ескі сұрақ-жауаптар алынады, ал system хабарламасы қалады.
-- **`generation`**: `generation_config.json` (temperature, top-k/p, penalty, eos) және repetition penalty. Penalty тек ағымдағы жауаптың соңғы `--repeat-window` токеніне қолданылады (transformers бүкіл prompt-ты қосады).
+- **`generation`**: `generation_config.json` (temperature, top-k/p, penalty, eos) және repetition penalty. Penalty тек ағымдағы жауаптың соңғы `--repeat-window` токеніне қолданылады (transformers бүкіл prompt-ты қосады). v0.12.1: `--presence-penalty F` (`chat`, `eval`) — vLLM-дегідей, жауапта бұрын шыққан әр токеннің logit-інен F алынады (бір рет, терезесіз, prompt есептелмейді); Qwen3.5-Kazakh авторлары T = 1 және 1.5 қолданған. `eval` торы (Q4 + `--vocab`, 2 seed): greedy 127 (p1.5: 130), T 0.7 ≈ 126.5 (presence 0 және 1 бірдей), T 1 ≈ 123; thinking-сіз чатқа `--temperature 0.7 --top-p 0.8` ұсынылады; `chat`-та presence әдепкі 1 (`--presence-penalty 0` өшіреді), `eval`-да 0.
 - **`tokenizer::chat::ChatTemplate`**: Qwen3 және farabi шаблондары. Әрқайсысы jinja2-мен 30 жағдайда сәйкес. Шаблон мәтіні бойынша танылады, белгісізі — қате (`--template qwen3|farabi`). `encode` тек шаблонның өз control токендерін таниды, сондықтан хабарлама ішіндегі `<|im_end|>` кезекті жаба алмайды.
 - **`rustllm chat`**: ағынды шығару, `/clear`, `/help`, `/exit`, `\` арқылы көп жолды хабарлама. `convert` енді `chat_template.jinja`-ны да сақтайды.
 

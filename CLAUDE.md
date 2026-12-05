@@ -89,8 +89,8 @@ v0.1.0 deliberately had no arithmetic.
   wiki text: Q4 +15.0% → calibrated +8.5%; calibrated `all:4-23` +0.4% vs Q8 at 1.44 GB.
   Re-quantising from Q8 equals Q4 from bf16, so the phone needs no original checkpoint.
 - `rust-llm` v0.10.0 / `rust-math` v0.20.0 (`select_rows`): `vocab` (`TokenCounts`, `choose`,
-  `OutputVocab`), `Qwen3::set_output_vocab`, `rustllm vocab`, `--vocab FILE`. Single-byte and added
-  tokens are always kept. Phone: Kazakh wiki uses only 1684 token ids; generation +20–23%. Russian
+  `OutputVocab`), `Qwen3::set_output_vocab`, `rustllm vocab`, `--vocab FILE`. Single-byte and control
+  tokens are always kept (since v0.12.1 normalized added *words* compete by frequency). Phone: Kazakh wiki uses only 1684 token ids; generation +20–23%. Russian
   and English need their own corpus (47% outside).
 - Fedora ran v0.10.0 on 2026-12-05: all checks clean (also the ignored real-model tests). A mixed
   vocabulary (kk wiki + kk-instruct + ru/en wiki, `data/mix/`, `data/extract_lang.py`) at
@@ -102,11 +102,15 @@ v0.1.0 deliberately had no arithmetic.
   pre-tokenizer, BOS via `Tokenizer::bos_token`/`encode_document`, `ChatTemplate::Llama3` with today's
   date). Llama-3.2-1B-Instruct (`models/hf/`, from the ungated `unsloth/` mirror) matches numpy f64 to
   2.3e-5. It is better than Qwen3 in English but weaker than Qwen3-0.6B in Kazakh (per-character NLL).
-- `rust-llm` v0.12.0 (L6): Qwen3.5 hybrid (`Architecture::Qwen35`: Gated DeltaNet + gated attention,
+- `rust-llm` v0.12.0 (L6), v0.12.1 (`--vocab` for it): Qwen3.5 hybrid (`Architecture::Qwen35`: Gated DeltaNet + gated attention,
   partial RoPE), state-saving `KvCache`, normalized added tokens, `ChatTemplate::Qwen35`.
   `issai/Qwen3.5-4B-Kazakh` (`models/hf/`, `models/qwen3.5-4b-{q8,q4}.rglm`, slice `models/qwen3.5-slice8.rglm`)
   matches numpy f64 (8 layers bf16: 1.4e-5). Fedora: Kazakh NLL/char 0.595 (Qwen3-1.7B 1.244), `eval`
   130/141 (Q4 126), 3.9/4.8 tokens/s Q8/Q4 = 18/21 chars/s. The best Kazakh model so far; Fedora only.
+  `--vocab` (`data/mix/vocab_q35_0.999.json`, 60 863 of 264 077): Q4 +16%, Q8 +13%, `eval` Q4 127/141.
+  v0.12.1 `--presence-penalty` (vLLM semantics; the authors use 1.5 at T = 1): stops chat loops.
+  `eval` sampling grid (Q4 + vocab, 2 seeds): greedy 127 (p1.5: 130), T 0.7 ≈ 126.5 with or without
+  presence 1, T 1 ≈ 123. Recommended chat: `--temperature 0.7 --top-p 0.8`; `chat` defaults to presence 1 (eval stays 0).
 - `examples/kk_eval_test.jsonl` (141, the first 41 = `kk_eval.jsonl`; measure only) and
   `kk_eval_dev.jsonl` (48; for training). Phone, 1.7B Q8: test 51/141, Kazakh 122/122. The user is
   checking the facts of the 148 new questions.
@@ -243,8 +247,8 @@ The user works on two machines.
 - `examples/kk_eval.jsonl` is a benchmark: changing a question changes the scores, so note it in
   SPEC. An answer or reject word must never appear in its own question (`eval_test` checks it),
   else echoing the question would pass.
-- A limited output vocabulary sets other logits to `−∞`: samplers, the repetition penalty and
-  `perplexity` (skips and counts such targets) must keep handling `−∞`.
+- A limited output vocabulary sets other logits to `−∞`: samplers, the repetition and presence
+  penalties and `perplexity` (skips and counts such targets) must keep handling `−∞`.
 - `ChatSession` keeps `cached` equal to the tokens in the KV cache, also after errors.
 - Qwen3.5's DeltaNet state cannot be cut back token by token: `KvCache::truncate` returns how
   much it kept (the last state saved after a multi-token call, or 0). Callers must feed again

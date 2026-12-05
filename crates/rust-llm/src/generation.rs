@@ -1,5 +1,5 @@
 //! Generation settings: a model's `generation_config.json`, stop tokens, and the
-//! repetition penalty.
+//! repetition and presence penalties.
 
 use rust_gpt::dataset::json::{self, Json};
 
@@ -89,6 +89,24 @@ pub fn penalize_repetition(logits: &mut [f32], seen: &[u32], penalty: f32) {
     for id in ids {
         if let Some(l) = logits.get_mut(id as usize) {
             *l = if *l > 0.0 { *l / penalty } else { *l * penalty };
+        }
+    }
+}
+
+/// Subtracts `penalty` from the logit of every token in `seen`, once however often it occurs
+/// (OpenAI's and vLLM's `presence_penalty`; 0 = none, negative values favour repeats). A
+/// logit of −∞ (outside a limited output vocabulary) stays −∞; ids outside `logits` are
+/// ignored.
+pub fn penalize_presence(logits: &mut [f32], seen: &[u32], penalty: f32) {
+    if penalty == 0.0 {
+        return;
+    }
+    let mut ids = seen.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        if let Some(l) = logits.get_mut(id as usize) {
+            *l -= penalty;
         }
     }
 }

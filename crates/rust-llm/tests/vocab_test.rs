@@ -101,6 +101,34 @@ fn chooses_frequent_tokens() {
     }
 }
 
+/// Added *words* (normalized, not special: Qwen3.5-Kazakh's 16 000 Kazakh words) are ordinary
+/// vocabulary, chosen by frequency; only control tokens are always kept.
+#[test]
+fn added_words_are_chosen_by_frequency() {
+    let mut spec = Spec::new();
+    spec.added = concat!(
+        r#"[{"id":261,"content":"<|im_start|>","special":true,"normalized":false},{"id":262,"content":"<think>","special":false},"#,
+        r#"{"id":263,"content":"wor","special":false,"normalized":true},{"id":264,"content":"bye","special":false,"normalized":true},"#,
+        r#"{"id":265,"content":"<sp>","special":true,"normalized":true}]"#
+    )
+    .into();
+    let tok = spec.load().unwrap();
+    let mut counts = TokenCounts::new(tok.len());
+    counts.add_text(&tok, "world world aa");
+    assert_eq!((counts.count(263), counts.count(264), counts.count(260)), (2, 0, 1));
+    // bytes, <|im_start|>, <think> (raw-text match) and <sp> (special); not the words
+    let required = 259;
+    let v = choose(&tok, &counts, Limit::Size(required)).unwrap();
+    assert_eq!(v.ids.len(), required);
+    assert!(v.ids.contains(&261) && v.ids.contains(&262) && v.ids.contains(&265));
+    assert!(!v.ids.contains(&263) && !v.ids.contains(&264));
+    // the frequent word comes first; the unseen one never
+    let v = choose(&tok, &counts, Limit::Size(required + 1)).unwrap();
+    assert!(v.ids.contains(&263) && !v.ids.contains(&260), "{:?}", &v.ids[256..]);
+    let all = choose(&tok, &counts, Limit::Coverage(1.0)).unwrap();
+    assert!(all.ids.contains(&263) && all.ids.contains(&260) && !all.ids.contains(&264));
+}
+
 #[test]
 fn vocab_files() {
     let dir = TempDir::new("vocab-file");

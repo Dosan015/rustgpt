@@ -1,4 +1,4 @@
-use rust_llm::generation::{penalize_repetition, GenerationConfig};
+use rust_llm::generation::{penalize_presence, penalize_repetition, GenerationConfig};
 use rust_llm::Error;
 
 mod common;
@@ -53,5 +53,19 @@ fn repetition_penalty() {
     assert_eq!(l, [1.0, -2.0, 0.0, 3.0], "once per token, unknown ids ignored");
     let mut l = original;
     penalize_repetition(&mut l, &[0, 1], 1.0);
+    assert_eq!(l, original);
+}
+
+#[test]
+fn presence_penalty() {
+    let original = [2.0f32, -1.0, 0.0, 3.0, f32::NEG_INFINITY];
+    let mut l = original;
+    penalize_presence(&mut l, &[0, 1, 0, 2, 4, 99], 1.5);
+    assert_eq!(l, [0.5, -2.5, -1.5, 3.0, f32::NEG_INFINITY], "once per token, −∞ stays, unknown ids ignored");
+    let mut l = original;
+    penalize_presence(&mut l, &[3], -1.0);
+    assert_eq!(l[3], 4.0, "a negative penalty favours repeats");
+    let mut l = original;
+    penalize_presence(&mut l, &[0, 1], 0.0);
     assert_eq!(l, original);
 }

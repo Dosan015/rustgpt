@@ -100,6 +100,42 @@ fn quantised_generation_agrees_with_quantised_prefill() {
     assert!(gap < 1.0, "{gap}");
 }
 
+/// A limited output vocabulary (`--vocab`) on the hybrid: kept ids as before, others −∞.
+#[test]
+fn output_vocabulary() {
+    let prompt = prompt();
+    for target in [Target::F32, Target::Q8] {
+        let dir = TempDir::new("qwen35-vocab");
+        let mut model = tiny(&dir, target);
+        let v = model.config().vocab_size;
+        let kept: Vec<u32> = vec![0, 3, 17, (v / 2) as u32, (v - 1) as u32];
+        let full = model.forward_all(&prompt, &mut model.new_cache()).unwrap();
+        let mut cache = model.new_cache();
+        model.forward(&prompt[..10], &mut cache).unwrap();
+        let full_step = model.forward(&prompt[10..11], &mut cache).unwrap();
+
+        model.set_output_vocab(Some(&kept)).unwrap();
+        let limited = model.forward_all(&prompt, &mut model.new_cache()).unwrap();
+        for (row_f, row_l) in full.chunks_exact(v).zip(limited.chunks_exact(v)) {
+            for (id, (&f, &l)) in row_f.iter().zip(row_l).enumerate() {
+                if kept.contains(&(id as u32)) {
+                    assert!((f - l).abs() <= 1e-5 * f.abs().max(1.0), "{target:?} {id}: {f} vs {l}");
+                } else {
+                    assert_eq!(l, f32::NEG_INFINITY, "{target:?} {id}");
+                }
+            }
+        }
+        let mut cache = model.new_cache();
+        model.forward(&prompt[..10], &mut cache).unwrap();
+        let step = model.forward(&prompt[10..11], &mut cache).unwrap();
+        for &id in &kept {
+            assert_eq!(step[id as usize].to_bits(), full_step[id as usize].to_bits(), "{target:?}: one token is exact");
+        }
+        model.set_output_vocab(None).unwrap();
+        assert_eq!(model.forward_all(&prompt, &mut model.new_cache()).unwrap(), full);
+    }
+}
+
 #[test]
 fn truncate_goes_back_to_a_saved_state() {
     let dir = TempDir::new("qwen35-truncate");

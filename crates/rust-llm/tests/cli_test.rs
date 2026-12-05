@@ -339,9 +339,11 @@ fn parses_chat() {
     use rust_llm::tokenizer::chat::ChatTemplate;
     let Command::Chat(a) = parse(&args("chat --model m.rglm")).unwrap() else { panic!() };
     assert_eq!(a, ChatArgs::new("m.rglm"));
-    assert_eq!((a.tokens, a.context, a.repeat_window, a.think), (512, 2048, 256, false));
+    assert_eq!((a.tokens, a.context, a.repeat_window, a.presence_penalty, a.think), (512, 2048, 256, 1.0, false));
+    let Command::Chat(a) = parse(&args("chat --model m --presence-penalty 0")).unwrap() else { panic!() };
+    assert_eq!(a.presence_penalty, 0.0, "0 turns it off");
     let cmd = "chat --model m --system Be-kind --think --template farabi --tokens 9 --context 99 --temperature 0.5 \
-               --top-k 0 --top-p 0.9 --repeat-penalty 1.1 --repeat-window 64 --seed 3 --threads 4";
+               --top-k 0 --top-p 0.9 --repeat-penalty 1.1 --repeat-window 64 --presence-penalty 1.5 --seed 3 --threads 4";
     let Command::Chat(a) = parse(&args(cmd)).unwrap() else { panic!() };
     let expected = ChatArgs {
         system: Some("Be-kind".into()),
@@ -354,6 +356,7 @@ fn parses_chat() {
         top_p: Some(0.9),
         repeat_penalty: Some(1.1),
         repeat_window: 64,
+        presence_penalty: 1.5,
         seed: 3,
         threads: 4,
         ..ChatArgs::new("m")
@@ -378,6 +381,8 @@ fn parses_chat() {
         ("chat --model m --temperature -1", "temperature"),
         ("chat --model m --top-p 2", "top_p"),
         ("chat --model m --repeat-penalty 0", "positive"),
+        ("chat --model m --presence-penalty x", "number"),
+        ("chat --model m --presence-penalty inf", "finite"),
         ("chat --model m --tokens 0", "at least 1"),
         ("chat --model m --tokens 50 --context 50", "less than"),
     ] {
@@ -523,14 +528,19 @@ fn parses_eval() {
     use rust_llm::tokenizer::chat::ChatTemplate;
     let Command::Eval(a) = parse(&args("eval --model m --file q.jsonl")).unwrap() else { panic!() };
     assert_eq!(a, EvalArgs::new("m", "q.jsonl"));
-    assert_eq!((a.system.as_str(), a.tokens, a.repeat_penalty, a.verbose), (EVAL_SYSTEM, 64, 1.0, false));
-    let cmd = "eval --model m --file f --system Be-brief --template farabi --tokens 9 --repeat-penalty 1.1 --threads 4 --adapter a --verbose";
+    assert_eq!((a.system.as_str(), a.tokens, a.repeat_penalty, a.presence_penalty, a.verbose), (EVAL_SYSTEM, 64, 1.0, 0.0, false));
+    assert_eq!((a.sampler, a.seed), (rust_gpt::sampling::Sampler::greedy(), 0));
+    let cmd = "eval --model m --file f --system Be-brief --template farabi --tokens 9 --repeat-penalty 1.1 --presence-penalty -0.5 \
+               --temperature 0.7 --top-k 0 --top-p 0.8 --seed 5 --threads 4 --adapter a --verbose";
     let Command::Eval(a) = parse(&args(cmd)).unwrap() else { panic!() };
     let expected = EvalArgs {
         system: "Be-brief".into(),
         template: Some(ChatTemplate::Farabi),
         tokens: 9,
         repeat_penalty: 1.1,
+        presence_penalty: -0.5,
+        sampler: rust_gpt::sampling::Sampler { temperature: 0.7, top_k: None, top_p: Some(0.8) },
+        seed: 5,
         threads: 4,
         adapter: Some("a".into()),
         verbose: true,
@@ -550,6 +560,10 @@ fn parses_eval() {
         ("eval --model m --file f --repeat-penalty x", "number"),
         ("eval --model m --file f --repeat-penalty 0", "positive"),
         ("eval --model m --file f --repeat-penalty NaN", "positive"),
+        ("eval --model m --file f --presence-penalty NaN", "finite"),
+        ("eval --model m --file f --temperature -1", "temperature"),
+        ("eval --model m --file f --top-p 2", "top_p"),
+        ("eval --model m --file f --seed x", "whole number"),
     ] {
         assert!(config_error(cmd).contains(needle), "{cmd}");
     }

@@ -7,7 +7,7 @@ use rust_gpt::sampling::Sampler;
 use rust_gpt::tokenizer::Utf8Stream;
 use rust_math::Rng;
 
-use crate::generation::penalize_repetition;
+use crate::generation::{penalize_presence, penalize_repetition};
 use crate::qwen3::{KvCache, Qwen3};
 use crate::tokenizer::chat::{ChatTemplate, Message, Role};
 use crate::tokenizer::Tokenizer;
@@ -34,6 +34,10 @@ pub struct ChatOptions {
     pub repetition_penalty: f32,
     /// See `repetition_penalty`.
     pub penalty_window: usize,
+    /// Subtracted from the logit of every token already in the current reply (0 = none),
+    /// after the repetition penalty and before sampling, as vLLM's `presence_penalty`: the
+    /// whole reply counts (reasoning included), no window, the prompt does not.
+    pub presence_penalty: f32,
     /// Tokens that end a reply.
     pub stops: Vec<u32>,
     /// Random seed.
@@ -87,7 +91,8 @@ impl<'a> ChatSession<'a> {
     ///
     /// # Errors
     /// [`Error::Config`] if the tokenizer has more tokens than the model, or the options
-    /// are invalid: sampler settings, a penalty that is not positive, `max_reply = 0`,
+    /// are invalid: sampler settings, a repetition penalty that is not positive, a presence
+    /// penalty that is not finite, `max_reply = 0`,
     /// `context ≤ max_reply`, or a context longer than the model supports.
     pub fn new(model: &'a Qwen3, tok: &'a Tokenizer, options: ChatOptions) -> Result<Self> {
         let c = model.config();
@@ -97,6 +102,9 @@ impl<'a> ChatSession<'a> {
         options.sampler.validate().map_err(|e| Error::Config(e.to_string()))?;
         if !(options.repetition_penalty.is_finite() && options.repetition_penalty > 0.0) {
             return Err(Error::Config(format!("the repetition penalty must be positive, not {}", options.repetition_penalty)));
+        }
+        if !options.presence_penalty.is_finite() {
+            return Err(Error::Config(format!("the presence penalty must be finite, not {}", options.presence_penalty)));
         }
         if options.max_reply == 0 || options.context <= options.max_reply {
             return Err(Error::Config(format!(
@@ -181,6 +189,7 @@ impl<'a> ChatSession<'a> {
             let logits_now = &mut logits[..self.tok.len()];
             let recent = &produced[produced.len().saturating_sub(self.options.penalty_window)..];
             penalize_repetition(logits_now, recent, self.options.repetition_penalty);
+            penalize_presence(logits_now, &produced, self.options.presence_penalty);
             let next = self.options.sampler.sample(logits_now, &mut self.rng).map_err(|e| Error::Config(e.to_string()))? as u32;
             if self.options.stops.contains(&next) {
                 break Finish::Stop;

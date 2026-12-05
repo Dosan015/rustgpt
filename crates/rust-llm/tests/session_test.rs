@@ -6,6 +6,7 @@ use common::TempDir;
 use rust_gpt::sampling::Sampler;
 use rust_llm::checkpoint::Checkpoint;
 use rust_llm::convert::{convert, Options};
+use rust_llm::generation::penalize_presence;
 use rust_llm::qwen3::Qwen3;
 use rust_llm::rglm::Rglm;
 use rust_llm::session::{ChatOptions, ChatSession, Finish, Reply};
@@ -37,6 +38,7 @@ fn options() -> ChatOptions {
         sampler: Sampler::greedy(),
         repetition_penalty: 1.0,
         penalty_window: 256,
+        presence_penalty: 0.0,
         stops: Vec::new(),
         seed: 1,
     }
@@ -110,6 +112,33 @@ fn stops_and_penalties() {
     assert_ne!(r.text, say(&mut plain, "hello").text);
     let mut off = ChatSession::new(&model, &tok, ChatOptions { penalty_window: 0, max_reply: 12, ..strong }).unwrap();
     assert_eq!(say(&mut off, "hello").text, text);
+    // the presence penalty is the reference loop: greedy over penalised logits, whole reply
+    let present = ChatOptions { presence_penalty: 1e6, penalty_window: 0, max_reply: 40, ..options() };
+    let r = say(&mut ChatSession::new(&model, &tok, present).unwrap(), "hello");
+    let messages = [Message::new(Role::System, "be kind"), Message::new(Role::User, "hello")];
+    let prompt = ChatTemplate::Qwen3.encode(&tok, &messages, true, false);
+    let mut cache = model.new_cache();
+    let mut logits = model.forward(&prompt, &mut cache).unwrap();
+    let mut produced = Vec::new();
+    let mut rng = rust_math::random::Rng::new(1);
+    for _ in 0..40 {
+        let l = &mut logits[..tok.len()];
+        penalize_presence(l, &produced, 1e6);
+        let next = Sampler::greedy().sample(l, &mut rng).unwrap() as u32;
+        produced.push(next);
+        logits = model.forward(&[next], &mut cache).unwrap();
+    }
+    let mut distinct = produced.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 40, "never repeats: {produced:?}");
+    let bytes: Vec<u8> = produced.iter().flat_map(|&t| tok.token_bytes(t).unwrap().to_vec()).collect();
+    assert_eq!((r.tokens, r.text.as_str()), (40, String::from_utf8_lossy(&bytes).as_ref()));
+    assert_ne!(r.text, say(&mut ChatSession::new(&model, &tok, ChatOptions { max_reply: 40, ..options() }).unwrap(), "hello").text);
+    for bad in [f32::NAN, f32::INFINITY] {
+        let e = ChatSession::new(&model, &tok, ChatOptions { presence_penalty: bad, ..options() }).err().unwrap();
+        assert!(matches!(e, rust_llm::Error::Config(m) if m.contains("presence penalty")));
+    }
     // sampling is reproducible
     let sampled = ChatOptions { sampler: Sampler::temperature(1.0), think: true, ..options() };
     let run = || say(&mut ChatSession::new(&model, &tok, sampled.clone()).unwrap(), "hello").text;
