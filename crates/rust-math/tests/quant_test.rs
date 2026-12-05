@@ -266,3 +266,40 @@ fn weighted_q4_errors() {
     nan[0] = f32::NAN;
     assert!(matches!(quantize_q4_weighted(&nan, &[1.0; BLOCK], &mut p, &mut s), Err(MathError::InvalidArgument { .. })));
 }
+
+#[test]
+fn selects_rows() {
+    use rust_math::quant::Q4Matrix;
+    let (rows, cols) = (5, 2 * BLOCK);
+    let v = random(rows * cols, 21, 2.0);
+    let (q8, q4) = (Q8Matrix::quantize(&v, rows, cols).unwrap(), Q4Matrix::quantize(&v, rows, cols).unwrap());
+    let pick = [4, 0, 4, 2];
+    let (s8, s4) = (q8.select_rows(&pick).unwrap(), q4.select_rows(&pick).unwrap());
+    assert_eq!((s8.rows(), s8.cols(), s4.rows(), s4.cols()), (4, cols, 4, cols));
+    let (mut a, mut b) = (vec![0.0; cols], vec![0.0; cols]);
+    for (k, &r) in pick.iter().enumerate() {
+        q8.dequantize_row(r, &mut a).unwrap();
+        s8.dequantize_row(k, &mut b).unwrap();
+        assert_eq!(a, b);
+        q4.dequantize_row(r, &mut a).unwrap();
+        s4.dequantize_row(k, &mut b).unwrap();
+        assert_eq!(a, b);
+    }
+    // the same products, bit for bit
+    let x = random(cols, 22, 1.0);
+    let (mut xq, mut xs) = (Vec::new(), Vec::new());
+    quantize_q8(&x, &mut xq, &mut xs).unwrap();
+    let (mut full, mut part) = (vec![0.0; rows], vec![0.0; 4]);
+    q4.matvec_rows(0, &xq, &xs, &mut full).unwrap();
+    s4.matvec_rows(0, &xq, &xs, &mut part).unwrap();
+    assert_eq!(part, pick.map(|r| full[r]));
+    q8.matvec_rows(0, &xq, &xs, &mut full).unwrap();
+    s8.matvec_rows(0, &xq, &xs, &mut part).unwrap();
+    assert_eq!(part, pick.map(|r| full[r]));
+    // errors
+    assert_eq!(q8.select_rows(&[]), Err(MathError::EmptyTensor));
+    assert_eq!(q4.select_rows(&[]), Err(MathError::EmptyTensor));
+    let oob = MathError::OutOfBounds { index: vec![5], shape: rust_math::Shape::Matrix(rows, cols) };
+    assert_eq!(q8.select_rows(&[0, 5]), Err(oob.clone()));
+    assert_eq!(q4.select_rows(&[5]), Err(oob));
+}

@@ -4,6 +4,8 @@ use rust_llm::eval::{contains_word, is_kazakh, parse_items, EvalItem, Tally, Ver
 use rust_llm::Error;
 
 const KK_EVAL: &str = include_str!("../examples/kk_eval.jsonl");
+const KK_EVAL_TEST: &str = include_str!("../examples/kk_eval_test.jsonl");
+const KK_EVAL_DEV: &str = include_str!("../examples/kk_eval_dev.jsonl");
 
 fn item(answers: &[&str], reject: &[&str], kazakh: bool) -> EvalItem {
     EvalItem {
@@ -151,4 +153,25 @@ fn the_kazakh_question_set() {
     let names: Vec<&str> = t.categories.iter().map(|(c, ..)| c.as_str()).collect();
     assert_eq!(names, ["география", "тарих", "есеп", "аударма", "ғылым", "тіл"]);
     assert_eq!(items.iter().filter(|i| !i.kazakh).count(), 5);
+}
+
+#[test]
+fn the_test_and_dev_sets() {
+    let (test, dev, old) = (parse_items(KK_EVAL_TEST).unwrap(), parse_items(KK_EVAL_DEV).unwrap(), parse_items(KK_EVAL).unwrap());
+    assert_eq!((test.len(), dev.len()), (141, 48));
+    assert_eq!(&test[..old.len()], &old[..], "the test set starts with the first 41 questions");
+    let mut questions = std::collections::HashSet::new();
+    for i in test.iter().chain(&dev) {
+        assert!(questions.insert(i.question.as_str()), "{:?} is asked twice", i.question);
+        for w in i.answers.iter().chain(&i.reject) {
+            assert!(!contains_word(&i.question, w), "{:?} is in its question {:?}", w, i.question);
+            assert!(!i.answers.iter().any(|a| i.reject.contains(a)), "{:?}", i.question);
+        }
+    }
+    let mut t = Tally::default();
+    for i in &test {
+        t.add(i, &Verdict { matched: None, rejected: None, kazakh: None });
+    }
+    let names: Vec<&str> = t.categories.iter().map(|(c, ..)| c.as_str()).collect();
+    assert_eq!(names, ["география", "тарих", "есеп", "аударма", "ғылым", "тіл", "мәдениет", "күнделікті", "логика"]);
 }

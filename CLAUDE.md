@@ -88,6 +88,14 @@ v0.1.0 deliberately had no arithmetic.
   `rustllm calibrate | quantize --stats` (weighted Q4_0 scales, same format). Phone, 1.7B, held-out
   wiki text: Q4 +15.0% → calibrated +8.5%; calibrated `all:4-23` +0.4% vs Q8 at 1.44 GB.
   Re-quantising from Q8 equals Q4 from bf16, so the phone needs no original checkpoint.
+- `rust-llm` v0.10.0 / `rust-math` v0.20.0 (`select_rows`): `vocab` (`TokenCounts`, `choose`,
+  `OutputVocab`), `Qwen3::set_output_vocab`, `rustllm vocab`, `--vocab FILE`. Single-byte and added
+  tokens are always kept. Phone: Kazakh wiki uses only 1684 token ids; generation +20–23%. Russian
+  and English need their own corpus (47% outside). Next on Fedora: a big mixed corpus, coverage,
+  PPL/eval with `--vocab`.
+- `examples/kk_eval_test.jsonl` (141, the first 41 = `kk_eval.jsonl`; measure only) and
+  `kk_eval_dev.jsonl` (48; for training). Phone, 1.7B Q8: test 51/141, Kazakh 122/122. The user is
+  checking the facts of the 148 new questions.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -218,6 +226,8 @@ The user works on two machines.
 - `examples/kk_eval.jsonl` is a benchmark: changing a question changes the scores, so note it in
   SPEC. An answer or reject word must never appear in its own question (`eval_test` checks it),
   else echoing the question would pass.
+- A limited output vocabulary sets other logits to `−∞`: samplers, the repetition penalty and
+  `perplexity` (skips and counts such targets) must keep handling `−∞`.
 - `ChatSession` keeps `cached` equal to the tokens in the KV cache, also after errors.
 - Model maths is checked against `tests/fixtures/qwen3_reference.py` (numpy, f64, its own
   safetensors reader). Any change to `qwen3.rs` must keep `qwen3_model_test` (tiny model,

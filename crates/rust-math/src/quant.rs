@@ -182,6 +182,24 @@ impl Q8Matrix {
         Ok(())
     }
 
+    /// A new matrix of the given rows of this one, in that order, stored exactly as here.
+    ///
+    /// # Errors
+    /// [`MathError::EmptyTensor`] if `rows` is empty; [`MathError::OutOfBounds`] if a row
+    /// is out of range.
+    pub fn select_rows(&self, rows: &[usize]) -> Result<Self> {
+        if rows.is_empty() {
+            return Err(MathError::EmptyTensor);
+        }
+        let (mut quants, mut scales) = (Vec::with_capacity(rows.len() * self.cols), Vec::with_capacity(rows.len() * self.cols / BLOCK));
+        for &r in rows {
+            self.check_row(r)?;
+            quants.extend_from_slice(self.row_quants(r));
+            scales.extend_from_slice(self.row_scales(r));
+        }
+        Ok(Self { quants, scales, rows: rows.len(), cols: self.cols })
+    }
+
     /// Rows `first .. first + out.len()` times a quantised vector `x` (`cols` quants and
     /// `cols / BLOCK` scales): `out[i] = row(first + i) · x`.
     ///
@@ -419,6 +437,25 @@ impl Q4Matrix {
             }
         }
         Ok(())
+    }
+
+    /// A new matrix of the given rows of this one, in that order, stored exactly as here.
+    ///
+    /// # Errors
+    /// [`MathError::EmptyTensor`] if `rows` is empty; [`MathError::OutOfBounds`] if a row
+    /// is out of range.
+    pub fn select_rows(&self, rows: &[usize]) -> Result<Self> {
+        if rows.is_empty() {
+            return Err(MathError::EmptyTensor);
+        }
+        let (mut packed, mut scales) = (Vec::with_capacity(rows.len() * self.cols / 2), Vec::with_capacity(rows.len() * self.cols / BLOCK));
+        for &r in rows {
+            self.check_row(r)?;
+            let (p, s) = self.row(r);
+            packed.extend_from_slice(p);
+            scales.extend_from_slice(s);
+        }
+        Ok(Self { packed, scales, rows: rows.len(), cols: self.cols })
     }
 
     /// Rows `first .. first + out.len()` times an 8-bit quantised vector `x` (see

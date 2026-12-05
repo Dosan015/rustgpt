@@ -224,6 +224,7 @@ fn parses_generate() {
             seed: 0,
             threads: 1,
             adapter: None,
+            vocab: None,
         }
     );
     let cmd = "generate --model m --prompt p --chat --think --tokens 5 --temperature 0.7 --top-k 40 --top-p 0.9 --seed 3 --threads 4";

@@ -169,3 +169,51 @@ impl Spec {
     }
 }
 
+
+/// A random Qwen3 model with every width a multiple of 32 (so that it can be quantised),
+/// converted to `.rglm` with `target`, with the [`Spec`] tokenizer (264 embeddings).
+pub fn random_qwen3(dir: &TempDir, name: &str, target: rust_llm::convert::Target, tied: bool) -> PathBuf {
+    use rust_llm::checkpoint::Checkpoint;
+    use rust_llm::convert::{convert, Options};
+    let (v, d, ff, heads, kv, hd, layers) = (264usize, 32usize, 64usize, 4usize, 2usize, 8usize, 2usize);
+    let config = format!(
+        r#"{{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_act":"silu","attention_bias":false,
+        "use_sliding_window":false,"rope_scaling":null,"vocab_size":{v},"hidden_size":{d},"intermediate_size":{ff},
+        "num_hidden_layers":{layers},"num_attention_heads":{heads},"num_key_value_heads":{kv},"head_dim":{hd},"rms_norm_eps":1e-6,
+        "rope_theta":10000.0,"tie_word_embeddings":{tied},"max_position_embeddings":256}}"#
+    );
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut values = |n: usize, scale: f32, base: f32| -> Vec<u8> {
+        let v: Vec<f32> = (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                base + ((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+            })
+            .collect();
+        f32s(&v)
+    };
+    let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = vec![
+        ("model.embed_tokens.weight".into(), vec![v, d], values(v * d, 1.0, 0.0)),
+        ("model.norm.weight".into(), vec![d], values(d, 0.2, 1.0)),
+    ];
+    if !tied {
+        tensors.push(("lm_head.weight".into(), vec![v, d], values(v * d, 0.3, 0.0)));
+    }
+    for l in 0..layers {
+        let p = |s: &str| format!("model.layers.{l}.{s}");
+        tensors.push((p("input_layernorm.weight"), vec![d], values(d, 0.2, 1.0)));
+        tensors.push((p("post_attention_layernorm.weight"), vec![d], values(d, 0.2, 1.0)));
+        tensors.push((p("self_attn.q_norm.weight"), vec![hd], values(hd, 0.2, 1.0)));
+        tensors.push((p("self_attn.k_norm.weight"), vec![hd], values(hd, 0.2, 1.0)));
+        for (n, rows, cols) in [("self_attn.q_proj", heads * hd, d), ("self_attn.k_proj", kv * hd, d), ("self_attn.v_proj", kv * hd, d), ("self_attn.o_proj", d, heads * hd), ("mlp.gate_proj", ff, d), ("mlp.up_proj", ff, d), ("mlp.down_proj", d, ff)] {
+            tensors.push((p(&format!("{n}.weight")), vec![rows, cols], values(rows * cols, 0.3, 0.0)));
+        }
+    }
+    let src = dir.join(&format!("{name}.safetensors"));
+    let ts: Vec<T<'_>> = tensors.iter().map(|(n, s, data)| T { name: n, dtype: "F32", shape: s.clone(), data: data.clone() }).collect();
+    write_safetensors(&src, &ts, &[]);
+    let out = dir.join(name);
+    let metadata = vec![("config.json".to_string(), config), ("tokenizer.json".to_string(), Spec::new().json())];
+    convert(&Checkpoint::open(&src).unwrap(), &out, &Options { target, metadata, ..Options::default() }).unwrap();
+    out
+}

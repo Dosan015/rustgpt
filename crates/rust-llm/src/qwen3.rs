@@ -232,6 +232,27 @@ impl Matrix {
         }
     }
 
+    /// A new matrix of the given rows, in that order, stored as here.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `rows` is empty or a row is out of range.
+    pub fn select_rows(&self, rows: &[usize]) -> Result<Self> {
+        let n = self.rows();
+        if rows.is_empty() {
+            return Err(Error::Config("no rows selected".into()));
+        }
+        if let Some(&bad) = rows.iter().find(|&&r| r >= n) {
+            return Err(Error::Config(format!("row {bad} is outside the matrix ({n} rows)")));
+        }
+        let pick = |data_cols: usize| -> Vec<usize> { rows.iter().flat_map(|&r| r * data_cols..(r + 1) * data_cols).collect() };
+        Ok(match self {
+            Self::Bf16 { data, cols, .. } => Self::Bf16 { data: pick(*cols).into_iter().map(|i| data[i]).collect(), rows: rows.len(), cols: *cols },
+            Self::F32 { data, cols, .. } => Self::F32 { data: pick(*cols).into_iter().map(|i| data[i]).collect(), rows: rows.len(), cols: *cols },
+            Self::Q8(m) => Self::Q8(m.select_rows(rows).expect("rows checked")),
+            Self::Q4(m) => Self::Q4(m.select_rows(rows).expect("rows checked")),
+        })
+    }
+
     /// Row `r` times `x`, with the same arithmetic as converting the row and using [`dot`].
     fn row_dot(&self, r: usize, x: &[f32]) -> f32 {
         match self {
@@ -461,6 +482,8 @@ pub struct Qwen3 {
     /// `None` when tied to `embed`.
     pub(crate) lm_head: Option<Matrix>,
     pub(crate) inv_freq: Vec<f64>,
+    /// The output vocabulary, if limited: sorted token ids and their rows of the output table.
+    pub(crate) output: Option<(Vec<u32>, Matrix)>,
 }
 
 impl std::fmt::Debug for Qwen3 {
@@ -534,7 +557,7 @@ impl Qwen3 {
         let embed = matrix("model.embed_tokens.weight", c.vocab_size, d)?;
         let lm_head = if c.tie_word_embeddings { None } else { Some(matrix("lm_head.weight", c.vocab_size, d)?) };
         let inv_freq = (0..hd / 2).map(|i| c.rope_theta.powf(-((2 * i) as f64) / hd as f64)).collect();
-        Ok(Self { norm: vector("model.norm.weight", d)?, config, embed, layers, lm_head, inv_freq })
+        Ok(Self { norm: vector("model.norm.weight", d)?, config, embed, layers, lm_head, inv_freq, output: None })
     }
 
     /// Applies a LoRA adapter from now on, replacing any earlier one.
@@ -550,6 +573,38 @@ impl Qwen3 {
             self.layers[layer].lora[target as usize] = Some(LoraDelta::new(a, b, adapter.spec.rank, adapter.spec.scale()));
         }
         Ok(())
+    }
+
+    /// Limits the output to the tokens `ids` (or removes the limit with `None`): only their
+    /// rows of the output table are multiplied, and the other logits are `−∞`, so they are
+    /// never sampled. The input embeddings are unchanged. The kept logits are those of the
+    /// whole table, bit for bit. A smaller table means fewer bytes read per token.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `ids` is empty or an id is outside the vocabulary.
+    pub fn set_output_vocab(&mut self, ids: Option<&[u32]>) -> Result<()> {
+        let Some(ids) = ids else {
+            self.output = None;
+            return Ok(());
+        };
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if sorted.is_empty() {
+            return Err(Error::Config("the output vocabulary is empty".into()));
+        }
+        if let Some(&bad) = sorted.last().filter(|&&id| id as usize >= self.config.vocab_size) {
+            return Err(Error::Config(format!("token id {bad} is outside the vocabulary ({})", self.config.vocab_size)));
+        }
+        let rows: Vec<usize> = sorted.iter().map(|&id| id as usize).collect();
+        let head = self.lm_head.as_ref().unwrap_or(&self.embed).select_rows(&rows)?;
+        self.output = Some((sorted, head));
+        Ok(())
+    }
+
+    /// The limited output vocabulary (sorted ids), if any.
+    pub fn output_vocab(&self) -> Option<&[u32]> {
+        self.output.as_ref().map(|(ids, _)| ids.as_slice())
     }
 
     /// The configuration.
@@ -706,8 +761,20 @@ impl Qwen3 {
         }
         let rows = if all { &mut x[..] } else { &mut x[(t - 1) * d..] };
         rows.chunks_exact_mut(d).for_each(|r| rms_norm(r, &self.norm, c.rms_norm_eps));
-        let mut logits = vec![0.0f32; rows.len() / d * c.vocab_size];
-        self.lm_head.as_ref().unwrap_or(&self.embed).matmul(rows, &mut logits);
+        let n = rows.len() / d;
+        let Some((ids, head)) = &self.output else {
+            let mut logits = vec![0.0f32; n * c.vocab_size];
+            self.lm_head.as_ref().unwrap_or(&self.embed).matmul(rows, &mut logits);
+            return Ok(logits);
+        };
+        let mut kept = vec![0.0f32; n * ids.len()];
+        head.matmul(rows, &mut kept);
+        let mut logits = vec![f32::NEG_INFINITY; n * c.vocab_size];
+        for (out, k) in logits.chunks_exact_mut(c.vocab_size).zip(kept.chunks_exact(ids.len())) {
+            for (&id, &v) in ids.iter().zip(k) {
+                out[id as usize] = v;
+            }
+        }
         Ok(logits)
     }
 }

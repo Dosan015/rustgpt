@@ -18,6 +18,7 @@ use crate::qwen3::{LoraTarget, Qwen3};
 use crate::session::{ChatOptions, ChatSession, Finish};
 use crate::tokenizer::chat::{qwen3_prompt, ChatTemplate, Message, Role};
 use crate::tokenizer::{AddedTokens, Tokenizer};
+use crate::vocab::{choose, Limit, OutputVocab, TokenCounts};
 use rust_gpt::sampling::Sampler;
 use rust_gpt::tokenizer::Utf8Stream;
 use rust_math::Rng;
@@ -33,6 +34,7 @@ USAGE:
   rustllm calibrate --model FILE.rglm --file TEXT --output STATS.rglm [--context N] [--max-tokens N]
                     [--threads N]
   rustllm quantize --model FILE.rglm --q4 SELECTION [--stats STATS.rglm] --output FILE.rglm
+  rustllm vocab --model FILE.rglm --file TEXT [--file TEXT]... (--size N | --coverage F) --output VOCAB.json
   rustllm inspect PATH [--tensors]
   rustllm tokenize --tokenizer PATH (--text TEXT | --file FILE) [--chat] [--plain] [--ids]
   rustllm generate --model FILE.rglm --prompt TEXT [--chat] [--think] [--tokens N]
@@ -68,6 +70,10 @@ calibrate reads a text with the model and saves, for the input of every layer ma
 quantize re-quantises the layer matrices of SELECTION to 4 bits from the values stored in
          the model (Q8 or better), with each block's scale fitted to --stats (plain
          rounding without). The rest is copied. The format is the ordinary Q4.
+vocab    counts the tokens of the texts and keeps the most frequent ones, up to --size N
+         tokens or until they cover the fraction --coverage F of the texts. Single-byte
+         and added tokens are always kept, so any text can still be written and replies
+         still end.
 SELECTION is a comma-separated list of q, k, v, o, gate, up, down or all, each optionally
          with layers :N or :FIRST-LAST (from 0), e.g. gate,up or all:2-25,down
 inspect  summarises a checkpoint or an .rglm file; --tensors lists every tensor.
@@ -111,7 +117,9 @@ finetune trains a LoRA adapter; the model itself stays as it is. --data is JSON 
          --max-len N: longest example in tokens (default 256)
          --micro-tokens N: most tokens computed together (default 256; bounds the memory)
          --valid N: examples held out for validation (default 64)
-generate, chat, perplexity and eval use an adapter with --adapter FILE.
+generate, chat, perplexity and eval use an adapter with --adapter FILE, and produce only the
+tokens of a vocab file with --vocab FILE (fewer bytes read per token). perplexity then
+does not score tokens outside it, and says how many there were.
 ";
 
 /// Text files of a model directory that `convert` stores in the `.rglm` file.
@@ -158,6 +166,17 @@ pub enum Command {
         /// Statistics from `calibrate`.
         stats: Option<PathBuf>,
         /// Output `.rglm` file.
+        output: PathBuf,
+    },
+    /// Choose an output vocabulary from texts.
+    Vocab {
+        /// The `.rglm` model (its tokenizer).
+        model: PathBuf,
+        /// The texts.
+        files: Vec<PathBuf>,
+        /// When to stop.
+        limit: Limit,
+        /// The JSON file to write.
         output: PathBuf,
     },
     /// Combine two conversions of one model.
@@ -209,6 +228,8 @@ pub enum Command {
         threads: usize,
         /// LoRA adapter to apply.
         adapter: Option<PathBuf>,
+        /// Output vocabulary file.
+        vocab: Option<PathBuf>,
     },
     /// Train a LoRA adapter.
     Finetune(FinetuneArgs),
@@ -263,6 +284,8 @@ pub struct EvalArgs {
     pub threads: usize,
     /// LoRA adapter to apply.
     pub adapter: Option<PathBuf>,
+    /// Output vocabulary file.
+    pub vocab: Option<PathBuf>,
     /// Print whole replies, not just their start.
     pub verbose: bool,
 }
@@ -279,6 +302,7 @@ impl EvalArgs {
             repeat_penalty: 1.0,
             threads: rust_math::parallel::DEFAULT_THREADS,
             adapter: None,
+            vocab: None,
             verbose: false,
         }
     }
@@ -305,6 +329,8 @@ pub struct GenerateArgs {
     pub threads: usize,
     /// LoRA adapter to apply.
     pub adapter: Option<PathBuf>,
+    /// Output vocabulary file.
+    pub vocab: Option<PathBuf>,
 }
 
 /// Options of `chat`. `None` takes the model's `generation_config.json`, or else a default.
@@ -338,6 +364,8 @@ pub struct ChatArgs {
     pub threads: usize,
     /// LoRA adapter to apply.
     pub adapter: Option<PathBuf>,
+    /// Output vocabulary file.
+    pub vocab: Option<PathBuf>,
 }
 
 impl ChatArgs {
@@ -358,6 +386,7 @@ impl ChatArgs {
             seed: 0,
             threads: rust_math::parallel::DEFAULT_THREADS,
             adapter: None,
+            vocab: None,
         }
     }
 
@@ -473,6 +502,41 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 output: output.ok_or_else(|| need("--output"))?,
             })
         }
+        "vocab" => {
+            let (mut model, mut files, mut limit, mut output) = (None, Vec::new(), None, None);
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
+                match flag.as_str() {
+                    "--model" => model = Some(PathBuf::from(value()?)),
+                    "--file" => files.push(PathBuf::from(value()?)),
+                    "--size" => {
+                        let v = value()?;
+                        limit = Some(Limit::Size(v.parse().map_err(|_| Error::Config(format!("--size needs a whole number, not {v:?}")))?));
+                    }
+                    "--coverage" => {
+                        let v = value()?;
+                        let f: f64 = v.parse().map_err(|_| Error::Config(format!("--coverage needs a number, not {v:?}")))?;
+                        if !(f > 0.0 && f <= 1.0) {
+                            return Err(Error::Config(format!("--coverage must be in (0, 1], not {f}")));
+                        }
+                        limit = Some(Limit::Coverage(f));
+                    }
+                    "--output" => output = Some(PathBuf::from(value()?)),
+                    other => return Err(Error::Config(format!("unknown flag {other:?} for vocab"))),
+                }
+            }
+            let need = |flag: &str| Error::Config(format!("vocab needs {flag}"));
+            if files.is_empty() {
+                return Err(need("--file"));
+            }
+            Ok(Command::Vocab {
+                model: model.ok_or_else(|| need("--model"))?,
+                files,
+                limit: limit.ok_or_else(|| need("--size or --coverage"))?,
+                output: output.ok_or_else(|| need("--output"))?,
+            })
+        }
         "mix" => {
             let (mut base, mut with, mut take, mut output) = (None, None, None, None);
             let mut it = rest.iter();
@@ -537,6 +601,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 seed: 0,
                 threads: rust_math::parallel::DEFAULT_THREADS,
                 adapter: None,
+                vocab: None,
             };
             let (mut model, mut prompt) = (None, None);
             let mut it = rest.iter();
@@ -555,6 +620,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--top-p" => a.sampler.top_p = Some(number(value()?)?),
                     "--threads" => a.threads = count(value()?)?,
                     "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
+                    "--vocab" => a.vocab = Some(PathBuf::from(value()?)),
                     "--seed" => a.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for generate"))),
                 }
@@ -589,6 +655,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--repeat-window" => a.repeat_window = count(value()?)?,
                     "--threads" => a.threads = count(value()?)?,
                     "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
+                    "--vocab" => a.vocab = Some(PathBuf::from(value()?)),
                     "--seed" => a.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for chat"))),
                 }
@@ -606,7 +673,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
             Ok(Command::Chat(a))
         }
         "perplexity" => {
-            let (mut model, mut file, mut context, mut max_tokens, mut threads, mut adapter) = (None, None, 256, None, 1, None);
+            let (mut model, mut file, mut context, mut max_tokens, mut threads, mut adapter, mut vocab) = (None, None, 256, None, 1, None, None);
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
@@ -618,6 +685,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--max-tokens" => max_tokens = Some(count(value()?)?),
                     "--threads" => threads = count(value()?)?,
                     "--adapter" => adapter = Some(PathBuf::from(value()?)),
+                    "--vocab" => vocab = Some(PathBuf::from(value()?)),
                     other => return Err(Error::Config(format!("unknown flag {other:?} for perplexity"))),
                 }
             }
@@ -626,7 +694,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
             }
             let model = model.ok_or_else(|| Error::Config("perplexity needs --model".into()))?;
             let file = file.ok_or_else(|| Error::Config("perplexity needs --file".into()))?;
-            Ok(Command::Perplexity { model, file, context, max_tokens, threads, adapter })
+            Ok(Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab })
         }
         "eval" => {
             let mut a = EvalArgs::new("", "");
@@ -645,6 +713,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--repeat-penalty" => a.repeat_penalty = number(value()?)?,
                     "--threads" => a.threads = count(value()?)?,
                     "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
+                    "--vocab" => a.vocab = Some(PathBuf::from(value()?)),
                     "--verbose" => a.verbose = true,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for eval"))),
                 }
@@ -764,6 +833,27 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
             let how = if stats.is_some() { "calibrated" } else { "plain" };
             writeln!(out, "wrote {}: {} tensors, {} re-quantised to Q4 ({how}), {}", output.display(), r.tensors, r.taken, human_bytes(r.bytes))?;
         }
+        Command::Vocab { model, files, limit, output } => {
+            let tok = Tokenizer::from_model_path(&model)?;
+            let mut counts = TokenCounts::new(tok.len());
+            for f in &files {
+                counts.add_text(&tok, &std::fs::read_to_string(f)?);
+            }
+            let v = choose(&tok, &counts, limit)?;
+            let tmp = crate::convert::temp_path(&output);
+            std::fs::write(&tmp, v.to_json()).and_then(|()| std::fs::rename(&tmp, &output)).inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
+            writeln!(
+                out,
+                "wrote {}: {} of {} tokens, covering {:.3}% of {} corpus tokens",
+                output.display(),
+                v.ids.len(),
+                tok.len(),
+                100.0 * v.coverage,
+                v.tokens
+            )?;
+        }
         Command::Mix { base, with, take, output } => {
             let r = mix(&Rglm::open(&base)?, &Rglm::open(&with)?, &take, &output)?;
             writeln!(out, "wrote {}: {} tensors, {} taken from {}, {}", output.display(), r.tensors, r.taken, with.display(), human_bytes(r.bytes))?;
@@ -796,22 +886,26 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
         Command::Chat(a) => chat(&a, &mut std::io::stdin().lock(), out)?,
         Command::Finetune(a) => finetune(&a, out)?,
         Command::Eval(a) => eval(&a, out)?,
-        Command::Perplexity { model, file, context, max_tokens, threads, adapter } => {
+        Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab } => {
             rust_math::parallel::set_num_threads(threads);
             let tok = Tokenizer::from_model_path(&model)?;
-            let m = load_model(&Rglm::open(&model)?, adapter.as_deref())?;
+            let m = load_model(&Rglm::open(&model)?, adapter.as_deref(), vocab.as_deref())?;
             let mut ids = tok.encode(&std::fs::read_to_string(file)?, AddedTokens::AsText);
             if let Some(n) = max_tokens {
                 // n scored tokens need n + 1 in total (the first of each window is not scored)
                 ids.truncate(n + n.div_ceil(context - 1));
             }
             let vocab = m.config().vocab_size;
-            let (mut nll, mut scored) = (0.0f64, 0usize);
+            let (mut nll, mut scored, mut outside) = (0.0f64, 0usize, 0usize);
             let start = std::time::Instant::now();
             for window in ids.chunks(context).filter(|w| w.len() >= 2) {
                 let logits = m.forward_all(window, &mut m.new_cache())?;
                 for (i, &target) in window.iter().enumerate().skip(1) {
                     let row = &logits[(i - 1) * vocab..i * vocab];
+                    if row[target as usize] == f32::NEG_INFINITY {
+                        outside += 1; // not in the output vocabulary: cannot be produced
+                        continue;
+                    }
                     let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
                     let lse = max + row.iter().map(|&l| (l as f64 - max).exp()).sum::<f64>().ln();
                     nll += lse - row[target as usize] as f64;
@@ -822,9 +916,10 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
                 return Err(Error::Config("the text is too short to score".into()));
             }
             let mean = nll / scored as f64;
+            let skipped = if outside > 0 { format!(" ({outside} outside the output vocabulary, not scored)") } else { String::new() };
             writeln!(
                 out,
-                "{scored} tokens scored in {:.1?}: mean NLL {mean:.4} nats, perplexity {:.3}",
+                "{scored} tokens scored{skipped} in {:.1?}: mean NLL {mean:.4} nats, perplexity {:.3}",
                 start.elapsed(),
                 mean.exp()
             )?;
@@ -870,7 +965,7 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write) -> Result<()> {
     let start = std::time::Instant::now();
     let file = Rglm::open(&a.model)?;
     let tok = Tokenizer::from_model_path(&a.model)?;
-    let model = load_model(&file, a.adapter.as_deref())?;
+    let model = load_model(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
     if tok.len() > model.config().vocab_size {
         return Err(Error::Config(format!(
             "the tokenizer has {} tokens but the model only {} embeddings",
@@ -921,12 +1016,15 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-/// Loads a model, with an adapter if one is given.
-fn load_model(file: &Rglm, adapter: Option<&Path>) -> Result<Qwen3> {
+/// Loads a model, with an adapter and an output vocabulary if they are given.
+fn load_model(file: &Rglm, adapter: Option<&Path>, vocab: Option<&Path>) -> Result<Qwen3> {
     let mut model = Qwen3::load(file)?;
     if let Some(path) = adapter {
         let adapter = Adapter::load(path, model.config())?;
         model.set_adapter(&adapter)?;
+    }
+    if let Some(path) = vocab {
+        model.set_output_vocab(Some(&OutputVocab::load_ids(path)?))?;
     }
     Ok(model)
 }
@@ -996,7 +1094,7 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
         None => ChatTemplate::detect(|name| file.meta(name))?,
     };
     let tok = Tokenizer::from_model_path(&a.model)?;
-    let model = load_model(&file, a.adapter.as_deref())?;
+    let model = load_model(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
     let context = (a.tokens + EVAL_PROMPT_ROOM).min(model.config().max_position_embeddings);
     let options = ChatOptions {
         template,
@@ -1063,7 +1161,7 @@ pub fn chat(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write) -> Resul
     };
     let config = generation_config(&file)?;
     let tok = Tokenizer::from_model_path(&a.model)?;
-    let model = load_model(&file, a.adapter.as_deref())?;
+    let model = load_model(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
     let (sampler, repetition_penalty) = a.sampling(&config);
     let options = ChatOptions {
         template,
