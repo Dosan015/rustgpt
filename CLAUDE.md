@@ -379,8 +379,9 @@ The user works on two machines.
 - `Matrix::transpose` (no hot path uses it; matmul takes strided views) was slow from L1 set
   conflicts: a 32×32 tile writes 32 lines `rows` apart, and a power-of-two `rows` maps them to
   too few sets. Fedora 2026-12-06: 512×768 2.26 ns/element with 32, 0.66 with 16 (500×700:
-  0.70 → 0.62); no page faults (glibc reuses the buffer). v0.20.1 uses 16. The phone's old
-  10 ns has not been re-measured (`cargo bench -p rust-math`, line `Matrix::transpose 512×768`).
+  0.70 → 0.62); no page faults (glibc reuses the buffer). v0.20.1 uses 16. Phone `cargo bench`
+  after it: 5.7 ns/element, but a fresh-buffer `+ bias` costs 3.3 there; A/B tiles and the fresh
+  buffer with `cargo run -p rust-math --release --example transpose_tiles`.
 - Performance: on the phone, a 4-layer D=64 GPT forward + backward pass at B=4, T=32
   takes about 100 ms. Through `rustgpt benchmark` (2026-12-03, v0.5.1), a 2-layer model
   with D=64 and T=64 reaches about 5000 tokens/s for training and 12–13k tokens/s for
