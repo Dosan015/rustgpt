@@ -1,17 +1,25 @@
 use rust_gpt::inference::{generate, generate_naive, Decoder};
-use rust_gpt::model::{Gpt, GptConfig, NormPosition};
+use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
 use rust_gpt::sampling::Sampler;
 use rust_gpt::Error;
 use rust_math::{MathError, Rng};
 
+/// GPT-2 pre-norm and post-norm, and Llama.
+const VARIANTS: [(NormPosition, Architecture); 3] =
+    [(NormPosition::Pre, Architecture::Gpt2), (NormPosition::Post, Architecture::Gpt2), (NormPosition::Pre, Architecture::Llama)];
+
 fn config(norm: NormPosition) -> GptConfig {
-    GptConfig { vocab_size: 9, block_size: 8, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, seed: 4 }
+    config_for(norm, Architecture::Gpt2)
+}
+
+fn config_for(norm: NormPosition, arch: Architecture) -> GptConfig {
+    GptConfig { vocab_size: 9, block_size: 8, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, arch, seed: 4 }
 }
 
 #[test]
 fn decoder_logits_equal_full_forward() {
-    for norm in [NormPosition::Pre, NormPosition::Post] {
-        let gpt = Gpt::<f64>::new(config(norm)).unwrap();
+    for (norm, arch) in VARIANTS {
+        let gpt = Gpt::<f64>::new(config_for(norm, arch)).unwrap();
         let ids = [3, 1, 4, 1, 5, 0, 2, 6];
         let full = gpt.forward(&ids, 1).unwrap().value().clone();
         let mut dec = Decoder::new(&gpt);
@@ -20,7 +28,7 @@ fn decoder_logits_equal_full_forward() {
             let logits = dec.feed(id).unwrap().to_vec();
             let want = &full.as_slice()[pos * 9..(pos + 1) * 9];
             for (a, b) in logits.iter().zip(want) {
-                assert!((a - b).abs() < 1e-12, "{norm:?} pos {pos}: {a} vs {b}");
+                assert!((a - b).abs() < 1e-12, "{norm:?} {arch:?} pos {pos}: {a} vs {b}");
             }
         }
         assert!(dec.is_full());
@@ -30,13 +38,15 @@ fn decoder_logits_equal_full_forward() {
 
 #[test]
 fn f32_decoder_matches_to_rounding() {
-    let gpt = Gpt::<f32>::new(GptConfig { n_embd: 32, ..config(NormPosition::Pre) }).unwrap();
-    let ids = [1, 2, 3, 4, 5];
-    let full = gpt.forward(&ids, 1).unwrap().value().clone();
-    let mut dec = Decoder::new(&gpt);
-    let last = dec.feed_all(&ids).unwrap();
-    for (a, b) in last.iter().zip(&full.as_slice()[4 * 9..]) {
-        assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+    for arch in [Architecture::Gpt2, Architecture::Llama] {
+        let gpt = Gpt::<f32>::new(GptConfig { n_embd: 32, ..config_for(NormPosition::Pre, arch) }).unwrap();
+        let ids = [1, 2, 3, 4, 5];
+        let full = gpt.forward(&ids, 1).unwrap().value().clone();
+        let mut dec = Decoder::new(&gpt);
+        let last = dec.feed_all(&ids).unwrap();
+        for (a, b) in last.iter().zip(&full.as_slice()[4 * 9..]) {
+            assert!((a - b).abs() < 1e-4, "{arch:?}: {a} vs {b}");
+        }
     }
 }
 
@@ -70,12 +80,12 @@ fn decoder_sees_updated_weights() {
 
 #[test]
 fn generation_through_decoder_matches_naive() {
-    for norm in [NormPosition::Pre, NormPosition::Post] {
-        let gpt = Gpt::<f64>::new(config(norm)).unwrap();
+    for (norm, arch) in VARIANTS {
+        let gpt = Gpt::<f64>::new(config_for(norm, arch)).unwrap();
         for sampler in [Sampler::greedy(), Sampler::top_p(0.9, 0.8)] {
             let fast = generate(&gpt, &[2, 7, 1], 5, &sampler, &mut Rng::new(1)).unwrap();
             let slow = generate_naive(&gpt, &[2, 7, 1], 5, &sampler, &mut Rng::new(1)).unwrap();
-            assert_eq!(fast, slow, "{norm:?} {sampler:?}");
+            assert_eq!(fast, slow, "{norm:?} {arch:?} {sampler:?}");
         }
     }
 }

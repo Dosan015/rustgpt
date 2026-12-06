@@ -1,4 +1,4 @@
-use rust_grad::nn::{causal_mask, functional, Activation, Dropout, Embedding, LayerNorm, Linear, Module};
+use rust_grad::nn::{causal_mask, functional, Activation, Dropout, Embedding, LayerNorm, Linear, Module, RmsNorm, Rope};
 use rust_grad::{gradcheck, Var};
 use rust_math::{MathError, Rng, Shape, Tensor};
 
@@ -143,6 +143,7 @@ fn activations() -> Result<(), MathError> {
     assert_eq!(*Activation::Relu.apply(&x).value(), *x.relu().value());
     assert_eq!(*Activation::Gelu.apply(&x).value(), *x.gelu().value());
     assert_eq!(*Activation::Tanh.apply(&x).value(), *x.tanh().value());
+    assert_eq!(*Activation::Silu.apply(&x).value(), *x.silu().value());
     assert_eq!(*Activation::Identity.apply(&x).value(), *x.value());
     Ok(())
 }
@@ -151,4 +152,66 @@ fn activations() -> Result<(), MathError> {
 fn causal_mask_shape() {
     assert_eq!(causal_mask::<f32>(1).unwrap().as_slice(), &[0.0]);
     assert_eq!(causal_mask::<f32>(0).unwrap_err(), MathError::EmptyTensor);
+}
+
+#[test]
+fn rms_norm_layer() -> Result<(), MathError> {
+    let norm = RmsNorm::<f64>::new(4)?;
+    assert_eq!(norm.weight().shape(), Shape::Vector(4));
+    assert_eq!(norm.eps(), 1e-5);
+    assert_eq!(norm.parameters().len(), 1);
+    let x = Var::constant(randn(&[2, 3, 4], 31).scale(3.0));
+    let y = norm.forward(&x)?;
+    // unit weight: every row has mean square ≈ 1
+    for row in y.value().as_slice().chunks_exact(4) {
+        let ms = row.iter().map(|v| v * v).sum::<f64>() / 4.0;
+        assert!((ms - 1.0).abs() < 1e-4, "{ms}");
+    }
+    assert_eq!(
+        norm.forward(&Var::constant(randn(&[2, 5], 32))).unwrap_err(),
+        MathError::DimensionMismatch { expected: 4, found: 5 }
+    );
+    assert_eq!(RmsNorm::<f32>::new(0).unwrap_err(), MathError::EmptyTensor);
+    Ok(())
+}
+
+#[test]
+fn rope_layer() -> Result<(), MathError> {
+    let rope = Rope::<f64>::new(4, 3, 10_000.0)?;
+    assert_eq!((rope.head_dim(), rope.max_positions()), (4, 3));
+    assert_eq!(*rope.cos().shape(), Shape::Matrix(3, 2));
+    // position 0 is the identity
+    assert_eq!(rope.cos().as_slice()[..2], [1.0, 1.0]);
+    assert_eq!(rope.sin().as_slice()[..2], [0.0, 0.0]);
+    // positions 1 and 2 (offset 1); reference values from Python's math module
+    let x = Var::constant(Tensor::new([2, 4], (1..=8).map(f64::from).collect())?);
+    let y = rope.forward(&x, 1)?;
+    let want = [
+        -1.9841106485555495, 1.959900667496664, 2.4623779024123156, 4.019799668334994,
+        -8.445816170515483, 5.838810706452802, 1.633459278298412, 8.11839205349262,
+    ];
+    for (a, b) in y.value().iter().zip(want) {
+        assert!((a - b).abs() < 1e-14, "{a} vs {b}");
+    }
+    // a rotation keeps the norm of every pair (elements i and i + 2)
+    let x = Var::constant(randn(&[2, 3, 3, 4], 33));
+    let z = rope.forward(&x, 0)?;
+    assert_eq!(z.shape(), Shape::Tensor(vec![2, 3, 3, 4]));
+    for (a, b) in x.value().as_slice().chunks_exact(4).zip(z.value().as_slice().chunks_exact(4)) {
+        for i in 0..2 {
+            assert!((a[i].hypot(a[i + 2]) - b[i].hypot(b[i + 2])).abs() < 1e-12);
+        }
+    }
+    let x = Var::constant(Tensor::new([2, 4], (1..=8).map(f64::from).collect())?);
+    // errors
+    assert!(matches!(rope.forward(&x, 2), Err(MathError::OutOfBounds { .. })));
+    let wide = Var::constant(randn(&[2, 6], 34));
+    assert_eq!(rope.forward(&wide, 0).unwrap_err(), MathError::DimensionMismatch { expected: 4, found: 6 });
+    let flat = Var::constant(randn(&[4], 35));
+    assert_eq!(rope.forward(&flat, 0).unwrap_err(), MathError::DimensionMismatch { expected: 2, found: 1 });
+    for (hd, theta) in [(0, 1e4), (3, 1e4), (4, 1.0), (4, f64::NAN), (4, f64::INFINITY)] {
+        assert!(matches!(Rope::<f64>::new(hd, 3, theta), Err(MathError::InvalidArgument { .. })), "{hd} {theta}");
+    }
+    assert_eq!(Rope::<f64>::new(4, 0, 1e4).unwrap_err(), MathError::EmptyTensor);
+    Ok(())
 }

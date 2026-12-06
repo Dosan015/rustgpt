@@ -10,6 +10,35 @@ pub enum NormPosition {
     Post,
 }
 
+/// The layer types of a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Architecture {
+    /// GPT-2: learned position embeddings, LayerNorm, biases, a GELU MLP of width `4·D`.
+    Gpt2,
+    /// Llama: rotary position embeddings ([`ROPE_THETA`]) on queries and keys, RMSNorm,
+    /// no biases, a SwiGLU MLP (`proj(silu(gate(x)) ⊙ up(x))`) of width
+    /// [`GptConfig::ffn_hidden`]. Always pre-norm.
+    Llama,
+}
+
+impl Architecture {
+    /// The name used in `config.json` and on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Gpt2 => "gpt2",
+            Self::Llama => "llama",
+        }
+    }
+
+    /// Parses [`Architecture::name`].
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Gpt2, Self::Llama].into_iter().find(|a| a.name() == name)
+    }
+}
+
+/// The RoPE base of [`Architecture::Llama`] models (as in Llama 2).
+pub const ROPE_THETA: f64 = 10_000.0;
+
 /// Hyper-parameters of a [`Gpt`](super::Gpt).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GptConfig {
@@ -25,8 +54,10 @@ pub struct GptConfig {
     pub n_embd: usize,
     /// Dropout probability in `[0, 1)`.
     pub dropout: f64,
-    /// LayerNorm placement.
+    /// LayerNorm placement ([`Architecture::Llama`] requires [`NormPosition::Pre`]).
     pub norm: NormPosition,
+    /// Layer types.
+    pub arch: Architecture,
     /// Seed for weight initialisation and dropout masks.
     pub seed: u64,
 }
@@ -42,6 +73,7 @@ impl GptConfig {
             n_embd: 32,
             dropout: 0.0,
             norm: NormPosition::Pre,
+            arch: Architecture::Gpt2,
             seed: 42,
         }
     }
@@ -51,11 +83,21 @@ impl GptConfig {
         self.n_embd / self.n_head
     }
 
+    /// Width of the MLP's hidden layer: `4·D` for GPT-2; for Llama `8·D/3` rounded up to a
+    /// multiple of 32, which gives its three matrices about the parameters of GPT-2's two.
+    pub fn ffn_hidden(&self) -> usize {
+        match self.arch {
+            Architecture::Gpt2 => 4 * self.n_embd,
+            Architecture::Llama => (8 * self.n_embd).div_ceil(3).next_multiple_of(32),
+        }
+    }
+
     /// Checks that the configuration describes a buildable model.
     ///
     /// # Errors
-    /// [`Error::Config`] if a size is 0, `n_head` does not divide `n_embd`, or
-    /// `dropout` is outside `[0, 1)`.
+    /// [`Error::Config`] if a size is 0, `n_head` does not divide `n_embd`,
+    /// `dropout` is outside `[0, 1)`, or a Llama model is post-norm or has an odd head
+    /// width (RoPE rotates pairs).
     pub fn validate(&self) -> Result<()> {
         let sizes = [
             ("vocab_size", self.vocab_size),
@@ -75,6 +117,14 @@ impl GptConfig {
         }
         if !(0.0..1.0).contains(&self.dropout) {
             return Err(Error::Config(format!("dropout must be in [0, 1), got {}", self.dropout)));
+        }
+        if self.arch == Architecture::Llama {
+            if self.norm != NormPosition::Pre {
+                return Err(Error::Config("the llama architecture is pre-norm only".into()));
+            }
+            if !self.head_dim().is_multiple_of(2) {
+                return Err(Error::Config(format!("llama needs an even head width, got {}", self.head_dim())));
+            }
         }
         Ok(())
     }
@@ -102,12 +152,14 @@ impl GptConfig {
             ("n_embd".into(), n(self.n_embd)),
             ("dropout".into(), Json::Number(self.dropout)),
             ("norm".into(), Json::String(norm.into())),
+            ("arch".into(), Json::String(self.arch.name().into())),
             ("seed".into(), Json::Number(self.seed as f64)),
         ])
         .to_string())
     }
 
-    /// Parses and validates the `config.json` format.
+    /// Parses and validates the `config.json` format. A file without `"arch"` (written
+    /// before v0.7.0) is GPT-2.
     ///
     /// # Errors
     /// [`Error::Format`] for invalid JSON or a missing/mistyped field;
@@ -127,6 +179,12 @@ impl GptConfig {
                 Some("pre") => NormPosition::Pre,
                 Some("post") => NormPosition::Post,
                 other => return Err(bad(format!("\"norm\" must be \"pre\" or \"post\", got {other:?}"))),
+            },
+            arch: match v.get("arch") {
+                None => Architecture::Gpt2,
+                Some(a) => a.as_str().and_then(Architecture::from_name).ok_or_else(|| {
+                    bad(format!("\"arch\" must be \"gpt2\" or \"llama\", got {a:?}"))
+                })?,
             },
             seed: int("seed")? as u64,
         };

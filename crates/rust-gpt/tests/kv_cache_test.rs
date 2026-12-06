@@ -1,11 +1,19 @@
 use rust_gpt::inference::{generate, generate_naive};
-use rust_gpt::model::{Gpt, GptConfig, KvCache, NormPosition};
+use rust_gpt::model::{Architecture, Gpt, GptConfig, KvCache, NormPosition};
 use rust_gpt::sampling::Sampler;
 use rust_gpt::Error;
 use rust_math::{MathError, Rng};
 
+/// GPT-2 pre-norm and post-norm, and Llama.
+const VARIANTS: [(NormPosition, Architecture); 3] =
+    [(NormPosition::Pre, Architecture::Gpt2), (NormPosition::Post, Architecture::Gpt2), (NormPosition::Pre, Architecture::Llama)];
+
 fn config(norm: NormPosition) -> GptConfig {
-    GptConfig { vocab_size: 9, block_size: 8, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, seed: 3 }
+    config_for(norm, Architecture::Gpt2)
+}
+
+fn config_for(norm: NormPosition, arch: Architecture) -> GptConfig {
+    GptConfig { vocab_size: 9, block_size: 8, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, arch, seed: 3 }
 }
 
 fn close(a: &[f64], b: &[f64]) -> bool {
@@ -14,8 +22,8 @@ fn close(a: &[f64], b: &[f64]) -> bool {
 
 #[test]
 fn incremental_logits_match_full_forward() {
-    for norm in [NormPosition::Pre, NormPosition::Post] {
-        let gpt = Gpt::<f64>::new(config(norm)).unwrap();
+    for (norm, arch) in VARIANTS {
+        let gpt = Gpt::<f64>::new(config_for(norm, arch)).unwrap();
         let ids = [1, 4, 2, 8, 0, 3, 3, 5];
         let full = gpt.forward(&ids, 1).unwrap().value().clone();
         let v = 9;
@@ -26,7 +34,7 @@ fn incremental_logits_match_full_forward() {
             for len in chunks {
                 let out = gpt.forward_cached(&ids[start..start + len], 1, &mut cache).unwrap();
                 assert!(!out.requires_grad(), "no graph during inference");
-                assert!(close(out.value().as_slice(), &full.as_slice()[start * v..(start + len) * v]), "{norm:?}");
+                assert!(close(out.value().as_slice(), &full.as_slice()[start * v..(start + len) * v]), "{norm:?} {arch:?}");
                 start += len;
                 assert_eq!(cache.len(), start);
             }
@@ -36,7 +44,13 @@ fn incremental_logits_match_full_forward() {
 
 #[test]
 fn batched_cache() {
-    let gpt = Gpt::<f64>::new(config(NormPosition::Pre)).unwrap();
+    for arch in [Architecture::Gpt2, Architecture::Llama] {
+        batched_cache_for(arch);
+    }
+}
+
+fn batched_cache_for(arch: Architecture) {
+    let gpt = Gpt::<f64>::new(config_for(NormPosition::Pre, arch)).unwrap();
     let (a, b) = ([1, 2, 3, 4], [5, 6, 7, 8]);
     let full = gpt.forward(&[a, b].concat(), 2).unwrap().value().clone();
     let mut cache = KvCache::new(gpt.config());
@@ -79,12 +93,12 @@ fn cache_bookkeeping_and_errors() {
 
 #[test]
 fn cached_generation_equals_naive_within_the_window() {
-    for norm in [NormPosition::Pre, NormPosition::Post] {
-        let gpt = Gpt::<f64>::new(GptConfig { dropout: 0.3, ..config(norm) }).unwrap();
+    for (norm, arch) in VARIANTS {
+        let gpt = Gpt::<f64>::new(GptConfig { dropout: 0.3, ..config_for(norm, arch) }).unwrap();
         for sampler in [Sampler::greedy(), Sampler::temperature(1.0), Sampler::top_k(3, 0.7)] {
             let cached = generate(&gpt, &[2, 7], 6, &sampler, &mut Rng::new(11)).unwrap();
             let naive = generate_naive(&gpt, &[2, 7], 6, &sampler, &mut Rng::new(11)).unwrap();
-            assert_eq!(cached, naive, "{norm:?} {sampler:?}");
+            assert_eq!(cached, naive, "{norm:?} {arch:?} {sampler:?}");
             assert_eq!(cached.len(), 8, "exactly fills block_size");
         }
         assert!(gpt.is_training(), "mode restored");

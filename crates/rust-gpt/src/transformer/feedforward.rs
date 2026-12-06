@@ -2,12 +2,20 @@ use rust_grad::nn::{Dropout, Linear, Module};
 use rust_grad::Var;
 use rust_math::{Float, Rng};
 
-use crate::model::GptConfig;
+use crate::model::{Architecture, GptConfig};
 use crate::Result;
 
-/// Position-wise MLP: `Linear(D, 4D) → GELU → Linear(4D, D) → Dropout`.
+/// Position-wise MLP with hidden width `H` = [`GptConfig::ffn_hidden`]:
+///
+/// ```text
+/// GPT-2:  Linear(D, 4D) → GELU → Linear(4D, D) → Dropout
+/// Llama:  Linear(H, D)(SiLU(gate(x)) ⊙ up(x)) → Dropout    (gate, up: D → H, no biases)
+/// ```
 #[derive(Debug)]
 pub struct FeedForward<T: Float> {
+    /// Llama's gate projection; `None` for GPT-2.
+    gate: Option<Linear<T>>,
+    /// GPT-2's expansion, Llama's up projection.
     fc: Linear<T>,
     proj: Linear<T>,
     dropout: Dropout<T>,
@@ -20,10 +28,12 @@ impl<T: Float> FeedForward<T> {
     /// [`Error::Config`](crate::Error::Config) for an invalid configuration.
     pub fn new(config: &GptConfig, rng: &mut Rng) -> Result<Self> {
         config.validate()?;
-        let d = config.n_embd;
+        let (d, h) = (config.n_embd, config.ffn_hidden());
+        let llama = config.arch == Architecture::Llama;
         Ok(Self {
-            fc: Linear::new(d, 4 * d, true, rng)?,
-            proj: Linear::new(4 * d, d, true, rng)?,
+            gate: if llama { Some(Linear::new(d, h, false, rng)?) } else { None },
+            fc: Linear::new(d, h, !llama, rng)?,
+            proj: Linear::new(h, d, !llama, rng)?,
             dropout: Dropout::new(T::from_f64(config.dropout), rng.next_u64())?,
         })
     }
@@ -33,7 +43,10 @@ impl<T: Float> FeedForward<T> {
     /// # Errors
     /// [`Error::Math`](crate::Error::Math) if the last axis of `x` is not `D`.
     pub fn forward(&self, x: &Var<T>) -> Result<Var<T>> {
-        let h = self.fc.forward(x)?.gelu();
+        let h = match &self.gate {
+            None => self.fc.forward(x)?.gelu(),
+            Some(gate) => gate.forward(x)?.silu().mul(&self.fc.forward(x)?)?,
+        };
         Ok(self.dropout.forward(&self.proj.forward(&h)?)?)
     }
 
@@ -53,14 +66,15 @@ impl<T: Float> FeedForward<T> {
         &self.dropout
     }
 
-    /// The `(expand, project)` layers.
-    pub(crate) fn parts(&self) -> (&Linear<T>, &Linear<T>) {
-        (&self.fc, &self.proj)
+    /// The `(gate, expand or up, project)` layers.
+    pub(crate) fn parts(&self) -> (Option<&Linear<T>>, &Linear<T>, &Linear<T>) {
+        (self.gate.as_ref(), &self.fc, &self.proj)
     }
 }
 
 impl<T: Float> Module<T> for FeedForward<T> {
     fn parameters(&self) -> Vec<Var<T>> {
-        self.fc.parameters().into_iter().chain(self.proj.parameters()).collect()
+        let gate = self.gate.iter().flat_map(Module::parameters);
+        gate.chain(self.fc.parameters()).chain(self.proj.parameters()).collect()
     }
 }

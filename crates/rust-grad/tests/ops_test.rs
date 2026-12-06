@@ -438,3 +438,100 @@ fn masked_fill_mask_must_broadcast_to_the_input() {
     y.sum().unwrap().backward().unwrap();
     assert_eq!(x.grad().unwrap().as_slice(), [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
 }
+
+#[test]
+fn silu_values_and_gradient() {
+    let x = Tensor::new([5], vec![-3.0f64, -0.5, 0.0, 0.7, 2.5]).unwrap();
+    // reference: Python, x / (1 + math.exp(-x))
+    let want = [-0.14227761953270035, -0.1887703343990727, 0.0, 0.46773144051771626, 2.3103545499468914];
+    let y = Var::param(x).silu();
+    for (a, b) in y.value().iter().zip(want) {
+        assert!((a - b).abs() < 1e-15, "{a} vs {b}");
+    }
+    check(|v| Ok(v[0].silu()), &[randn(&[3, 5], 81).scale(3.0)]);
+}
+
+#[test]
+fn silu_f32_is_the_same_for_every_position_and_form() {
+    use rust_grad::nn::functional::silu_slice;
+    // 150 elements: whole 64-element blocks and a remainder, out to where exp overflows
+    let xs: Vec<f32> = (0..150).map(|i| i as f32 * 1.4 - 105.0).collect();
+    let mut slice = xs.clone();
+    silu_slice(&mut slice);
+    let var = Var::param(Tensor::new([150], xs.clone()).unwrap());
+    let y = var.silu();
+    y.sum().unwrap().backward().unwrap();
+    let grad = var.grad().unwrap();
+    for i in 0..150 {
+        let x = f64::from(xs[i]);
+        let mut one = [xs[i]];
+        silu_slice(&mut one);
+        assert_eq!(slice[i].to_bits(), one[0].to_bits());
+        assert_eq!(slice[i].to_bits(), y.value().as_slice()[i].to_bits());
+        let s = 1.0 / (1.0 + (-x).exp());
+        assert!((f64::from(slice[i]) - x * s).abs() <= 2e-6 * x.abs().max(1.0), "x = {x}");
+        let d = s * (1.0 + x * (1.0 - s));
+        assert!((f64::from(grad.as_slice()[i]) - d).abs() < 4e-6, "x = {x}");
+        assert!(grad.as_slice()[i].is_finite());
+    }
+}
+
+#[test]
+fn rms_norm_values_and_gradients() -> Result<(), MathError> {
+    use rust_grad::nn::functional::{rms_norm, rms_norm_slice};
+    let x = Tensor::new([2, 4], vec![1.0f64, -2.0, 3.0, 0.5, 0.1, 0.2, -0.3, 4.0])?;
+    let w = Tensor::new([4], vec![0.5, 1.0, -1.0, 2.0])?;
+    // reference: Python, x / sqrt(mean(x²) + 1e-5) · w
+    let want = [
+        0.26490609961523515, -1.0596243984609406, -1.5894365976914109, 0.5298121992304703,
+        0.024891306735203664, 0.09956522694081466, 0.14934784041122195, 3.9826090776325858,
+    ];
+    let y = rms_norm(&Var::param(x.clone()), &Var::param(w.clone()), 1e-5)?;
+    for (a, b) in y.value().iter().zip(want) {
+        assert!((a - b).abs() < 1e-15, "{a} vs {b}");
+    }
+    let mut out = [0.0; 8];
+    rms_norm_slice(x.as_slice(), w.as_slice(), 1e-5, &mut out)?;
+    assert_eq!(out, y.value().as_slice());
+    check(|v| rms_norm(&v[0], &v[1], 1e-5)?.mul(&v[2]), &[randn(&[2, 3, 7], 82).scale(3.0), randn(&[7], 83), randn(&[2, 3, 7], 84)]);
+    // errors
+    let xv = Var::param(x.clone());
+    let bad = Var::param(randn(&[3], 85));
+    assert!(matches!(xv.rms_norm(&bad, 1e-5), Err(MathError::ShapeMismatch { .. })));
+    let scalar = Var::param(Tensor::new(Shape::Scalar, vec![1.0])?);
+    assert!(matches!(scalar.rms_norm(&bad, 1e-5), Err(MathError::DimensionMismatch { expected: 1, found: 0 })));
+    for (len, wlen, olen) in [(8, 3, 8), (8, 0, 8), (8, 4, 7)] {
+        let mut o = vec![0.0; olen];
+        let r = rms_norm_slice(&vec![1.0; len], &vec![1.0; wlen], 1e-5, &mut o);
+        assert!(matches!(r, Err(MathError::DimensionMismatch { .. })), "{len} {wlen} {olen}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rope_gradient_and_slice_form() -> Result<(), MathError> {
+    use rust_grad::nn::functional::{rope, rope_slice};
+    let (cos, sin) = (uniform(&[3, 2], -1.0, 1.0, 86), uniform(&[3, 2], -1.0, 1.0, 87));
+    check(|v| rope(&v[0], &cos, &sin)?.mul(&v[1]), &[randn(&[2, 2, 3, 4], 88), randn(&[2, 2, 3, 4], 89)]);
+    // slice form: two heads at position 1 of a [2 heads, 3 positions, 4] tensor
+    let x = randn(&[2, 3, 4], 90);
+    let y = rope(&Var::param(x.clone()), &cos, &sin)?;
+    let mut heads: Vec<f64> = (0..2).flat_map(|h| x.as_slice()[h * 12 + 4..h * 12 + 8].to_vec()).collect();
+    rope_slice(&mut heads, &cos.as_slice()[2..4], &sin.as_slice()[2..4])?;
+    for h in 0..2 {
+        assert_eq!(heads[h * 4..h * 4 + 4], y.value().as_slice()[h * 12 + 4..h * 12 + 8]);
+    }
+    // errors
+    let xv = Var::param(x);
+    assert!(matches!(xv.rope(&randn(&[2, 2], 91), &sin), Err(MathError::ShapeMismatch { .. })));
+    assert!(matches!(xv.rope(&cos, &randn(&[3, 3], 92)), Err(MathError::ShapeMismatch { .. })));
+    let odd = Var::param(randn(&[3, 5], 93));
+    assert!(matches!(odd.rope(&cos, &sin), Err(MathError::InvalidArgument { .. })));
+    let flat = Var::param(randn(&[4], 94));
+    assert_eq!(flat.rope(&cos, &sin).unwrap_err(), MathError::DimensionMismatch { expected: 2, found: 1 });
+    for (len, c, s) in [(6, 2, 2), (8, 0, 0), (8, 2, 1)] {
+        let r = rope_slice(&mut vec![1.0; len], &vec![1.0; c], &vec![0.0; s]);
+        assert!(matches!(r, Err(MathError::DimensionMismatch { .. })), "{len} {c} {s}");
+    }
+    Ok(())
+}

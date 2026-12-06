@@ -52,6 +52,12 @@ v0.1.0 deliberately had no arithmetic.
   `data/` and `models/` are git-ignored and exist only on that machine.
 - `rust-gpt` v0.5.0 (with `rust-math` v0.15.0 `RngState`, `rust-grad` v0.10.0 `AdamWState`):
   mid-run checkpoints and `train --resume`.
+- `rust-gpt` v0.6.0: `--grad-accum N` (`TrainConfig::grad_accum`), `train_state.bin` v2 (v1 loads with 1).
+  46.5M model: B=2 × 4 needs 3.3 GB on Fedora (B=8 ≈ 9 GB). Needed for L8 (SPEC «L8 сынағы»).
+- `rust-gpt` v0.7.0 / `rust-grad` v0.12.0 (`rms_norm`, `silu`, `rope`, `nn::RmsNorm`/`Rope`, slice forms):
+  `--arch llama` (`GptConfig::arch`: RoPE, RMSNorm, SwiGLU of `ffn_hidden` = 8D/3 → ×32, no biases, pre-norm only).
+  `config.json` without `"arch"` is GPT-2; the GPT-2 path is bit-identical to before. Same speed at 50M; Kazakh
+  4L D128 val 5.171 vs GPT-2 5.531. Model tests and the decoder/KV-cache tests run all three variants.
 - `rust-gpt` v0.5.1: incremental BPE training (≈50×) and cached encoding. Merges must stay
   identical to `learn_merges_reference` in `bpe.rs`: saved vocabularies depend on it.
 - `rust-llm` v0.1.0 (L1) is done: `safetensors`, `checkpoint` (shards), `dtype`
@@ -280,7 +286,7 @@ The user works on two machines.
 - Every component takes `&GptConfig` and calls `validate()`. Components own their
   `Dropout`s and expose `set_training`.
 - Model tests must keep the causality test and the finite-difference parameter-gradient
-  test (`tests/model_test.rs`) passing for both `NormPosition`s.
+  test (`tests/model_test.rs`) passing for both `NormPosition`s and for `Architecture::Llama`.
 - `weights.bin` is versioned (`RGPT`, v1). Changing the layout or the
   `Module::parameters()` order breaks saved models: bump the version and keep a loader
   for v1. Loading validates everything before touching the model.

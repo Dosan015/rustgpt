@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use rust_gpt::cli::{parse, parse_invocation, run, run_invocation, Command, TokenizerKind, TokenizerSource, USAGE};
-use rust_gpt::model::NormPosition;
+use rust_gpt::model::{Architecture, NormPosition};
 use rust_gpt::Error;
 
 fn args(s: &str) -> Vec<String> {
@@ -24,7 +24,7 @@ fn parse_commands() {
     let Command::Train(t) = parse(&args(
         "train --data c.jsonl --key body --tokenizer bpe --vocab-size 100 --layers 3 --heads 2 --embd 16 \
          --block 32 --dropout 0 --norm post --steps 10 --batch 4 --lr 0.01 --min-lr 0.001 --warmup 2 \
-         --weight-decay 0 --clip 0 --eval-interval 5 --log 1 --seed 9 --out m",
+         --weight-decay 0 --clip 0 --eval-interval 5 --log 1 --seed 9 --out m --grad-accum 3",
     ))
     .unwrap() else { panic!() };
     assert_eq!((t.data, t.key, t.out), (PathBuf::from("c.jsonl"), "body".to_string(), PathBuf::from("m")));
@@ -34,7 +34,13 @@ fn parse_commands() {
     assert_eq!((t.model.n_layer, t.model.n_head, t.model.n_embd, t.model.block_size), (3, 2, 16, 32));
     assert_eq!((t.model.norm, t.model.seed), (NormPosition::Post, 9));
     assert_eq!((t.train.steps, t.train.batch_size, t.train.grad_clip, t.train.seed), (10, 4, None, 9));
-    assert_eq!(t.log_interval, 1);
+    assert_eq!((t.log_interval, t.train.grad_accum), (1, 3));
+    assert_eq!(b.train.grad_accum, 1, "default: no accumulation");
+    assert_eq!((t.model.arch, b.model.arch), (Architecture::Gpt2, Architecture::Gpt2), "default: gpt2");
+    let Command::Train(l) = parse(&args("train --data c.txt --arch llama --embd 16 --heads 2")).unwrap() else { panic!() };
+    assert_eq!(l.model.arch, Architecture::Llama);
+    let Command::Benchmark(lb) = parse(&args("benchmark --arch llama")).unwrap() else { panic!() };
+    assert_eq!(lb.model.arch, Architecture::Llama);
 
     let Command::Generate(g) = parse(&args("generate --model m --prompt hi --tokens 5 --temperature 0 --top-k 3 --top-p 0.9")).unwrap() else { panic!() };
     assert_eq!((g.prompt.as_str(), g.tokens, g.sampler.temperature, g.sampler.top_k, g.sampler.top_p), ("hi", 5, 0.0, Some(3), Some(0.9)));
@@ -60,8 +66,12 @@ fn parse_errors() {
         "train --data a.txt --steps many",
         "train --data a.txt --heads 3",
         "train --data a.txt --norm sideways",
+        "train --data a.txt --arch gpt5",
+        "train --data a.txt --arch llama --norm post",
         "train --data a.txt --tokenizer words",
         "train --data a.txt --steps 0",
+        "train --data a.txt --grad-accum 0",
+        "train --data a.txt --grad-accum x",
         "generate --model m",
         "generate --prompt x",
         "generate --model m --prompt x --top-p 2",
@@ -116,6 +126,19 @@ fn train_generate_tokenize_end_to_end() {
     .unwrap());
     let streamed = output(parse(&args(&format!("generate --model {} --prompt ә --tokens 5 --temperature 0", byte_model.display()))).unwrap());
     assert!(streamed.starts_with('ә'), "{streamed:?}");
+
+    // a Llama model learns the pattern too; config.json keeps the architecture
+    let llama = dir.join("llama");
+    output(parse(&args(&format!(
+        "train --data {} --out {} --arch llama --steps 40 --batch 4 --block 8 --layers 1 --heads 2 --embd 16 \
+         --dropout 0 --warmup 4 --lr 0.02 --log 10 --eval-interval 20",
+        corpus.display(),
+        llama.display()
+    )))
+    .unwrap());
+    assert!(std::fs::read_to_string(llama.join("config.json")).unwrap().contains("\"arch\":\"llama\""));
+    let generated = output(parse(&args(&format!("generate --model {} --prompt abc --tokens 8 --temperature 0", llama.display()))).unwrap());
+    assert_eq!(generated.trim_end(), "abcdefghabc", "llama learned the cyclic pattern");
 
     let bench = output(parse(&args("benchmark --layers 1 --heads 2 --embd 16 --block 8 --batch 2 --iters 1")).unwrap());
     assert!(bench.contains("forward+backward") && bench.contains("tokens/s"), "{bench}");

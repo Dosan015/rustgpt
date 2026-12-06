@@ -11,6 +11,8 @@ pub enum Activation {
     Gelu,
     /// Hyperbolic tangent.
     Tanh,
+    /// SiLU (swish), `x · σ(x)`.
+    Silu,
     /// No-op.
     Identity,
 }
@@ -22,6 +24,7 @@ impl Activation {
             Self::Relu => x.relu(),
             Self::Gelu => x.gelu(),
             Self::Tanh => x.tanh(),
+            Self::Silu => x.silu(),
             Self::Identity => x.clone(),
         }
     }

@@ -21,13 +21,18 @@
 //! atomic rename publishes a consistent state). [`save`] removes it: the run is complete.
 //!
 //! ```text
-//! magic "RGTS" | version u32 = 1 | dtype u8
+//! magic "RGTS" | version u32 = 2 | dtype u8
 //! config.json, vocab.json, weights.bin   (u64 length + bytes, each)
 //! TrainConfig | data length, fingerprint u64 | step u64 | batch RNG
 //! dropout RNG count u32, RNGs | AdamW steps u32
 //! per parameter: present u8 | m elements | v elements
 //! FNV-1a u64 checksum of everything above
 //! ```
+//!
+//! `TrainConfig` is steps, batch size, warm-up, evaluation interval and batches, save
+//! interval (0 = none), then in version 2 the gradient accumulation, then the seed (u64 each)
+//! and the learning rates, weight decay and clipping (f64 bits). Version 1 files (before
+//! gradient accumulation) load with `grad_accum = 1`.
 
 use std::fs;
 use std::io::Write;
@@ -45,7 +50,7 @@ use crate::{Error, Result};
 const MAGIC: &[u8; 4] = b"RGPT";
 const VERSION: u32 = 1;
 const STATE_MAGIC: &[u8; 4] = b"RGTS";
-const STATE_VERSION: u32 = 1;
+const STATE_VERSION: u32 = 2;
 const STATE_FILE: &str = "train_state.bin";
 
 /// Serialises all parameters of `gpt` into the `weights.bin` format.
@@ -322,6 +327,7 @@ pub fn save_training<T: Float>(
         put_u64(&mut out, n as u64);
     }
     put_u64(&mut out, config.save_interval.unwrap_or(0) as u64);
+    put_u64(&mut out, config.grad_accum as u64);
     put_u64(&mut out, config.seed);
     // 0 stands for "no clipping"; `validate` rejects it as a real threshold
     for x in [config.learning_rate, config.min_learning_rate, config.weight_decay, config.grad_clip.unwrap_or(0.0)] {
@@ -366,7 +372,7 @@ pub fn load_training<T: Float>(dir: impl AsRef<Path>) -> Result<TrainingRun<T>> 
         return Err(Error::Format("not a train_state.bin file (bad magic)".into()));
     }
     let version = r.u32()?;
-    if version != STATE_VERSION {
+    if !(1..=STATE_VERSION).contains(&version) {
         return Err(Error::Format(format!("unsupported train_state.bin version {version}")));
     }
     if fnv1a(FNV_OFFSET, body) != u64::from_le_bytes(*sum) {
@@ -383,9 +389,11 @@ pub fn load_training<T: Float>(dir: impl AsRef<Path>) -> Result<TrainingRun<T>> 
     let mut size = || r.u64().map(|n| n as usize);
     let (steps, batch_size, warmup_steps, eval_interval, eval_batches) = (size()?, size()?, size()?, size()?, size()?);
     let save_interval = Some(size()?).filter(|&n| n > 0);
+    let grad_accum = if version >= 2 { size()? } else { 1 };
     let config = TrainConfig {
         steps,
         batch_size,
+        grad_accum,
         warmup_steps,
         eval_interval,
         eval_batches,

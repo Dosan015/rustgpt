@@ -89,6 +89,42 @@ fn check_exact<T: Float>(name: &str, config: &TrainConfig) {
 fn resumed_runs_are_bit_identical() {
     check_exact::<f32>("f32", &config());
     check_exact::<f64>("f64", &TrainConfig { grad_clip: None, ..config() });
+    check_exact::<f32>("accum", &TrainConfig { batch_size: 2, grad_accum: 3, ..config() });
+}
+
+/// FNV-1a, written independently of the crate's.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+#[test]
+fn version_1_states_load_without_accumulation() {
+    let dir = temp_dir("v1");
+    interrupted::<f32>(&dir, &config());
+    let path = dir.join("train_state.bin");
+    let v2 = std::fs::read(&path).unwrap();
+    assert_eq!(&v2[4..8], &2u32.to_le_bytes());
+    // skip magic, version, dtype and three length-prefixed blobs, then 6 sizes: the 7th u64
+    // is the accumulation that version 1 lacks
+    let mut at = 9;
+    for _ in 0..3 {
+        at += 8 + u64::from_le_bytes(v2[at..at + 8].try_into().unwrap()) as usize;
+    }
+    at += 6 * 8;
+    assert_eq!(&v2[at..at + 8], &1u64.to_le_bytes());
+    let mut v1 = [&v2[..at], &v2[at + 8..v2.len() - 8]].concat();
+    v1[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let sum = fnv(&v1);
+    v1.extend_from_slice(&sum.to_le_bytes());
+    std::fs::write(&path, &v1).unwrap();
+    let run = load_training::<f32>(&dir).unwrap();
+    assert_eq!((run.config, run.state.step), (config(), 5));
+    // a version from the future is refused
+    let mut v3 = v2.clone();
+    v3[4..8].copy_from_slice(&3u32.to_le_bytes());
+    std::fs::write(&path, &v3).unwrap();
+    assert!(matches!(load_training::<f32>(&dir), Err(Error::Format(_))));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -210,7 +246,7 @@ fn parse_resume_flags() {
         let Command::Train(t) = parse(&args(&format!("train --data c.txt{line}"))).unwrap() else { panic!() };
         assert_eq!(t.train.save_interval, expected);
     }
-    for bad in ["train --resume m", "train --resume m --data c --lr 1", "train --resume m --data c --out x", "train --data c --save-interval x"] {
+    for bad in ["train --resume m", "train --resume m --data c --lr 1", "train --resume m --data c --out x", "train --data c --save-interval x", "train --resume m --data c --grad-accum 2"] {
         assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
     }
 }

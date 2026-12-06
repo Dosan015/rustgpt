@@ -2,7 +2,7 @@
 
 use rust_grad::nn::Module;
 use rust_grad::optim::{clip_grad_norm, AdamW, AdamWState, Optimizer};
-use rust_math::{Float, Rng, RngState};
+use rust_math::{Float, Rng, RngState, Tensor};
 
 use crate::dataset::TokenDataset;
 use crate::model::Gpt;
@@ -15,6 +15,10 @@ pub struct TrainConfig {
     pub steps: usize,
     /// Sequences per batch.
     pub batch_size: usize,
+    /// Batches whose gradients are summed (each scaled by `1 / grad_accum`) before one
+    /// optimiser step: a step sees `batch_size × grad_accum` sequences, while memory holds the
+    /// graph of one batch at a time. `1` is plain training.
+    pub grad_accum: usize,
     /// Peak learning rate (reached after warm-up).
     pub learning_rate: f64,
     /// Final learning rate of the cosine decay.
@@ -40,6 +44,7 @@ impl Default for TrainConfig {
         Self {
             steps: 1000,
             batch_size: 16,
+            grad_accum: 1,
             learning_rate: 3e-3,
             min_learning_rate: 3e-4,
             warmup_steps: 100,
@@ -59,8 +64,8 @@ impl TrainConfig {
     /// # Errors
     /// [`Error::Config`] for zero sizes, or negative/non-finite rates.
     pub fn validate(&self) -> Result<()> {
-        if self.steps == 0 || self.batch_size == 0 || self.eval_interval == 0 || self.eval_batches == 0 {
-            return Err(Error::Config("steps, batch_size, eval_interval and eval_batches must be > 0".into()));
+        if [self.steps, self.batch_size, self.grad_accum, self.eval_interval, self.eval_batches].contains(&0) {
+            return Err(Error::Config("steps, batch_size, grad_accum, eval_interval and eval_batches must be > 0".into()));
         }
         if self.save_interval == Some(0) {
             return Err(Error::Config("save_interval must be > 0".into()));
@@ -107,7 +112,7 @@ pub struct TrainState<T: Float> {
 pub struct StepLog {
     /// Step index (0-based).
     pub step: usize,
-    /// Training loss of this step's batch.
+    /// Training loss of this step's batches (their mean with gradient accumulation).
     pub train_loss: f64,
     /// Validation loss, on evaluation steps.
     pub val_loss: Option<f64>,
@@ -198,9 +203,19 @@ pub fn train_resumable<T: Float>(
     for step in first..config.steps {
         let lr = config.learning_rate_at(step);
         opt.set_learning_rate(T::from_f64(lr))?;
-        let batch = train.random_batch(config.batch_size, block, &mut rng)?;
-        let loss = gpt.loss(&batch.inputs, &batch.targets, batch.batch_size)?;
-        loss.backward()?;
+        let mut train_loss = 0.0;
+        for _ in 0..config.grad_accum {
+            let batch = train.random_batch(config.batch_size, block, &mut rng)?;
+            let loss = gpt.loss(&batch.inputs, &batch.targets, batch.batch_size)?;
+            if config.grad_accum == 1 {
+                loss.backward()?;
+            } else {
+                loss.backward_with(Tensor::filled(loss.shape(), T::from_f64(1.0 / config.grad_accum as f64))?)?;
+            }
+            train_loss += loss.item()?.to_f64();
+            // `loss` and its graph are dropped here, before the next batch is built
+        }
+        train_loss /= config.grad_accum as f64;
         let grad_norm = match config.grad_clip {
             Some(c) => clip_grad_norm(&params, T::from_f64(c))?.to_f64(),
             None => global_norm(&params),
@@ -214,7 +229,7 @@ pub fn train_resumable<T: Float>(
             }
             _ => None,
         };
-        let log = StepLog { step, train_loss: loss.item()?.to_f64(), val_loss, learning_rate: lr, grad_norm };
+        let log = StepLog { step, train_loss, val_loss, learning_rate: lr, grad_norm };
         on_step(&log);
         logs.push(log);
         if !last && config.save_interval.is_some_and(|n| (step + 1) % n == 0) {

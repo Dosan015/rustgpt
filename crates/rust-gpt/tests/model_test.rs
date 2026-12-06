@@ -1,13 +1,22 @@
 use rust_grad::nn::Module;
 use rust_grad::Var;
 use rust_gpt::attention::CausalSelfAttention;
-use rust_gpt::model::{Gpt, GptConfig, NormPosition};
+use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
 use rust_gpt::transformer::{Block, FeedForward};
 use rust_gpt::Error;
 use rust_math::{MathError, Rng, Shape, Tensor};
 
 fn small(norm: NormPosition) -> GptConfig {
-    GptConfig { vocab_size: 7, block_size: 6, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, seed: 1 }
+    GptConfig { vocab_size: 7, block_size: 6, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, arch: Architecture::Gpt2, seed: 1 }
+}
+
+fn llama() -> GptConfig {
+    GptConfig { arch: Architecture::Llama, ..small(NormPosition::Pre) }
+}
+
+/// GPT-2 pre-norm and post-norm, and Llama.
+fn variants() -> [GptConfig; 3] {
+    [small(NormPosition::Pre), small(NormPosition::Post), llama()]
 }
 
 #[test]
@@ -23,6 +32,8 @@ fn config_validation() {
         GptConfig { n_head: 3, ..GptConfig::tiny(10, 8) },
         GptConfig { dropout: 1.0, ..GptConfig::tiny(10, 8) },
         GptConfig { dropout: -0.1, ..GptConfig::tiny(10, 8) },
+        GptConfig { norm: NormPosition::Post, ..llama() },
+        GptConfig { n_head: 8, ..llama() }, // head width 1: RoPE rotates pairs
     ];
     for c in bad {
         assert!(matches!(c.validate(), Err(Error::Config(_))), "{c:?}");
@@ -46,6 +57,23 @@ fn parameter_count_matches_formula() {
 }
 
 #[test]
+fn llama_parameter_count_matches_formula() {
+    let (v, d, l) = (7usize, 8usize, 2usize);
+    let c = llama();
+    let h = c.ffn_hidden();
+    assert_eq!(h, 32, "8·8/3 = 21.3 rounded up to 32");
+    // RMSNorm weights, four bias-free projections, gate/up/down; no position table, no biases
+    let per_block = d + 4 * d * d + d + 3 * d * h;
+    let gpt = Gpt::<f32>::new(c.clone()).unwrap();
+    assert_eq!(gpt.num_parameters(), v * d + l * per_block + d + d * v);
+    assert_eq!(GptConfig { n_embd: 512, ..c.clone() }.ffn_hidden(), 1376);
+    assert_eq!(small(NormPosition::Pre).ffn_hidden(), 32, "GPT-2: 4·D");
+    let mut rng = Rng::new(0);
+    assert_eq!(FeedForward::<f64>::new(&c, &mut rng).unwrap().parameters().len(), 3);
+    assert_eq!(CausalSelfAttention::<f64>::new(&c, &mut rng).unwrap().parameters().len(), 4);
+}
+
+#[test]
 fn forward_shapes_and_batches_are_independent() {
     let gpt = Gpt::<f64>::new(small(NormPosition::Pre)).unwrap();
     let a = [1, 2, 3, 4];
@@ -62,8 +90,9 @@ fn forward_shapes_and_batches_are_independent() {
 
 #[test]
 fn attention_is_causal() {
-    for norm in [NormPosition::Pre, NormPosition::Post] {
-        let gpt = Gpt::<f64>::new(small(norm)).unwrap();
+    for config in variants() {
+        let (norm, arch) = (config.norm, config.arch);
+        let gpt = Gpt::<f64>::new(config).unwrap();
         let x = gpt.forward(&[1, 2, 3, 4, 5], 1).unwrap().value().clone();
         let y = gpt.forward(&[1, 2, 3, 6, 0], 1).unwrap().value().clone(); // change positions 3, 4
         let v = 7;
@@ -72,7 +101,7 @@ fn attention_is_causal() {
                 .iter()
                 .zip(&y.as_slice()[pos * v..(pos + 1) * v])
                 .all(|(a, b)| (a - b).abs() < 1e-12);
-            assert_eq!(same, pos < 3, "{norm:?}: position {pos} must {}depend on later tokens", if pos < 3 { "not " } else { "" });
+            assert_eq!(same, pos < 3, "{norm:?} {arch:?}: position {pos} must {}depend on later tokens", if pos < 3 { "not " } else { "" });
         }
     }
 }
@@ -112,8 +141,9 @@ fn sublayer_shape_errors() {
 }
 
 /// Finite-difference check of ∂loss/∂θ for a sample of entries of every parameter.
-fn check_parameter_gradients(norm: NormPosition) {
-    let gpt = Gpt::<f64>::new(small(norm)).unwrap();
+fn check_parameter_gradients(config: GptConfig) {
+    let name = format!("{:?} {:?}", config.norm, config.arch);
+    let gpt = Gpt::<f64>::new(config).unwrap();
     let (ids, targets) = ([1, 2, 3, 4, 5, 6], [2, 3, 4, 5, 6, 0]);
     gpt.loss(&ids, &targets, 2).unwrap().backward().unwrap();
     let eps = 1e-6;
@@ -135,17 +165,33 @@ fn check_parameter_gradients(norm: NormPosition) {
         }
         p.set_value(base).unwrap();
     }
-    assert!(worst < 1e-5, "{norm:?}: worst gradient error {worst}");
+    assert!(worst < 1e-5, "{name}: worst gradient error {worst}");
 }
 
 #[test]
 fn parameter_gradients_pre_norm() {
-    check_parameter_gradients(NormPosition::Pre);
+    check_parameter_gradients(small(NormPosition::Pre));
 }
 
 #[test]
 fn parameter_gradients_post_norm() {
-    check_parameter_gradients(NormPosition::Post);
+    check_parameter_gradients(small(NormPosition::Post));
+}
+
+#[test]
+fn parameter_gradients_llama() {
+    check_parameter_gradients(llama());
+}
+
+#[test]
+fn llama_positions_matter_without_a_position_table() {
+    // RoPE alone must tell positions apart: swapping two earlier tokens changes the
+    // logits at a later position (a bag of tokens would not).
+    let gpt = Gpt::<f64>::new(llama()).unwrap();
+    let a = gpt.forward(&[1, 2, 3], 1).unwrap().value().clone();
+    let b = gpt.forward(&[2, 1, 3], 1).unwrap().value().clone();
+    let last = |t: &Tensor<f64>| t.as_slice()[2 * 7..].to_vec();
+    assert!(last(&a).iter().zip(last(&b)).any(|(x, y)| (x - y).abs() > 1e-6));
 }
 
 #[test]

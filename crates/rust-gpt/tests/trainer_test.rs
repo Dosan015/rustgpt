@@ -26,6 +26,7 @@ fn config_validation() {
     for bad in [
         TrainConfig { steps: 0, ..ok.clone() },
         TrainConfig { batch_size: 0, ..ok.clone() },
+        TrainConfig { grad_accum: 0, ..ok.clone() },
         TrainConfig { eval_interval: 0, ..ok.clone() },
         TrainConfig { eval_batches: 0, ..ok.clone() },
         TrainConfig { learning_rate: -1.0, ..ok.clone() },
@@ -84,4 +85,31 @@ fn evaluate_restores_mode_and_reports_errors() {
     assert!(gpt.is_training());
     assert!(matches!(train(&gpt, &short, None, &TrainConfig::default(), |_| {}), Err(Error::Data(_))));
     assert!(matches!(train(&gpt, &data, None, &TrainConfig { steps: 0, ..TrainConfig::default() }, |_| {}), Err(Error::Config(_))));
+}
+
+#[test]
+fn gradient_accumulation_matches_one_large_batch() {
+    use rust_grad::nn::Module;
+    // `random_batch` draws its windows one after another, so 3 batches of 2 hold the same
+    // sequences as one batch of 6; only the rounding of the sums differs (f64, no dropout)
+    let data = TokenDataset::new((0..300).map(|i| (i * i + i / 5) % 7).collect());
+    let config = TrainConfig { steps: 4, batch_size: 6, warmup_steps: 1, eval_interval: 100, ..TrainConfig::default() };
+    let accumulated = TrainConfig { batch_size: 2, grad_accum: 3, ..config.clone() };
+    let run = |c: &TrainConfig| {
+        let gpt = Gpt::<f64>::new(GptConfig { dropout: 0.0, ..GptConfig::tiny(7, 8) }).unwrap();
+        let logs = train(&gpt, &data, None, c, |_| {}).unwrap();
+        let weights: Vec<f64> = gpt.parameters().iter().flat_map(|p| p.value().iter().copied().collect::<Vec<_>>()).collect();
+        (logs, weights)
+    };
+    let (big, w_big) = run(&config);
+    let (acc, w_acc) = run(&accumulated);
+    for (a, b) in big.iter().zip(&acc) {
+        assert!((a.train_loss - b.train_loss).abs() < 1e-12, "loss {} vs {}", a.train_loss, b.train_loss);
+        assert!((a.grad_norm - b.grad_norm).abs() < 1e-12 * a.grad_norm.max(1.0), "norm {} vs {}", a.grad_norm, b.grad_norm);
+    }
+    let diff = w_big.iter().zip(&w_acc).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    assert!(diff < 1e-12, "weights differ by {diff}");
+    // and it is not a no-op: a single batch of 2 trains differently
+    let (_, w_small) = run(&TrainConfig { batch_size: 2, ..config });
+    assert!(w_small.iter().zip(&w_big).any(|(a, b)| (a - b).abs() > 1e-6));
 }

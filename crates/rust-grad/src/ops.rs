@@ -84,6 +84,59 @@ fn gelu_backward<T: Float>(g: &[T], x: &[T], out: &mut [T]) {
     }
 }
 
+/// Writes `σ(x) = 1 / (1 + e^{−x})` to `s` (slices of equal length), via [`exp_slice`].
+/// Exact at the limits: `0` when `e^{−x}` overflows, `1` when it underflows.
+fn sigmoid_into<T: Float>(x: &[T], s: &mut [T]) {
+    for (s, &x) in s.iter_mut().zip(x) {
+        *s = -x;
+    }
+    exp_slice(s);
+    for s in s {
+        *s = T::ONE / (T::ONE + *s);
+    }
+}
+
+/// SiLU (`x · σ(x)`) of every element, in place. Like [`gelu_slice`], the result of an
+/// element does not depend on its position or on the slice length.
+pub(crate) fn silu_slice<T: Float>(x: &mut [T]) {
+    let mut buffer = [T::ZERO; BLOCK];
+    for xs in x.chunks_mut(BLOCK) {
+        let s = &mut buffer[..xs.len()];
+        sigmoid_into(xs, s);
+        for (x, &s) in xs.iter_mut().zip(&*s) {
+            *x = *x * s;
+        }
+    }
+}
+
+/// `out = g · silu′(x)` with `silu′(x) = σ(x) · (1 + x · (1 − σ(x)))`.
+fn silu_backward<T: Float>(g: &[T], x: &[T], out: &mut [T]) {
+    let mut buffer = [T::ZERO; BLOCK];
+    for ((gs, xs), outs) in g.chunks(BLOCK).zip(x.chunks(BLOCK)).zip(out.chunks_mut(BLOCK)) {
+        let s = &mut buffer[..xs.len()];
+        sigmoid_into(xs, s);
+        for (((o, &g), &x), &s) in outs.iter_mut().zip(gs).zip(xs).zip(&*s) {
+            *o = g * (s * (T::ONE + x * (T::ONE - s)));
+        }
+    }
+}
+
+/// Rotary embedding of `x`, laid out as `[…, t, 2·half]`, with `[t, half]` tables: row `r`
+/// of every `t × 2·half` block is split into halves `[a | b]` and rotated by row `r` of the
+/// tables, `a' = a·cos − b·sin`, `b' = b·cos + a·sin`. With `inverse`, by `−angle`.
+pub(crate) fn rotate_half_split<T: Float>(x: &mut [T], cos: &[T], sin: &[T], half: usize, inverse: bool) {
+    for block in x.chunks_exact_mut(2 * cos.len()) {
+        for ((row, c), s) in block.chunks_exact_mut(2 * half).zip(cos.chunks_exact(half)).zip(sin.chunks_exact(half)) {
+            let (a, b) = row.split_at_mut(half);
+            for i in 0..half {
+                let (x, y, s) = (a[i], b[i], if inverse { -s[i] } else { s[i] });
+                a[i] = x * c[i] - y * s;
+                b[i] = y * c[i] + x * s;
+            }
+        }
+    }
+}
+
 impl<T: Float> Var<T> {
     // ---------- element-wise binary (with broadcasting) ----------
 
@@ -196,6 +249,20 @@ impl<T: Float> Var<T> {
         Var::from_op(value, vec![self.clone()], |g, x, _| {
             let mut dx = vec![T::ZERO; g.len()];
             gelu_backward(g.as_slice(), x[0].as_slice(), &mut dx);
+            Ok(vec![Tensor::new(g.shape().clone(), dx)?])
+        })
+    }
+
+    /// Element-wise SiLU (swish): `x · σ(x) = x / (1 + e^{−x})`, as in Llama's SwiGLU MLP.
+    pub fn silu(&self) -> Var<T> {
+        let x = self.value();
+        let mut y = x.as_slice().to_vec();
+        silu_slice(&mut y);
+        let value = Tensor::new(x.shape().clone(), y).expect("same shape as the input");
+        drop(x);
+        Var::from_op(value, vec![self.clone()], |g, x, _| {
+            let mut dx = vec![T::ZERO; g.len()];
+            silu_backward(g.as_slice(), x[0].as_slice(), &mut dx);
             Ok(vec![Tensor::new(g.shape().clone(), dx)?])
         })
     }
@@ -451,6 +518,95 @@ impl<T: Float> Var<T> {
         }))
     }
 
+    /// RMS normalisation over the last axis, fused into one op (Llama):
+    /// `y = x / sqrt(mean(x²) + eps) · weight` (statistics in `f64`). Backward uses the
+    /// closed form `∂x = rstd · (ĝ − x̂ · mean(ĝ · x̂))` with `x̂ = x · rstd`, `ĝ = ∂y · weight`.
+    ///
+    /// # Errors
+    /// * [`MathError::DimensionMismatch`](rust_math::MathError::DimensionMismatch) if `self` is a scalar.
+    /// * [`MathError::ShapeMismatch`](rust_math::MathError::ShapeMismatch) unless `weight` is a
+    ///   vector of the last-axis length.
+    pub fn rms_norm(&self, weight: &Var<T>, eps: T) -> Result<Var<T>> {
+        let x = self.value();
+        let Some(&d) = x.layout().dims().last() else {
+            return Err(MathError::DimensionMismatch { expected: 1, found: 0 });
+        };
+        if weight.shape() != Shape::Vector(d) {
+            return Err(MathError::ShapeMismatch { expected: Shape::Vector(d), found: weight.shape() });
+        }
+        let wv = weight.value();
+        let ws = wv.as_slice();
+        let eps64 = eps.to_f64();
+        let value = map_rows(&x, |row, out| {
+            let rstd = rms_rstd(row, eps64);
+            for ((o, &v), &w) in out.iter_mut().zip(row).zip(ws) {
+                *o = T::from_f64(v.to_f64() * rstd * w.to_f64());
+            }
+        })?;
+        drop((x, wv));
+        Ok(Var::from_op(value, vec![self.clone(), weight.clone()], move |g, inp, _| {
+            let (x, weight) = (inp[0], inp[1].as_slice());
+            let mut dweight = vec![0.0f64; d];
+            let mut dx = vec![T::ZERO; x.len()];
+            for ((row, gr), dxr) in x.as_slice().chunks_exact(d).zip(g.as_slice().chunks_exact(d)).zip(dx.chunks_exact_mut(d)) {
+                let rstd = rms_rstd(row, eps64);
+                let mut along = 0.0;
+                for i in 0..d {
+                    let (xhat, gi) = (row[i].to_f64() * rstd, gr[i].to_f64());
+                    along += gi * weight[i].to_f64() * xhat;
+                    dweight[i] += gi * xhat;
+                }
+                let along = along / d as f64;
+                for i in 0..d {
+                    let xhat = row[i].to_f64() * rstd;
+                    dxr[i] = T::from_f64(rstd * (gr[i].to_f64() * weight[i].to_f64() - xhat * along));
+                }
+            }
+            let dweight = Tensor::new([d], dweight.into_iter().map(T::from_f64).collect())?;
+            Ok(vec![Tensor::new(x.shape().clone(), dx)?, dweight])
+        }))
+    }
+
+    /// Rotary position embedding (RoPE) with the half-split layout of Llama: `self` is
+    /// `[…, t, head_dim]` and `cos`, `sin` are `[t, head_dim / 2]` (the angles of the `t`
+    /// positions). Every row is split into halves `[a | b]` and rotated pair-wise:
+    /// `a' = a·cos − b·sin`, `b' = b·cos + a·sin`. The gradient is the inverse rotation.
+    ///
+    /// # Errors
+    /// * [`MathError::DimensionMismatch`](rust_math::MathError::DimensionMismatch) if `self` has
+    ///   rank < 2 (`expected: 2`).
+    /// * [`MathError::InvalidArgument`](rust_math::MathError::InvalidArgument) if `head_dim` is odd.
+    /// * [`MathError::ShapeMismatch`](rust_math::MathError::ShapeMismatch) unless `cos` and `sin`
+    ///   are `[t, head_dim / 2]`.
+    pub fn rope(&self, cos: &Tensor<T>, sin: &Tensor<T>) -> Result<Var<T>> {
+        let x = self.value();
+        let dims = x.layout().dims();
+        if dims.len() < 2 {
+            return Err(MathError::DimensionMismatch { expected: 2, found: dims.len() });
+        }
+        let (t, hd) = (dims[dims.len() - 2], dims[dims.len() - 1]);
+        if !hd.is_multiple_of(2) {
+            return Err(MathError::InvalidArgument { reason: format!("rope needs an even head dimension, got {hd}") });
+        }
+        let half = hd / 2;
+        let table = Shape::Matrix(t, half);
+        for s in [cos, sin] {
+            if *s.shape() != table {
+                return Err(MathError::ShapeMismatch { expected: table, found: s.shape().clone() });
+            }
+        }
+        let mut out = x.as_slice().to_vec();
+        rotate_half_split(&mut out, cos.as_slice(), sin.as_slice(), half, false);
+        let value = Tensor::new(x.shape().clone(), out)?;
+        drop(x);
+        let (cos, sin) = (cos.clone(), sin.clone());
+        Ok(Var::from_op(value, vec![self.clone()], move |g, _, _| {
+            let mut dx = g.as_slice().to_vec();
+            rotate_half_split(&mut dx, cos.as_slice(), sin.as_slice(), half, true);
+            Ok(vec![Tensor::new(g.shape().clone(), dx)?])
+        }))
+    }
+
     /// Selects entries along axis 0: the result has shape `[indices.len(), …rest]`.
     /// This is an embedding lookup when `self` is the `[vocab, dim]` table.
     /// Repeated indices receive the sum of their gradients.
@@ -572,6 +728,12 @@ fn row_stats<T: Float>(row: &[T], eps: f64) -> (f64, f64) {
     let mean = row.iter().map(|v| v.to_f64()).sum::<f64>() / n;
     let var = row.iter().map(|v| (v.to_f64() - mean).powi(2)).sum::<f64>() / n;
     (mean, 1.0 / (var + eps).sqrt())
+}
+
+/// `1 / sqrt(mean(x²) + eps)` of a row, in `f64`.
+pub(crate) fn rms_rstd<T: Float>(row: &[T], eps: f64) -> f64 {
+    let mean = row.iter().map(|v| v.to_f64() * v.to_f64()).sum::<f64>() / row.len() as f64;
+    1.0 / (mean + eps).sqrt()
 }
 
 fn log_softmax<T: Float>(x: &Tensor<T>, axis: usize) -> Result<Tensor<T>> {

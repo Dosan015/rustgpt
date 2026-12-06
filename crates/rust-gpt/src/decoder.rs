@@ -1,19 +1,20 @@
 //! A slice-based, allocation-free decoder for generation.
 
 use rust_math::vmath::exp_slice;
-use rust_grad::nn::functional::gelu_slice;
-use rust_grad::nn::{LayerNorm, Linear};
+use rust_grad::nn::functional::{gelu_slice, rms_norm_slice, rope_slice, silu_slice};
+use rust_grad::nn::{LayerNorm, Linear, Rope};
 use rust_math::{blas, Float, MathError, Shape};
 
 use crate::model::{Gpt, NormPosition};
+use crate::transformer::Norm;
 use crate::{Error, Result};
 
 /// Runs a [`Gpt`] one token at a time without building autograd graphs or allocating:
 /// the key/value cache (`[layers][heads × block_size × head_dim]`) and every
 /// intermediate vector are allocated once in [`Decoder::new`].
 ///
-/// The arithmetic mirrors the model's own ops (statistics in `f64` for LayerNorm and
-/// softmax, bias added after the product), so logits match
+/// The arithmetic mirrors the model's own ops (statistics in `f64` for the norms and
+/// softmax, bias added after the product, the same RoPE tables and SiLU), so logits match
 /// [`Gpt::forward`]: exactly in `f64`, to rounding in `f32`.
 ///
 /// Weights are read from the model at every step, so the decoder always sees the
@@ -32,6 +33,7 @@ pub struct Decoder<'a, T: Float> {
     att: Vec<T>,
     y: Vec<T>,
     hidden: Vec<T>,
+    gate: Vec<T>,
     scores: Vec<T>,
     logits: Vec<T>,
 }
@@ -54,7 +56,8 @@ impl<'a, T: Float> Decoder<'a, T> {
             v: vec![T::ZERO; d],
             att: vec![T::ZERO; d],
             y: vec![T::ZERO; d],
-            hidden: vec![T::ZERO; 4 * d],
+            hidden: vec![T::ZERO; c.ffn_hidden()],
+            gate: vec![T::ZERO; c.ffn_hidden()],
             scores: vec![T::ZERO; c.block_size],
             logits: vec![T::ZERO; c.vocab_size],
         }
@@ -117,20 +120,24 @@ impl<'a, T: Float> Decoder<'a, T> {
         }
         let parts = gpt.parts();
         {
-            let (wte, wpe) = (parts.token_embedding.weight().value(), parts.position_embedding.weight().value());
-            let (te, pe) = (&wte.as_slice()[token * d..(token + 1) * d], &wpe.as_slice()[pos * d..(pos + 1) * d]);
-            for ((x, &a), &b) in self.x.iter_mut().zip(te).zip(pe) {
-                *x = a + b;
+            let wte = parts.token_embedding.weight().value();
+            self.x.copy_from_slice(&wte.as_slice()[token * d..(token + 1) * d]);
+            if let Some(table) = parts.position_embedding {
+                add_into(&mut self.x, &table.weight().value().as_slice()[pos * d..(pos + 1) * d]);
             }
         }
         for (layer, block) in parts.blocks.iter().enumerate() {
-            let (ln1, attn, ln2, mlp, norm) = block.parts();
-            let ([wq, wk, wv, wo], n_head) = attn.parts();
-            let (fc, proj) = mlp.parts();
+            let (ln1, attn, ln2, mlp, position) = block.parts();
+            let ([wq, wk, wv, wo], n_head, rope) = attn.parts();
+            let (gate, fc, proj) = mlp.parts();
             let mut attention = |input: &[T], out: &mut [T]| -> Result<()> {
                 linear(input, wq, &mut self.q)?;
                 linear(input, wk, &mut self.k)?;
                 linear(input, wv, &mut self.v)?;
+                if let Some(rope) = rope {
+                    rotate(&mut self.q, rope, pos)?;
+                    rotate(&mut self.k, rope, pos)?;
+                }
                 attend(
                     &self.q,
                     &self.k,
@@ -145,28 +152,28 @@ impl<'a, T: Float> Decoder<'a, T> {
                 );
                 linear(&self.att, wo, out)
             };
-            match norm {
+            match position {
                 NormPosition::Pre => {
-                    layer_norm(&self.x, ln1, &mut self.normed);
+                    norm(&self.x, ln1, &mut self.normed)?;
                     attention(&self.normed, &mut self.y)?;
                     add_into(&mut self.x, &self.y);
-                    layer_norm(&self.x, ln2, &mut self.normed);
-                    feed_forward(&self.normed, fc, proj, &mut self.hidden, &mut self.y)?;
+                    norm(&self.x, ln2, &mut self.normed)?;
+                    feed_forward(&self.normed, gate, fc, proj, &mut self.gate, &mut self.hidden, &mut self.y)?;
                     add_into(&mut self.x, &self.y);
                 }
                 NormPosition::Post => {
                     attention(&self.x, &mut self.y)?;
                     add_into(&mut self.x, &self.y);
-                    layer_norm(&self.x, ln1, &mut self.normed);
-                    feed_forward(&self.normed, fc, proj, &mut self.hidden, &mut self.y)?;
+                    norm(&self.x, ln1, &mut self.normed)?;
+                    feed_forward(&self.normed, gate, fc, proj, &mut self.gate, &mut self.hidden, &mut self.y)?;
                     add_into(&mut self.normed, &self.y);
-                    layer_norm(&self.normed, ln2, &mut self.x);
+                    norm(&self.normed, ln2, &mut self.x)?;
                 }
             }
         }
         let final_input = match parts.ln_f {
             Some(ln) => {
-                layer_norm(&self.x, ln, &mut self.normed);
+                norm(&self.x, ln, &mut self.normed)?;
                 &self.normed
             }
             None => &self.x,
@@ -209,9 +216,44 @@ fn layer_norm<T: Float>(x: &[T], ln: &LayerNorm<T>, out: &mut [T]) {
     }
 }
 
-fn feed_forward<T: Float>(x: &[T], fc: &Linear<T>, proj: &Linear<T>, hidden: &mut [T], out: &mut [T]) -> Result<()> {
+/// The architecture's norm of one row.
+fn norm<T: Float>(x: &[T], norm: &Norm<T>, out: &mut [T]) -> Result<()> {
+    match norm {
+        Norm::Layer(ln) => layer_norm(x, ln, out),
+        Norm::Rms(n) => rms_norm_slice(x, n.weight().value().as_slice(), n.eps(), out)?,
+    }
+    Ok(())
+}
+
+/// RoPE of all heads of one position.
+fn rotate<T: Float>(x: &mut [T], rope: &Rope<T>, pos: usize) -> Result<()> {
+    let half = rope.head_dim() / 2;
+    let (cos, sin) = (rope.cos().as_slice(), rope.sin().as_slice());
+    Ok(rope_slice(x, &cos[pos * half..(pos + 1) * half], &sin[pos * half..(pos + 1) * half])?)
+}
+
+/// GPT-2: `proj(gelu(fc(x)))`; Llama: `proj(silu(gate(x)) ⊙ up(x))`.
+#[allow(clippy::too_many_arguments)]
+fn feed_forward<T: Float>(
+    x: &[T],
+    gate: Option<&Linear<T>>,
+    fc: &Linear<T>,
+    proj: &Linear<T>,
+    gated: &mut [T],
+    hidden: &mut [T],
+    out: &mut [T],
+) -> Result<()> {
     linear(x, fc, hidden)?;
-    gelu_slice(hidden);
+    match gate {
+        None => gelu_slice(hidden),
+        Some(gate) => {
+            linear(x, gate, gated)?;
+            silu_slice(gated);
+            for (h, &g) in hidden.iter_mut().zip(&*gated) {
+                *h = g * *h;
+            }
+        }
+    }
     linear(hidden, proj, out)
 }
 

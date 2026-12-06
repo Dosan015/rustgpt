@@ -1,10 +1,10 @@
 //! Causal multi-head self-attention.
 
-use rust_grad::nn::{causal_mask, Dropout, Linear, Module};
+use rust_grad::nn::{causal_mask, Dropout, Linear, Module, Rope};
 use rust_grad::Var;
 use rust_math::{Float, MathError, Rng, Tensor};
 
-use crate::model::GptConfig;
+use crate::model::{Architecture, GptConfig, ROPE_THETA};
 use crate::Result;
 
 /// Multi-head causal self-attention.
@@ -12,11 +12,13 @@ use crate::Result;
 /// ```text
 /// Q = X·Wq   K = X·Wk   V = X·Wv                    [B, T, D]
 /// split heads                                       [B, H, T, D/H]
+/// Llama: rotate Q and K by their positions (RoPE)
 /// A = softmax(mask(Q·Kᵀ / √(D/H)))                  [B, H, T, T]
 /// Y = concat_heads(A·V) · Wo                        [B, T, D]
 /// ```
 ///
 /// The causal mask hides future positions: position `i` only attends to `j ≤ i`.
+/// GPT-2 projections have biases, Llama's do not.
 #[derive(Debug)]
 pub struct CausalSelfAttention<T: Float> {
     query: Linear<T>,
@@ -24,6 +26,8 @@ pub struct CausalSelfAttention<T: Float> {
     value: Linear<T>,
     proj: Linear<T>,
     n_head: usize,
+    /// Llama only.
+    rope: Option<Rope<T>>,
     attn_dropout: Dropout<T>,
     resid_dropout: Dropout<T>,
 }
@@ -37,12 +41,14 @@ impl<T: Float> CausalSelfAttention<T> {
         config.validate()?;
         let d = config.n_embd;
         let p = T::from_f64(config.dropout);
+        let llama = config.arch == Architecture::Llama;
         Ok(Self {
-            query: Linear::new(d, d, true, rng)?,
-            key: Linear::new(d, d, true, rng)?,
-            value: Linear::new(d, d, true, rng)?,
-            proj: Linear::new(d, d, true, rng)?,
+            query: Linear::new(d, d, !llama, rng)?,
+            key: Linear::new(d, d, !llama, rng)?,
+            value: Linear::new(d, d, !llama, rng)?,
+            proj: Linear::new(d, d, !llama, rng)?,
             n_head: config.n_head,
+            rope: if llama { Some(Rope::new(config.head_dim(), config.block_size, ROPE_THETA)?) } else { None },
             attn_dropout: Dropout::new(p, rng.next_u64())?,
             resid_dropout: Dropout::new(p, rng.next_u64())?,
         })
@@ -66,8 +72,8 @@ impl<T: Float> CausalSelfAttention<T> {
         let (h, hd) = (self.n_head, d / self.n_head);
         // [B, T, D] → [B, T, H, hd] → [B, H, T, hd]
         let heads = |v: Var<T>| -> Result<Var<T>> { Ok(v.reshape([b, t, h, hd])?.transpose(1, 2)?) };
-        let q = heads(self.query.forward(x)?)?;
-        let k = heads(self.key.forward(x)?)?;
+        let q = self.rotate(heads(self.query.forward(x)?)?, 0)?;
+        let k = self.rotate(heads(self.key.forward(x)?)?, 0)?;
         let v = heads(self.value.forward(x)?)?;
 
         let scale = T::from_f64(1.0 / (hd as f64).sqrt());
@@ -77,6 +83,14 @@ impl<T: Float> CausalSelfAttention<T> {
         // [B, H, T, hd] → [B, T, H, hd] → [B, T, D]
         let y = att.matmul(&v)?.transpose(1, 2)?.reshape([b, t, d])?;
         Ok(self.resid_dropout.forward(&self.proj.forward(&y)?)?)
+    }
+
+    /// RoPE of heads `[B, H, t, D/H]` at positions `offset..offset + t` (Llama only).
+    fn rotate(&self, x: Var<T>, offset: usize) -> Result<Var<T>> {
+        Ok(match &self.rope {
+            Some(rope) => rope.forward(&x, offset)?,
+            None => x,
+        })
     }
 
     /// Switches dropout between training and evaluation mode.
@@ -154,8 +168,8 @@ impl<T: Float> CausalSelfAttention<T> {
         let (h, hd) = (self.n_head, d / self.n_head);
         let past = cache.len();
         let heads = |v: Var<T>| -> Result<Var<T>> { Ok(v.reshape([b, t, h, hd])?.transpose(1, 2)?) };
-        let q = heads(self.query.forward(x)?)?;
-        let k_new = heads(self.key.forward(x)?)?.value().clone();
+        let q = self.rotate(heads(self.query.forward(x)?)?, past)?;
+        let k_new = self.rotate(heads(self.key.forward(x)?)?, past)?.value().clone();
         let v_new = heads(self.value.forward(x)?)?.value().clone();
         // Validate before mutating, so a failure leaves the cache intact.
         if let Some(old) = &cache.keys {
@@ -187,9 +201,9 @@ impl<T: Float> CausalSelfAttention<T> {
 }
 
 impl<T: Float> CausalSelfAttention<T> {
-    /// `(query, key, value, output)` projections and the number of heads.
-    pub(crate) fn parts(&self) -> ([&Linear<T>; 4], usize) {
-        ([&self.query, &self.key, &self.value, &self.proj], self.n_head)
+    /// `(query, key, value, output)` projections, the number of heads and the RoPE tables.
+    pub(crate) fn parts(&self) -> ([&Linear<T>; 4], usize, Option<&Rope<T>>) {
+        ([&self.query, &self.key, &self.value, &self.proj], self.n_head, self.rope.as_ref())
     }
 }
 

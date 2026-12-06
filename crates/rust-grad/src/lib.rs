@@ -38,7 +38,9 @@
 //!   [`Var::layer_norm`], and an `exp`-based GELU (≈ 4.8× faster on `f32`);
 //! * v0.6.0: [`Var::matmul_nt`], and a `matmul` backward that uses transpose-free kernels;
 //! * v0.7.0: [`nn::functional::gelu_scalar`] and [`nn::LayerNorm::eps`], for slice-based inference;
-//! * v0.11.0: [`Var::custom`], for operations defined in other crates.
+//! * v0.11.0: [`Var::custom`], for operations defined in other crates;
+//! * v0.12.0: Llama layers: [`Var::rms_norm`] ([`nn::RmsNorm`]), [`Var::silu`], [`Var::rope`]
+//!   ([`nn::Rope`]) and their slice forms in [`nn::functional`].
 //!
 //! ## Semantics
 //!

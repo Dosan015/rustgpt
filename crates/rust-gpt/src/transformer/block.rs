@@ -1,14 +1,14 @@
-use rust_grad::nn::{Dropout, LayerNorm, Module};
+use rust_grad::nn::{Dropout, Module};
 use rust_grad::Var;
 use rust_math::{Float, Rng};
 
-use super::FeedForward;
+use super::{FeedForward, Norm};
 use crate::attention::{CausalSelfAttention, LayerCache};
 use crate::model::{GptConfig, NormPosition};
 use crate::Result;
 
 /// One transformer block: attention and MLP, each wrapped in a residual connection
-/// and a LayerNorm placed according to [`NormPosition`].
+/// and a norm ([`Norm`]: LayerNorm or RMSNorm) placed according to [`NormPosition`].
 ///
 /// ```text
 /// Pre  (GPT-2):  x = x + Attn(LN₁(x));   x = x + MLP(LN₂(x))
@@ -16,9 +16,9 @@ use crate::Result;
 /// ```
 #[derive(Debug)]
 pub struct Block<T: Float> {
-    ln1: LayerNorm<T>,
+    ln1: Norm<T>,
     attn: CausalSelfAttention<T>,
-    ln2: LayerNorm<T>,
+    ln2: Norm<T>,
     mlp: FeedForward<T>,
     norm: NormPosition,
 }
@@ -31,9 +31,9 @@ impl<T: Float> Block<T> {
     pub fn new(config: &GptConfig, rng: &mut Rng) -> Result<Self> {
         config.validate()?;
         Ok(Self {
-            ln1: LayerNorm::new(config.n_embd)?,
+            ln1: Norm::new(config)?,
             attn: CausalSelfAttention::new(config, rng)?,
-            ln2: LayerNorm::new(config.n_embd)?,
+            ln2: Norm::new(config)?,
             mlp: FeedForward::new(config, rng)?,
             norm: config.norm,
         })
@@ -98,7 +98,7 @@ impl<T: Float> Block<T> {
     }
 
     /// `(ln1, attention, ln2, mlp, norm position)`.
-    pub(crate) fn parts(&self) -> (&LayerNorm<T>, &CausalSelfAttention<T>, &LayerNorm<T>, &FeedForward<T>, NormPosition) {
+    pub(crate) fn parts(&self) -> (&Norm<T>, &CausalSelfAttention<T>, &Norm<T>, &FeedForward<T>, NormPosition) {
         (&self.ln1, &self.attn, &self.ln2, &self.mlp, self.norm)
     }
 }

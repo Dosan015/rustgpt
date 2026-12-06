@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use rust_gpt::checkpoint::{load, load_weights_from_bytes, save, weights_to_bytes};
 use rust_gpt::dataset::json;
-use rust_gpt::model::{Gpt, GptConfig, NormPosition};
+use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
 use rust_gpt::tokenizer::{AnyTokenizer, BpeTokenizer, CharTokenizer, Tokenizer};
 use rust_gpt::Error;
 
@@ -39,6 +39,40 @@ fn config_json_roundtrip_and_errors() {
         assert!(matches!(GptConfig::from_json(bad), Err(Error::Format(_))), "{bad}");
     }
     assert!(matches!(GptConfig::from_json(&s.replace("\"n_head\":2", "\"n_head\":3")), Err(Error::Config(_))));
+}
+
+#[test]
+fn config_json_architecture() {
+    let llama = GptConfig { arch: Architecture::Llama, ..GptConfig::tiny(30, 16) };
+    let s = llama.to_json().unwrap();
+    assert!(s.contains("\"arch\":\"llama\""), "{s}");
+    assert_eq!(GptConfig::from_json(&s).unwrap(), llama);
+    // files from before v0.7.0 have no "arch": GPT-2
+    let old = GptConfig::tiny(30, 16).to_json().unwrap().replace(",\"arch\":\"gpt2\"", "");
+    assert!(!old.contains("arch"));
+    assert_eq!(GptConfig::from_json(&old).unwrap(), GptConfig::tiny(30, 16));
+    for bad in [s.replace("\"llama\"", "\"mamba\""), s.replace("\"llama\"", "7")] {
+        assert!(matches!(GptConfig::from_json(&bad), Err(Error::Format(_))), "{bad}");
+    }
+    let post = s.replace("\"pre\"", "\"post\"");
+    assert!(matches!(GptConfig::from_json(&post), Err(Error::Config(_))), "llama is pre-norm only");
+}
+
+#[test]
+fn llama_checkpoint_roundtrip() {
+    let tok = AnyTokenizer::Char(CharTokenizer::from_text("hello llama"));
+    let config = GptConfig { arch: Architecture::Llama, seed: 3, ..GptConfig::tiny(tok.vocab_size(), 8) };
+    let gpt = Gpt::<f32>::new(config).unwrap();
+    let dir = temp_dir("llama");
+    save(&dir, &gpt, &tok).unwrap();
+    let (loaded, _) = load::<f32>(&dir).unwrap();
+    assert_eq!(loaded.config().arch, Architecture::Llama);
+    let ids = tok.encode("hello").unwrap();
+    assert_eq!(*loaded.forward(&ids, 1).unwrap().value(), *gpt.forward(&ids, 1).unwrap().value());
+    // GPT-2 weights do not fit a Llama model of the same size
+    let gpt2 = Gpt::<f32>::new(GptConfig { arch: Architecture::Gpt2, ..gpt.config().clone() }).unwrap();
+    assert!(matches!(load_weights_from_bytes(&gpt, &weights_to_bytes(&gpt2)), Err(Error::Format(_))));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

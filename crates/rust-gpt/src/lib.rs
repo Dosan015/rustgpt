@@ -1,4 +1,4 @@
-//! # rust-gpt — v0.5.0 Tokenizer, Dataset, Model, Training, Inference, CLI
+//! # rust-gpt — v0.7.0 Tokenizer, Dataset, Model (GPT-2 or Llama), Training, Inference, CLI
 //!
 //! A GPT written from scratch on top of `rust-math` and `rust-grad`, standard
 //! library only.
@@ -7,9 +7,9 @@
 //! |---|---|
 //! | [`tokenizer`] | [`Tokenizer`](tokenizer::Tokenizer) trait, [`Vocab`](tokenizer::Vocab), character and BPE tokenizers |
 //! | [`dataset`] | `.txt` / `.jsonl` / `.csv` loading, token datasets, batches |
-//! | [`attention`] | Causal multi-head self-attention |
-//! | [`transformer`] | Feed-forward network and the transformer block |
-//! | [`model`] | [`GptConfig`](model::GptConfig) and the [`Gpt`](model::Gpt) model |
+//! | [`attention`] | Causal multi-head self-attention (with RoPE for Llama) |
+//! | [`transformer`] | Feed-forward network (GELU or SwiGLU), norm (LayerNorm or RMSNorm) and the transformer block |
+//! | [`model`] | [`GptConfig`](model::GptConfig), [`Architecture`](model::Architecture) and the [`Gpt`](model::Gpt) model |
 //! | [`trainer`] | Training loop with warm-up + cosine schedule, gradient clipping, validation |
 //! | [`sampling`] | [`Sampler`](sampling::Sampler): greedy, temperature, top-k, top-p |
 //! | [`inference`] | Autoregressive [`generate`](inference::generate) through the allocation-free [`Decoder`](inference::Decoder) |

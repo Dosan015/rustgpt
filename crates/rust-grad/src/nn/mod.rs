@@ -10,12 +10,16 @@ mod embedding;
 pub mod functional;
 mod layernorm;
 mod linear;
+mod rmsnorm;
+mod rope;
 
 pub use activation::Activation;
 pub use dropout::Dropout;
 pub use embedding::Embedding;
 pub use layernorm::LayerNorm;
 pub use linear::Linear;
+pub use rmsnorm::RmsNorm;
+pub use rope::Rope;
 
 use rust_math::{Float, Tensor};
 

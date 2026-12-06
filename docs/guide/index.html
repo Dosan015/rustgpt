@@ -184,6 +184,7 @@ footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border
     <li><a href="#resume">Сақтау және жалғастыру</a></li>
     <li><a href="#generate">Мәтін генерациялау</a></li>
     <li><a href="#speed">Жылдамдық: телефон мен компьютер</a></li>
+    <li><a href="#phone">Телефонда кішкентай модель</a></li>
     <li><a href="#recipe">Рецепт: қазақ Уикипедиясы</a></li>
     <li><a href="#experiments">Эксперимент жүргізу тәртібі</a></li>
     <li><a href="#trouble">Ақаулар және шешімдер</a></li>
@@ -198,10 +199,10 @@ footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border
   <h1>RustGPT-ты қалай оқыту керек — және неге дәл солай</h1>
   <p>Деректен бастап мәтін генерациялауға дейін: әр қадам, әр параметр және оның артындағы себеп.</p>
   <div class="meta">
-    <span class="chip">rust-gpt v0.5.1</span>
-    <span class="chip">rust-math v0.16.0</span>
+    <span class="chip">rust-gpt v0.7.0</span>
+    <span class="chip">rust-math v0.21.0</span>
     <span class="chip">Termux (Android) және Fedora</span>
-    <span class="chip">2026-12-03</span>
+    <span class="chip">2026-12-06</span>
   </div>
 </header>
 
@@ -334,17 +335,31 @@ BPE оқыту v0.5.1-ден бастап инкременталды: 29 МБ к
 <tr><td><code>--block</code></td><td>64</td><td>Контекст ұзындығы (T): модель бір мезетте қанша токенді көреді. Attention құны T²-қа пропорционал.</td></tr>
 <tr><td><code>--dropout</code></td><td>0.1</td><td>Оқыту кезінде нейрондардың кездейсоқ бөлігін өшіреді. Overfitting-ке қарсы. Дерек көп болса, 0 қойыңыз.</td></tr>
 <tr><td><code>--norm</code></td><td>pre</td><td>LayerNorm орны. <code>pre</code> (GPT-2 сияқты) терең модельдерде тұрақтырақ. <code>post</code> — бастапқы Transformer нұсқасы.</td></tr>
+<tr><td><code>--arch</code></td><td>gpt2</td><td>Модель түрі: <code>gpt2</code> немесе <code>llama</code> (v0.7.0). Төменде қараңыз. <strong>Жаңа модельге <code>llama</code> ұсынылады.</strong></td></tr>
 </table></div>
+
+<h3>GPT-2 немесе Llama</h3>
+<p>Екеуі де бір тапсырманы шешеді, айырмасы блоктың ішінде. Llama — GPT-2-ден кейінгі жылдардағы жақсартулардың жиынтығы (Llama, Qwen, Mistral осылай құрылған):</p>
+<div class="table-wrap"><table>
+<tr><th></th><th>GPT-2</th><th>Llama</th><th>Неге</th></tr>
+<tr><td>Орын</td><td>Оқытылатын орын кестесі (T × D)</td><td>RoPE: Q мен K векторлары орнына қарай бұрылады</td><td>Модель токендердің <em>арақашықтығын</em> тікелей көреді; кесте жоқ, параметр азаяды</td></tr>
+<tr><td>Нормализация</td><td>LayerNorm (орта мен дисперсия)</td><td>RMSNorm (тек орташа квадрат)</td><td>Қарапайым, жылдамырақ, сапасы бірдей</td></tr>
+<tr><td>Feed-forward</td><td>D → 4D → GELU → D</td><td>SwiGLU: <code>proj(silu(gate(x)) ⊙ up(x))</code>, ені ≈ 8D/3</td><td>«Қақпа» қай ақпаратты өткізуді өзі таңдайды; параметр саны шамамен бірдей</td></tr>
+<tr><td>Bias</td><td>Бар</td><td>Жоқ</td><td>Пайдасы аз, параметр азаяды</td></tr>
+</table></div>
+<div class="note why"><strong>Өлшенген айырма</strong>
+Бірдей қазақ мәтінінде, бірдей параметр санында (≈ 1.85 млн: 4 қабат, D=128, 4K BPE, 2000 қадам) val loss: GPT-2 <strong>5.531</strong>, Llama <strong>5.171</strong>. Llama сәл жылдамырақ та болды (852 → 799 с). 50 млн өлшемінде жылдамдығы бірдей, ал жады сәл аз (1.18 → 1.11 ГБ). Ескі модельдер (<code>config.json</code>-да <code>"arch"</code> жоқ) GPT-2 болып жүктеледі.</div>
 
 <div class="card" id="paramCalc">
   <h4>Параметр калькуляторы</h4>
-  <div class="sub">Формула кодпен дәл сәйкес келеді: тексерілген мысалдар — 932 608 (L4, D128, T64, V512) және 2 197 632 (L4, D192, T128, V1024).</div>
+  <div class="sub">Формула кодпен дәл сәйкес келеді: тексерілген мысалдар — GPT-2: 932 608 (L4, D128, T64, V512) және 2 197 632 (L4, D192, T128, V1024); Llama: 46 346 752 (L12, D512, V8192).</div>
   <div class="form">
     <label>Қабат (L)<input type="number" id="pL" value="4" min="1"></label>
     <label>Ені (D)<input type="number" id="pD" value="192" min="8" step="8"></label>
     <label>Head<input type="number" id="pH" value="6" min="1"></label>
     <label>Контекст (T)<input type="number" id="pT" value="128" min="8"></label>
     <label>Vocab (V)<input type="number" id="pV" value="1024" min="2"></label>
+    <label>Түрі<select id="pA"><option value="gpt2">gpt2</option><option value="llama">llama</option></select></label>
   </div>
   <div class="result">
     <div class="stat"><div class="k">Барлық параметр</div><div class="v" id="pTotal">–</div></div>
@@ -357,6 +372,7 @@ BPE оқыту v0.5.1-ден бастап инкременталды: 29 МБ к
 <details><summary>Формула</summary>
 <p>Бір блок: Q, K, V және шығыс проекциясы — 4·(D² + D). Feed-forward (D → 4D → D) — 8D² + 5D. Екі LayerNorm — 4D. Барлығы <strong>12D² + 13D</strong>.</p>
 <p>Модель: L·(12D² + 13D) + V·D (токен embedding) + T·D (орын embedding) + 2D (соңғы LayerNorm) + V·D (bias-сыз <code>lm_head</code>).</p>
+<p>Llama: SwiGLU ені H = 8D/3, 32-ге еселікке дейін жоғары дөңгелектенген (D=512 → 1376). Бір блок: 4D² (bias-сыз Q, K, V, шығыс) + 3·D·H (gate, up, down) + 2D (екі RMSNorm). Модель: L·(4D² + 3DH + 2D) + 2·V·D + D. Орын кестесі жоқ, сондықтан T параметр санына әсер етпейді.</p>
 </details>
 
 <h3>Өлшемді қалай таңдау керек</h3>
@@ -374,6 +390,7 @@ BPE оқыту v0.5.1-ден бастап инкременталды: 29 МБ к
 <tr><th>Параметр</th><th>Әдепкі</th><th>Не үшін</th></tr>
 <tr><td><code>--steps</code></td><td>1000</td><td>Оптимизация қадамдарының саны. Модель барлығы steps × batch × block токен көреді.</td></tr>
 <tr><td><code>--batch</code></td><td>16</td><td>Бір қадамдағы үзінділер саны. Үлкен batch градиентті тұрақтырақ етеді, бірақ қадамды баяулатады.</td></tr>
+<tr><td><code>--grad-accum</code></td><td>1</td><td>Бір қадамда N batch-тың градиенті қосылады, сосын бір рет жаңарту (v0.6.0). Қадам <code>batch × N</code> үзінді көреді, ал жадта бір batch қана тұрады. Үлкен модель жадқа сыймағанда керек.</td></tr>
 <tr><td><code>--lr</code></td><td>3e-3</td><td>Ең жоғары learning rate: бір қадамда параметрлер қаншалықты өзгереді.</td></tr>
 <tr><td><code>--min-lr</code></td><td>3e-4</td><td>Cosine кестесінің соңындағы lr.</td></tr>
 <tr><td><code>--warmup</code></td><td>100</td><td>lr 0-ден <code>--lr</code>-ге дейін сызықтық өсетін қадамдар саны.</td></tr>
@@ -410,6 +427,8 @@ BPE оқыту v0.5.1-ден бастап инкременталды: 29 МБ к
   <li>Модель үлкейген сайын тұрақты lr әдетте кішірейеді.</li>
 </ul>
 
+<div class="note why"><strong>Неге градиент жинақтау?</strong>
+Үлкен модельде бір үзіндінің графы көп жад алады: 50 млн параметрлі модельде T=512 болса, әр үзіндіге ≈ 1.1 ГБ. <code>--batch 8</code> ≈ 9 ГБ керек етер еді. <code>--batch 2 --grad-accum 4</code> дәл сол 8 үзіндіні көреді, бірақ 3.3 ГБ алады: batch-тар кезекпен өтеді де, градиенттері қосылады. Нәтиже бір үлкен batch-пен бірдей (тест f64-те 1e-12 дәлдікпен тексереді), тек уақыт сол күйі.</div>
 <div class="note why"><strong>Неге gradient clipping?</strong>
 Кейде бір batch өте үлкен градиент береді (сирек токендер, ұзақ тәуелділіктер). Clipping жалпы норманы 1.0-ден асырмайды: бағыт сақталады, тек ұзындығы қысқарады. Бір нашар batch бүкіл оқытуды бұза алмайды. Логтағы <code>|g|</code> — clipping-ке дейінгі норма.</div>
 </section>
@@ -472,6 +491,16 @@ Val тек 8 кездейсоқ batch бойынша бағаланады, со�
   <li>Корпус өзгерсе, fingerprint сәйкес келмейді және жалғастыру қатемен тоқтайды. Бұл әдейі жасалған: басқа дерекпен жалғастыру «бірдей» оқыту болмайды.</li>
   <li><code>--threads</code> санын өзгертуге болады: нәтиже ағын санына тәуелді емес.</li>
 </ul>
+
+<h3>Күнде өшіріп-қосылатын компьютерде: <code>scripts/train_l8.sh</code></h3>
+<p>Ұзақ оқытуды (мысалы, L8: 46 млн параметрлі Llama, ≈ 120 сағат) бір күнде бітіру мүмкін емес. Скрипт бірінші рет оқытуды бастайды, ал кейін әрқашан <code>train_state.bin</code>-нен жалғастырады. Компьютерді кез келген сәтте өшіре беруге болады: ең көбі соңғы сақтаудан бергі жұмыс жоғалады (≈ 17 мин).</p>
+<div class="code"><pre>scripts/train_l8.sh start    <span class="c"># фонда бастайды/жалғастырады; терминалды жабуға болады</span>
+scripts/train_l8.sh log      <span class="c"># логты тікелей көру (Ctrl-C тек көруді тоқтатады)</span>
+scripts/train_l8.sh status   <span class="c"># нешінші қадам, соңғы val, жүріп тұр ма</span>
+scripts/train_l8.sh stop     <span class="c"># тоқтату; келесі start сол жерден жалғастырады</span>
+scripts/train_l8.sh install  <span class="c"># әр кіргенде өзі басталсын (systemd --user)</span></pre></div>
+<p>Қысқа команда үшін <code>~/.bashrc</code>-ке: <code>alias train='$HOME/projects/vibe-coding/rustgpt/scripts/train_l8.sh'</code>. Сонда <code>train start</code>, <code>train status</code>.</p>
+<p>Баптаулар файлдың басында, оларды орта айнымалысымен де беруге болады (<code>MODEL=… STEPS=… scripts/train_l8.sh start</code>). Кесте бірінші іске қосылғанда бекітіледі: кейін өзгерту үшін жаңа <code>MODEL</code> қалтасымен басынан бастау керек. Скрипт Fedora-ға арналған (<code>flock</code>, <code>setsid</code>, <code>fuser</code>, <code>systemd</code> керек); телефонда <a href="#phone">төмендегі</a> жолды қолданыңыз.</p>
 </section>
 
 <!-- 9 -->
@@ -497,11 +526,11 @@ Val тек 8 кездейсоқ batch бойынша бағаланады, со�
 <section id="speed">
 <h2><span class="num">10</span>Жылдамдық: телефон мен компьютер</h2>
 <h3><code>--threads</code></h3>
-<p>Оқыту уақытының шамамен 65%-ы матрицалық көбейтуге (gemm) кетеді. <code>--threads N</code> осы көбейтінділерді N ағынға бөледі. Нәтиже ағын санына қарамастан бит-бітімен бірдей.</p>
+<p>Оқыту уақытының шамамен 65%-ы матрицалық көбейтуге (gemm) кетеді. <code>--threads N</code> осы көбейтінділерді N ағынға бөледі. Нәтиже ағын санына қарамастан бит-бітімен бірдей. Әдепкі мән — 2 (rust-math v0.21.0); <code>0</code> — автоматты.</p>
 <div class="table-wrap"><table>
 <tr><th>Машина</th><th>Ұсыныс</th><th>Неге</th></tr>
-<tr><td>Телефон (Kryo 260: 4 үлкен + 4 кіші ядро)</td><td><code>--threads 4</code> немесе <code>0</code></td><td>Нақты оқыту 1.93× жылдамдады (rust-math v0.16.0, тұрақты ағындар пулы). Шағын модельде (D=64, B=4) пайдасы аз.</td></tr>
-<tr><td>Fedora (i3-1115G4, 2 ядро)</td><td>Үлкен модельге <code>--threads 2</code></td><td>D=256-да 1.35× жылдамдады. Кіші модельде пайдасы жоқ. v0.16.0 онда әлі өлшенген жоқ.</td></tr>
+<tr><td>Телефон (Kryo 260: 4 үлкен + 4 кіші ядро)</td><td><code>--threads 4</code></td><td>Нақты оқытуда (2026-12-06) 4 ағын 1 ағыннан 1.6–2.7×, ал 2 ағын тек 1.1–1.6× жылдам: 4 қабат D=128 — 114.5 / 103.1 / 70.3 с; 6 қабат D=256 — 334.4 / 205.0 / 125.0 с (1 / 2 / 4 ағын).</td></tr>
+<tr><td>Fedora (i3-1115G4, 2 ядро)</td><td><code>--threads 2</code> (әдепкі)</td><td>1.1–1.4× жылдам. 4 ағын (hyper-threading) баяуырақ.</td></tr>
 </table></div>
 <div class="note why"><strong>Неге бұрын ағындар баяулататын?</strong>
 Android-тағы proot әр жүйелік шақыруды ұстап алады, сондықтан бір ағын туғызу шамамен 5 мс тұратын. Ал шағын модельдегі бір көбейтінді 1–3 мс. v0.16.0-де ағындар бір рет туғызылады және жұмыс күтіп spin жасайды: тапсырманы беру 1–40 мкс-қа дейін қысқарды. Бұл spin процессорды көбірек жүктейді: 4 ағында user time шамамен 2 есе көп, сондықтан батарея да тезірек таусылады.</div>
@@ -546,8 +575,49 @@ tail -f train.log   <span class="c"># логты қарау</span></pre></div></
 </section>
 
 <!-- 11 -->
+<section id="phone">
+<h2><span class="num">11</span>Телефонда кішкентай модель</h2>
+<p class="lead">Termux-тағы телефонда шағын Llama-ны оқытып, одан мәтін аласыз. Телефонда 4 ағынмен ≈ 15–25 минут (бағалау: Fedora-да 3 есе көп токен 9 минут алды; нақты уақытты 4-қадамдағы <code>benchmark</code> көрсетеді).</p>
+<ol class="steps">
+  <li><strong>Кодты жаңарту және жинау.</strong>
+<div class="code"><pre>git pull   <span class="c"># жоба қалтасында</span>
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo build -p rust-gpt --release --bin rustgpt</pre></div>
+  LTO-сыз жинау телефон жадына сыяды, ал жылдамдыққа әсері аз.</li>
+  <li><strong>Деректі көшіру.</strong> <code>data/</code> git-ке кірмейді, сондықтан мәтінді телефонға өзіңіз әкелесіз: Fedora-дағы <code>data/small.txt</code>-ті (3 МБ) телефонның Download қалтасына жіберіңіз (USB, Telegram т.б.), сосын:
+<div class="code"><pre>mkdir -p data && cp /sdcard/Download/small.txt data/   <span class="c"># жол телефонға қарай өзгеруі мүмкін</span></pre></div>
+  Кез келген UTF-8 <code>.txt</code> жарайды: кітап, мақалалар. 1–3 МБ шағын модельге жеткілікті.</li>
+  <li><strong>Ұйықтатпау.</strong> Termux-та (proot-тан тыс) <code>termux-wake-lock</code>, телефонды зарядқа қосыңыз.</li>
+  <li><strong>Жылдамдықты өлшеу</strong> (міндетті емес, уақытты бағалау үшін):
+<div class="code"><pre>./target/release/rustgpt benchmark --arch llama --layers 4 --embd 128 --heads 4 --block 128 --batch 8 --threads 4</pre></div>
+  <code>forward+backward</code> уақытын <a href="#speed">калькуляторға</a> қойыңыз.</li>
+  <li><strong>Оқыту</strong> фонда (терминал жабылса да жүреді), әр 100 қадамда сақтайды:
+<div class="code"><pre>nohup ./target/release/rustgpt train --data data/small.txt --out models/phone-llama \
+  --arch llama --tokenizer bpe --vocab-size 2048 \
+  --layers 4 --embd 128 --heads 4 --block 128 --dropout 0.1 \
+  --steps 1000 --batch 8 --lr 3e-3 --min-lr 3e-4 --warmup 100 \
+  --eval-interval 100 --save-interval 100 --log 50 --threads 4 >> phone-llama.log 2>&1 &
+tail -f phone-llama.log   <span class="c"># көру; Ctrl-C тек көруді тоқтатады</span></pre></div></li>
+  <li><strong>Үзілсе</strong> (телефон өшті, Termux жабылды), сол жерден жалғастыру:
+<div class="code"><pre>nohup ./target/release/rustgpt train --resume models/phone-llama --data data/small.txt \
+  --threads 4 >> phone-llama.log 2>&1 &</pre></div>
+  Өзіңіз тоқтатқыңыз келсе: <code>pkill -x rustgpt</code>.</li>
+  <li><strong>Мәтін жаздыру.</strong>
+<div class="code"><pre>./target/release/rustgpt generate --model models/phone-llama \
+  --prompt "Қазақстан" --tokens 80 --temperature 0.8 --top-p 0.9</pre></div></li>
+</ol>
+<div class="note why"><strong>Неге осы өлшем?</strong>
+1 328 256 параметр, 1000 қадам × 8 × 128 ≈ 1 млн токен: <code>small.txt</code> (1.64 млн таңба → 0.54 млн токен) шамамен екі рет айналады. Модель сөздер мен жалғауларды үйренеді, бірақ мағына мен фактілер болмайды. Fedora-дағы ұқсас оқытудың (1500 қадам, batch 16) val loss-ы 4.54 болды, мәтіні:
+<div class="code"><pre><span class="out">Қазақстан Республикасы Мемлекеттік Кжуниционалдық академиялық оқу орнын
+қабылданған үш адамдардың тұтастығы пайда болған жоқ.</span></pre></div>
+Уақыт көп болса, <code>--steps 2000 --batch 16</code> қойыңыз (≈ 4 есе ұзақ, сапасы жақсырақ).</div>
+<div class="note warn"><strong>Параметрлер</strong>
+<code>--resume</code> кезінде тек <code>--data</code>, <code>--key</code>, <code>--save-interval</code>, <code>--log</code>, <code>--threads</code> беріледі. Корпус файлы өзгермеуі керек (fingerprint тексеріледі). <code>bpe</code> токенизаторы корпуста жоқ таңбаны кодтай алмайды: генерацияда бейтаныс әріп болса, <code>byte-bpe</code> алыңыз.</div>
+</section>
+
+<!-- 12 -->
 <section id="recipe">
-<h2><span class="num">11</span>Рецепт: қазақ Уикипедиясы</h2>
+<h2><span class="num">12</span>Рецепт: қазақ Уикипедиясы</h2>
 <p>Бұл модель Fedora-да оқытылды. Оның деректері мен салмақтары (<code>data/</code>, <code>models/</code>) git-ке кірмейді, сондықтан тек сол машинада бар.</p>
 <div class="table-wrap"><table>
 <tr><th>Не</th><th>Мәні</th></tr>
@@ -589,9 +659,9 @@ You more stround be husband to me.</span></pre></div>
 
 </section>
 
-<!-- 12 -->
+<!-- 13 -->
 <section id="experiments">
-<h2><span class="num">12</span>Эксперимент жүргізу тәртібі</h2>
+<h2><span class="num">13</span>Эксперимент жүргізу тәртібі</h2>
 <ol class="steps">
   <li><strong>Тізбекті тексеріңіз.</strong> Кішкентай модельді 200 қадам оқытыңыз. Loss ln(V)-дан басталып, төмендеуі керек.</li>
   <li><strong>Overfit тесті.</strong> Шағын мәтінге (мысалы, 10 КБ) модельді әдейі жаттатыңыз. Train loss 1-ден төмен түспесе, кодта немесе параметрлерде қате бар.</li>
@@ -604,9 +674,9 @@ You more stround be husband to me.</span></pre></div>
 Телефонда жылдамдықты әртүрлі уақыттағы жүгірістер арасында салыстыруға болмайды: қызу мен своп нәтижені өзгертеді. А мен Б нұсқаларын кезекпен (А, Б, А, Б) жүргізіп, ең жақсы нәтижені алыңыз.</div>
 </section>
 
-<!-- 13 -->
+<!-- 14 -->
 <section id="trouble">
-<h2><span class="num">13</span>Ақаулар және шешімдер</h2>
+<h2><span class="num">14</span>Ақаулар және шешімдер</h2>
 <details><summary><code>holds an unfinished run</code></summary>
 <p><code>--out</code> қалтасында аяқталмаған оқыту бар (<code>train_state.bin</code>). Оны ұмытып, үстінен жазып жібермеу үшін бағдарлама тоқтайды. Не <code>--resume ҚАЛТА</code> арқылы жалғастырыңыз, не басқа <code>--out</code> таңдаңыз.</p></details>
 <details><summary>Корпус fingerprint-і сәйкес емес</summary>
@@ -626,9 +696,9 @@ You more stround be husband to me.</span></pre></div>
 <p>Модель тым шағын (D=64, B=4). Көбейтінділер кішкентай, сондықтан ағындарды үйлестіру уақыты пайдадан асып кетеді. <code>benchmark</code> арқылы 1 мен 4 ағынды кезектестіріп өлшеңіз.</p></details>
 </section>
 
-<!-- 14 -->
+<!-- 15 -->
 <section id="glossary">
-<h2><span class="num">14</span>Сөздік</h2>
+<h2><span class="num">15</span>Сөздік</h2>
 <div class="table-wrap"><table>
 <tr><th>Термин</th><th>Түсініктеме</th></tr>
 <tr><td>Токен</td><td>Модельдің мәтін бірлігі: таңба, сөз бөлігі немесе байт тіркесі.</td></tr>
@@ -733,7 +803,10 @@ You more stround be husband to me.</span></pre></div>
   // Parameter calculator (matches Gpt::num_parameters)
   function params() {
     var L = num("pL"), D = num("pD"), H = num("pH"), T = num("pT"), V = num("pV");
-    var blocks = L * (12 * D * D + 13 * D), emb = 2 * V * D + T * D + 2 * D;
+    var llama = document.getElementById("pA").value === "llama";
+    var Hf = Math.ceil(Math.ceil(8 * D / 3) / 32) * 32;
+    var blocks = llama ? L * (4 * D * D + 3 * D * Hf + 2 * D) : L * (12 * D * D + 13 * D);
+    var emb = llama ? 2 * V * D + D : 2 * V * D + T * D + 2 * D;
     var total = blocks + emb;
     document.getElementById("pTotal").textContent = fmtShort(total);
     document.getElementById("pBlocks").textContent = fmtShort(blocks);
@@ -741,10 +814,11 @@ You more stround be husband to me.</span></pre></div>
     document.getElementById("pData").innerHTML = "≥ " + fmtShort(20 * total) + " <small>токен</small>";
     var warn = "";
     if (H > 0 && D % H !== 0) warn = "Ескерту: D (" + D + ") head санына (" + H + ") қалдықсыз бөлінбейді — модель құрылмайды.";
+    else if (llama && (D / H) % 2 !== 0) warn = "Ескерту: Llama-да head өлшемі (" + (D / H) + ") жұп болуы керек (RoPE жұптарды бұрады).";
     else if (H > 0 && D / H < 16) warn = "Head өлшемі " + (D / H) + " — тым кішкентай; әдетте 32–64.";
     document.getElementById("pWarn").textContent = warn;
   }
-  ["pL", "pD", "pH", "pT", "pV"].forEach(function (id) { document.getElementById(id).addEventListener("input", params); });
+  ["pL", "pD", "pH", "pT", "pV", "pA"].forEach(function (id) { document.getElementById(id).addEventListener("input", params); });
 
   // Learning-rate schedule (matches TrainConfig::learning_rate_at)
   function lrAt(step, steps, warm, lr, min) {

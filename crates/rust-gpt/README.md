@@ -2,6 +2,30 @@
 
 GPT нөлден жазылған. Ол `rust-math` пен `rust-grad` үстіне құрылған және **тек Rust Standard Library** қолданады.
 
+## v0.7.0 — Llama архитектурасы
+
+```sh
+rustgpt train --data kk.txt --arch llama --tokenizer bpe --vocab-size 8192 --layers 12 --heads 8 --embd 512 --block 512 \
+    --batch 2 --grad-accum 8 --threads 2
+```
+
+- `--arch gpt2|llama` (`GptConfig::arch`, `Architecture`; әдепкі `gpt2`). Llama: позиция кестесінің орнына RoPE (θ = 10 000, Q мен K-ға), RMSNorm, bias жоқ, SwiGLU MLP (`proj(silu(gate(x)) ⊙ up(x))`, ені `GptConfig::ffn_hidden` = 8D/3 32-ге дейін дөңгелектенген: параметр саны GPT-2-мен шамалас), тек pre-norm.
+- `config.json`-да `"arch"`; ол жоқ ескі файлдар — GPT-2. GPT-2 жолы бит-бітімен бұрынғыдай (бұрынғы commit пен жаңа нұсқаның `weights.bin`-і бірдей). `weights.bin` форматы өзгерген жоқ.
+- `Decoder` пен KV cache Llama-ны да жүргізеді (толық forward-пен f64-те 1e-12).
+- Fedora, 12 қабат D=512 T=512 B=1, 2 ағын: оқыту GPT-2 246–279, Llama 265–266 токен/с; жад 1.18 → 1.11 ГБ.
+- Қазақша (4 қабат D=128, 4K BPE, 2.7M таңба, 2000 қадам, бір seed, ≈ 1.85M параметр): val loss GPT-2 **5.531**, Llama **5.171** (−0.36), уақыты 852 → 799 с.
+
+## v0.6.0 — градиент жинақтау
+
+```sh
+rustgpt train --data kk.txt --tokenizer bpe --vocab-size 8192 --layers 12 --heads 8 --embd 512 --block 512 \
+    --batch 2 --grad-accum 8 --threads 2
+```
+
+- `--grad-accum N` (`TrainConfig::grad_accum`): бір қадамда N батчтың градиенттері қосылады (әрқайсысы `1/N`-ге масштабталып), сосын бір рет AdamW. Қадам `--batch × N` тізбекті көреді, ал жадта бір батчтың графы ғана тұрады. `N = 1` (әдепкі) бұрынғымен бит-бітімен бірдей.
+- `train_state.bin` v2 (жинақтау санын сақтайды); v1 файлдары `grad_accum = 1` болып жүктеледі. `--resume` жинақтаумен де бит-бітімен бірдей.
+- Тексеру: 3 × B=2 бір B=6 қадаммен f64-те 1e-12 дәлдікпен сәйкес. Fedora, 46.5M модель (12 қабат, D=512, T=512): B=2 3.13 ГБ, B=2 × 4 3.32 ГБ (B=8 ≈ 9 ГБ болар еді).
+
 ## v0.5.2 — жылдам top-k
 
 - `Sampler` top-k кезінде бүкіл сөздікті сұрыптамайды (`select_nth_unstable`), таңдалған жиын бұрынғыдай.

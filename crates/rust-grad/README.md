@@ -3,6 +3,14 @@
 RustGPT-тың тензор деңгейіндегі autograd жүйесі (reverse-mode). Ол `rust-math` үстіне құрылған.
 **Тек Rust Standard Library** қолданылады.
 
+## v0.12.0 — Llama қабаттары
+
+- `Var::rms_norm` (`nn::RmsNorm`, `functional::rms_norm`): `x / √(mean(x²) + eps) · weight`, бір fused оп, статистика `f64`-те.
+- `Var::silu` (`Activation::Silu`): `x · σ(x)`, GELU сияқты `exp_slice` арқылы; элементтің мәні оның орнына тәуелсіз.
+- `Var::rope` (`nn::Rope`): Llama-ның жартылай бөлінген RoPE-ы, `[…, t, head_dim]`, бұрыштар `f64`-те бір рет есептеледі. Backward — кері айналдыру.
+- Слайс формалары `functional::{rms_norm_slice, silu_slice, rope_slice}` автоградпен бит-бітімен бірдей (`rust-gpt`-тың `Decoder`-і үшін).
+- Тексеру: f64 gradcheck; мәндер Python-нан (`math`) алынған эталонмен 1e-14 дәлдікпен сәйкес.
+
 ## v0.11.0 — `Var::custom`
 
 - Басқа crate-тің өз операциясын (мысалы, қатып тұрған Q8 матрицаға көбейту) графқа қосу. Backward қайтарған градиенттердің саны мен shape-і тексеріледі.

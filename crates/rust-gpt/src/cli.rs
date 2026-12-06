@@ -13,7 +13,7 @@ use rust_math::Rng;
 use crate::checkpoint::DataFingerprint;
 use crate::dataset::{load_corpus, TokenDataset};
 use crate::inference::{generate_naive, generate_with};
-use crate::model::{Gpt, GptConfig, NormPosition};
+use crate::model::{Architecture, Gpt, GptConfig, NormPosition};
 use crate::sampling::Sampler;
 use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, CharTokenizer, Tokenizer, Utf8Stream};
 use crate::trainer::{train_resumable, TrainConfig, TrainState};
@@ -34,8 +34,11 @@ USAGE:
 DATA:      --data FILE (.txt | .jsonl | .csv)   --key NAME (jsonl field / csv column, default text)
 TOKENIZER: --tokenizer char|bpe|byte-bpe (default char)  --vocab-size N (bpe: 256, byte-bpe: 512)
 MODEL:     --block N (64) --layers N (2) --heads N (4) --embd N (64) --dropout F (0.1) --norm pre|post
+           --arch gpt2|llama (gpt2; llama: RoPE, RMSNorm, SwiGLU, no biases, pre-norm only)
 TRAINING:  --steps N (1000) --batch N (16) --lr F (3e-3) --min-lr F (3e-4) --warmup N (100)
            --weight-decay F (0.01) --clip F (1.0, 0 = off) --eval-interval N (100) --log N (50)
+           --grad-accum N (1): sum the gradients of N batches per step (batch N × --batch
+           sequences, memory of one batch)
            --seed N (42) --out DIR (model) --save-interval N (500, 0 = only at the end)
 GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
 BENCHMARK: model options plus --batch N (4) --iters N (5)
@@ -163,7 +166,7 @@ pub enum Command {
     Help,
 }
 
-const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "seed"];
+const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed"];
 const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size"];
 
 struct Flags {
@@ -217,6 +220,12 @@ impl Flags {
             Some("post") => NormPosition::Post,
             Some(other) => return Err(Error::Config(format!("{}: --norm must be pre or post, got {other:?}", self.command))),
         };
+        let arch = match self.values.get("arch") {
+            None => Architecture::Gpt2,
+            Some(name) => Architecture::from_name(name).ok_or_else(|| {
+                Error::Config(format!("{}: --arch must be gpt2 or llama, got {name:?}", self.command))
+            })?,
+        };
         let config = GptConfig {
             vocab_size: 1, // replaced once the tokenizer exists
             block_size: self.get("block", 64)?,
@@ -225,6 +234,7 @@ impl Flags {
             n_embd: self.get("embd", 64)?,
             dropout: self.get("dropout", 0.1)?,
             norm,
+            arch,
             seed: self.get("seed", 42)?,
         };
         config.validate()?;
@@ -280,7 +290,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
         "train" => {
             let train_flags: &[&str] = &[
                 "steps", "batch", "lr", "min-lr", "warmup", "weight-decay", "clip", "eval-interval", "log", "out",
-                "save-interval", "resume",
+                "save-interval", "resume", "grad-accum",
             ];
             let f = Flags::parse("train", rest, &[MODEL_FLAGS, DATA_FLAGS, train_flags])?;
             if let Some(dir) = f.values.get("resume") {
@@ -301,6 +311,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
             let train = TrainConfig {
                 steps: f.get("steps", defaults.steps)?,
                 batch_size: f.get("batch", defaults.batch_size)?,
+                grad_accum: f.get("grad-accum", defaults.grad_accum)?,
                 learning_rate: f.get("lr", defaults.learning_rate)?,
                 min_learning_rate: f.get("min-lr", defaults.min_learning_rate)?,
                 warmup_steps: f.get("warmup", defaults.warmup_steps)?,

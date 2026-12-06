@@ -1,28 +1,30 @@
 use rust_grad::loss::cross_entropy;
-use rust_grad::nn::{Dropout, Embedding, LayerNorm, Linear, Module};
+use rust_grad::nn::{Dropout, Embedding, Linear, Module};
 use rust_grad::Var;
 use rust_math::{Float, Rng};
 
-use super::{GptConfig, NormPosition};
+use super::{Architecture, GptConfig, NormPosition};
 use crate::attention::LayerCache;
-use crate::transformer::Block;
+use crate::transformer::{Block, Norm};
 use crate::{Error, Result};
 
 /// A decoder-only transformer language model.
 ///
 /// ```text
-/// ids [B·T] → token embedding [B, T, D] + position embedding [T, D]
-///           → Dropout → Block × n_layer → (final LayerNorm, pre-norm only)
+/// ids [B·T] → token embedding [B, T, D] (+ position embedding [T, D], GPT-2 only)
+///           → Dropout → Block × n_layer → (final norm, pre-norm only)
 ///           → Linear(D, vocab) → logits [B, T, vocab]
 /// ```
+///
+/// [`Architecture::Llama`] models encode positions with RoPE inside attention instead.
 #[derive(Debug)]
 pub struct Gpt<T: Float> {
     config: GptConfig,
     token_embedding: Embedding<T>,
-    position_embedding: Embedding<T>,
+    position_embedding: Option<Embedding<T>>,
     dropout: Dropout<T>,
     blocks: Vec<Block<T>>,
-    ln_f: Option<LayerNorm<T>>,
+    ln_f: Option<Norm<T>>,
     lm_head: Linear<T>,
 }
 
@@ -36,13 +38,17 @@ impl<T: Float> Gpt<T> {
         let mut rng = Rng::new(config.seed);
         let d = config.n_embd;
         let blocks = (0..config.n_layer).map(|_| Block::new(&config, &mut rng)).collect::<Result<_>>()?;
+        let token_embedding = Embedding::new(config.vocab_size, d, &mut rng)?;
         Ok(Self {
-            token_embedding: Embedding::new(config.vocab_size, d, &mut rng)?,
-            position_embedding: Embedding::new(config.block_size, d, &mut rng)?,
+            token_embedding,
+            position_embedding: match config.arch {
+                Architecture::Gpt2 => Some(Embedding::new(config.block_size, d, &mut rng)?),
+                Architecture::Llama => None,
+            },
             dropout: Dropout::new(T::from_f64(config.dropout), rng.next_u64())?,
             blocks,
             ln_f: match config.norm {
-                NormPosition::Pre => Some(LayerNorm::new(d)?),
+                NormPosition::Pre => Some(Norm::new(&config)?),
                 NormPosition::Post => None,
             },
             lm_head: Linear::new(d, config.vocab_size, false, &mut rng)?,
@@ -66,9 +72,7 @@ impl<T: Float> Gpt<T> {
         let t = self.sequence_length(ids.len(), batch_size)?;
         let d = self.config.n_embd;
         let tokens = self.token_embedding.forward(ids)?.reshape([batch_size, t, d])?;
-        let positions: Vec<usize> = (0..t).collect();
-        let pos = self.position_embedding.forward(&positions)?; // [T, D] broadcasts over the batch
-        let mut x = self.dropout.forward(&tokens.add(&pos)?)?;
+        let mut x = self.dropout.forward(&self.add_positions(tokens, 0)?)?;
         for block in &self.blocks {
             x = block.forward(&x)?;
         }
@@ -94,6 +98,15 @@ impl<T: Float> Gpt<T> {
         let logits = self.forward(ids, batch_size)?;
         let flat = logits.reshape([ids.len(), self.config.vocab_size])?;
         Ok(cross_entropy(&flat, targets)?)
+    }
+
+    /// Adds the embeddings of positions `offset..offset + T` to `tokens: [B, T, D]` (GPT-2;
+    /// Llama returns `tokens` unchanged).
+    fn add_positions(&self, tokens: Var<T>, offset: usize) -> Result<Var<T>> {
+        let Some(table) = &self.position_embedding else { return Ok(tokens) };
+        let t = tokens.shape().dims()[1];
+        let positions: Vec<usize> = (offset..offset + t).collect();
+        Ok(tokens.add(&table.forward(&positions)?)?) // [T, D] broadcasts over the batch
     }
 
     fn sequence_length(&self, len: usize, batch_size: usize) -> Result<usize> {
@@ -127,9 +140,9 @@ impl<T: Float> Gpt<T> {
 /// Borrowed views of a model's layers, for the slice-based [`Decoder`](crate::inference::Decoder).
 pub(crate) struct Parts<'a, T: Float> {
     pub(crate) token_embedding: &'a Embedding<T>,
-    pub(crate) position_embedding: &'a Embedding<T>,
+    pub(crate) position_embedding: Option<&'a Embedding<T>>,
     pub(crate) blocks: &'a [Block<T>],
-    pub(crate) ln_f: Option<&'a LayerNorm<T>>,
+    pub(crate) ln_f: Option<&'a Norm<T>>,
     pub(crate) lm_head: &'a Linear<T>,
 }
 
@@ -142,7 +155,7 @@ impl<T: Float> Gpt<T> {
     pub(crate) fn parts(&self) -> Parts<'_, T> {
         Parts {
             token_embedding: &self.token_embedding,
-            position_embedding: &self.position_embedding,
+            position_embedding: self.position_embedding.as_ref(),
             blocks: &self.blocks,
             ln_f: self.ln_f.as_ref(),
             lm_head: &self.lm_head,
@@ -210,8 +223,7 @@ impl<T: Float> Gpt<T> {
         let result = rust_grad::no_grad(|| -> Result<Var<T>> {
             let d = self.config.n_embd;
             let tokens = self.token_embedding.forward(ids)?.reshape([batch_size, t, d])?;
-            let positions: Vec<usize> = (past..past + t).collect();
-            let mut x = tokens.add(&self.position_embedding.forward(&positions)?)?;
+            let mut x = self.add_positions(tokens, past)?;
             for (block, layer) in self.blocks.iter().zip(&mut cache.layers) {
                 x = block.forward_cached(&x, layer)?;
             }
@@ -230,7 +242,7 @@ impl<T: Float> Gpt<T> {
 impl<T: Float> Module<T> for Gpt<T> {
     fn parameters(&self) -> Vec<Var<T>> {
         let mut p = self.token_embedding.parameters();
-        p.extend(self.position_embedding.parameters());
+        p.extend(self.position_embedding.iter().flat_map(Module::parameters));
         for b in &self.blocks {
             p.extend(b.parameters());
         }

@@ -59,6 +59,70 @@ pub fn gelu_scalar<T: Float>(x: T) -> T {
     one[0]
 }
 
+/// RMS normalisation over the last axis: `x / sqrt(mean(x²) + eps) · weight`.
+/// A thin wrapper over the fused [`Var::rms_norm`].
+///
+/// # Errors
+/// * [`MathError::DimensionMismatch`] if `x` is a scalar.
+/// * [`MathError::ShapeMismatch`] unless `weight` is a vector of the last-axis length.
+pub fn rms_norm<T: Float>(x: &Var<T>, weight: &Var<T>, eps: T) -> Result<Var<T>> {
+    x.rms_norm(weight, eps)
+}
+
+/// [`rms_norm`] of every `weight.len()` consecutive values of `x` into `out`, with the
+/// same arithmetic as [`Var::rms_norm`]; for code that works on plain slices.
+///
+/// # Errors
+/// [`MathError::DimensionMismatch`] if `weight` is empty, `out.len() != x.len()`, or
+/// `x.len()` is not a multiple of `weight.len()`.
+pub fn rms_norm_slice<T: Float>(x: &[T], weight: &[T], eps: T, out: &mut [T]) -> Result<()> {
+    let d = weight.len();
+    if d == 0 || out.len() != x.len() || !x.len().is_multiple_of(d) {
+        return Err(MathError::DimensionMismatch { expected: d.max(1), found: x.len() });
+    }
+    for (row, o) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+        let rstd = crate::ops::rms_rstd(row, eps.to_f64());
+        for ((o, &v), &w) in o.iter_mut().zip(row).zip(weight) {
+            *o = T::from_f64(v.to_f64() * rstd * w.to_f64());
+        }
+    }
+    Ok(())
+}
+
+/// SiLU of every element in place, exactly as [`Var::silu`] computes it; for code that
+/// works on plain slices.
+pub fn silu_slice<T: Float>(x: &mut [T]) {
+    crate::ops::silu_slice(x);
+}
+
+/// Rotary position embedding: [`Var::rope`] of `x: [..., t, head_dim]` with tables
+/// `cos`, `sin`: `[t, head_dim / 2]`.
+///
+/// # Errors
+/// As [`Var::rope`].
+pub fn rope<T: Float>(x: &Var<T>, cos: &Tensor<T>, sin: &Tensor<T>) -> Result<Var<T>> {
+    x.rope(cos, sin)
+}
+
+/// [`rope`] on a slice in place: `x` holds rows of `2 · cos.len()` values (all heads of
+/// one position) and `cos`, `sin` are that position's angles (`head_dim / 2` each). The
+/// arithmetic equals [`Var::rope`].
+///
+/// # Errors
+/// [`MathError::DimensionMismatch`] if `cos` is empty, `sin.len() != cos.len()`, or
+/// `x.len()` is not a multiple of `2 · cos.len()`.
+pub fn rope_slice<T: Float>(x: &mut [T], cos: &[T], sin: &[T]) -> Result<()> {
+    let half = cos.len();
+    if half == 0 || sin.len() != half || !x.len().is_multiple_of(2 * half) {
+        return Err(MathError::DimensionMismatch { expected: 2 * half.max(1), found: x.len() });
+    }
+    // every row is one head at the same position: rotate each with the one table row
+    for head in x.chunks_exact_mut(2 * half) {
+        crate::ops::rotate_half_split(head, cos, sin, half, false);
+    }
+    Ok(())
+}
+
 /// Inverted dropout: zeroes each element with probability `p` and scales the rest
 /// by `1 / (1 − p)`, so the expected value is unchanged. `p == 0` returns `x` itself.
 ///

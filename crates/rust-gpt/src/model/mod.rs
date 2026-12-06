@@ -3,5 +3,5 @@
 mod config;
 mod gpt;
 
-pub use config::{GptConfig, NormPosition};
+pub use config::{Architecture, GptConfig, NormPosition, ROPE_THETA};
 pub use gpt::{Gpt, KvCache};
