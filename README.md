@@ -10,10 +10,10 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 
 | Crate | Мазмұны | Күйі |
 |---|---|---|
-| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.20.2 (+ NEON және AVX2 FMA matmul/GEMV, slice BLAS, ағындар пулы, Q8/Q4 квантизация) |
+| `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.21.0 (+ NEON және AVX2 FMA matmul/GEMV, slice BLAS, ағындар пулы, Q8/Q4 квантизация) |
 | `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW, `clip_grad_norm`) | ✅ v0.11.0 (2–5-этаптар, `no_grad`, `Var::custom`, fused операциялар) |
-| `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.5.2 (6–20-этаптар, `Decoder`, byte-level BPE) |
-| `crates/rust-llm`  | ашық модельдерді (Qwen3, Llama, Qwen3.5) таза Rust-та іске қосу: safetensors, `.rglm` форматы, `rustllm` CLI | 🚧 v0.13.0 (L1 салмақтар, L2 tokenizer, L3 Qwen3, L4 ағындар + Q8/Q4, L5 `rustllm chat`, L7 LoRA, `rustllm eval`, аралас Q4/Q8, калибрленген Q4 (Qwen3.5 да), қысқартылған шығыс сөздігі, Llama архитектурасы, L6 Qwen3.5 гибриді) |
+| `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.5.3 (6–20-этаптар, `Decoder`, byte-level BPE) |
+| `crates/rust-llm`  | ашық модельдерді (Qwen3, Llama, Qwen3.5) таза Rust-та іске қосу: safetensors, `.rglm` форматы, `rustllm` CLI | 🚧 v0.13.1 (L1 салмақтар, L2 tokenizer, L3 Qwen3, L4 ағындар + Q8/Q4, L5 `rustllm chat`, L7 LoRA, `rustllm eval`, аралас Q4/Q8, калибрленген Q4 (Qwen3.5 да), қысқартылған шығыс сөздігі, Llama архитектурасы, L6 Qwen3.5 гибриді) |
 
 ## Жол картасы
 

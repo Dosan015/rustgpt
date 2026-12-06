@@ -39,7 +39,7 @@ TRAINING:  --steps N (1000) --batch N (16) --lr F (3e-3) --min-lr F (3e-4) --war
            --seed N (42) --out DIR (model) --save-interval N (500, 0 = only at the end)
 GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
 BENCHMARK: model options plus --batch N (4) --iters N (5)
-ALL:       --threads N (default 1; 0 = auto: all cores if that measurably helps)";
+ALL:       --threads N (default 2; 1 = single-threaded; 0 = auto: all cores if that measurably helps)";
 
 /// Which tokenizer `train`/`tokenize` should build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

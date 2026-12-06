@@ -222,7 +222,7 @@ fn parses_generate() {
             tokens: 200,
             sampler: rust_gpt::sampling::Sampler::greedy(),
             seed: 0,
-            threads: 1,
+            threads: 2,
             adapter: None,
             vocab: None,
         }

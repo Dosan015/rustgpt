@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "rust-gpt"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "rust-grad",
  "rust-math",
@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "rust-llm"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "rust-gpt",
  "rust-grad",
@@ -28,4 +28,4 @@ dependencies = [
 
 [[package]]
 name = "rust-math"
-version = "0.20.2"
+version = "0.21.0"

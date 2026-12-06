@@ -20,7 +20,7 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.19.0 is done (v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.21.0 is done (v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
@@ -302,9 +302,9 @@ The user works on two machines.
   futex (contended mutex, condvar, spawn) on the per-product path. The pool has at most
   `cores - 1` workers; more spinning threads than cores only take turns.
   With the pool, 4 threads train a 4-layer D=128 model 1.9× faster on the phone
-  (bit-identical weights). `DEFAULT_THREADS` is still 1: change it only after measuring
-  real `train` runs on both machines (Fedora 2026-12-05: 2 threads best, 1.1–1.4×; the phone has not
-  measured `--threads 2`).
+  (bit-identical weights). `DEFAULT_THREADS` is 2 since rust-math v0.21.0, after real `train`
+  runs on both machines (Fedora 2026-12-05: 2 threads best, 1.1–1.4×; phone 2026-12-06:
+  4 threads best, 1.6–2.7×, 2 threads 1.1–1.6×).
 - The phone (Kryo 260, 4 big + 4 little cores) schedules a single thread on a big core;
   the little cores are 2× slower. `available_parallelism()` reports 6 or 8 there,
   varying between runs.
@@ -390,4 +390,4 @@ The user works on two machines.
   with D=64 and T=64 reaches about 5000 tokens/s for training and 12–13k tokens/s for
   decoder generation. 4 layers, D=128: about 975 tokens/s training, 1400 tokens/s
   generation. `--threads 4` was 4× slower there (240 tokens/s) before the v0.16.0 pool, which made it 1.9× faster. Single-threaded gemm and the per-op tensor allocations dominate.
-  Single-threaded by default; see the performance notes.
+  Two threads by default since v0.21.0; see the performance notes.

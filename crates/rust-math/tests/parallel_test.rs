@@ -22,7 +22,7 @@ fn same_for_threads<R: PartialEq + std::fmt::Debug>(n: usize, f: impl Fn() -> R)
 fn thread_count_setting() {
     let _guard = lock();
     use rust_math::parallel::{effective_threads, threading_helps};
-    assert_eq!(DEFAULT_THREADS, 1);
+    assert_eq!(DEFAULT_THREADS, 2);
     set_num_threads(3);
     assert_eq!((num_threads(), effective_threads()), (3, 3), "explicit setting is honoured");
     set_num_threads(1);

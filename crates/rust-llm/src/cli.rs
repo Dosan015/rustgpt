@@ -98,7 +98,7 @@ generate runs a Qwen3 model and prints the text as it is produced.
          --chat wraps the prompt as a user message; --think lets the model reason first
          --tokens N (default 200); --temperature 0 (default) is greedy;
          --top-k/--top-p filter the distribution; --seed N (default 0)
-         --threads N: matrix threads (default 1; 0 = all cores if that helps)
+         --threads N: matrix threads (default 2; 0 = all cores if that helps)
 chat     holds a conversation: reads messages from standard input, one per line (a line
          ending in \\ continues on the next). /clear starts over, /help lists the
          commands, /exit or the end of the input leaves.

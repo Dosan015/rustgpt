@@ -6,7 +6,7 @@
 //! between systems: under `proot` on Android spawning three scoped threads takes ≈ 5 ms
 //! and waking a sleeping one ≈ 1 ms, more than most products of a small model take.
 //!
-//! Single-threaded is the default. In automatic mode the crate **measures** a real
+//! Two threads are the default ([`DEFAULT_THREADS`]). In automatic mode the crate **measures** a real
 //! serial and a real parallel multiplication once, and uses threads only if they gave a
 //! clear speed-up (see [`threading_helps`]); even then only for products large enough to
 //! amortise the measured dispatch cost.
@@ -21,8 +21,8 @@ use std::time::Instant;
 use crate::kernels::{gemm_acc, gemm_view, View};
 use crate::numeric::Numeric;
 
-/// `1` (default): single-threaded. `0`: automatic. `n > 1`: exactly `n` threads.
-static NUM_THREADS: AtomicUsize = AtomicUsize::new(1);
+/// `1`: single-threaded. `0`: automatic. `n > 1`: exactly `n` threads (default 2).
+static NUM_THREADS: AtomicUsize = AtomicUsize::new(DEFAULT_THREADS);
 
 /// Below this many multiply-adds threads are never considered (skips calibration).
 const MIN_PARALLEL_WORK: usize = 1 << 17;
@@ -118,8 +118,11 @@ fn explicit() -> bool {
     NUM_THREADS.load(Ordering::Relaxed) != 0
 }
 
-/// The default setting (single-threaded).
-pub const DEFAULT_THREADS: usize = 1;
+/// The default setting: two threads. Measured on real training runs (2026-12-05/06), two
+/// threads were faster than one for every model size on both machines: a 2-core x86 laptop
+/// (1.1–1.4×; its 4 hyper-threads are slower) and an 8-core phone (1.1–1.6×; 4 threads
+/// there: 1.6–2.7×). Products below `MIN_PARALLEL_WORK` stay single-threaded anyway.
+pub const DEFAULT_THREADS: usize = 2;
 
 /// Threads `matmul` will actually use for large products: the explicit setting, or in
 /// automatic mode [`num_threads`] if [`threading_helps`] and otherwise 1.
@@ -140,10 +143,10 @@ fn worth_parallel(work: usize, threads: usize) -> bool {
 
 /// Sets the number of threads `matmul` uses. Affects the whole process.
 ///
-/// * `1` (**default**): single-threaded — never slower for small models, and no
-///   worker threads exist at all.
+/// * `1`: single-threaded; no worker threads exist at all.
 /// * `0`: automatic — all available cores, if [`threading_helps`] on this machine.
-/// * `n > 1`: every large product is split as for `n` threads, without calibration.
+/// * `n > 1`: every large product is split as for `n` threads, without calibration
+///   (**default** 2, [`DEFAULT_THREADS`]).
 ///   At most one thread per core runs the parts (the caller and up to `cores - 1`
 ///   pool workers); results do not depend on `n` or on the core count.
 pub fn set_num_threads(n: usize) {
