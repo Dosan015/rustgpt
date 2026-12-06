@@ -372,21 +372,22 @@ The user works on two machines.
   forward 35%, backward 59%, AdamW 3%, clip 1%, graph drop 2%. The allocator takes < 7%
   (≈ 8000 allocations per step); gemm ≈ 65%.
 
+- `Matrix::transpose` (no hot path uses it; matmul takes strided views) uses 16×16 tiles since
+  v0.20.1. A/B with `--example transpose_tiles` (2026-12-06), reused buffer, 512×768: Fedora
+  tile 32 2.18, 16 0.70, 8 0.75 ns/element; phone 7.13, 3.23, 4.19 (500×700 too: 6.81 → 3.35).
+  On the phone a fresh 1.5 MB buffer costs 385 page faults (≈ 3 µs each, ≈ 2.8 ns/element; scudo
+  returns large blocks to the system), half of `transpose`'s 5.4 ns; glibc on Fedora has none.
+
+- Automatic mode (`--threads 0`) measures the single-thread MAC rate in its calibration (v0.20.2;
+  it was a fixed 2.0, while Fedora AVX2 does ≈ 41). Fedora still picks 1 thread there (1.3× < 2×).
+- `kernels::dot`/`gemm_acc` accumulate in `T`. Checked 2026-12-06 (n ≤ 131 072, uniform ±1): error
+  ≈ 2e-8 of Σ|x·y| on average, at most 1.1e-7, far below bf16/Q8 weight error; no need for `f64`.
+
 ## Known open items
 
-- `parallel::MACS_PER_NS = 2.0` was tuned for the phone. With AVX2 (≈ 50) automatic mode
-  overestimates the serial time. On the phone, automatic mode now picks all cores.
-- `Matrix::transpose` (no hot path uses it; matmul takes strided views) was slow from L1 set
-  conflicts: a 32×32 tile writes 32 lines `rows` apart, and a power-of-two `rows` maps them to
-  too few sets. Fedora 2026-12-06: 512×768 2.26 ns/element with 32, 0.66 with 16 (500×700:
-  0.70 → 0.62); no page faults (glibc reuses the buffer). v0.20.1 uses 16. Phone `cargo bench`
-  after it: 5.7 ns/element, but a fresh-buffer `+ bias` costs 3.3 there; A/B tiles and the fresh
-  buffer with `cargo run -p rust-math --release --example transpose_tiles`.
 - Performance: on the phone, a 4-layer D=64 GPT forward + backward pass at B=4, T=32
   takes about 100 ms. Through `rustgpt benchmark` (2026-12-03, v0.5.1), a 2-layer model
   with D=64 and T=64 reaches about 5000 tokens/s for training and 12–13k tokens/s for
   decoder generation. 4 layers, D=128: about 975 tokens/s training, 1400 tokens/s
-  generation. `--threads 4` is 4× slower there (240 tokens/s). Single-threaded gemm and the per-op tensor allocations dominate.
+  generation. `--threads 4` was 4× slower there (240 tokens/s) before the v0.16.0 pool, which made it 1.9× faster. Single-threaded gemm and the per-op tensor allocations dominate.
   Single-threaded by default; see the performance notes.
-- `kernels::dot`/`gemm_acc` accumulate in `T`, while the reductions accumulate in `f64`.
-  This is fine for now; revisit it if long `f32` dot products turn out to be inaccurate.

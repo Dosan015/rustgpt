@@ -27,9 +27,6 @@ static NUM_THREADS: AtomicUsize = AtomicUsize::new(1);
 /// Below this many multiply-adds threads are never considered (skips calibration).
 const MIN_PARALLEL_WORK: usize = 1 << 17;
 
-/// Conservative single-thread throughput estimate: multiply-adds per nanosecond.
-const MACS_PER_NS: f64 = 2.0;
-
 /// Use threads only if the serial estimate exceeds this many times the dispatch cost.
 const OVERHEAD_FACTOR: f64 = 4.0;
 
@@ -58,11 +55,20 @@ const MIN_SPEEDUP: f64 = 2.0;
 /// best of three parallel runs, requiring a 2× speed-up) and cached. The first call
 /// takes 20–150 ms.
 pub fn threading_helps() -> bool {
-    static HELPS: OnceLock<bool> = OnceLock::new();
-    *HELPS.get_or_init(|| {
+    calibration().is_some()
+}
+
+/// The single-thread multiply-adds per nanosecond of the calibration workload, if
+/// [`threading_helps`]. Measured, because it differs 25× between machines (phone NEON ≈ 2–4,
+/// x86 AVX2 ≈ 50): a fixed estimate would split products too small to amortise the
+/// dispatch on fast cores. The small workload underestimates large products, which only
+/// makes the choice more conservative.
+fn calibration() -> Option<f64> {
+    static CALIBRATION: OnceLock<Option<f64>> = OnceLock::new();
+    *CALIBRATION.get_or_init(|| {
         let threads = num_threads();
         if threads <= 1 {
-            return false;
+            return None;
         }
         // A small "layer stack": x·W₁ → (consume on this thread) → ·W₂ → consume.
         // Consuming each product on the calling thread matters: on big.LITTLE CPUs the
@@ -103,7 +109,8 @@ pub fn threading_helps() -> bool {
         };
         let serial = best(false);
         let parallel = best(true);
-        serial / parallel >= MIN_SPEEDUP
+        let macs = (2 * rows * d * h) as f64;
+        (serial / parallel >= MIN_SPEEDUP).then(|| macs / (serial * 1e9))
     })
 }
 
@@ -128,8 +135,7 @@ fn worth_parallel(work: usize, threads: usize) -> bool {
     if explicit() {
         return true;
     }
-    threading_helps()
-        && work as f64 / MACS_PER_NS > OVERHEAD_FACTOR * dispatch_cost_ns()
+    calibration().is_some_and(|macs_per_ns| work as f64 / macs_per_ns > OVERHEAD_FACTOR * dispatch_cost_ns())
 }
 
 /// Sets the number of threads `matmul` uses. Affects the whole process.

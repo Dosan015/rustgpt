@@ -1,7 +1,7 @@
 [package]
 name = "rust-math"
 description = "From-scratch math foundation for RustGPT (std only)"
-version = "0.20.1"
+version = "0.20.2"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
