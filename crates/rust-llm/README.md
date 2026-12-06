@@ -7,6 +7,25 @@
 - `examples/kk_eval_test.jsonl`: 141 сұрақ (алғашқы 41-і `kk_eval.jsonl`), тек өлшеу үшін. `examples/kk_eval_dev.jsonl`: 48 сұрақ, оқыту үшін.
 - Qwen3-1.7B Q8 (телефон): test **51/141**; есеп 18/19, тіл 1/14, мәдениет 0/8; қазақша 122/122.
 
+## v0.13.0 — Qwen3.5-ті калибрлеу
+
+```sh
+rustllm calibrate --model qwen3.5-4b-q8.rglm --file calib.txt --output q35-stats.rglm --threads 2
+rustllm quantize --model qwen3.5-4b-q8.rglm --q4 all --stats q35-stats.rglm --output qwen3.5-4b-q4cal.rglm
+```
+
+- `calibrate` пен `quantize --stats` Qwen3.5-ті енді қабылдайды: DeltaNet қабаттарының кірістері де жиналады. `MatrixKind` таңдауда DeltaNet матрицаларын да атайды: `qkv`, `z`, `b`, `a`, `out` (мысалы `--q4 all:4-27,out`).
+- **Нәтиже** (Fedora; калибрлеу 10 768 токен kk/ru/en мәтін мен kk чат; тексеру басқа мәтіндер, 4000 токеннен): Q8-ге қарағанда PPL
+
+| | Q4 | калибрленген Q4 |
+|---|---|---|
+| kk Wikipedia | +7.1% | +6.4% |
+| kk чат | +6.1% | **+3.9%** |
+| ru Wikipedia | +6.6% | +5.2% |
+| en Wikipedia | +7.3% | +5.3% |
+
+  `eval` (`--vocab`-пен): **130/141** (Q4 127, Q8 130). Файл өлшемі мен жылдамдығы өзгермейді (3.0 ГБ).
+
 ## v0.12.0 — Qwen3.5 гибриді (L6)
 
 ```sh

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use common::{f32s, write_safetensors, TempDir, T};
 use rust_llm::checkpoint::Checkpoint;
 use rust_llm::convert::{convert, Options, Target};
-use rust_llm::mix::{layer_matrix, mix, Selection};
+use rust_llm::mix::{layer_matrix, mix, MatrixKind, Selection};
 use rust_llm::qwen3::LoraTarget;
 use rust_llm::rglm::{Rglm, StoredDType};
 use rust_llm::Error;
@@ -21,16 +21,32 @@ fn config_error<T: std::fmt::Debug>(r: rust_llm::Result<T>) -> String {
 
 #[test]
 fn finds_layer_matrices() {
-    assert_eq!(layer_matrix("model.layers.0.self_attn.q_proj.weight"), Some((0, LoraTarget::Q)));
-    assert_eq!(layer_matrix("model.layers.27.mlp.down_proj.weight"), Some((27, LoraTarget::Down)));
-    for (name, target) in [
-        ("self_attn.k_proj", LoraTarget::K),
-        ("self_attn.v_proj", LoraTarget::V),
-        ("self_attn.o_proj", LoraTarget::O),
-        ("mlp.gate_proj", LoraTarget::Gate),
-        ("mlp.up_proj", LoraTarget::Up),
+    assert_eq!(layer_matrix("model.layers.0.self_attn.q_proj.weight"), Some((0, MatrixKind::Q)));
+    assert_eq!(layer_matrix("model.layers.27.mlp.down_proj.weight"), Some((27, MatrixKind::Down)));
+    for (name, kind) in [
+        ("self_attn.k_proj", MatrixKind::K),
+        ("self_attn.v_proj", MatrixKind::V),
+        ("self_attn.o_proj", MatrixKind::O),
+        ("mlp.gate_proj", MatrixKind::Gate),
+        ("mlp.up_proj", MatrixKind::Up),
+        ("linear_attn.in_proj_qkv", MatrixKind::Qkv),
+        ("linear_attn.in_proj_z", MatrixKind::Z),
+        ("linear_attn.in_proj_b", MatrixKind::B),
+        ("linear_attn.in_proj_a", MatrixKind::A),
+        ("linear_attn.out_proj", MatrixKind::Out),
     ] {
-        assert_eq!(layer_matrix(&format!("model.layers.3.{name}.weight")), Some((3, target)));
+        assert_eq!(layer_matrix(&format!("model.layers.3.{name}.weight")), Some((3, kind)));
+        // Qwen3.5's prefix
+        assert_eq!(layer_matrix(&format!("model.language_model.layers.12.{name}.weight")), Some((12, kind)));
+    }
+    // the kinds, their names and LoRA's
+    for (i, k) in MatrixKind::ALL.into_iter().enumerate() {
+        assert_eq!((k as usize, MatrixKind::from_name(k.name())), (i, Some(k)));
+    }
+    assert_eq!(MatrixKind::ALL.map(MatrixKind::name), ["q", "k", "v", "o", "gate", "up", "down", "qkv", "z", "b", "a", "out"]);
+    assert_eq!(MatrixKind::from_name("all"), None);
+    for t in LoraTarget::ALL {
+        assert_eq!(MatrixKind::from(t).name(), t.name());
     }
     for name in [
         "model.embed_tokens.weight",
@@ -46,6 +62,11 @@ fn finds_layer_matrices() {
         "model.layers.99999999999999999999999.mlp.up_proj.weight",
         "layers.0.mlp.up_proj.weight",
         "model.layers.0",
+        "model.language_model.layers.0.linear_attn.conv1d.weight",
+        "model.language_model.layers.0.linear_attn.A_log",
+        "model.language_model.layers.0.linear_attn.norm.weight",
+        "model.language_model.embed_tokens.weight",
+        "model.visual.layers.0.mlp.up_proj.weight",
     ] {
         assert_eq!(layer_matrix(name), None, "{name}");
     }
@@ -67,7 +88,19 @@ fn parses_selections() {
     assert!(!s.contains("model.layers.0.self_attn.q_proj.weight"));
     assert!(!s.contains("model.embed_tokens.weight"));
     let all = Selection::parse("all:0-1").unwrap();
-    assert_eq!(all.to_string(), "q:0-1,k:0-1,v:0-1,o:0-1,gate:0-1,up:0-1,down:0-1");
+    assert_eq!(all.to_string(), "all:0-1");
+    assert_eq!(Selection::parse("up,all,down:3").unwrap().to_string(), "up,all,down:3");
+    assert_eq!(Selection::parse("all:1,all:2").unwrap().to_string(), "all:1,all:2");
+    // the twelve kinds one by one, with the same range, read as all
+    let spelled = MatrixKind::ALL.map(|k| format!("{}:0-1", k.name())).join(",");
+    assert_eq!(Selection::parse(&spelled).unwrap(), all);
+    assert!(all.contains("model.language_model.layers.1.linear_attn.in_proj_a.weight"));
+    let dn = Selection::parse("qkv,out:4-5").unwrap();
+    assert_eq!(dn.to_string(), "qkv,out:4-5");
+    assert!(dn.contains("model.language_model.layers.0.linear_attn.in_proj_qkv.weight"));
+    assert!(dn.contains("model.language_model.layers.5.linear_attn.out_proj.weight"));
+    assert!(!dn.contains("model.language_model.layers.6.linear_attn.out_proj.weight"));
+    assert!(!dn.contains("model.language_model.layers.0.self_attn.q_proj.weight"));
     assert!(all.contains("model.layers.1.self_attn.k_proj.weight") && !all.contains("model.layers.2.self_attn.k_proj.weight"));
     for (spec, needle) in [
         ("", "an empty item"),
@@ -162,7 +195,7 @@ fn converts_mixed_precision() {
     let m = config_error(convert(&ck, &dir.join("x.rglm"), &options(Target::Mixed, "", "{}")));
     assert!(m.contains("matches no matrix"), "{m}");
     let m = config_error(convert(&ck, &dir.join("x.rglm"), &options(Target::Mixed, "all:5-9", "{}")));
-    assert_eq!(m, "the Q4 selection \"q:5-9,k:5-9,v:5-9,o:5-9,gate:5-9,up:5-9,down:5-9\" matches no matrix");
+    assert_eq!(m, "the Q4 selection \"all:5-9\" matches no matrix");
     assert!(!dir.join("x.rglm").exists() && !dir.join("x.rglm.tmp").exists());
 }
 

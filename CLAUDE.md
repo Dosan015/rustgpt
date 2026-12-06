@@ -111,6 +111,10 @@ v0.1.0 deliberately had no arithmetic.
   v0.12.1 `--presence-penalty` (vLLM semantics; the authors use 1.5 at T = 1): stops chat loops.
   `eval` sampling grid (Q4 + vocab, 2 seeds): greedy 127 (p1.5: 130), T 0.7 ≈ 126.5 with or without
   presence 1, T 1 ≈ 123. Recommended chat: `--temperature 0.7 --top-p 0.8`; `chat` defaults to presence 1 (eval stays 0).
+- `rust-llm` v0.13.0 / `rust-math` v0.20.1 (transpose tile 16): `calibrate` for Qwen3.5 (`mix::MatrixKind` adds
+  the DeltaNet kinds `qkv,z,b,a,out`; `MatrixInput::width(c, layer)`). Fedora, 4000-token held-out texts,
+  Q4 → calibrated Q4 vs Q8 PPL: kk wiki +7.1 → +6.4%, kk chat +6.1 → +3.9%, ru +6.6 → +5.2%, en +7.3 → +5.3%.
+  `eval` (Q4cal + vocab) 130/141 (Q4 127, Q8 130). Use calibrated Q4 on Fedora. Same 3.0 GB file: it does not solve the phone.
 - `examples/kk_eval_test.jsonl` (141, the first 41 = `kk_eval.jsonl`; measure only) and
   `kk_eval_dev.jsonl` (48; for training). Phone, 1.7B Q8: test 51/141, Kazakh 122/122. The user is
   checking the facts of the 148 new questions.
@@ -262,7 +266,7 @@ The user works on two machines.
   layers in bf16 from `make_slice.py`, since 4B bf16 does not fit in 8 GB; `RUSTLLM_QWEN35_RGLM`:
   the whole model in Q8) passing. Tokenizer tests read `RUSTLLM_LLAMA3_DIR` and `RUSTLLM_QWEN35_DIR`.
 - Qwen3.5 RMSNorm weights are offsets from 1 (loaded as `1 + w`), except DeltaNet's gated norm.
-  LoRA, `finetune` and `calibrate` support Qwen3 and Llama only and reject Qwen3.5 with
+  LoRA and `finetune` support Qwen3 and Llama only and reject Qwen3.5 with
   `Error::Config`. Convert it with `--skip model.visual.` (the vision tower is not used).
 - `Tokenizer::encode` never adds the BOS token (Llama). Whole documents (perplexity windows,
   calibration, plain `generate`, fine-tuning `text`) start with `bos_token()`; chat templates write
@@ -372,8 +376,11 @@ The user works on two machines.
 
 - `parallel::MACS_PER_NS = 2.0` was tuned for the phone. With AVX2 (≈ 50) automatic mode
   overestimates the serial time. On the phone, automatic mode now picks all cores.
-- `Matrix::transpose` costs about 10 ns per element on the phone even though it is tiled.
-  The cause has not been investigated.
+- `Matrix::transpose` (no hot path uses it; matmul takes strided views) was slow from L1 set
+  conflicts: a 32×32 tile writes 32 lines `rows` apart, and a power-of-two `rows` maps them to
+  too few sets. Fedora 2026-12-06: 512×768 2.26 ns/element with 32, 0.66 with 16 (500×700:
+  0.70 → 0.62); no page faults (glibc reuses the buffer). v0.20.1 uses 16. The phone's old
+  10 ns has not been re-measured (`cargo bench -p rust-math`, line `Matrix::transpose 512×768`).
 - Performance: on the phone, a 4-layer D=64 GPT forward + backward pass at B=4, T=32
   takes about 100 ms. Through `rustgpt benchmark` (2026-12-03, v0.5.1), a 2-layer model
   with D=64 and T=64 reaches about 5000 tokens/s for training and 12–13k tokens/s for

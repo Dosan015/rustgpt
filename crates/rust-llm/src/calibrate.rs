@@ -13,8 +13,8 @@
 
 use std::path::Path;
 
-use crate::mix::{layer_matrix, write_parts, MixReport, Part, Selection};
-use crate::qwen3::{LoraTarget, Qwen3Config};
+use crate::mix::{layer_matrix, write_parts, MatrixKind, MixReport, Part, Selection};
+use crate::qwen3::{LayerKind, Qwen3Config};
 use crate::rglm::{write_f32, Rglm, StoredDType};
 use crate::{Error, Result};
 use rust_gpt::dataset::json::{self, Json};
@@ -22,9 +22,11 @@ use rust_gpt::dataset::json::{self, Json};
 /// The four distinct inputs of a layer's matrices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatrixInput {
-    /// The normalised input of `q`, `k` and `v`.
+    /// The normalised input of the mixer: of `q`, `k` and `v`, or of DeltaNet's `qkv`, `z`,
+    /// `b` and `a`.
     Attention,
-    /// The attention result, input of `o`.
+    /// The mixer's result: the attention output (input of `o`) or DeltaNet's gated output
+    /// (input of `out`).
     Output,
     /// The normalised input of `gate` and `up`.
     FeedForward,
@@ -37,12 +39,12 @@ impl MatrixInput {
     pub const ALL: [Self; 4] = [Self::Attention, Self::Output, Self::FeedForward, Self::Down];
 
     /// The input of a matrix kind.
-    pub const fn of(target: LoraTarget) -> Self {
-        match target {
-            LoraTarget::Q | LoraTarget::K | LoraTarget::V => Self::Attention,
-            LoraTarget::O => Self::Output,
-            LoraTarget::Gate | LoraTarget::Up => Self::FeedForward,
-            LoraTarget::Down => Self::Down,
+    pub const fn of(kind: MatrixKind) -> Self {
+        match kind {
+            MatrixKind::Q | MatrixKind::K | MatrixKind::V | MatrixKind::Qkv | MatrixKind::Z | MatrixKind::B | MatrixKind::A => Self::Attention,
+            MatrixKind::O | MatrixKind::Out => Self::Output,
+            MatrixKind::Gate | MatrixKind::Up => Self::FeedForward,
+            MatrixKind::Down => Self::Down,
         }
     }
 
@@ -56,12 +58,17 @@ impl MatrixInput {
         }
     }
 
-    /// Number of columns in a model with configuration `c`.
-    pub const fn width(self, c: &Qwen3Config) -> usize {
-        match self {
-            Self::Attention | Self::FeedForward => c.hidden_size,
-            Self::Output => c.num_heads * c.head_dim,
-            Self::Down => c.intermediate_size,
+    /// Number of columns in `layer` of a model with configuration `c` (`Output` is wider or
+    /// narrower in DeltaNet layers).
+    ///
+    /// # Panics
+    /// If `layer` is out of range.
+    pub fn width(self, c: &Qwen3Config, layer: usize) -> usize {
+        match (self, c.layer_kinds[layer], c.delta_net) {
+            (Self::Attention | Self::FeedForward, ..) => c.hidden_size,
+            (Self::Output, LayerKind::DeltaNet, Some(dn)) => dn.value_heads * dn.value_dim,
+            (Self::Output, ..) => c.num_heads * c.head_dim,
+            (Self::Down, ..) => c.intermediate_size,
         }
     }
 }
@@ -78,8 +85,7 @@ pub struct ActivationStats {
 impl ActivationStats {
     /// Empty statistics for a model with configuration `c`.
     pub fn new(c: &Qwen3Config) -> Self {
-        let layer = || MatrixInput::ALL.map(|i| vec![0.0; i.width(c)]);
-        Self { sums: (0..c.num_layers).map(|_| layer()).collect(), tokens: 0 }
+        Self { sums: (0..c.num_layers).map(|l| MatrixInput::ALL.map(|i| vec![0.0; i.width(c, l)])).collect(), tokens: 0 }
     }
 
     /// Tokens seen.
@@ -108,10 +114,8 @@ impl ActivationStats {
 
     /// [`Error::Config`] unless these statistics fit a model with configuration `c`.
     pub(crate) fn check(&self, c: &Qwen3Config) -> Result<()> {
-        if c.delta_net.is_some() {
-            return Err(Error::Config("calibration supports Qwen3 and Llama only".into()));
-        }
-        let fits = self.sums.len() == c.num_layers && self.sums.iter().all(|l| MatrixInput::ALL.iter().all(|&i| l[i as usize].len() == i.width(c)));
+        let fits = self.sums.len() == c.num_layers
+            && self.sums.iter().enumerate().all(|(layer, l)| MatrixInput::ALL.iter().all(|&i| l[i as usize].len() == i.width(c, layer)));
         if fits { Ok(()) } else { Err(Error::Config("the statistics belong to a model of another shape".into())) }
     }
 
@@ -157,7 +161,7 @@ impl ActivationStats {
             for input in MatrixInput::ALL {
                 let name = format!("layers.{layer}.{}", input.name());
                 let t = file.get(&name).ok_or_else(|| Error::Config(format!("{}: {name} is missing; the statistics belong to another model", path.display())))?;
-                if t.shape != [input.width(c)] || t.dtype != StoredDType::F32 {
+                if t.shape != [input.width(c, layer)] || t.dtype != StoredDType::F32 {
                     return Err(Error::Config(format!("{}: {name} does not fit this model", path.display())));
                 }
                 let means = file.read_f32(&name)?;
@@ -191,7 +195,7 @@ pub fn quantize(model: &Rglm, c: &Qwen3Config, stats: Option<&ActivationStats>, 
     let mut plan = Vec::with_capacity(model.tensors().len());
     let mut taken = 0;
     for t in model.tensors() {
-        let Some((layer, target)) = layer_matrix(&t.name).filter(|_| q4.contains(&t.name)) else {
+        let Some((layer, kind)) = layer_matrix(&t.name).filter(|_| q4.contains(&t.name)) else {
             plan.push(Part::Copy(model, t.clone()));
             continue;
         };
@@ -204,8 +208,8 @@ pub fn quantize(model: &Rglm, c: &Qwen3Config, stats: Option<&ActivationStats>, 
         let weights = match stats {
             None => None,
             Some(s) => {
-                let input = MatrixInput::of(target);
-                if layer >= c.num_layers || t.shape[1] != input.width(c) {
+                let input = MatrixInput::of(kind);
+                if layer >= c.num_layers || t.shape[1] != input.width(c, layer) {
                     return Err(Error::Config(format!("{:?} does not fit the statistics", t.name)));
                 }
                 let means = s.mean_squares(layer, input);

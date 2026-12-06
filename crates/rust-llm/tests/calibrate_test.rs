@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use common::TempDir;
 use rust_llm::calibrate::{quantize, ActivationStats, MatrixInput, WEIGHT_FLOOR};
 use rust_llm::cli::{parse, run};
-use rust_llm::mix::Selection;
-use rust_llm::qwen3::{LoraTarget, Qwen3, Qwen3Config};
+use rust_llm::mix::{MatrixKind, Selection};
+use rust_llm::qwen3::{Qwen3, Qwen3Config};
 use rust_llm::rglm::{write_f32, Rglm, StoredDType};
 use rust_llm::Error;
 use rust_math::quant::Q4Matrix;
@@ -78,7 +78,7 @@ fn collects_statistics() {
     for layer in 0..c.num_layers {
         for input in MatrixInput::ALL {
             let means = stats.mean_squares(layer, input);
-            assert_eq!(means.len(), input.width(&c));
+            assert_eq!(means.len(), input.width(&c, layer));
             assert!(means.iter().all(|v| v.is_finite() && *v > 0.0), "{layer} {input:?}");
         }
     }
@@ -98,10 +98,9 @@ fn collects_statistics() {
         assert!((*got as f64 - want).abs() <= 1e-5 * want.max(1.0), "{got} vs {want}");
     }
     // the inputs of the matrix kinds
-    assert_eq!(MatrixInput::of(LoraTarget::K), MatrixInput::Attention);
-    assert_eq!(MatrixInput::of(LoraTarget::O), MatrixInput::Output);
-    assert_eq!(MatrixInput::of(LoraTarget::Up), MatrixInput::FeedForward);
-    assert_eq!(MatrixInput::of(LoraTarget::Down), MatrixInput::Down);
+    use MatrixInput::{Attention, Down, FeedForward, Output};
+    let inputs = [Attention, Attention, Attention, Output, FeedForward, FeedForward, Down, Attention, Attention, Attention, Attention, Output];
+    assert_eq!(MatrixKind::ALL.map(MatrixInput::of), inputs);
     assert_eq!(MatrixInput::ALL.map(MatrixInput::name), ["attention", "output", "feed_forward", "down"]);
     // statistics of another shape, and a failing forward pass, change nothing
     let mut other = ActivationStats::new(&Qwen3Config::from_json(&config_json(64)).unwrap());
@@ -145,7 +144,7 @@ fn saves_and_loads_statistics() {
         let mut v = Vec::new();
         for layer in 0..c.num_layers {
             for input in MatrixInput::ALL {
-                let mut means = vec![1.0; input.width(&c)];
+                let mut means = vec![1.0; input.width(&c, layer)];
                 if layer == 1 && input == MatrixInput::Down {
                     if let Some(b) = bad {
                         means[3] = b;
@@ -313,4 +312,80 @@ fn calibrate_and_quantize_commands() {
     std::fs::write(&text, "").unwrap();
     let r = go(format!("calibrate --model {} --file {} --output {}", model.display(), text.display(), stats.display()));
     assert!(matches!(&r, Err(Error::Config(e)) if e.contains("empty")), "{r:?}");
+}
+
+/// The Qwen3.5 hybrid (tests/fixtures/qwen35_tiny): DeltaNet layers record their inputs too,
+/// and their matrices are re-quantised by the statistics.
+#[test]
+fn calibrates_the_hybrid() {
+    use rust_llm::checkpoint::Checkpoint;
+    use rust_llm::convert::{convert, Options, Target};
+    use rust_llm::qwen3::LayerKind;
+    let dir = TempDir::new("calib-qwen35");
+    let path = dir.join("tiny.rglm");
+    let config = include_str!("fixtures/qwen35_tiny/config.json");
+    let options = Options { target: Target::Keep, metadata: vec![("config.json".into(), config.into())], skip_prefixes: vec!["model.visual.".into()], ..Options::default() };
+    convert(&Checkpoint::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen35_tiny")).unwrap(), &path, &options).unwrap();
+    let m = load(&path);
+    let c = m.config().clone();
+    assert_eq!(c.layer_kinds[0], LayerKind::DeltaNet);
+    assert_eq!(c.layer_kinds[2], LayerKind::Attention);
+    let mut stats = ActivationStats::new(&c);
+    let logits = m.forward_stats(&TOKENS, &mut m.new_cache(), &mut stats).unwrap();
+    assert_eq!(logits, m.forward_all(&TOKENS, &mut m.new_cache()).unwrap());
+    // DeltaNet's output is value heads × value dim wide, attention's heads × head dim
+    assert_eq!((MatrixInput::Output.width(&c, 0), MatrixInput::Output.width(&c, 2)), (4 * 8, 4 * 16));
+    for layer in 0..c.num_layers {
+        for input in MatrixInput::ALL {
+            let means = stats.mean_squares(layer, input);
+            assert_eq!(means.len(), input.width(&c, layer));
+            assert!(means.iter().all(|v| v.is_finite() && *v > 0.0), "{layer} {input:?}");
+        }
+    }
+    // layer 0's DeltaNet input is RMSNorm(embedding) · (1 + weight), computed here in f64
+    let file = Rglm::open(&path).unwrap();
+    let emb = file.read_f32("model.language_model.embed_tokens.weight").unwrap();
+    let w = file.read_f32("model.language_model.layers.0.input_layernorm.weight").unwrap();
+    let d = c.hidden_size;
+    let mut expected = vec![0.0f64; d];
+    for &t in &TOKENS {
+        let row = &emb[t as usize * d..][..d];
+        let rms = (row.iter().map(|&x| x as f64 * x as f64).sum::<f64>() / d as f64 + 1e-6).sqrt();
+        for (e, (&x, &wi)) in expected.iter_mut().zip(row.iter().zip(&w)) {
+            *e += (x as f64 / rms * (1.0 + wi as f64)).powi(2) / TOKENS.len() as f64;
+        }
+    }
+    for (got, want) in stats.mean_squares(0, MatrixInput::Attention).iter().zip(&expected) {
+        assert!((*got as f64 - want).abs() <= 1e-5 * want.max(1.0), "{got} vs {want}");
+    }
+    // saved and loaded with the per-layer widths
+    let saved = dir.join("s.rglm");
+    stats.save(&saved, config).unwrap();
+    let back = ActivationStats::load(&saved, &c).unwrap();
+    for layer in 0..c.num_layers {
+        for input in MatrixInput::ALL {
+            assert_eq!(back.mean_squares(layer, input), stats.mean_squares(layer, input));
+        }
+    }
+    // DeltaNet and attention matrices, calibrated: a smaller weighted error than plain Q4
+    let sel = Selection::parse("qkv,z,b,a,out,q,o").unwrap();
+    let (plain, calibrated) = (dir.join("plain.rglm"), dir.join("calibrated.rglm"));
+    let r = quantize(&file, &c, None, &sel, &plain).unwrap();
+    assert_eq!(r.taken, 3 * 5 + 2);
+    quantize(&file, &c, Some(&stats), &sel, &calibrated).unwrap();
+    let (plain, calibrated) = (Rglm::open(&plain).unwrap(), Rglm::open(&calibrated).unwrap());
+    let mut total = (0.0, 0.0);
+    for t in file.tensors().iter().filter(|t| sel.contains(&t.name)) {
+        let (layer, kind) = rust_llm::mix::layer_matrix(&t.name).unwrap();
+        let means = stats.mean_squares(layer, MatrixInput::of(kind));
+        let floor = WEIGHT_FLOOR * means.iter().sum::<f32>() / means.len() as f32;
+        let w: Vec<f32> = means.iter().map(|m| m + floor).collect();
+        let values = file.read_f32(&t.name).unwrap();
+        let (p, k) = (weighted_error(&values, &plain, &t.name, &w), weighted_error(&values, &calibrated, &t.name, &w));
+        assert!(k <= p * (1.0 + 1e-6), "{}: {k} > {p}", t.name);
+        total = (total.0 + p, total.1 + k);
+    }
+    assert!(total.1 < total.0, "{total:?}");
+    let q = Qwen3::load(&calibrated).unwrap();
+    assert!(q.forward(&TOKENS, &mut q.new_cache()).unwrap().iter().all(|v| v.is_finite()));
 }

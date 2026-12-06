@@ -75,8 +75,9 @@ vocab    counts the tokens of the texts and keeps the most frequent ones, up to 
          tokens or until they cover the fraction --coverage F of the texts. Single-byte
          and control tokens are always kept, so any text can still be written and replies
          still end; added words (Qwen3.5-Kazakh's) are chosen by frequency.
-SELECTION is a comma-separated list of q, k, v, o, gate, up, down or all, each optionally
-         with layers :N or :FIRST-LAST (from 0), e.g. gate,up or all:2-25,down
+SELECTION is a comma-separated list of q, k, v, o, gate, up, down, the DeltaNet kinds qkv, z,
+         b, a, out (Qwen3.5), or all, each optionally with layers :N or :FIRST-LAST (from 0),
+         e.g. gate,up or all:2-25,down
 inspect  summarises a checkpoint or an .rglm file; --tensors lists every tensor.
 tokenize encodes text with a tokenizer.json, a model directory, or an .rglm file.
          --chat wraps the text as a user message in the model's chat format (no thinking)
@@ -842,9 +843,6 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
             }
             if ids.is_empty() {
                 return Err(Error::Config("the text is empty".into()));
-            }
-            if m.config().delta_net.is_some() {
-                return Err(Error::Config("calibration supports Qwen3 and Llama only".into()));
             }
             let mut stats = ActivationStats::new(m.config());
             let start = std::time::Instant::now();

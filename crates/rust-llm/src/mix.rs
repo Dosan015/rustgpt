@@ -17,39 +17,120 @@ use crate::qwen3::LoraTarget;
 use crate::rglm::{align, data_start, encode_header, write_preamble, Rglm, RglmTensor, StoredDType};
 use crate::{Error, Result};
 
-/// The file name of each matrix kind inside a layer (`model.layers.N.…`).
-const MATRICES: [(LoraTarget, &str); 7] = [
-    (LoraTarget::Q, "self_attn.q_proj.weight"),
-    (LoraTarget::K, "self_attn.k_proj.weight"),
-    (LoraTarget::V, "self_attn.v_proj.weight"),
-    (LoraTarget::O, "self_attn.o_proj.weight"),
-    (LoraTarget::Gate, "mlp.gate_proj.weight"),
-    (LoraTarget::Up, "mlp.up_proj.weight"),
-    (LoraTarget::Down, "mlp.down_proj.weight"),
-];
+/// The kind of a layer matrix: attention and feed-forward (every architecture), and the
+/// Gated DeltaNet matrices of Qwen3.5's linear-attention layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MatrixKind {
+    /// Attention query (in Qwen3.5 with its output gate).
+    Q,
+    /// Attention key.
+    K,
+    /// Attention value.
+    V,
+    /// Attention output.
+    O,
+    /// Feed-forward gate.
+    Gate,
+    /// Feed-forward up projection.
+    Up,
+    /// Feed-forward down projection.
+    Down,
+    /// DeltaNet query, key and value (`linear_attn.in_proj_qkv`).
+    Qkv,
+    /// DeltaNet output gate (`linear_attn.in_proj_z`).
+    Z,
+    /// DeltaNet write strength β (`linear_attn.in_proj_b`).
+    B,
+    /// DeltaNet decay (`linear_attn.in_proj_a`).
+    A,
+    /// DeltaNet output (`linear_attn.out_proj`).
+    Out,
+}
 
-/// The layer and kind of a layer matrix such as `model.layers.3.mlp.up_proj.weight`;
-/// `None` for anything else (embeddings, norms, `lm_head`).
-pub fn layer_matrix(name: &str) -> Option<(usize, LoraTarget)> {
-    let rest = name.strip_prefix("model.layers.")?;
+impl MatrixKind {
+    /// Every kind; `ALL[k as usize] == k`.
+    pub const ALL: [Self; 12] = [Self::Q, Self::K, Self::V, Self::O, Self::Gate, Self::Up, Self::Down, Self::Qkv, Self::Z, Self::B, Self::A, Self::Out];
+
+    /// Name in a [`Selection`].
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Q => "q",
+            Self::K => "k",
+            Self::V => "v",
+            Self::O => "o",
+            Self::Gate => "gate",
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Qkv => "qkv",
+            Self::Z => "z",
+            Self::B => "b",
+            Self::A => "a",
+            Self::Out => "out",
+        }
+    }
+
+    /// The kind called `name`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+
+    /// The tensor name inside a layer (`….layers.N.<this>`).
+    pub const fn tensor(self) -> &'static str {
+        match self {
+            Self::Q => "self_attn.q_proj.weight",
+            Self::K => "self_attn.k_proj.weight",
+            Self::V => "self_attn.v_proj.weight",
+            Self::O => "self_attn.o_proj.weight",
+            Self::Gate => "mlp.gate_proj.weight",
+            Self::Up => "mlp.up_proj.weight",
+            Self::Down => "mlp.down_proj.weight",
+            Self::Qkv => "linear_attn.in_proj_qkv.weight",
+            Self::Z => "linear_attn.in_proj_z.weight",
+            Self::B => "linear_attn.in_proj_b.weight",
+            Self::A => "linear_attn.in_proj_a.weight",
+            Self::Out => "linear_attn.out_proj.weight",
+        }
+    }
+}
+
+impl From<LoraTarget> for MatrixKind {
+    fn from(t: LoraTarget) -> Self {
+        match t {
+            LoraTarget::Q => Self::Q,
+            LoraTarget::K => Self::K,
+            LoraTarget::V => Self::V,
+            LoraTarget::O => Self::O,
+            LoraTarget::Gate => Self::Gate,
+            LoraTarget::Up => Self::Up,
+            LoraTarget::Down => Self::Down,
+        }
+    }
+}
+
+/// The layer and kind of a layer matrix such as `model.layers.3.mlp.up_proj.weight` (or
+/// Qwen3.5's `model.language_model.layers.3.linear_attn.out_proj.weight`); `None` for
+/// anything else (embeddings, norms, `lm_head`, DeltaNet's convolution).
+pub fn layer_matrix(name: &str) -> Option<(usize, MatrixKind)> {
+    let rest = name.strip_prefix("model.layers.").or_else(|| name.strip_prefix("model.language_model.layers."))?;
     let (layer, part) = rest.split_once('.')?;
     if layer.is_empty() || !layer.bytes().all(|b| b.is_ascii_digit()) || (layer.len() > 1 && layer.starts_with('0')) {
         return None;
     }
-    let target = MATRICES.iter().find(|(_, p)| *p == part)?.0;
-    Some((layer.parse().ok()?, target))
+    let kind = MatrixKind::ALL.into_iter().find(|k| k.tensor() == part)?;
+    Some((layer.parse().ok()?, kind))
 }
 
 /// A set of layer matrices: kinds, each in all layers or in a range of layers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
     /// `(kind, first layer, last layer)`; `None` for all layers.
-    rules: Vec<(LoraTarget, Option<(usize, usize)>)>,
+    rules: Vec<(MatrixKind, Option<(usize, usize)>)>,
 }
 
 impl Selection {
     /// Parses a comma-separated list of `KIND` or `KIND:FIRST-LAST` (or `KIND:LAYER`), where
-    /// `KIND` is `q`, `k`, `v`, `o`, `gate`, `up`, `down`, or `all` (every kind). Layers
+    /// `KIND` is `q`, `k`, `v`, `o`, `gate`, `up`, `down`, the DeltaNet kinds `qkv`, `z`,
+    /// `b`, `a`, `out`, or `all` (every kind). Layers
     /// count from 0 and the range includes both ends: `gate,up,down:2-25`, `all:0-3`.
     ///
     /// # Errors
@@ -63,10 +144,10 @@ impl Selection {
                 Some((k, l)) => (k, Some(l)),
                 None => (item, None),
             };
-            let kinds: Vec<LoraTarget> = match kind {
+            let kinds: Vec<MatrixKind> = match kind {
                 "" => return Err(bad("an empty item".into())),
-                "all" => LoraTarget::ALL.to_vec(),
-                k => vec![LoraTarget::from_name(k).ok_or_else(|| bad(format!("unknown kind {k:?} (q, k, v, o, gate, up, down, all)")))?],
+                "all" => MatrixKind::ALL.to_vec(),
+                k => vec![MatrixKind::from_name(k).ok_or_else(|| bad(format!("unknown kind {k:?} (q, k, v, o, gate, up, down, qkv, z, b, a, out, all)")))?],
             };
             let range = match layers {
                 None => None,
@@ -101,15 +182,23 @@ impl Selection {
 }
 
 impl fmt::Display for Selection {
-    /// One item per kind and range, e.g. `gate,up,down:2-25`.
+    /// One item per kind and range, e.g. `gate,up,down:2-25`; `all` where it was given.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, (kind, range)) in self.rules.iter().enumerate() {
-            let sep = if i == 0 { "" } else { "," };
+        let n = MatrixKind::ALL.len();
+        let (mut i, mut first) = (0, true);
+        while i < self.rules.len() {
+            let range = self.rules[i].1;
+            let rest = &self.rules[i..];
+            let all = rest.len() >= n && rest[..n].iter().zip(MatrixKind::ALL).all(|(&(k, r), want)| k == want && r == range);
+            let name = if all { "all" } else { self.rules[i].0.name() };
+            let sep = if first { "" } else { "," };
             match range {
-                None => write!(f, "{sep}{}", kind.name())?,
-                Some((a, b)) if a == b => write!(f, "{sep}{}:{a}", kind.name())?,
-                Some((a, b)) => write!(f, "{sep}{}:{a}-{b}", kind.name())?,
+                None => write!(f, "{sep}{name}")?,
+                Some((a, b)) if a == b => write!(f, "{sep}{name}:{a}")?,
+                Some((a, b)) => write!(f, "{sep}{name}:{a}-{b}")?,
             }
+            i += if all { n } else { 1 };
+            first = false;
         }
         Ok(())
     }

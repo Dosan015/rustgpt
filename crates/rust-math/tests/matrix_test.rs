@@ -134,6 +134,21 @@ fn transpose() {
 }
 
 #[test]
+fn transpose_across_tile_edges() {
+    // sizes below, at and past whole tiles, ragged in both directions
+    for (rows, cols) in [(1, 40), (15, 17), (16, 16), (37, 53), (64, 33)] {
+        let data: Vec<f64> = (0..rows * cols).map(|i| i as f64).collect();
+        let t = Matrix::new(rows, cols, data.clone()).unwrap().transpose();
+        assert_eq!((t.rows(), t.cols()), (cols, rows));
+        for r in 0..rows {
+            for c in 0..cols {
+                assert_eq!(t.as_slice()[c * rows + r], data[r * cols + c], "{rows}×{cols} at ({r}, {c})");
+            }
+        }
+    }
+}
+
+#[test]
 fn reshape() {
     let r = sample().reshape(3, 2).unwrap();
     assert_eq!(r, m(&[&[1.0, 2.0], &[3.0, 4.0], &[5.0, 6.0]]));

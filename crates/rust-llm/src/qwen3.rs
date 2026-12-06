@@ -1017,8 +1017,7 @@ impl Qwen3 {
     /// (for calibrated quantisation). The logits are the same.
     ///
     /// # Errors
-    /// As [`Qwen3::forward`]; [`Error::Config`] if `stats` was made for another model, or the
-    /// model is a Qwen3.5 hybrid.
+    /// As [`Qwen3::forward`]; [`Error::Config`] if `stats` was made for another model.
     pub fn forward_stats(&self, tokens: &[u32], cache: &mut KvCache, stats: &mut ActivationStats) -> Result<Vec<f32>> {
         stats.check(&self.config)?;
         self.run(tokens, cache, true, Some(stats))
@@ -1056,7 +1055,7 @@ impl Qwen3 {
             h.chunks_exact_mut(d).for_each(|r| rms_norm(r, &layer.input_norm, c.rms_norm_eps));
             match &layer.mixer {
                 Mixer::Attention(a) => self.attention(li, layer, a, &h, start, cache, &mut proj, stats.as_deref_mut()),
-                Mixer::DeltaNet(n) => self.delta_net(n, &h, &mut cache.delta[li], &mut proj),
+                Mixer::DeltaNet(n) => self.delta_net(li, n, &h, &mut cache.delta[li], &mut proj, stats.as_deref_mut()),
             }
             x.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
             h.copy_from_slice(&x);
@@ -1197,8 +1196,11 @@ impl Qwen3 {
 
     /// Gated DeltaNet over the `h` rows, token by token from `state`; the projected output
     /// goes to `proj`.
-    fn delta_net(&self, n: &DeltaNet, h: &[f32], state: &mut DeltaState, proj: &mut [f32]) {
+    fn delta_net(&self, li: usize, n: &DeltaNet, h: &[f32], state: &mut DeltaState, proj: &mut [f32], mut stats: Option<&mut ActivationStats>) {
         let c = &self.config;
+        if let Some(s) = stats.as_deref_mut() {
+            s.add(li, MatrixInput::Attention, h);
+        }
         let dn = c.delta_net.expect("DeltaNet layers exist only with their sizes");
         let t = h.len() / c.hidden_size;
         let (ch, kern) = (dn.conv_channels(), dn.conv_kernel);
@@ -1269,6 +1271,9 @@ impl Qwen3 {
         for (o, zh) in out.chunks_exact_mut(dv).zip(z.chunks_exact(dv)) {
             rms_norm(o, &n.norm, c.rms_norm_eps);
             o.iter_mut().zip(zh).for_each(|(v, &g)| *v *= silu(g));
+        }
+        if let Some(s) = stats {
+            s.add(li, MatrixInput::Output, &out);
         }
         n.out.matmul(&out, proj);
     }

@@ -37,6 +37,7 @@
 //!
 //! v0.9.0 calibrates: [`calibrate`] learns from a text how much each weight matters and
 //! re-quantises matrices to `Q4` with each block's scale fitted to that (same format).
+//! Since v0.13.0 this covers Qwen3.5's DeltaNet matrices too ([`mix::MatrixKind`]).
 //!
 //! v0.10.0 limits the output: [`vocab`] chooses the tokens a corpus uses, and
 //! [`qwen3::Qwen3::set_output_vocab`] multiplies only their rows of the output table.

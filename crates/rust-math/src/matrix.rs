@@ -253,8 +253,10 @@ impl<T: Numeric> Matrix<T> {
 
     /// Returns the transpose (`cols × rows`).
     pub fn transpose(&self) -> Self {
-        // Tiled copy: both the reads and the writes of a 32×32 tile stay in cache.
-        const TILE: usize = 32;
+        // Tiled copy: both the reads and the writes of a tile stay in cache. 16, not 32: the
+        // writes of a tile are `rows` apart, and with a power-of-two `rows` 32 such lines share
+        // too few L1 sets (512×768 on x86: 2.26 → 0.66 ns per element).
+        const TILE: usize = 16;
         let (rows, cols) = (self.rows, self.cols);
         let src = self.as_slice();
         let mut data = vec![T::ZERO; src.len()];
