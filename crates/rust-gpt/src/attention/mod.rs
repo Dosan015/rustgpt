@@ -4,7 +4,7 @@ use rust_grad::nn::{causal_mask, Dropout, Linear, Module, Rope};
 use rust_grad::Var;
 use rust_math::{Float, MathError, Rng, Tensor};
 
-use crate::model::{Architecture, GptConfig, ROPE_THETA};
+use crate::model::{Architecture, GptConfig, INIT_STD, ROPE_THETA};
 use crate::Result;
 
 /// Multi-head causal self-attention.
@@ -42,11 +42,16 @@ impl<T: Float> CausalSelfAttention<T> {
         let d = config.n_embd;
         let p = T::from_f64(config.dropout);
         let llama = config.arch == Architecture::Llama;
+        let mut layer = |std: f64| -> Result<Linear<T>> {
+            Ok(if llama { Linear::normal(d, d, false, T::from_f64(std), rng)? } else { Linear::new(d, d, true, rng)? })
+        };
+        let (query, key, value) = (layer(INIT_STD)?, layer(INIT_STD)?, layer(INIT_STD)?);
+        let proj = layer(config.residual_init_std())?;
         Ok(Self {
-            query: Linear::new(d, d, !llama, rng)?,
-            key: Linear::new(d, d, !llama, rng)?,
-            value: Linear::new(d, d, !llama, rng)?,
-            proj: Linear::new(d, d, !llama, rng)?,
+            query,
+            key,
+            value,
+            proj,
             n_head: config.n_head,
             rope: if llama { Some(Rope::new(config.head_dim(), config.block_size, ROPE_THETA)?) } else { None },
             attn_dropout: Dropout::new(p, rng.next_u64())?,

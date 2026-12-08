@@ -214,3 +214,32 @@ fn same_seed_same_model() {
     let b = Gpt::<f32>::new(small(NormPosition::Pre)).unwrap();
     assert_eq!(*a.forward(&[1, 2], 1).unwrap().value(), *b.forward(&[1, 2], 1).unwrap().value());
 }
+
+#[test]
+fn llama_initialisation_is_small_and_scaled_by_depth() {
+    use rust_gpt::model::INIT_STD;
+    // GPT-2/Llama scheme: N(0, 0.02²), residual projections / √(2L); a wide model so the
+    // sample standard deviations are close to the targets
+    let c = GptConfig { n_embd: 64, n_head: 4, n_layer: 4, vocab_size: 300, ..llama() };
+    assert!((c.residual_init_std() - INIT_STD / 8f64.sqrt()).abs() < 1e-15);
+    let gpt = Gpt::<f64>::new(c.clone()).unwrap();
+    let std = |p: &Var<f64>| {
+        let v = p.value();
+        (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt()
+    };
+    let params = gpt.parameters();
+    // token embedding, then per block: norm, q, k, v, o, norm, gate, up, down; final norm, lm_head
+    let per_block = 9;
+    for b in 0..c.n_layer {
+        let block = &params[1 + b * per_block..1 + (b + 1) * per_block];
+        for (i, want) in [(1, INIT_STD), (2, INIT_STD), (3, INIT_STD), (4, c.residual_init_std()), (6, INIT_STD), (7, INIT_STD), (8, c.residual_init_std())] {
+            let got = std(&block[i]);
+            assert!((got / want - 1.0).abs() < 0.1, "block {b} param {i}: std {got}, want {want}");
+        }
+    }
+    assert!((std(params.last().unwrap()) / INIT_STD - 1.0).abs() < 0.1, "lm_head");
+    // GPT-2 keeps Xavier: q of a 64-wide layer has std √(2/128) = 0.125
+    let gpt2 = Gpt::<f64>::new(GptConfig { arch: Architecture::Gpt2, ..c }).unwrap();
+    let q = &gpt2.parameters()[4]; // token, position, ln1 gamma, ln1 beta, q weight
+    assert!((std(q) / 0.125 - 1.0).abs() < 0.1, "{}", std(q));
+}

@@ -8,6 +8,7 @@ RustGPT-тың тензор деңгейіндегі autograd жүйесі (reve
 - `Var::rms_norm` (`nn::RmsNorm`, `functional::rms_norm`): `x / √(mean(x²) + eps) · weight`, бір fused оп, статистика `f64`-те.
 - `Var::silu` (`Activation::Silu`): `x · σ(x)`, GELU сияқты `exp_slice` арқылы; элементтің мәні оның орнына тәуелсіз.
 - `Var::rope` (`nn::Rope`): Llama-ның жартылай бөлінген RoPE-ы, `[…, t, head_dim]`, бұрыштар `f64`-те бір рет есептеледі. Backward — кері айналдыру.
+- `Linear::normal(in, out, bias, std, rng)`: салмақ N(0, std²) (GPT-2/Llama инициализациясы; `new` — Xavier).
 - Слайс формалары `functional::{rms_norm_slice, silu_slice, rope_slice}` автоградпен бит-бітімен бірдей (`rust-gpt`-тың `Decoder`-і үшін).
 - Тексеру: f64 gradcheck; мәндер Python-нан (`math`) алынған эталонмен 1e-14 дәлдікпен сәйкес.
 

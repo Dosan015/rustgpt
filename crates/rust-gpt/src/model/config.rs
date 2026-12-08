@@ -17,7 +17,9 @@ pub enum Architecture {
     Gpt2,
     /// Llama: rotary position embeddings ([`ROPE_THETA`]) on queries and keys, RMSNorm,
     /// no biases, a SwiGLU MLP (`proj(silu(gate(x)) ⊙ up(x))`) of width
-    /// [`GptConfig::ffn_hidden`]. Always pre-norm.
+    /// [`GptConfig::ffn_hidden`]. Always pre-norm. Weights start from `N(0, 0.02²)` with
+    /// scaled residual projections (GPT-2 models keep Xavier): with Xavier, a 12-layer model
+    /// stayed at the unigram loss (the block outputs drown the token embeddings).
     Llama,
 }
 
@@ -38,6 +40,11 @@ impl Architecture {
 
 /// The RoPE base of [`Architecture::Llama`] models (as in Llama 2).
 pub const ROPE_THETA: f64 = 10_000.0;
+
+/// Standard deviation of the initial weights of [`Architecture::Llama`] models (GPT-2's
+/// and Llama's `N(0, 0.02)`); the projections back into the residual stream use
+/// [`GptConfig::residual_init_std`].
+pub const INIT_STD: f64 = 0.02;
 
 /// Hyper-parameters of a [`Gpt`](super::Gpt).
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +97,13 @@ impl GptConfig {
             Architecture::Gpt2 => 4 * self.n_embd,
             Architecture::Llama => (8 * self.n_embd).div_ceil(3).next_multiple_of(32),
         }
+    }
+
+    /// Initial standard deviation of the projections that write into the residual stream
+    /// (attention output, MLP down projection) of Llama models: [`INIT_STD`]` / √(2·n_layer)`,
+    /// so that the stream does not grow with depth at the start (GPT-2's scheme).
+    pub fn residual_init_std(&self) -> f64 {
+        INIT_STD / ((2 * self.n_layer) as f64).sqrt()
     }
 
     /// Checks that the configuration describes a buildable model.

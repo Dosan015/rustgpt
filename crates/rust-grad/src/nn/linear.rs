@@ -23,6 +23,18 @@ impl<T: Float> Linear<T> {
         Ok(Self { weight, bias })
     }
 
+    /// Like [`Linear::new`], but the weight is drawn from `N(0, std²)` (GPT-2/Llama
+    /// initialisation; `new` uses Xavier). The bias, if any, starts at zero.
+    ///
+    /// # Errors
+    /// [`MathError::EmptyTensor`](rust_math::MathError::EmptyTensor) if a size is 0;
+    /// [`MathError::InvalidArgument`](rust_math::MathError::InvalidArgument) if `std` is negative or not finite.
+    pub fn normal(in_features: usize, out_features: usize, bias: bool, std: T, rng: &mut Rng) -> Result<Self> {
+        let weight = Var::param(Tensor::randn([in_features, out_features], T::ZERO, std, rng)?);
+        let bias = if bias { Some(Var::param(Tensor::zeros([out_features])?)) } else { None };
+        Ok(Self { weight, bias })
+    }
+
     /// Applies the layer to `x: [..., in]` (rank ≥ 2), giving `[..., out]`.
     ///
     /// # Errors

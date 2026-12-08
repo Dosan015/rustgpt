@@ -3,7 +3,7 @@ use rust_grad::nn::{Dropout, Embedding, Linear, Module};
 use rust_grad::Var;
 use rust_math::{Float, Rng};
 
-use super::{Architecture, GptConfig, NormPosition};
+use super::{Architecture, GptConfig, NormPosition, INIT_STD};
 use crate::attention::LayerCache;
 use crate::transformer::{Block, Norm};
 use crate::{Error, Result};
@@ -51,7 +51,10 @@ impl<T: Float> Gpt<T> {
                 NormPosition::Pre => Some(Norm::new(&config)?),
                 NormPosition::Post => None,
             },
-            lm_head: Linear::new(d, config.vocab_size, false, &mut rng)?,
+            lm_head: match config.arch {
+                Architecture::Gpt2 => Linear::new(d, config.vocab_size, false, &mut rng)?,
+                Architecture::Llama => Linear::normal(d, config.vocab_size, false, T::from_f64(INIT_STD), &mut rng)?,
+            },
             config,
         })
     }

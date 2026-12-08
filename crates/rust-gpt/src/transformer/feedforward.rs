@@ -2,7 +2,7 @@ use rust_grad::nn::{Dropout, Linear, Module};
 use rust_grad::Var;
 use rust_math::{Float, Rng};
 
-use crate::model::{Architecture, GptConfig};
+use crate::model::{Architecture, GptConfig, INIT_STD};
 use crate::Result;
 
 /// Position-wise MLP with hidden width `H` = [`GptConfig::ffn_hidden`]:
@@ -29,11 +29,19 @@ impl<T: Float> FeedForward<T> {
     pub fn new(config: &GptConfig, rng: &mut Rng) -> Result<Self> {
         config.validate()?;
         let (d, h) = (config.n_embd, config.ffn_hidden());
-        let llama = config.arch == Architecture::Llama;
+        if config.arch == Architecture::Llama {
+            let std = T::from_f64(INIT_STD);
+            return Ok(Self {
+                gate: Some(Linear::normal(d, h, false, std, rng)?),
+                fc: Linear::normal(d, h, false, std, rng)?,
+                proj: Linear::normal(h, d, false, T::from_f64(config.residual_init_std()), rng)?,
+                dropout: Dropout::new(T::from_f64(config.dropout), rng.next_u64())?,
+            });
+        }
         Ok(Self {
-            gate: if llama { Some(Linear::new(d, h, false, rng)?) } else { None },
-            fc: Linear::new(d, h, !llama, rng)?,
-            proj: Linear::new(h, d, !llama, rng)?,
+            gate: None,
+            fc: Linear::new(d, h, true, rng)?,
+            proj: Linear::new(h, d, true, rng)?,
             dropout: Dropout::new(T::from_f64(config.dropout), rng.next_u64())?,
         })
     }

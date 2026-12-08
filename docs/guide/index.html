@@ -690,6 +690,8 @@ You more stround be husband to me.</span></pre></div>
 <div class="code"><pre>CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
   cargo build -p rust-gpt --release --bin rustgpt</pre></div>
 <p>Жад жетпей үзілген линковка бүлінген бинарий қалдыруы мүмкін. Ол бинарийді <code>target/debug/deps</code>-тан өшіріп, қайта жинаңыз.</p></details>
+<details><summary>Loss бір деңгейде тұрып қалды (мысалы, 8.2)</summary>
+<p>Loss корпустың <em>unigram энтропиясына</em> тең болса, модель тек «қай токен жиі кездеседі» дегенді үйренген, контексті қолданбайды. Бірінші L8 оқытуы дәл осылай 8.2-де 300 қадам тұрды. Себебі терең (12 қабат) модельдегі Xavier инициализациясы еді: блоктардың шығысы токеннің өз векторын шуға батырады. v0.7.0-ден Llama салмақтары N(0, 0.02²)-ден басталады, ал residual проекциялары 1/√(2L)-ге кішірейтілген (GPT-2/Llama тәсілі). Терең модельге <code>--arch llama</code> алыңыз; GPT-2 (<code>gpt2</code>) Xavier-де қалды, ол 4–6 қабатқа жарайды.</p></details>
 <details><summary>Генерацияланған мәтін мағынасыз</summary>
 <p>Оқыту аз болды (val loss әлі жоғары) немесе модель тым кішкентай. Салыстыру үшін: қазақ моделінде val loss 4.5 болғанда (500-қадам) мәтін әлі бұрмаланған еді, ал 2.98-де сөздер негізінен дұрыс шықты. Temperature-ді 0.7-ге түсіріп көріңіз.</p></details>
 <details><summary>Ағындар жылдамдатпайды</summary>

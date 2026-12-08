@@ -58,6 +58,9 @@ v0.1.0 deliberately had no arithmetic.
   `--arch llama` (`GptConfig::arch`: RoPE, RMSNorm, SwiGLU of `ffn_hidden` = 8D/3 → ×32, no biases, pre-norm only).
   `config.json` without `"arch"` is GPT-2; the GPT-2 path is bit-identical to before. Same speed at 50M; Kazakh
   4L D128 val 5.171 vs GPT-2 5.531. Model tests and the decoder/KV-cache tests run all three variants.
+  Llama weights start from N(0, 0.02²), residual projections 0.02/√(2L) (`INIT_STD`, `residual_init_std`,
+  `rust-grad` `Linear::normal`): with Xavier, 12 layers stayed at the unigram loss (L8 run 1, 380 steps at 8.2).
+  `scripts/train_l8.sh` (start/stop/log/status/install) trains L8 in daily sittings; `docs/guide` documents it.
 - `rust-gpt` v0.5.1: incremental BPE training (≈50×) and cached encoding. Merges must stay
   identical to `learn_merges_reference` in `bpe.rs`: saved vocabularies depend on it.
 - `rust-llm` v0.1.0 (L1) is done: `safetensors`, `checkpoint` (shards), `dtype`
