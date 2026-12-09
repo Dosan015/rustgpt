@@ -31,6 +31,11 @@
 //! element-wise work after a product into it ([`Ops::gemm_with`], [`Epilogue`]: residual +
 //! dropout, SwiGLU and its gradient, RoPE) and the inverse RoPE into the attention backward.
 //!
+//! v0.7.0 (stage G6) trains on several GPUs: [`DataParallel`] keeps a replica of the model
+//! on every device, deals out the micro-batches and sums the gradients through page-locked
+//! host memory while the backward pass runs ([`train::train_data_parallel`],
+//! `rustgpt-gpu train --device 0,1`).
+//!
 //! ```no_run
 //! use rust_cuda::{Device, LaunchConfig};
 //! let dev = Device::new(0)?;
@@ -60,6 +65,7 @@ mod error;
 mod kernel;
 mod model;
 mod ops;
+mod parallel;
 #[allow(unsafe_code)]
 mod sys;
 pub mod train;
@@ -71,4 +77,5 @@ pub use driver::DeviceCopy;
 pub use error::{Error, Result};
 pub use kernel::{Kernel, KernelArg, LaunchConfig, Module};
 pub use model::GpuModel;
+pub use parallel::{DataParallel, MicroBatch};
 pub use ops::{AdamWStep, Epilogue, Gemm, Ops, RopeTables, Tokens, FLASH_HEAD_DIM};

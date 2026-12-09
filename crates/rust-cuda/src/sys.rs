@@ -40,6 +40,13 @@ pub(crate) mod attr {
     pub(crate) const MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: i32 = 97;
 }
 
+/// `CU_STREAM_NON_BLOCKING`: no implicit synchronisation with the legacy default stream.
+pub(crate) const STREAM_NON_BLOCKING: c_uint = 1;
+/// `CU_EVENT_DISABLE_TIMING`: an event for ordering only.
+pub(crate) const EVENT_DISABLE_TIMING: c_uint = 2;
+/// `CU_MEMHOSTALLOC_PORTABLE`: pinned for every context.
+pub(crate) const MEMHOSTALLOC_PORTABLE: c_uint = 1;
+
 /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`.
 pub(crate) const FUNC_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
@@ -89,6 +96,13 @@ pub(crate) struct Driver {
     pub(crate) event_record: unsafe extern "C" fn(CuEvent, CuStream) -> CuResult,
     pub(crate) event_synchronize: unsafe extern "C" fn(CuEvent) -> CuResult,
     pub(crate) event_elapsed_time: unsafe extern "C" fn(*mut f32, CuEvent, CuEvent) -> CuResult,
+    pub(crate) stream_create: unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult,
+    pub(crate) stream_destroy: unsafe extern "C" fn(CuStream) -> CuResult,
+    pub(crate) stream_wait_event: unsafe extern "C" fn(CuStream, CuEvent, c_uint) -> CuResult,
+    pub(crate) mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult,
+    pub(crate) mem_free_host: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    pub(crate) memcpy_htod_async: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult,
+    pub(crate) memcpy_dtoh_async: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult,
 }
 
 /// The NVRTC functions this crate uses.
@@ -179,6 +193,13 @@ fn load_driver() -> Result<Driver> {
         event_record: sym!(lib, "cuEventRecord"),
         event_synchronize: sym!(lib, "cuEventSynchronize"),
         event_elapsed_time: sym!(lib, "cuEventElapsedTime_v2", "cuEventElapsedTime"),
+        stream_create: sym!(lib, "cuStreamCreate"),
+        stream_destroy: sym!(lib, "cuStreamDestroy_v2"),
+        stream_wait_event: sym!(lib, "cuStreamWaitEvent"),
+        mem_host_alloc: sym!(lib, "cuMemHostAlloc"),
+        mem_free_host: sym!(lib, "cuMemFreeHost"),
+        memcpy_htod_async: sym!(lib, "cuMemcpyHtoDAsync_v2"),
+        memcpy_dtoh_async: sym!(lib, "cuMemcpyDtoHAsync_v2"),
     };
     // SAFETY: `cuInit` takes a flags word, which must be 0.
     let r = unsafe { (d.init)(0) };

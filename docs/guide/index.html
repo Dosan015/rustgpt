@@ -202,7 +202,7 @@ footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border
   <div class="meta">
     <span class="chip">rust-gpt v0.7.0</span>
     <span class="chip">rust-math v0.21.0</span>
-    <span class="chip">rust-cuda v0.6.0</span>
+    <span class="chip">rust-cuda v0.7.0</span>
     <span class="chip">Termux (Android), Fedora және NVIDIA GPU</span>
     <span class="chip">2026-12-09</span>
   </div>
@@ -667,11 +667,15 @@ You more stround be husband to me.</span></pre></div>
 <p class="lead">NVIDIA GPU-да <code>rustgpt-gpu train</code> L8-ді (46 млн параметр) бір сағатқа жетпей оқытады. Fedora-ның CPU-ында бұл ≈ 300 сағат алар еді. Файлдар <code>rustgpt</code>-тікімен бірдей, сондықтан GPU-да оқытқан модельден мәтінді кәдімгі <code>rustgpt generate</code> шығарады.</p>
 <h3>Не керек</h3>
 <ul>
-  <li><strong>NVIDIA GPU және драйвер.</strong> Сонымен бірге CUDA-ның екі кітапханасы керек: <code>libcuda.so.1</code> (драйвермен бірге келеді) және <code>libnvrtc.so</code> (CUDA toolkit). Олар іске қосылған кезде <code>dlopen</code> арқылы жүктеледі, сондықтан жинауға CUDA керек емес. Ешқандай қосымша crate, cuBLAS немесе cuDNN қолданылмайды.</li>
-  <li><strong>Compute capability 8.0+</strong> (A10G, A100, RTX 30xx/40xx): bf16 тензорлық ядролар мен біріктірілген attention осыларда ғана жұмыс істейді. Ескі GPU-лар тек f32 режимінде, шамамен 2.7 есе баяу оқытады.</li>
+  <li><strong>NVIDIA GPU және драйвер</strong> (<code>libcuda.so.1</code>). Бұл кітапхана драйвермен бірге келеді, тексеру үшін <code>nvidia-smi</code> командасын жүргізіңіз.</li>
+  <li><strong>NVRTC</strong> (<code>libnvrtc.so</code>, CUDA toolkit-тің бөлігі). Ядролар іске қосылған кезде осы GPU үшін компиляцияланады. NVRTC драйвермен бірге <em>келмейді</em>, әдетте оны бөлек орнату керек. Мысалы, Ubuntu-да NVIDIA apt репозиторийі арқылы: <code>sudo apt install cuda-nvrtc-13-2</code> (2 × L40S машинасында осылай орнатылды). Драйвер NVRTC нұсқасынан ескі болмауы керек: CUDA 13 үшін драйвер 580+ қажет. Драйвер ескі болса, <code>cuda-nvrtc-12-8</code> сияқты 12.x нұсқасын орнатыңыз.</li>
+  <li><strong>Linux x86_64, glibc ≥ 2.34</strong>, яғни Ubuntu 22.04+, Debian 12+ немесе RHEL/Rocky 9+. Бинардың өзі тек <code>libc</code>, <code>libm</code> және <code>libgcc_s</code> кітапханаларына тәуелді. CUDA кітапханалары іске қосылғанда <code>dlopen</code> арқылы жүктеледі, сондықтан жинауға CUDA керек емес. Ешқандай қосымша crate, cuBLAS немесе cuDNN қолданылмайды. Жиналған <code>rustgpt-gpu</code> файлын (≈ 1 МБ) басқа серверге көшіре салуға болады. Тек сол серверде драйвер мен NVRTC болуы керек.</li>
+  <li><strong>Compute capability 8.0+</strong> (A10G, A100, L40S, H100, RTX 30xx/40xx). bf16 тензорлық ядролар мен біріктірілген attention тек осы GPU-ларда жұмыс істейді. Ескі GPU-лар тек f32 режимінде оқытады, шамамен 2.7 есе баяу.</li>
   <li><strong>Тек Llama.</strong> GPU тек <code>--arch llama</code> (pre-norm) моделін оқытады.</li>
 </ul>
-<div class="code"><pre>cargo run -p rust-cuda --release --example gpu_info   <span class="c"># GPU көріне ме, қанша жад бар</span>
+<div class="code"><pre>nvidia-smi                                            <span class="c"># драйвер мен GPU-лар</span>
+cargo run -p rust-cuda --release --example gpu_info   <span class="c"># CUDA мен NVRTC табыла ма, қанша жад бар</span>
+RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release   <span class="c"># жаңа машинада бәрі жұмыс істей ме</span>
 cargo build --release -p rust-cuda</pre></div>
 <h3>L8 рецепті (A10G, 2026-12-09)</h3>
 <div class="code"><pre>./target/release/rustgpt-gpu train --data data/kazakh_full.txt --out models/l8-gpu \
@@ -693,7 +697,7 @@ cargo build --release -p rust-cuda</pre></div>
 <h3>Параметрлер</h3>
 <ul>
   <li>Барлық флагтар <code>rustgpt train</code>-дікі (<a href="#hparams">6-бөлім</a>), оның ішінде <code>--grad-accum</code> бар. <code>--threads</code> мұнда әсер етпейді.</li>
-  <li><code>--device N</code>: бірнеше GPU болса, қайсысын қолдану (әдепкі 0).</li>
+  <li><code>--device N</code>: қай GPU-ды қолдану (әдепкі 0). <code>--device 0,1</code> бірнеше GPU-да оқытады (v0.7.0, төменде).</li>
   <li><code>--precision bf16|f32</code>: әдепкісі bf16 (compute capability 8.0+). f32 режимі CPU-мен дөңгелектеу дәлдігінде сәйкес келеді, бірақ 2.7 есе баяу. Тексеру үшін ғана керек.</li>
 </ul>
 <div class="note why"><strong>bf16 сапаны бұзбай ма?</strong>
@@ -707,6 +711,26 @@ bf16-да тек матрицаларды көбейту жүреді: көбе�
 <tr><td><strong>rust-cuda v0.6.0</strong>, bf16</td><td class="num"><strong>84 000</strong></td><td class="num"><strong>92 000</strong></td><td>element-wise ядролар көбейтуге біріктірілді</td></tr>
 </table></div>
 <p>B=16 кезінде GPU-да 4.6 ГБ, B=32 кезінде ≈ 8.4 ГБ жад керек. Лог жолының соңында токен/с көрсетіледі. Осы санды <a href="#speed">калькуляторға</a> қоюға болады: бір қадамның уақыты = B·T / (токен/с).</p>
+<h3>Бірнеше GPU (<code>--device 0,1</code>)</h3>
+<p>Әр GPU-да модельдің толық көшірмесі болады. Бір қадамның <code>--grad-accum</code> micro-batch-тары GPU-ларға кезекпен бөлінеді. Әр GPU өз градиенттерін есептейді, сосын олар backward-пен қатар қосылады. Осыдан кейін барлық GPU бірдей қосындыны алып, бірдей AdamW қадамын жасайды, сондықтан салмақтар бит-бітімен бірдей қалады.</p>
+<div class="code"><pre>./target/release/rustgpt-gpu train … --batch 16 --grad-accum 2 --device 0,1   <span class="c"># әр GPU-да 16 тізбек, қадамда 32</span>
+./target/release/rustgpt-gpu train … --batch 8 --grad-accum 2 --device 0,1    <span class="c"># қадам бір GPU-дағы --batch 16-мен бірдей</span></pre></div>
+<ul>
+  <li><code>--grad-accum</code> GPU санына еселі болуы керек: 2 GPU үшін 2, 4, 6 …</li>
+  <li>Қадам бір GPU-дағы сол <code>--batch</code>/<code>--grad-accum</code> қадамымен бірдей: сол батчтар, сол dropout. Нәтиже тек дөңгелектеу дәлдігінде ерекшеленеді, себебі градиенттер басқа ретпен қосылады.</li>
+  <li>Оқытуды кез келген GPU санымен (немесе CPU-да) жалғастыруға болады. Бит-бітімен бірдей нәтиже үшін сол құрылғылар мен сол <code>--precision</code> керек.</li>
+  <li>GPU-лар бір-біріне тікелей қол жеткізе алмаса да (P2P жоқ), градиенттер pinned хост жады арқылы ≈ 26 ГБ/с жылдамдықпен беріледі.</li>
+</ul>
+<h3>Жылдамдық (2 × L40S 48 ГБ, L8, T=512, rust-cuda v0.7.0)</h3>
+<div class="table-wrap"><table>
+<tr><th>GPU</th><th>Қадам</th><th class="num">токен/с</th></tr>
+<tr><td>1</td><td>B=16</td><td class="num">172 000</td></tr>
+<tr><td>1</td><td>B=32</td><td class="num">191 000</td></tr>
+<tr><td>2</td><td>B=8 × 2 (қадамда 16 тізбек)</td><td class="num">275 000</td></tr>
+<tr><td>2</td><td>B=16 × 2</td><td class="num"><strong>322 000</strong> (1.87×)</td></tr>
+<tr><td>2</td><td>B=32 × 2</td><td class="num"><strong>368 000</strong> (1.93×)</td></tr>
+</table></div>
+<p>L8 рецепті (28 000 қадам × 8192 токен) 2 × L40S-те <code>--batch 8 --grad-accum 2 --device 0,1</code> арқылы шамамен 15 минут алады (есептелген, өлшенбеген).</p>
 <h3>Сақтау және жалғастыру</h3>
 <ul>
   <li><code>train_state.bin</code> CPU-дағымен бірдей. <code>rustgpt train --resume</code> GPU-да басталған оқытуды CPU-да жалғастыра алады, кері бағытта да солай. Бірақ нәтиже бит-бітімен бірдей болмайды: dropout маскалары мен дөңгелектеу әртүрлі.</li>
@@ -753,7 +777,7 @@ bf16-да тек матрицаларды көбейту жүреді: көбе�
 <details><summary>Генерацияланған мәтін мағынасыз</summary>
 <p>Оқыту аз болды (val loss әлі жоғары) немесе модель тым кішкентай. Салыстыру үшін: қазақ моделінде val loss 4.5 болғанда (500-қадам) мәтін әлі бұрмаланған еді, ал 2.98-де сөздер негізінен дұрыс шықты. Temperature-ді 0.7-ге түсіріп көріңіз.</p></details>
 <details><summary><code>rustgpt-gpu</code>: CUDA табылмады (<code>Unavailable</code>)</summary>
-<p><code>libcuda.so.1</code> немесе <code>libnvrtc.so</code> табылмады. <code>nvidia-smi</code> жұмыс істей ме, тексеріңіз. NVRTC әдетте <code>/usr/local/cuda/lib64</code>-те тұрады: оны <code>LD_LIBRARY_PATH</code>-қа қосыңыз.</p></details>
+<p><code>libcuda.so.1</code> немесе <code>libnvrtc.so</code> табылмады. Алдымен <code>nvidia-smi</code> жұмыс істей ме, тексеріңіз: жұмыс істемесе, драйвер орнатылмаған. NVRTC көбіне жай ғана орнатылмаған болады: <code>sudo apt install cuda-nvrtc-13-2</code> (<a href="#gpu">13-бөлім</a>). Бағдарлама NVRTC-ті мына ретпен іздейді: <code>RUST_CUDA_NVRTC</code> (кітапхананың толық жолы), <code>$CUDA_HOME/lib64</code>, <code>$CUDA_PATH/lib64</code>, <code>/usr/local/cuda/lib64</code>, содан кейін жүйедегі <code>libnvrtc.so</code>, <code>.so.13</code>, <code>.so.12</code>. Кітапхана басқа жерде тұрса, <code>RUST_CUDA_NVRTC=/жол/libnvrtc.so.13</code> деп көрсетіңіз. Ал <code>cuModuleLoadData</code> қатесі шықса, драйвер NVRTC-тен ескі болуы мүмкін: NVRTC-тің ескірек нұсқасын орнатыңыз.</p></details>
 <details><summary>GPU жады жетпеді</summary>
 <p><code>--batch</code>-ты азайтып, <code>--grad-accum</code>-ты сонша есе көбейтіңіз (мысалы, <code>--batch 8 --grad-accum 2</code>). Тиімді batch сол күйі қалады. Жадтың көбі активацияларға кетеді, олар B мен T-ға пропорционал.</p></details>
 <details><summary>Ағындар жылдамдатпайды</summary>

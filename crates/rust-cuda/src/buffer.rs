@@ -35,6 +35,10 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         Ok(b)
     }
 
+    pub(crate) fn mem(&self) -> &Allocation {
+        &self.mem
+    }
+
     /// The number of elements.
     pub fn len(&self) -> usize {
         self.len
@@ -75,6 +79,14 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
     /// `Error::Config` on a length mismatch; `Error::Driver` if the copy fails.
     pub fn copy_from_host(&mut self, src: &[T]) -> Result<()> {
         same_len("copy_from_host", self.len, src.len())?;
+        self.mem.write(0, src)
+    }
+
+    /// Overwrites the first `src.len()` elements with `src` (at most `len()`).
+    pub(crate) fn copy_prefix_from_host(&mut self, src: &[T]) -> Result<()> {
+        if src.len() > self.len {
+            return Err(Error::Config(format!("copy_prefix_from_host: {} elements into a buffer of {}", src.len(), self.len)));
+        }
         self.mem.write(0, src)
     }
 

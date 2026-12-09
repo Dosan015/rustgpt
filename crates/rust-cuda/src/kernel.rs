@@ -167,4 +167,9 @@ impl Kernel {
     pub fn launch(&self, config: LaunchConfig, args: &[KernelArg]) -> Result<()> {
         self.func.launch(config.grid, config.block, config.shared_bytes, args)
     }
+
+    /// [`Kernel::launch`] on `stream` instead of the default stream.
+    pub(crate) fn launch_on(&self, stream: &driver::Stream, config: LaunchConfig, args: &[KernelArg]) -> Result<()> {
+        self.func.launch_on(Some(stream), config.grid, config.block, config.shared_bytes, args)
+    }
 }

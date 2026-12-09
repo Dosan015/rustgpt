@@ -152,6 +152,11 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-cuda` v0.6.0 (G5 continued): `Ops::gemm_with` + `Epilogue` (`Residual` x + dropout, `SwiGlu`, `SwiGluBackward`, `Rope`; same bits as the
   separate ops), the bf16 epilogue staged through shared memory (float4 rows), inverse RoPE in `flash_attention_backward(…, Some(&rope))`,
   `rms_norm_backward_add`. L8 B=16: 99.1 ms, `rustgpt-gpu train` 84K (B=32 92K) tokens/s. GEMM is now 72% of the step.
+- `rust-cuda` v0.7.0 (G6): `DataParallel` (`src/parallel.rs`): a replica per GPU, micro-batch `j` on replica `j % n` (`grad_accum` must be a
+  multiple of the GPU count), gradients summed while the backward pass runs (per-bucket events → `send` stream DtoH into `PinnedHost` →
+  `recv` stream HtoD + `add` on every other GPU), fixed order `((g₀+g₁)+g₂)…` so replicas stay bit-identical; `train::train_data_parallel`,
+  `rustgpt-gpu --device 0,1`. 2 × L40S, L8: B=16×2 322K, B=32×2 368K tokens/s (1 GPU 172K/191K). Never free device memory in the
+  training loop: `cuMemFree` waits for the whole device and stalls the host feeding the other GPUs (`Ops::refill_tokens` reuses `Tokens`).
 - L8 trained on the GPU (2026-12-09): `models/l8-gpu` (Brev only), 46.3M, 28 000 steps × 8192 tokens ≈ 4 epochs of the 63.5M-token
   kkwiki corpus, 58 min, val 2.779 (≈ 0.83 nat/char). Fluent Wikipedia-style Kazakh, invented facts.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
@@ -174,6 +179,7 @@ cargo bench -p rust-math                     # std-only bench, prints timings (a
 RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda  # GPU machine; elsewhere the GPU tests skip
 cargo run -p rust-cuda --release --example gpu_info
 cargo run -p rust-cuda --release --bin rustgpt-gpu -- help   # GPU training (Llama), same files as rustgpt
+cargo run -p rust-cuda --release --example parallel_bench -- 2 16 1   # GPUs, batch, micro-batches per GPU
 ```
 
 Run all three checks (test, clippy, doc) before reporting a milestone as done.
@@ -189,11 +195,12 @@ The user works on two machines.
 - **Fedora, via `claude rc`.** The host target is `x86_64-unknown-linux-gnu`, so
   `.cargo/config.toml` has no effect there. Do not delete it. Rust ≥ 1.87 is needed
   (edition 2024, `is_multiple_of`; declared as `rust-version` in the workspace). If `cargo llvm-cov` is installed, use it to check SPEC's 100 % coverage goal.
-- **Brev GPU machine (rented, since 2026-12-09).** NVIDIA A10G 24 GB (sm_86), driver 595, CUDA
-  12.8–13.2 in `/usr/local` (`libcuda`, `libnvrtc`), 4 CPUs, 16 GB RAM, Rust 1.100. For GPU training
-  (SPEC §5d); more GPUs may come later. `data/` was rebuilt here from `kkwiki-20261201` with
-  `scripts/kkwiki_extract.py` (212M chars, not the same file as Fedora's 96.5M-char `kazakh_full.txt`:
-  compare losses only within one machine's corpus). `models/` is empty here.
+- **Brev GPU machine (rented, since 2026-12-09).** First an A10G 24 GB (sm_86, 4 CPUs, 16 GB RAM); since G6
+  **2 × NVIDIA L40S 48 GB** (sm_89, PCIe host bridge, no P2P), 24 CPUs, 141 GB RAM, driver 595, Ubuntu 22.04, Rust 1.100.
+  NVRTC is not preinstalled: `sudo apt install cuda-nvrtc-13-2` (also `cuda-nsight-systems-13-2` for `nsys`). For GPU training
+  (SPEC §5d). The machine can be replaced: check `nvidia-smi`, `data/` and `models/` (empty on the L40S machine) first. On the A10G `data/` was
+  rebuilt from `kkwiki-20261201` with `scripts/kkwiki_extract.py` (212M chars, not the same file as Fedora's 96.5M-char
+  `kazakh_full.txt`: compare losses only within one corpus); rebuild it the same way on a new machine.
 
 ## `unsafe` policy
 
@@ -332,6 +339,10 @@ The user works on two machines.
   deterministic (fixed splits, no `atomicAdd`), so a GPU run is reproducible bit for bit.
 - GPU tests start with `let Some(dev) = device() else { return };`. On the GPU machine run them with
   `RUST_CUDA_REQUIRED=1` so a missing library fails instead of skipping.
+- Multi-GPU work (`src/parallel.rs`) uses non-blocking streams ordered by events only; the model's kernels stay on the legacy default
+  stream. Asynchronous copies go only through `PinnedHost`, which Rust never reads or writes. `GpuModel::backward` reports each finished
+  gradient bucket (`gradient_buckets` order); a model change that writes a bucket's gradients later must update the buckets.
+  `tests/parallel_test.rs` checks the replicas' sums bit for bit against one model's gradients.
 - `src/model.rs` re-implements `rust_gpt::Gpt` (Llama) on the GPU: when the Llama maths in `rust-gpt`/`rust-grad`
   changes (norm, RoPE, MLP, init-independent parts), change it too; `tests/model_test.rs` compares logits, loss and
   every gradient with the CPU model and catches a mismatch.

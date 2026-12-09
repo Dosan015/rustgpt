@@ -105,6 +105,8 @@ pub struct GpuModel {
     targets: Option<Tokens>,
     /// Whether the activations hold a forward pass with gradients pending.
     ready: bool,
+    /// Whether `acts.losses` holds the losses of a forward pass not yet read.
+    pending_loss: bool,
     /// Products on the bf16 tensor cores.
     bf16: bool,
     /// Fused attention allowed (with bf16 and head size 64).
@@ -165,7 +167,7 @@ impl GpuModel {
         let hd = config.head_dim();
         let rope = Rope::<f32>::new(hd, config.block_size, ROPE_THETA).map_err(|e| Error::Config(e.to_string()))?;
         let rope = ops.rope_tables(rope.cos().as_slice(), rope.sin().as_slice(), hd / 2)?;
-        Ok(Self { ops, config, ffn: f, shapes: expected, params, grads, layers, rope, acts: None, training: true, seed: 0, tokens: None, targets: None, ready: false, bf16: false, fused: true })
+        Ok(Self { ops, config, ffn: f, shapes: expected, params, grads, layers, rope, acts: None, training: true, seed: 0, tokens: None, targets: None, ready: false, pending_loss: false, bf16: false, fused: true })
     }
 
     /// The model's configuration.
@@ -186,6 +188,10 @@ impl GpuModel {
     /// The kernels, the parameters (mutably) and their gradients, for the optimiser.
     pub fn parameters_and_gradients(&mut self) -> (&Ops, &mut [Buf], &[Buf]) {
         (&self.ops, &mut self.params, &self.grads)
+    }
+
+    pub(crate) fn ops_and_gradients(&mut self) -> (&Ops, &mut [Buf]) {
+        (&self.ops, &mut self.grads)
     }
 
     /// Parameter shapes, in parameter order (as `Gpt::parameters()`).
@@ -361,16 +367,21 @@ impl GpuModel {
         Ok(())
     }
 
-    /// Runs the forward pass and the loss; leaves the gradient of the logits (scaled by
-    /// `grad_scale`) in `acts.logits`. Returns the mean loss.
-    fn forward_loss(&mut self, ids: &[usize], targets: &[usize], batch: usize, grad_scale: f32, seed: u64) -> Result<f64> {
+    /// Queues the forward pass and the loss; leaves the gradient of the logits (scaled by
+    /// `grad_scale`) in `acts.logits` and the losses in `acts.losses` (read them with
+    /// [`GpuModel::take_loss`]).
+    fn forward_loss(&mut self, ids: &[usize], targets: &[usize], batch: usize, grad_scale: f32, seed: u64) -> Result<()> {
         if targets.len() != ids.len() {
             return Err(Error::Config(format!("{} targets for {} inputs", targets.len(), ids.len())));
         }
         let t = self.check_batch(ids.len(), batch)?;
         let v = self.config.vocab_size;
-        let tokens = self.ops.tokens(ids, v)?;
-        let target_tokens = self.ops.tokens(targets, v)?;
+        let refill = |ops: &Ops, old: Option<Tokens>, ids: &[usize]| match old {
+            Some(mut t) if t.len() == ids.len() && t.vocab() == v => ops.refill_tokens(&mut t, ids).map(|()| t),
+            _ => ops.tokens(ids, v),
+        };
+        let tokens = refill(&self.ops, self.tokens.take(), ids)?;
+        let target_tokens = refill(&self.ops, self.targets.take(), targets)?;
         self.ensure_acts(batch, t)?;
         self.ready = false;
         self.seed = seed;
@@ -449,15 +460,37 @@ impl GpuModel {
         ops.rms_norm(&a.x_out, &params[last], &mut a.xf, &mut a.rstd_f, RMS_EPS)?;
         mm.gemm(&Gemm::new(n, config.vocab_size, d), &a.xf, &params[last + 1], &mut a.logits)?;
         ops.cross_entropy(&mut a.logits, &target_tokens, &mut a.losses, grad_scale)?;
-        let losses = a.losses.download()?;
         self.tokens = Some(tokens);
         self.targets = Some(target_tokens);
         self.ready = true;
+        self.pending_loss = true;
+        Ok(())
+    }
+
+    /// The mean loss of the last forward pass, read once (waits for the device).
+    pub(crate) fn take_loss(&mut self) -> Result<f64> {
+        if !std::mem::take(&mut self.pending_loss) {
+            return Err(Error::Config("no forward pass has a loss to read".into()));
+        }
+        let losses = self.acts.as_ref().expect("allocated").losses.download()?;
         Ok(losses.iter().map(|&l| l as f64).sum::<f64>() / losses.len() as f64)
     }
 
+    /// Groups of parameter indices in the order the backward pass finishes their gradients:
+    /// the final norm and `lm_head`, every block from the last to the first, the embedding.
+    pub(crate) fn gradient_buckets(&self) -> Vec<std::ops::Range<usize>> {
+        let n = self.params.len();
+        let mut buckets = Vec::with_capacity(self.layers.len() + 2);
+        buckets.push(n - 2..n);
+        buckets.extend(self.layers.iter().rev().map(|lp| lp.ln1..lp.down + 1));
+        buckets.push(0..1);
+        buckets
+    }
+
     /// The backward pass of the last forward pass: adds the gradients to `gradients()`.
-    fn backward(&mut self) -> Result<()> {
+    /// `done(i, gradients)` is called once the work for bucket `i` of
+    /// [`GpuModel::gradient_buckets`] has been queued.
+    fn backward(&mut self, done: &mut dyn FnMut(usize, &[Buf]) -> Result<()>) -> Result<()> {
         if !self.ready {
             return Err(Error::Config("backward needs a forward pass first".into()));
         }
@@ -478,8 +511,9 @@ impl GpuModel {
         mm.gemm(&Gemm::new(d, v, n).trans_a().accumulate(), &a.xf, &a.logits, &mut grads[last + 1])?;
         mm.gemm(&Gemm::new(n, d, v).trans_b(), &a.logits, &params[last + 1], &mut a.dy)?;
         ops.rms_norm_backward(&a.x_out, &params[last], &a.rstd_f, &a.dy, &mut a.dx, &mut grads[last])?;
+        done(0, grads)?;
 
-        for (li, lp) in layers.iter().enumerate().rev() {
+        for (bucket, (li, lp)) in (1..).zip(layers.iter().enumerate().rev()) {
             let la = &a.layers[li];
             // ---- MLP: x_next = xm + dropout(h · down)
             if a.dropout {
@@ -535,12 +569,14 @@ impl GpuModel {
                 mm.gemm(&g, src, &params[w], &mut a.dy)?;
             }
             ops.rms_norm_backward_add(&la.x, &params[lp.ln1], &la.rstd1, &a.dy, &mut a.dx, &mut grads[lp.ln1])?; // gradient of x
+            done(bucket, grads)?;
         }
         if a.dropout {
             ops.dropout_in_place(&mut a.dx, p_drop, site_seed(seed, 0))?;
         }
         let tokens = tokens.as_ref().expect("set by the forward pass");
-        ops.embedding_backward(&a.dx, tokens, &mut grads[0], d)
+        ops.embedding_backward(&a.dx, tokens, &mut grads[0], d)?;
+        done(layers.len() + 1, grads)
     }
 
     /// Mean cross-entropy of `targets` given `ids` (`batch` sequences), and its gradient
@@ -551,10 +587,24 @@ impl GpuModel {
     /// `Error::Config` if the lengths do not form `batch` sequences of at most
     /// `block_size`, or an id is outside the vocabulary; `Error::Driver` if a kernel fails.
     pub fn forward_backward(&mut self, ids: &[usize], targets: &[usize], batch: usize, grad_scale: f32, seed: u64) -> Result<f64> {
+        self.queue_forward_backward(ids, targets, batch, grad_scale, seed, &mut |_, _| Ok(()))?;
+        self.take_loss()
+    }
+
+    /// [`GpuModel::forward_backward`] without waiting: read the loss with
+    /// [`GpuModel::take_loss`]. `done` is called as in [`GpuModel::backward`].
+    pub(crate) fn queue_forward_backward(
+        &mut self,
+        ids: &[usize],
+        targets: &[usize],
+        batch: usize,
+        grad_scale: f32,
+        seed: u64,
+        done: &mut dyn FnMut(usize, &[Buf]) -> Result<()>,
+    ) -> Result<()> {
         let n = ids.len().max(1) as f32;
-        let loss = self.forward_loss(ids, targets, batch, grad_scale / n, seed)?;
-        self.backward()?;
-        Ok(loss)
+        self.forward_loss(ids, targets, batch, grad_scale / n, seed)?;
+        self.backward(done)
     }
 
     /// Mean cross-entropy without gradients (dropout only in training mode, seed 0).
@@ -562,9 +612,9 @@ impl GpuModel {
     /// # Errors
     /// As [`GpuModel::forward_backward`].
     pub fn loss(&mut self, ids: &[usize], targets: &[usize], batch: usize) -> Result<f64> {
-        let loss = self.forward_loss(ids, targets, batch, 0.0, 0)?;
+        self.forward_loss(ids, targets, batch, 0.0, 0)?;
         self.ready = false;
-        Ok(loss)
+        self.take_loss()
     }
 
     /// The logits `[ids.len(), vocab]` of the last forward pass input, recomputed without
@@ -582,6 +632,7 @@ impl GpuModel {
         self.training = was;
         result?;
         self.ready = false;
+        self.pending_loss = false;
         let a = self.acts.as_ref().expect("allocated");
         let mut logits = self.ops.device().alloc::<f32>(a.logits.len())?;
         let last = self.params.len() - 1;

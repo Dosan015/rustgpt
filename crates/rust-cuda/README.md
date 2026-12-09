@@ -2,6 +2,47 @@
 
 RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен** (SPEC §5d). Crate-тер де, `build.rs` да жоқ. CUDA driver (`libcuda.so.1`) пен NVRTC (`libnvrtc.so`) іске қосу кезінде `dlopen` арқылы жүктеледі. Сондықтан crate кез келген машинада жиналады, ал CUDA жоқ жерде `Error::Unavailable` қайтарады. Ядролар CUDA C тілінде жазылады, NVRTC оларды қолдағы GPU-ға компиляциялайды. cuBLAS пен cuDNN қолданылмайды.
 
+## Не керек (серверге көшіргенде де)
+
+`rustgpt-gpu` бинарын (≈ 1 МБ) басқа серверге көшіре салуға болады, CUDA оған жинау кезінде қосылмайды. Серверде мыналар болуы керек:
+
+| Не | Қайдан | Тексеру |
+|---|---|---|
+| NVIDIA драйвері, `libcuda.so.1` | драйвермен бірге келеді | `nvidia-smi` |
+| NVRTC, `libnvrtc.so` | **бөлек орнату керек**: `sudo apt install cuda-nvrtc-13-2` (NVIDIA apt репозиторийі) | `cargo run -p rust-cuda --release --example gpu_info` |
+| Linux x86_64, glibc ≥ 2.34 | Ubuntu 22.04+, Debian 12+, RHEL 9+ | `ldd --version` |
+| Compute capability 8.0+ (bf16, fused attention) | A10G, A100, L40S, H100, RTX 30xx/40xx | `gpu_info` |
+
+- Драйвер NVRTC-тен ескі болмауы керек: CUDA 13 үшін драйвер 580+ қажет. Драйвер ескі болса, NVRTC 12.x орнатыңыз (`cuda-nvrtc-12-8`).
+- NVRTC-ті іздеу реті: `RUST_CUDA_NVRTC` (толық жол), `$CUDA_HOME/lib64`, `$CUDA_PATH/lib64`, `/usr/local/cuda/lib64`, содан кейін жүйедегі `libnvrtc.so`, `.so.13`, `.so.12`.
+- Жаңа машинада бәрін бір командамен тексеруге болады: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
+- Генерация үшін керек `rustgpt` бинарына CUDA мүлдем қажет емес.
+
+## v0.7.0 — бірнеше GPU (G6)
+
+```sh
+target/release/rustgpt-gpu train --data data/kazakh_full.txt --out models/l8 --arch llama \
+    --tokenizer bpe --vocab-size 8192 --layers 12 --embd 512 --heads 8 --block 512 \
+    --batch 16 --grad-accum 2 --device 0,1
+```
+
+- `DataParallel`: әр GPU-да модельдің толық көшірмесі бар. Қадамның `--grad-accum` micro-batch-тары GPU-ларға кезекпен бөлінеді (`j % n`), сондықтан `--grad-accum` GPU санына еселі болуы керек. Батчтар мен dropout seed-тері бір GPU-дағыдай алынады.
+- Градиенттерді қосу backward-пен қатар жүреді. Бір топтың (шығыс қабаты, бір блок, embedding) градиенттері дайын болғанда, бөлек stream оларды pinned хост жадына көшіреді. Әр басқа GPU-дағы екінші stream оларды өз буферіне алып, қосады. P2P қажет емес (бұл машинада жоқ: PCIe host bridge).
+- Қосу реті бекітілген: әр GPU-да `((g₀ + g₁) + g₂) + …`. Сондықтан көшірмелердің градиенттері де, AdamW-дан кейінгі салмақтары да бит-бітімен бірдей. Сол құрылғыларда resume бит-бітімен бірдей. Бір GPU-мен тек дөңгелектеу дәлдігінде сәйкес келеді (f32, dropout-сыз L8: 30 қадамда loss 4 таңбаға дейін бірдей).
+- `train_state.bin` өзгерген жоқ: 2 GPU-да басталған оқытуды бір GPU немесе CPU жалғастыра алады.
+- `Tokens` буферлері қайта қолданылады: `cuMemFree` бүкіл құрылғыны күтеді, сондықтан ол хостты тоқтатып, екінші GPU-ның жұмысын 17 мс кешіктірді (2 GPU 255K → 325K).
+- 2 × L40S (48 ГБ, PCIe, P2P жоқ, pinned арқылы ≈ 26 ГБ/с), L8, `rustgpt-gpu train`:
+
+| GPU | Қадам | Токен/с |
+|---|---|---|
+| 1 | B=16 | 172 000 |
+| 1 | B=32 | 191 000 |
+| 2 | B=8 × 2 (қадамда 16) | 275 000 |
+| 2 | B=16 × 2 | 322 000 (1.87×) |
+| 2 | B=32 × 2 | 368 000 (1.93×) |
+
+- `cargo run -p rust-cuda --release --example parallel_bench -- GPUS BATCH MICRO_PER_GPU`.
+
 ## v0.6.0 — GEMM epilogue-ларына біріктіру (G5 жалғасы)
 
 - `Ops::gemm_with(g, a, b, c, Epilogue::…)`: көбейтінді жазылмай тұрып өңделеді.
@@ -37,7 +78,7 @@ target/release/rustgpt-gpu train --resume models/l8 --data data/kazakh_full.txt
 target/release/rustgpt generate --model models/l8 --prompt "Қазақстан"
 ```
 
-- Флагтар мен файлдар `rustgpt train`-дікі (`config.json`, `vocab.json`, `weights.bin`, `train_state.bin`). Қосымша тек `--device N` бар. Тек `--arch llama` (pre-norm) оқытылады.
+- Флагтар мен файлдар `rustgpt train`-дікі (`config.json`, `vocab.json`, `weights.bin`, `train_state.bin`). Қосымша тек `--device N` бар (v0.7.0-ден `--device 0,1`). Тек `--arch llama` (pre-norm) оқытылады.
 - `train::train_resumable` CPU тренерін қайталайды: батчтар сол `Rng`-нен алынады, LR кестесі, accumulation, clipping және валидация да сол. `GpuAdamW` моменттерін GPU-да ұстайды.
 - GPU-дағы resume бит-бітімен бірдей. `rustgpt train --resume` GPU-да басталған оқытуды жалғастыра алады, кері бағытта да солай (бірақ бит-бітімен емес).
 - A10G, L8 өлшемі (46.3M параметр, B=16, T=512): ≈ 29 000 токен/с. 400 қадам (3.3M токен) 2 минут алды, `small.txt`-те val 8.32 → 6.69.

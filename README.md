@@ -14,7 +14,7 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 | `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW, `clip_grad_norm`) | ✅ v0.12.0 (2–5-этаптар, `no_grad`, `Var::custom`, fused операциялар, RMSNorm/SiLU/RoPE) |
 | `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.7.0 (6–20-этаптар, `Decoder`, byte-level BPE, `--arch llama`) |
 | `crates/rust-llm`  | ашық модельдерді (Qwen3, Llama, Qwen3.5) таза Rust-та іске қосу: safetensors, `.rglm` форматы, `rustllm` CLI | 🚧 v0.13.2 (L1 салмақтар, L2 tokenizer, L3 Qwen3, L4 ағындар + Q8/Q4, L5 `rustllm chat`, L7 LoRA, `rustllm eval`, аралас Q4/Q8, калибрленген Q4 (Qwen3.5 да), қысқартылған шығыс сөздігі, Llama архитектурасы, L6 Qwen3.5 гибриді) |
-| `crates/rust-cuda` | NVIDIA GPU-да оқыту: CUDA driver + NVRTC (`dlopen` арқылы, тек std), өз ядроларымыз, cuBLAS-сыз | 🚧 v0.6.0 (G1: `Device`, `DeviceBuffer`, NVRTC → `Kernel`, `Event`; G2: оқыту ядролары `Ops`, GEMM 13–17 TFLOP/с; G3: `GpuModel`, L8 forward+backward 28K токен/с; G4: `rustgpt-gpu train`, бит-бітімен `--resume`; G5: bf16 тензорлық ядролар, біріктірілген attention, GEMM epilogue-ларына біріктіру, L8 84–92K токен/с) |
+| `crates/rust-cuda` | NVIDIA GPU-да оқыту: CUDA driver + NVRTC (`dlopen` арқылы, тек std), өз ядроларымыз, cuBLAS-сыз | 🚧 v0.7.0 (G1: `Device`, `DeviceBuffer`, NVRTC → `Kernel`, `Event`; G2: оқыту ядролары `Ops`, GEMM 13–17 TFLOP/с; G3: `GpuModel`, L8 forward+backward 28K токен/с; G4: `rustgpt-gpu train`, бит-бітімен `--resume`; G5: bf16 тензорлық ядролар, біріктірілген attention, GEMM epilogue-ларына біріктіру, L8 84–92K токен/с; G6: бірнеше GPU, `--device 0,1`, 2 × L40S 322–368K токен/с) |
 
 ## Жол картасы
 
@@ -50,6 +50,22 @@ cargo build --release -p rust-gpt
 ./target/release/rustgpt train --data corpus.txt --out model --steps 2000
 ./target/release/rustgpt generate --model model --prompt "Бір күні " --tokens 300
 ```
+
+## rust-cuda (GPU-да оқыту)
+
+Толығырақ: [`crates/rust-cuda/README.md`](crates/rust-cuda/README.md).
+
+```sh
+cargo build --release -p rust-cuda
+./target/release/rustgpt-gpu train --data corpus.txt --out model --arch llama --batch 16 --grad-accum 2 --device 0,1
+```
+
+Серверде мыналар болуы керек:
+- NVIDIA драйвері (`nvidia-smi` жұмыс істеуі керек);
+- **NVRTC**. Ол драйвермен бірге келмейді, бөлек орнатылады: `sudo apt install cuda-nvrtc-13-2`. CUDA 13 үшін драйвер 580+ керек, ескі драйверге NVRTC 12.x жарайды;
+- Linux x86_64, glibc ≥ 2.34.
+
+Бинарды басқа серверге көшіре салуға болады: CUDA кітапханалары іске қосылғанда `dlopen` арқылы жүктеледі. Жаңа машинада тексеру: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
 
 ## Оқыту нұсқаулығы
 

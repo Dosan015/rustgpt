@@ -573,6 +573,15 @@ impl Ops {
         self.k.add.launch(self.elementwise(y.len()), &[y.arg(), x.arg(), y.arg(), KernelArg::U64(y.len() as u64)])
     }
 
+    /// `y = x + y` (`x_first`) or `y = y + x` on `stream`: the gradient sums of
+    /// [`crate::DataParallel`], which fix the order of the operands.
+    pub(crate) fn sum_into_on(&self, stream: &crate::driver::Stream, y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, x_first: bool) -> Result<()> {
+        same_len("sum_into", y.len(), x.len())?;
+        self.on_device(&[x, y])?;
+        let (a, b) = if x_first { (x.arg(), y.arg()) } else { (y.arg(), x.arg()) };
+        self.k.add.launch_on(stream, self.elementwise(y.len()), &[a, b, y.arg(), KernelArg::U64(y.len() as u64)])
+    }
+
     /// `y += alpha · x`.
     ///
     /// # Errors
@@ -656,7 +665,26 @@ impl Ops {
     /// fit in `u32`; `Error::Driver` if the upload fails.
     pub fn tokens(&self, ids: &[usize], vocab: usize) -> Result<Tokens> {
         u32_of("vocab", vocab)?;
-        u32_of("tokens", ids.len())?;
+        u32_of("tokens", ids.len() + 1)?;
+        if ids.is_empty() {
+            return Err(Error::Config("a device buffer cannot be empty".into()));
+        }
+        let d = &self.device;
+        // the index buffers have room for every id being distinct, so that they can be refilled
+        let n = ids.len();
+        let mut t = Tokens { ids: d.alloc(n)?, unique: d.alloc(n)?, offsets: d.alloc(n + 1)?, positions: d.alloc(n)?, distinct: 0, vocab };
+        self.refill_tokens(&mut t, ids)?;
+        Ok(t)
+    }
+
+    /// Overwrites `tokens` with `ids` (as many as before, same vocabulary) without
+    /// allocating: freeing device memory waits for the whole device, which would stop the
+    /// host from feeding the other GPUs.
+    pub(crate) fn refill_tokens(&self, tokens: &mut Tokens, ids: &[usize]) -> Result<()> {
+        let vocab = tokens.vocab;
+        if ids.len() != tokens.len() {
+            return Err(Error::Config(format!("{} token ids for buffers of {}", ids.len(), tokens.len())));
+        }
         if let Some(bad) = ids.iter().find(|&&i| i >= vocab) {
             return Err(Error::Config(format!("token id {bad} is outside the vocabulary of {vocab}")));
         }
@@ -672,8 +700,12 @@ impl Ops {
         }
         offsets.push(order.len() as u32);
         let ids32: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
-        let d = &self.device;
-        Ok(Tokens { ids: d.upload(&ids32)?, distinct: unique.len(), unique: d.upload(&unique)?, offsets: d.upload(&offsets)?, positions: d.upload(&order)?, vocab })
+        tokens.ids.copy_from_host(&ids32)?;
+        tokens.unique.copy_prefix_from_host(&unique)?;
+        tokens.offsets.copy_prefix_from_host(&offsets)?;
+        tokens.positions.copy_from_host(&order)?;
+        tokens.distinct = unique.len();
+        Ok(())
     }
 
     /// `out[r] = table[ids[r]]` for a `[vocab, d]` table.

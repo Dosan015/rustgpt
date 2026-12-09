@@ -7,13 +7,19 @@
 //! (`cuFuncGetParamInfo`) before a launch, so the driver never reads past the argument
 //! array.
 //!
+//! Asynchronous copies go only to and from [`PinnedHost`] memory, which Rust code never
+//! reads or writes: it has no slice view, only offsets checked against its size. Before it
+//! is freed, every context that copied to or from it is synchronised, so no copy is in
+//! flight when the memory goes back to the system.
+//!
 //! Device memory is not Rust memory: a wrong kernel can corrupt a device buffer or fault
 //! (the driver then reports an error), but it cannot break host memory safety, because no
 //! host memory is mapped into the device.
 
 use crate::error::{Error, Result};
 use crate::kernel::KernelArg;
-use crate::sys::{self, CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuModule, CuResult, Driver, NvrtcProgram, NvrtcResult};
+use crate::sys::{self, CuContext, CuDevice, CuDevicePtr, CuEvent, CuFunction, CuModule, CuResult, CuStream, Driver, NvrtcProgram, NvrtcResult};
+use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
 use std::rc::Rc;
@@ -143,6 +149,14 @@ impl Context {
         Ok((free, total))
     }
 
+    /// Makes the legacy default stream (where [`Function::launch`] runs) wait until `event`,
+    /// of any context, has completed. An event that was never recorded is complete.
+    pub(crate) fn default_stream_wait(&self, event: &Event) -> Result<()> {
+        self.bind()?;
+        // SAFETY: the null stream of the current context and a live event.
+        check(self.d, "cuStreamWaitEvent", unsafe { (self.d.stream_wait_event)(ptr::null_mut(), event.event, 0) })
+    }
+
     /// Waits for all work on the device.
     pub(crate) fn synchronize(&self) -> Result<()> {
         self.bind()?;
@@ -227,6 +241,31 @@ impl Allocation {
         // SAFETY: both ranges lie inside live allocations of this context; no host memory
         // is touched.
         check(self.ctx.d, "cuMemcpyDtoD_v2", unsafe { (self.ctx.d.memcpy_dtod)(dst, from, bytes) })
+    }
+
+    /// Queues a copy of `bytes` device bytes at `offset` to `host` at `host_offset` on `stream`.
+    pub(crate) fn read_async(&self, offset: usize, host: &PinnedHost, host_offset: usize, bytes: usize, stream: &Stream) -> Result<()> {
+        let src = self.range(offset, bytes)?;
+        let dst = host.range(host_offset, bytes)?;
+        stream.same_context(&self.ctx)?;
+        host.used_by(&self.ctx);
+        self.ctx.bind()?;
+        // SAFETY: the device range lies inside this allocation and the host range inside the
+        // pinned allocation, which Rust never accesses and which is not freed before this
+        // context has been synchronised (`PinnedHost::drop`). The stream belongs to this context.
+        check(self.ctx.d, "cuMemcpyDtoHAsync_v2", unsafe { (self.ctx.d.memcpy_dtoh_async)(dst, src, bytes, stream.stream) })
+    }
+
+    /// Queues a copy of `bytes` bytes of `host` at `host_offset` to device bytes at `offset`
+    /// on `stream`.
+    pub(crate) fn write_async(&self, offset: usize, host: &PinnedHost, host_offset: usize, bytes: usize, stream: &Stream) -> Result<()> {
+        let dst = self.range(offset, bytes)?;
+        let src = host.range(host_offset, bytes)?;
+        stream.same_context(&self.ctx)?;
+        host.used_by(&self.ctx);
+        self.ctx.bind()?;
+        // SAFETY: as `read_async`; the driver only reads the host range.
+        check(self.ctx.d, "cuMemcpyHtoDAsync_v2", unsafe { (self.ctx.d.memcpy_htod_async)(dst, src, bytes, stream.stream) })
     }
 
     /// Sets every byte to zero.
@@ -410,6 +449,15 @@ impl Function {
 
     /// Launches the kernel on the default stream.
     pub(crate) fn launch(&self, grid: [u32; 3], block: [u32; 3], shared_bytes: u32, args: &[KernelArg]) -> Result<()> {
+        self.launch_on(None, grid, block, shared_bytes, args)
+    }
+
+    /// Launches the kernel on `stream` (of the kernel's context), or on the default stream.
+    pub(crate) fn launch_on(&self, stream: Option<&Stream>, grid: [u32; 3], block: [u32; 3], shared_bytes: u32, args: &[KernelArg]) -> Result<()> {
+        if let Some(s) = stream {
+            s.same_context(&self.module.ctx)?;
+        }
+        let stream = stream.map_or(ptr::null_mut(), |s| s.stream);
         if args.len() != self.params.len() {
             return Err(Error::Config(format!("the kernel takes {} arguments, got {}", self.params.len(), args.len())));
         }
@@ -428,10 +476,10 @@ impl Function {
         ctx.bind()?;
         // SAFETY: `pointers` has exactly one entry per kernel parameter (checked against
         // `cuFuncGetParamInfo` above), each pointing to a live, aligned 8-byte value whose
-        // first `size` bytes hold the argument in native byte order. The stream is the
-        // default one and `extra` is null.
+        // first `size` bytes hold the argument in native byte order. The stream is null (the
+        // default one) or a live stream of this context, and `extra` is null.
         let r = unsafe {
-            (ctx.d.launch_kernel)(self.func, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared_bytes, ptr::null_mut(), params, ptr::null_mut())
+            (ctx.d.launch_kernel)(self.func, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared_bytes, stream, params, ptr::null_mut())
         };
         check(ctx.d, "cuLaunchKernel", r)
     }
@@ -453,11 +501,29 @@ impl Event {
         Ok(Self { ctx: Rc::clone(ctx), event })
     }
 
+    /// Creates an event for ordering only (no timing).
+    pub(crate) fn new_marker(ctx: &Rc<Context>) -> Result<Self> {
+        ctx.bind()?;
+        let mut event = ptr::null_mut();
+        // SAFETY: writes one event handle.
+        check(ctx.d, "cuEventCreate", unsafe { (ctx.d.event_create)(&mut event, sys::EVENT_DISABLE_TIMING) })?;
+        Ok(Self { ctx: Rc::clone(ctx), event })
+    }
+
     /// Records the event on the default stream.
     pub(crate) fn record(&self) -> Result<()> {
+        self.record_on(None)
+    }
+
+    /// Records the event on `stream` (of the event's context), or on the default stream.
+    pub(crate) fn record_on(&self, stream: Option<&Stream>) -> Result<()> {
+        if let Some(s) = stream {
+            s.same_context(&self.ctx)?;
+        }
+        let stream = stream.map_or(ptr::null_mut(), |s| s.stream);
         self.ctx.bind()?;
-        // SAFETY: a live event, the default stream.
-        check(self.ctx.d, "cuEventRecord", unsafe { (self.ctx.d.event_record)(self.event, ptr::null_mut()) })
+        // SAFETY: a live event and a null or live stream of its context.
+        check(self.ctx.d, "cuEventRecord", unsafe { (self.ctx.d.event_record)(self.event, stream) })
     }
 
     /// Milliseconds from `start` to `self`, after waiting for `self`.
@@ -481,5 +547,95 @@ impl Drop for Event {
             // SAFETY: destroys a live event once.
             unsafe { (self.ctx.d.event_destroy)(self.event) };
         }
+    }
+}
+
+/// A non-blocking stream: it runs alongside the default stream, ordered against it only
+/// through events. Destroyed on drop (queued work still completes).
+pub(crate) struct Stream {
+    ctx: Rc<Context>,
+    stream: CuStream,
+}
+
+impl Stream {
+    /// Creates a stream in `ctx`.
+    pub(crate) fn new(ctx: &Rc<Context>) -> Result<Self> {
+        ctx.bind()?;
+        let mut stream = ptr::null_mut();
+        // SAFETY: writes one stream handle.
+        check(ctx.d, "cuStreamCreate", unsafe { (ctx.d.stream_create)(&mut stream, sys::STREAM_NON_BLOCKING) })?;
+        Ok(Self { ctx: Rc::clone(ctx), stream })
+    }
+
+    fn same_context(&self, ctx: &Rc<Context>) -> Result<()> {
+        if self.ctx.ctx == ctx.ctx { Ok(()) } else { Err(Error::Config("a stream of another device".into())) }
+    }
+
+    /// Makes the stream wait until `event`, of any context, has completed. An event that was
+    /// never recorded is complete.
+    pub(crate) fn wait(&self, event: &Event) -> Result<()> {
+        self.ctx.bind()?;
+        // SAFETY: a live stream and a live event.
+        check(self.ctx.d, "cuStreamWaitEvent", unsafe { (self.ctx.d.stream_wait_event)(self.stream, event.event, 0) })
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if self.ctx.bind().is_ok() {
+            // SAFETY: destroys a live stream once; the driver finishes its queued work first.
+            unsafe { (self.ctx.d.stream_destroy)(self.stream) };
+        }
+    }
+}
+
+/// Page-locked host memory for asynchronous copies. Rust code never reads or writes it:
+/// only the device copies into and out of it, at checked offsets.
+pub(crate) struct PinnedHost {
+    d: &'static Driver,
+    ptr: *mut c_void,
+    bytes: usize,
+    /// Contexts that have queued copies with this memory; synchronised before it is freed.
+    users: RefCell<Vec<Rc<Context>>>,
+}
+
+impl PinnedHost {
+    /// Allocates `bytes` (> 0) bytes, pinned for every context.
+    pub(crate) fn new(ctx: &Rc<Context>, bytes: usize) -> Result<Self> {
+        if bytes == 0 {
+            return Err(Error::Config("cannot allocate 0 bytes".into()));
+        }
+        ctx.bind()?;
+        let mut ptr = ptr::null_mut();
+        // SAFETY: writes one host pointer to `bytes` bytes of pinned memory.
+        check(ctx.d, "cuMemHostAlloc", unsafe { (ctx.d.mem_host_alloc)(&mut ptr, bytes, sys::MEMHOSTALLOC_PORTABLE) })?;
+        Ok(Self { d: ctx.d, ptr, bytes, users: RefCell::new(Vec::new()) })
+    }
+
+    fn range(&self, offset: usize, bytes: usize) -> Result<*mut c_void> {
+        match offset.checked_add(bytes) {
+            // `offset + bytes <= self.bytes`: the pointer stays inside the allocation; it is
+            // only handed to the driver.
+            Some(end) if end <= self.bytes => Ok(self.ptr.wrapping_byte_add(offset)),
+            _ => Err(Error::Config(format!("bytes {offset}..+{bytes} are outside a pinned allocation of {}", self.bytes))),
+        }
+    }
+
+    fn used_by(&self, ctx: &Rc<Context>) {
+        let mut users = self.users.borrow_mut();
+        if !users.iter().any(|c| Rc::ptr_eq(c, ctx)) {
+            users.push(Rc::clone(ctx));
+        }
+    }
+}
+
+impl Drop for PinnedHost {
+    fn drop(&mut self) {
+        for ctx in self.users.borrow().iter() {
+            // a failed synchronisation (a faulted context) cannot copy any more
+            let _ = ctx.synchronize();
+        }
+        // SAFETY: frees memory from `cuMemHostAlloc` once; no copy with it is in flight.
+        unsafe { (self.d.mem_free_host)(self.ptr) };
     }
 }

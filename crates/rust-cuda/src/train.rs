@@ -5,6 +5,9 @@
 //! layout, so a run can be continued by either binary (bit for bit only by the one that
 //! saved it: GPU and CPU products round differently, and dropout masks are drawn
 //! differently).
+//!
+//! [`train_data_parallel`] (stage G6) runs the same loop on several GPUs: the
+//! `grad_accum` micro-batches of a step are shared by the replicas of a [`DataParallel`].
 
 use rust_gpt::dataset::TokenDataset;
 use rust_gpt::model::GptConfig;
@@ -12,7 +15,8 @@ use rust_gpt::trainer::{StepLog, TrainConfig, TrainState};
 use rust_grad::optim::AdamWState;
 use rust_math::{MathError, Rng, RngState, Tensor};
 
-use crate::{AdamWStep, DeviceBuffer, Error, GpuModel, Result};
+use crate::parallel::{self, AllReduce};
+use crate::{AdamWStep, DataParallel, DeviceBuffer, Error, GpuModel, MicroBatch, Result};
 
 /// Seeds the dropout-mask generator of a fresh run from the model seed.
 const DROPOUT_STREAM: u64 = 0x6a09_e667_f3bc_c908;
@@ -161,16 +165,61 @@ pub fn train_resumable(
     val: Option<&TokenDataset>,
     config: &TrainConfig,
     resume: Option<TrainState<f32>>,
+    on_step: impl FnMut(&StepLog),
+    on_save: impl FnMut(&GpuModel, &TrainState<f32>) -> Result<()>,
+) -> Result<Vec<StepLog>> {
+    train_replicas(std::slice::from_mut(model), None, train, val, config, resume, on_step, on_save)
+}
+
+/// [`train_resumable`] on every replica of `model`. The step's `config.grad_accum`
+/// micro-batches are drawn as on one GPU (the same batches and dropout seeds) and shared
+/// round-robin by the replicas, so `grad_accum` must be a multiple of `model.len()`. The
+/// summed gradient is clipped and applied on every replica alike; validation and checkpoints
+/// use the first replica. The saved [`TrainState`] is the one-GPU layout: a run can go on
+/// with another number of GPUs (or on the CPU), equal to rounding, and continues bit for
+/// bit on the same devices.
+///
+/// # Errors
+/// As [`train_resumable`]; `Error::Config` if `grad_accum` is not a multiple of the number
+/// of replicas.
+pub fn train_data_parallel(
+    model: &mut DataParallel,
+    train: &TokenDataset,
+    val: Option<&TokenDataset>,
+    config: &TrainConfig,
+    resume: Option<TrainState<f32>>,
+    on_step: impl FnMut(&StepLog),
+    on_save: impl FnMut(&GpuModel, &TrainState<f32>) -> Result<()>,
+) -> Result<Vec<StepLog>> {
+    let (replicas, comm) = model.parts();
+    train_replicas(replicas, comm, train, val, config, resume, on_step, on_save)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn train_replicas(
+    replicas: &mut [GpuModel],
+    mut comm: Option<&mut AllReduce>,
+    train: &TokenDataset,
+    val: Option<&TokenDataset>,
+    config: &TrainConfig,
+    resume: Option<TrainState<f32>>,
     mut on_step: impl FnMut(&StepLog),
     mut on_save: impl FnMut(&GpuModel, &TrainState<f32>) -> Result<()>,
 ) -> Result<Vec<StepLog>> {
     config.validate()?;
-    let count = dropout_count(model.config());
+    let n = replicas.len();
+    if !config.grad_accum.is_multiple_of(n) {
+        return Err(Error::Config(format!(
+            "gradient accumulation ({}) must be a multiple of the number of GPUs ({n}): each step's micro-batches are shared by them",
+            config.grad_accum
+        )));
+    }
+    let count = dropout_count(replicas[0].config());
     let mut rng = Rng::new(config.seed);
-    let mut masks = Rng::new(model.config().seed ^ DROPOUT_STREAM);
+    let mut masks = Rng::new(replicas[0].config().seed ^ DROPOUT_STREAM);
     let mut first = 0;
-    let mut opt = match resume {
-        None => GpuAdamW::new(model)?,
+    let mut opts = match resume {
+        None => replicas.iter().map(GpuAdamW::new).collect::<Result<Vec<_>>>()?,
         Some(state) => {
             if state.step >= config.steps {
                 return Err(Error::Config(format!("training is already complete ({} of {} steps)", state.step, config.steps)));
@@ -181,42 +230,50 @@ pub fn train_resumable(
             first = state.step;
             rng = Rng::from_state(state.rng).map_err(math)?;
             masks = Rng::from_state(state.dropout[0]).map_err(math)?;
-            GpuAdamW::from_state(model, &state.optimizer)?
+            replicas.iter().map(|r| GpuAdamW::from_state(r, &state.optimizer)).collect::<Result<Vec<_>>>()?
         }
     };
-    let block = model.config().block_size;
+    let block = replicas[0].config().block_size;
     // as the CPU: the loss gradient is scaled by T::from_f64(1 / grad_accum)
     let grad_scale = if config.grad_accum == 1 { 1.0 } else { (1.0 / config.grad_accum as f64) as f32 };
     let mut logs = Vec::with_capacity(config.steps - first);
-    model.set_training(true);
-    model.zero_grad()?;
+    for r in replicas.iter_mut() {
+        r.set_training(true);
+        r.zero_grad()?;
+    }
     for step in first..config.steps {
         let lr = config.learning_rate_at(step);
-        let mut train_loss = 0.0;
+        let mut batches = Vec::with_capacity(config.grad_accum);
         for _ in 0..config.grad_accum {
-            let batch = train.random_batch(config.batch_size, block, &mut rng)?;
-            train_loss += model.forward_backward(&batch.inputs, &batch.targets, batch.batch_size, grad_scale, masks.next_u64())?;
+            batches.push((train.random_batch(config.batch_size, block, &mut rng)?, masks.next_u64()));
         }
-        train_loss /= config.grad_accum as f64;
-        let total = model.gradient_norm()?;
+        let micro: Vec<MicroBatch<'_>> =
+            batches.iter().map(|(b, seed)| MicroBatch { ids: &b.inputs, targets: &b.targets, batch: b.batch_size, seed: *seed }).collect();
+        let losses = parallel::step(replicas, comm.as_deref_mut(), &micro, grad_scale)?;
+        let train_loss = losses.iter().fold(0.0, |acc, l| acc + l) / config.grad_accum as f64;
+        // every replica holds the same sum: one norm decides for all
+        let total = replicas[0].gradient_norm()?;
         let grad_norm = match config.grad_clip {
             // clip_grad_norm with max_norm = T::from_f64(c): the threshold, the factor and the
             // returned norm are rounded to f32
             Some(c) => {
                 let max = f64::from(c as f32);
                 if total > max {
-                    model.scale_gradients((max / (total + 1e-12)) as f32)?;
+                    let alpha = (max / (total + 1e-12)) as f32;
+                    replicas.iter_mut().try_for_each(|r| r.scale_gradients(alpha))?;
                 }
                 f64::from(total as f32)
             }
             None => total,
         };
-        opt.step(model, lr as f32, config.weight_decay as f32)?;
-        model.zero_grad()?;
+        for (r, opt) in replicas.iter_mut().zip(&mut opts) {
+            opt.step(r, lr as f32, config.weight_decay as f32)?;
+            r.zero_grad()?;
+        }
         let last = step + 1 == config.steps;
         let val_loss = match val {
             Some(v) if (step + 1) % config.eval_interval == 0 || last => {
-                Some(evaluate(model, v, config.batch_size, config.eval_batches, &mut rng)?)
+                Some(evaluate(&mut replicas[0], v, config.batch_size, config.eval_batches, &mut rng)?)
             }
             _ => None,
         };
@@ -224,8 +281,8 @@ pub fn train_resumable(
         on_step(&log);
         logs.push(log);
         if !last && config.save_interval.is_some_and(|n| (step + 1) % n == 0) {
-            let state = TrainState { step: step + 1, rng: rng.state(), optimizer: opt.state(model)?, dropout: dropout_states(&masks, count) };
-            on_save(model, &state)?;
+            let state = TrainState { step: step + 1, rng: rng.state(), optimizer: opts[0].state(&replicas[0])?, dropout: dropout_states(&masks, count) };
+            on_save(&replicas[0], &state)?;
         }
     }
     Ok(logs)

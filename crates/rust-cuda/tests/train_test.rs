@@ -193,13 +193,13 @@ fn args(s: &str) -> Vec<String> {
 #[test]
 fn parses_the_command_line() {
     let inv = cli::parse(&args("train --data d.txt --arch llama --steps 5 --device 1 --precision f32")).unwrap();
-    assert_eq!((inv.device, inv.bf16), (1, Some(false)));
+    assert_eq!((inv.devices, inv.bf16), (vec![1], Some(false)));
     assert_eq!(cli::parse(&args("train --precision bf16 --data d.txt --arch llama")).unwrap().bf16, Some(true));
     let Command::Train(t) = inv.command else { panic!() };
     assert_eq!((t.train.steps, t.model.arch), (5, Architecture::Llama));
     let inv = cli::parse(&args("train --resume m --data d.txt")).unwrap();
     assert!(matches!(inv.command, Command::Resume(_)));
-    assert_eq!((inv.device, inv.bf16), (0, None));
+    assert_eq!((inv.devices, inv.bf16), (vec![0], None));
     assert_eq!(cli::parse(&[]).unwrap().command, Command::Help);
     let config_error = |s: &str| matches!(cli::parse(&args(s)), Err(Error::Gpt(rust_gpt::Error::Config(_))));
     assert!(config_error("train --data d.txt")); // GPT-2 is CPU only
@@ -209,6 +209,15 @@ fn parses_the_command_line() {
     assert!(config_error("train --data d.txt --arch llama --device"));
     assert!(config_error("train --data d.txt --arch llama --device x"));
     assert!(config_error("train --data d.txt --arch llama --device 0 --device 0"));
+    // several GPUs share the micro-batches of a step
+    let inv = cli::parse(&args("train --data d.txt --arch llama --device 1,0 --grad-accum 4")).unwrap();
+    assert_eq!(inv.devices, [1, 0]);
+    assert_eq!(cli::parse(&args("train --resume m --data d.txt --device 0,1")).unwrap().devices, [0, 1]);
+    assert!(config_error("train --data d.txt --arch llama --device 0,1")); // --grad-accum 1
+    assert!(config_error("train --data d.txt --arch llama --device 0,1,2 --grad-accum 4"));
+    assert!(config_error("train --data d.txt --arch llama --device 0,0 --grad-accum 2"));
+    assert!(config_error("train --data d.txt --arch llama --device 0, --grad-accum 2"));
+    assert!(config_error("train --data d.txt --arch llama --device ,1"));
     assert!(config_error("--device 0"));
     assert!(config_error("--precision f32"));
     assert!(config_error("train --data d.txt --arch llama --precision f16"));
