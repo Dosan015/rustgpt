@@ -1,16 +1,19 @@
 //! GEMM speed on the shapes of a 50M Llama step (L8: 8192 tokens, D = 512, FFN 1376,
-//! vocabulary 8192, 8 heads of 64) and a square reference.
+//! vocabulary 8192, 8 heads of 64; `sozkz`: 16384 tokens, D = 576, FFN 1536, vocabulary
+//! 16384, 9 heads) and a square reference: f32, bf16 staged from f32 operands, and bf16
+//! operands through cp.async (`Ops::gemm_bf16`, f32 and bf16 C).
 //!
 //! ```sh
-//! cargo run -p rust-cuda --release --example gemm_bench
+//! cargo run -p rust-cuda --release --example gemm_bench [-- sozkz]
 //! ```
 
-use rust_cuda::{Device, Gemm, Ops, Result};
+use rust_cuda::{Bf16, Device, Gemm, Ops, Output, Result};
 
 fn main() -> Result<()> {
     let dev = Device::new(0)?;
     let ops = Ops::new(&dev)?;
-    let (n, d, f, v, bh, t, hd) = (8192, 512, 1376, 8192, 128, 512, 64);
+    let sozkz = std::env::args().any(|a| a == "sozkz");
+    let (n, d, f, v, bh, t, hd) = if sozkz { (16384, 576, 1536, 16384, 144, 1024, 64) } else { (8192, 512, 1376, 8192, 128, 512, 64) };
     let shapes = [
         ("square 4096", Gemm::new(4096, 4096, 4096)),
         ("x·Wqkvo  NN", Gemm::new(n, d, d)),
@@ -62,7 +65,40 @@ fn main() -> Result<()> {
         let approx = c.download()?;
         let scale = exact.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         let err = exact.iter().zip(&approx).fold(0.0f32, |m, (x, y)| m.max((x - y).abs())) / scale;
-        println!("{name:<16} {:>5}×{:<5}×{:<5} ×{:<3} split {:<2} f32 {f32_rate:>6.2}  bf16 {bf16_rate:>6.2} TFLOP/s  err {err:.1e}", g.m, g.n, g.k, g.batch, ops.gemm_splits(&tc));
+        // the same operands rounded once to bf16 in memory: cp.async products
+        let mut ab = dev.alloc::<Bf16>(a.len())?;
+        let mut bb = dev.alloc::<Bf16>(b.len())?;
+        ops.to_bf16(&a, &mut ab)?;
+        ops.to_bf16(&b, &mut bb)?;
+        let mut cb = dev.alloc::<Bf16>(c.len())?;
+        let time_cp = |c: &mut Output<'_>| -> Result<f64> {
+            let run = |c: &mut Output<'_>| -> Result<()> {
+                let c = match c {
+                    Output::F32(b) => Output::F32(b),
+                    Output::Bf16(b) => Output::Bf16(b),
+                };
+                ops.gemm_bf16(&g, &ab, &bb, c, rust_cuda::Epilogue::Plain)
+            };
+            run(c)?;
+            let (start, end) = (dev.event()?, dev.event()?);
+            let mut best = f32::MAX;
+            for _ in 0..5 {
+                start.record()?;
+                for _ in 0..5 {
+                    run(c)?;
+                }
+                end.record()?;
+                best = best.min(end.elapsed_ms(&start)? / 5.0);
+            }
+            Ok(g.flops() / (best as f64 * 1e-3) / 1e12)
+        };
+        let cp_rate = time_cp(&mut Output::F32(&mut c))?;
+        let same = c.download()? == approx;
+        let cp16_rate = time_cp(&mut Output::Bf16(&mut cb))?;
+        println!(
+            "{name:<16} {:>5}×{:<5}×{:<5} ×{:<3} split {:<2} f32 {f32_rate:>6.2}  bf16 {bf16_rate:>6.2}  cp {cp_rate:>6.2} (same bits: {same})  cp→bf16 {cp16_rate:>6.2} TFLOP/s  err {err:.1e}",
+            g.m, g.n, g.k, g.batch, ops.gemm_splits(&tc)
+        );
     }
     Ok(())
 }

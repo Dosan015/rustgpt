@@ -39,7 +39,31 @@ macro_rules! device_copy {
         impl DeviceCopy for $t {}
     )*};
 }
-device_copy!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64);
+device_copy!(u8, i8, u16, i16, u32, i32, u64, i64, f32, f64, Bf16);
+
+/// A bfloat16 number: the upper 16 bits of an `f32` (8 exponent bits, 7 mantissa bits), as
+/// the bf16 kernels store activations and weight copies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct Bf16(pub u16);
+
+impl Bf16 {
+    /// `x` rounded to the nearest bf16, ties to even (as the kernels' `cvt.rn.bf16.f32`);
+    /// NaN stays NaN.
+    pub fn from_f32(x: f32) -> Self {
+        let bits = x.to_bits();
+        if x.is_nan() {
+            return Self(((bits >> 16) as u16) | 0x40);
+        }
+        let round = 0x7fff + ((bits >> 16) & 1);
+        Self((bits.wrapping_add(round) >> 16) as u16)
+    }
+
+    /// The exact `f32` value.
+    pub fn to_f32(self) -> f32 {
+        f32::from_bits(u32::from(self.0) << 16)
+    }
+}
 
 fn cstr_to_string(p: *const c_char) -> String {
     if p.is_null() {

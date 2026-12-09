@@ -159,6 +159,16 @@ v0.1.0 deliberately had no arithmetic.
   training loop: `cuMemFree` waits for the whole device and stalls the host feeding the other GPUs (`Ops::refill_tokens` reuses `Tokens`).
 - L8 trained on the GPU (2026-12-09): `models/l8-gpu` (Brev only), 46.3M, 28 000 steps × 8192 tokens ≈ 4 epochs of the 63.5M-token
   kkwiki corpus, 58 min, val 2.779 (≈ 0.83 nat/char). Fluent Wikipedia-style Kazakh, invented facts.
+- SozKZ-50M shape on Kazakh Wikipedia (2026-12-09, 2 × L40S): `models/sozkz50-wiki` (Brev only), 8 layers, D 576, 9 heads (hd 64 for
+  the fused attention), T 1024, BPE 16K (49.6M tokens), 50.7M parameters, 10 000 steps × 32K tokens ≈ 7.3 epochs, 16.5 min, val 3.49
+  (≈ 0.81 nat/char); val stalls after ≈ 6 epochs. `data/` was rebuilt on this machine (same 212.1M chars). Not yet evaluated like SozKZ
+  (Belebele/SIB-200).
+- GPU training vs PyTorch (2026-12-09, sozkz50 shape, SPEC §5d): rustgpt-gpu v0.7.0 1 GPU 190K / 2 GPUs 358K tokens/s, 7.6 GB; PyTorch eager
+  204K / 370K; `torch.compile` 327K / 556K, 4.6 GB (bf16 activations, fused Triton ops). Same quality after 10 000 steps (val 3.481 vs 3.466).
+- `rust-cuda` v0.8.0 (G7): bf16 activations. `Ops::gemm_bf16` (`kernels/gemm_bf16_cp.cu`: `Bf16` operands, cp.async 3-stage pipeline, XOR-swizzled
+  shared tiles, f32 or bf16 C, same epilogues; rows/ld/strides multiples of 8), `Activation` (f32 | `Bf16`) for `rms_norm`, `dropout`,
+  `cross_entropy`, `flash_attention[_backward]`, `to_bf16`. `GpuModel::uses_bf16_activations` (flash + V, FFN % 8): every product operand bf16,
+  weights rounded to bf16 copies when parameters change. L8: 1 GPU 245K/271K, 2 GPUs 445K/505K tokens/s; sozkz50 281K/505K, 5.6 GB; same val (3.485).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -349,6 +359,10 @@ The user works on two machines.
 - f32 mode stays the CPU-exact reference (model tests compare it with f64 to 2e-4); bf16 products and fused attention are checked
   with bf16 tolerances (≈ 1e-2) and against the f32 path. The fused attention's dropout mask must stay the `dropout` kernel's
   hash of `(b·h·T + i)·T + j`, so both paths drop the same entries (`bf16_with_fused_attention_matches_the_cpu_model`).
+- bf16 kernels must give, on the same (already rounded) values, the f32 kernel's results rounded once (`tests/bf16_test.rs` checks the bits):
+  `gemm_bf16` with an f32 C has the staged kernel's bits (only when neither is split: fused epilogues and bf16 C never split). Round with
+  `bf16_rn` (`common.cu`, portable) or `cvt.rn.bf16.f32`; both equal `Bf16::from_f32`. Code that changes parameters must go through
+  `parameters_and_gradients`/`set_parameter`, which mark the bf16 weight copies stale.
 - `kernels/common.cu` is put in front of every kernel source: the dropout mask (`dropped`), SwiGLU, `rope_one` and the GEMM epilogues live
   there once. A fused epilogue must give the bits of the separate ops (`fused_epilogues_give_the_bits_of_the_separate_ops`); write adds that
   must not become FMAs with `__fadd_rn`/`__fmul_rn`. GEMM epilogues that read memory go through the staged (shared-memory, float4) path:

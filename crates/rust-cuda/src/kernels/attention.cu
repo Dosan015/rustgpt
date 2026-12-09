@@ -1,5 +1,6 @@
 // Fused causal attention for head size 64 on the bf16 tensor cores (sm_80+), forward and
-// backward, with attention dropout. Q, K, V, O and their gradients are f32 [B, T, H, 64]
+// backward, with attention dropout. Q, K, V, O and their gradients are [B, T, H, 64], all f32
+// (`flash_*`) or all bf16 (`flash_*_bf16`, the same arithmetic on operands already rounded)
 // (the projections' own layout: row i of head bh = b·H + h starts at
 // ((b·T + i)·H + h)·64), and lse/delta are [B·H, T]; operands are rounded to bf16 when staged in shared memory, products
 // and softmax statistics are f32. The [T, T] probabilities are never stored: the forward
@@ -66,17 +67,31 @@ __device__ __forceinline__ u64 head_offset(int bh, unsigned T, unsigned H) {
 }
 
 // Rows row0.. row0+63 of a head (rows rs apart) into shared bf16 [64][ROW]; zeros past T.
-// 128 threads, 8 float4 each.
-__device__ __forceinline__ void stage(u16* dst, const float* __restrict__ src, int row0, int T, unsigned rs) {
+// 128 threads, 8 groups of 4 elements each.
+__device__ __forceinline__ uint2 pack4(const float* q) {
+    float4 v = *reinterpret_cast<const float4*>(q);
+    return make_uint2(pack_bf16(v.x, v.y), pack_bf16(v.z, v.w));
+}
+__device__ __forceinline__ uint2 pack4(const u16* q) { return *reinterpret_cast<const uint2*>(q); }
+
+template <typename E>
+__device__ __forceinline__ void stage(u16* dst, const E* __restrict__ src, int row0, int T, unsigned rs) {
 #pragma unroll
     for (int it = 0; it < 8; it++) {
         int e = threadIdx.x + it * 128;
         int r = e / 16, c = (e % 16) * 4;
-        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        if (row0 + r < T) v = *reinterpret_cast<const float4*>(src + (u64)(row0 + r) * rs + c);
-        *reinterpret_cast<uint2*>(dst + r * ROW + c) = make_uint2(pack_bf16(v.x, v.y), pack_bf16(v.z, v.w));
+        uint2 v = make_uint2(0, 0);
+        if (row0 + r < T) v = pack4(src + (u64)(row0 + r) * rs + c);
+        *reinterpret_cast<uint2*>(dst + r * ROW + c) = v;
     }
 }
+
+__device__ __forceinline__ float elem(const float* p, u64 i) { return p[i]; }
+__device__ __forceinline__ float elem(const u16* p, u64 i) { return __uint_as_float((u32)p[i] << 16); }
+
+// out[0], out[1] = a, b (two consecutive elements, the first at an even index)
+__device__ __forceinline__ void put2(float* out, float a, float b) { *reinterpret_cast<float2*>(out) = make_float2(a, b); }
+__device__ __forceinline__ void put2(u16* out, float a, float b) { *reinterpret_cast<u32*>(out) = pack_bf16(a, b); }
 
 // A fragments (16 rows from r0, all 64 columns as four k16 chunks) of a row-major tile.
 __device__ __forceinline__ void load_a(u32 (&f)[4][4], const u16* tile, int r0) {
@@ -130,9 +145,9 @@ __device__ __forceinline__ void mul_nn(float (&acc)[8][4], const float (&p)[8][4
 
 // O = dropout(softmax(scale · Q·Kᵀ, causal)) · V and lse = log Σ exp per row.
 // Grid: (query tiles, BH).
-extern "C" __global__ void __launch_bounds__(128)
-    flash_forward(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V, float* __restrict__ O,
-                  float* __restrict__ lse, unsigned T, unsigned H, float scale, float p, float keep_scale, u64 seed) {
+template <typename E>
+__device__ __forceinline__ void flash_forward_t(const E* __restrict__ Q, const E* __restrict__ K, const E* __restrict__ V, E* __restrict__ O,
+                                                float* __restrict__ lse, unsigned T, unsigned H, float scale, float p, float keep_scale, u64 seed) {
     __shared__ __align__(16) u16 Qs[TQ * ROW], Ks[TQ * ROW], Vs[TQ * ROW];
     const int qt = blockIdx.x, bh = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
@@ -205,22 +220,22 @@ extern "C" __global__ void __launch_bounds__(128)
     for (int h = 0; h < 2; h++) {
         if (row[h] >= (int)T) continue;
         float inv = 1.0f / l[h];
-        float* out = O + off + (u64)row[h] * rs;
+        E* out = O + off + (u64)row[h] * rs;
 #pragma unroll
-        for (int nt = 0; nt < 8; nt++)
-            *reinterpret_cast<float2*>(out + nt * 8 + 2 * t) = make_float2(o[nt][2 * h] * inv, o[nt][2 * h + 1] * inv);
+        for (int nt = 0; nt < 8; nt++) put2(out + nt * 8 + 2 * t, o[nt][2 * h] * inv, o[nt][2 * h + 1] * inv);
         if (t == 0) lse[(u64)bh * T + row[h]] = m[h] + logf(l[h]);
     }
 }
 
 // delta[bh, i] = Σ_d dO · O of row i of head bh (= Σ_j P̃·dP̃ of the row), one warp per row.
-extern "C" __global__ void flash_delta(const float* __restrict__ dO, const float* __restrict__ O, float* __restrict__ delta, u64 rows,
-                                       unsigned T, unsigned H) {
+template <typename E>
+__device__ __forceinline__ void flash_delta_t(const E* __restrict__ dO, const E* __restrict__ O, float* __restrict__ delta, u64 rows,
+                                              unsigned T, unsigned H) {
     u64 r = (u64)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     int lane = threadIdx.x & 31;
     if (r >= rows) return;
     u64 at = head_offset((int)(r / T), T, H) + (r % T) * H * HD;
-    float s = dO[at + lane] * O[at + lane] + dO[at + lane + 32] * O[at + lane + 32];
+    float s = elem(dO, at + lane) * elem(O, at + lane) + elem(dO, at + lane + 32) * elem(O, at + lane + 32);
     for (int o = 16; o > 0; o /= 2) s += __shfl_xor_sync(0xffffffff, s, o);
     if (lane == 0) delta[r] = s;
 }
@@ -229,7 +244,8 @@ extern "C" __global__ void flash_delta(const float* __restrict__ dO, const float
 // fragment rows h), times `scale`; with RoPE tables ([T, 32]), rotated back by the inverse
 // rotation (the partner column c ± 32 is fragment nt ± 4 of the same thread), as the
 // `rope` kernel's inverse would do afterwards.
-__device__ __forceinline__ void store_row(float* out, const float (&acc)[8][4], int h, int t, float scale, int pos, const float* rope_cos,
+template <typename E>
+__device__ __forceinline__ void store_row(E* out, const float (&acc)[8][4], int h, int t, float scale, int pos, const float* rope_cos,
                                           const float* rope_sin) {
     float v[8][2];
 #pragma unroll
@@ -248,14 +264,15 @@ __device__ __forceinline__ void store_row(float* out, const float (&acc)[8][4], 
         for (int nt = 0; nt < 8; nt++) v[nt][0] = r[nt][0], v[nt][1] = r[nt][1];
     }
 #pragma unroll
-    for (int nt = 0; nt < 8; nt++) *reinterpret_cast<float2*>(out + nt * 8 + 2 * t) = make_float2(v[nt][0], v[nt][1]);
+    for (int nt = 0; nt < 8; nt++) put2(out + nt * 8 + 2 * t, v[nt][0], v[nt][1]);
 }
 
 // dQ = scale · dS · K, dS = P ∘ (Z ∘ (dO·Vᵀ) − delta). Grid: (query tiles, BH).
-extern "C" __global__ void __launch_bounds__(128)
-    flash_backward_dq(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V, const float* __restrict__ dO,
-                      const float* __restrict__ lse, const float* __restrict__ delta, float* __restrict__ dQ, unsigned T, unsigned H, float scale,
-                      float p, float keep_scale, u64 seed, const float* __restrict__ rope_cos, const float* __restrict__ rope_sin) {
+template <typename E>
+__device__ __forceinline__ void flash_backward_dq_t(const E* __restrict__ Q, const E* __restrict__ K, const E* __restrict__ V, const E* __restrict__ dO,
+                                                    const float* __restrict__ lse, const float* __restrict__ delta, E* __restrict__ dQ, unsigned T,
+                                                    unsigned H, float scale, float p, float keep_scale, u64 seed,
+                                                    const float* __restrict__ rope_cos, const float* __restrict__ rope_sin) {
     __shared__ __align__(16) u16 Qs[TQ * ROW], Ks[TQ * ROW], Vs[TQ * ROW];
     const int qt = blockIdx.x, bh = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
@@ -303,18 +320,19 @@ extern "C" __global__ void __launch_bounds__(128)
 #pragma unroll
     for (int h = 0; h < 2; h++) {
         if (row[h] >= (int)T) continue;
-        float* out = dQ + off + (u64)row[h] * rs;
+        E* out = dQ + off + (u64)row[h] * rs;
         store_row(out, dq, h, t, scale, row[h], rope_cos, rope_sin);
     }
 }
 
 // dV = (Z ∘ P)ᵀ · dO and dK = scale · dSᵀ · Q, computed transposed (rows are keys).
 // Grid: (key tiles, BH).
-extern "C" __global__ void __launch_bounds__(128)
-    flash_backward_dkv(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V, const float* __restrict__ dO,
-                       const float* __restrict__ lse, const float* __restrict__ delta, float* __restrict__ dK, float* __restrict__ dV,
-                       unsigned T, unsigned H, float scale, float p, float keep_scale, u64 seed, const float* __restrict__ rope_cos,
-                       const float* __restrict__ rope_sin) {
+template <typename E>
+__device__ __forceinline__ void flash_backward_dkv_t(const E* __restrict__ Q, const E* __restrict__ K, const E* __restrict__ V,
+                                                     const E* __restrict__ dO, const float* __restrict__ lse, const float* __restrict__ delta,
+                                                     E* __restrict__ dK, E* __restrict__ dV, unsigned T, unsigned H, float scale, float p,
+                                                     float keep_scale, u64 seed, const float* __restrict__ rope_cos,
+                                                     const float* __restrict__ rope_sin) {
     __shared__ __align__(16) u16 Qs[TQ * ROW], Ds[TQ * ROW];
     __shared__ float ls[TQ], dl[TQ];
     const int kt = blockIdx.x, bh = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -364,10 +382,36 @@ extern "C" __global__ void __launch_bounds__(128)
 #pragma unroll
     for (int h = 0; h < 2; h++) {
         if (key[h] >= (int)T) continue;
-        float* ok = dK + off + (u64)key[h] * rs;
-        float* ov = dV + off + (u64)key[h] * rs;
+        E* ok = dK + off + (u64)key[h] * rs;
+        E* ov = dV + off + (u64)key[h] * rs;
         store_row(ok, dk, h, t, scale, key[h], rope_cos, rope_sin);
 #pragma unroll
-        for (int nt = 0; nt < 8; nt++) *reinterpret_cast<float2*>(ov + nt * 8 + 2 * t) = make_float2(dv[nt][2 * h], dv[nt][2 * h + 1]);
+        for (int nt = 0; nt < 8; nt++) put2(ov + nt * 8 + 2 * t, dv[nt][2 * h], dv[nt][2 * h + 1]);
     }
 }
+
+// Entry points: f32 tensors (flash_*) and bf16 tensors (flash_*_bf16).
+#define FLASH_ENTRIES(E, sfx)                                                                                                         \
+    extern "C" __global__ void __launch_bounds__(128)                                                                                 \
+        flash_forward##sfx(const E* Q, const E* K, const E* V, E* O, float* lse, unsigned T, unsigned H, float scale, float p,       \
+                           float keep_scale, u64 seed) {                                                                              \
+        flash_forward_t<E>(Q, K, V, O, lse, T, H, scale, p, keep_scale, seed);                                                        \
+    }                                                                                                                                 \
+    extern "C" __global__ void flash_delta##sfx(const E* dO, const E* O, float* delta, u64 rows, unsigned T, unsigned H) {             \
+        flash_delta_t<E>(dO, O, delta, rows, T, H);                                                                                   \
+    }                                                                                                                                 \
+    extern "C" __global__ void __launch_bounds__(128)                                                                                 \
+        flash_backward_dq##sfx(const E* Q, const E* K, const E* V, const E* dO, const float* lse, const float* delta, E* dQ,         \
+                               unsigned T, unsigned H, float scale, float p, float keep_scale, u64 seed, const float* rope_cos,      \
+                               const float* rope_sin) {                                                                               \
+        flash_backward_dq_t<E>(Q, K, V, dO, lse, delta, dQ, T, H, scale, p, keep_scale, seed, rope_cos, rope_sin);                   \
+    }                                                                                                                                 \
+    extern "C" __global__ void __launch_bounds__(128)                                                                                 \
+        flash_backward_dkv##sfx(const E* Q, const E* K, const E* V, const E* dO, const float* lse, const float* delta, E* dK, E* dV, \
+                                unsigned T, unsigned H, float scale, float p, float keep_scale, u64 seed, const float* rope_cos,     \
+                                const float* rope_sin) {                                                                              \
+        flash_backward_dkv_t<E>(Q, K, V, dO, lse, delta, dK, dV, T, H, scale, p, keep_scale, seed, rope_cos, rope_sin);              \
+    }
+
+FLASH_ENTRIES(float, )
+FLASH_ENTRIES(u16, _bf16)

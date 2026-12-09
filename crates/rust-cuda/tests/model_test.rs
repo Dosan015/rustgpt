@@ -88,47 +88,60 @@ fn bf16_with_fused_attention_matches_the_cpu_model() {
         assert!(matches!(GpuModel::new(&dev, &gpt).unwrap().set_bf16(true), Err(Error::Config(_))));
         return;
     }
-    let cfg = config(97, 80, 2, 2, 128, 0.0); // head size 64; t = 80 is one full and one partial tile
-    let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
-    let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
-    gpu.set_bf16(true).unwrap();
-    assert!(gpu.bf16() && gpu.uses_flash());
-    let reference = cpu64(&gpt);
-    let (b, t) = (2, 80);
-    let (ids, targets) = batch(b * t, cfg.vocab_size, 3);
-    let logits = gpu.logits(&ids, b).unwrap();
-    let err = rel_err(&logits, reference.forward(&ids, b).unwrap().value().as_slice());
-    assert!(err < 1e-2, "logits: {err:e}");
-    let loss = gpu.forward_backward(&ids, &targets, b, 1.0, 0).unwrap();
-    let cpu_loss = reference.loss(&ids, &targets, b).unwrap();
-    cpu_loss.backward().unwrap();
-    let cpu_loss = cpu_loss.value().as_slice()[0];
-    assert!((loss - cpu_loss).abs() < 1e-3 * cpu_loss, "loss {loss} vs {cpu_loss}");
-    for (i, (g, p)) in gpu.gradients().iter().zip(reference.parameters()).enumerate() {
-        let err = rel_err(&g.download().unwrap(), p.grad().unwrap().as_slice());
-        assert!(err < 3e-2, "gradient of parameter {i}: {err:e}");
-    }
+    for vocab in [97, 104] {
+        // head size 64; t = 80 is one full and one partial tile. Vocabulary 97: bf16 products
+        // staged from f32 activations; 104 (a multiple of 8): bf16 activations
+        let cfg = config(vocab, 80, 2, 2, 128, 0.0);
+        let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
+        let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
+        gpu.set_bf16(true).unwrap();
+        assert!(gpu.bf16() && gpu.uses_flash());
+        assert_eq!(gpu.uses_bf16_activations(), vocab == 104);
+        let reference = cpu64(&gpt);
+        let (b, t) = (2, 80);
+        let (ids, targets) = batch(b * t, cfg.vocab_size, 3);
+        let logits = gpu.logits(&ids, b).unwrap();
+        let err = rel_err(&logits, reference.forward(&ids, b).unwrap().value().as_slice());
+        assert!(err < 1e-2, "logits: {err:e}");
+        let loss = gpu.forward_backward(&ids, &targets, b, 1.0, 0).unwrap();
+        let cpu_loss = reference.loss(&ids, &targets, b).unwrap();
+        cpu_loss.backward().unwrap();
+        let cpu_loss = cpu_loss.value().as_slice()[0];
+        assert!((loss - cpu_loss).abs() < 1e-3 * cpu_loss, "loss {loss} vs {cpu_loss}");
+        for (i, (g, p)) in gpu.gradients().iter().zip(reference.parameters()).enumerate() {
+            let err = rel_err(&g.download().unwrap(), p.grad().unwrap().as_slice());
+            assert!(err < 3e-2, "gradient of parameter {i}: {err:e}");
+        }
+        // a changed parameter reaches the bf16 weight copies
+        let last = reference.parameters().len() - 1;
+        let head: Vec<f32> = gpt.parameters()[last].value().as_slice().iter().map(|w| -2.0 * w).collect();
+        gpu.set_parameter(last, &head).unwrap();
+        let shape = reference.parameters()[last].value().shape().clone();
+        reference.parameters()[last].set_value(Tensor::new(shape, head.iter().map(|&w| w as f64).collect()).unwrap()).unwrap();
+        let err = rel_err(&gpu.logits(&ids, b).unwrap(), reference.forward(&ids, b).unwrap().value().as_slice());
+        assert!(err < 1e-2, "logits after set_parameter: {err:e}");
 
-    // dropout: the fused kernels drop what the unfused f32 path drops
-    let cfg = GptConfig { dropout: 0.3, ..cfg };
-    let gpt = Gpt::<f32>::new(cfg).unwrap();
-    let mut exact = GpuModel::new(&dev, &gpt).unwrap();
-    let mut fused = GpuModel::new(&dev, &gpt).unwrap();
-    fused.set_bf16(true).unwrap();
-    let l_exact = exact.forward_backward(&ids, &targets, b, 1.0, 5).unwrap();
-    let l_fused = fused.forward_backward(&ids, &targets, b, 1.0, 5).unwrap();
-    assert!((l_exact - l_fused).abs() < 1e-3 * l_exact, "loss {l_fused} vs {l_exact}");
-    for (i, (f, e)) in fused.gradients().iter().zip(exact.gradients()).enumerate() {
-        let e: Vec<f64> = e.download().unwrap().iter().map(|&x| x as f64).collect();
-        let err = rel_err(&f.download().unwrap(), &e);
-        assert!(err < 3e-2, "dropout gradient of parameter {i}: {err:e}");
+        // dropout: the fused kernels drop what the unfused f32 path drops
+        let cfg = GptConfig { dropout: 0.3, ..cfg };
+        let gpt = Gpt::<f32>::new(cfg).unwrap();
+        let mut exact = GpuModel::new(&dev, &gpt).unwrap();
+        let mut fused = GpuModel::new(&dev, &gpt).unwrap();
+        fused.set_bf16(true).unwrap();
+        let l_exact = exact.forward_backward(&ids, &targets, b, 1.0, 5).unwrap();
+        let l_fused = fused.forward_backward(&ids, &targets, b, 1.0, 5).unwrap();
+        assert!((l_exact - l_fused).abs() < 1e-3 * l_exact, "loss {l_fused} vs {l_exact}");
+        for (i, (f, e)) in fused.gradients().iter().zip(exact.gradients()).enumerate() {
+            let e: Vec<f64> = e.download().unwrap().iter().map(|&x| x as f64).collect();
+            let err = rel_err(&f.download().unwrap(), &e);
+            assert!(err < 3e-2, "dropout gradient of parameter {i}: {err:e}");
+        }
+        // and repeat bit for bit
+        let first: Vec<Vec<f32>> = fused.gradients().iter().map(|g| g.download().unwrap()).collect();
+        fused.zero_grad().unwrap();
+        assert_eq!(fused.forward_backward(&ids, &targets, b, 1.0, 5).unwrap().to_bits(), l_fused.to_bits());
+        let second: Vec<Vec<f32>> = fused.gradients().iter().map(|g| g.download().unwrap()).collect();
+        assert_eq!(first, second);
     }
-    // and repeat bit for bit
-    let first: Vec<Vec<f32>> = fused.gradients().iter().map(|g| g.download().unwrap()).collect();
-    fused.zero_grad().unwrap();
-    assert_eq!(fused.forward_backward(&ids, &targets, b, 1.0, 5).unwrap().to_bits(), l_fused.to_bits());
-    let second: Vec<Vec<f32>> = fused.gradients().iter().map(|g| g.download().unwrap()).collect();
-    assert_eq!(first, second);
 }
 
 #[test]

@@ -257,12 +257,12 @@ fn fused_epilogues_give_the_bits_of_the_separate_ops() {
             }
             let (mut h, mut u, mut h_fused) = (zeros(), zeros(), zeros());
             ops.silu_mul(&gate, &product, &mut h).unwrap();
-            ops.gemm_with(&g, &a, &b, &mut u, Epilogue::SwiGlu { gate: &gate, h: &mut h_fused }).unwrap();
+            ops.gemm_with(&g, &a, &b, &mut u, Epilogue::SwiGlu { gate: &gate, h: (&mut h_fused).into() }).unwrap();
             assert_eq!(u.download().unwrap(), product.download().unwrap(), "SwiGLU product, {case}");
             assert_eq!(h_fused.download().unwrap(), h.download().unwrap(), "SwiGLU, {case}");
             let (mut dg, mut du, mut dg_fused, mut du_fused) = (zeros(), zeros(), zeros(), zeros());
             ops.silu_mul_backward(&gate, &up_, &product, &mut dg, &mut du).unwrap();
-            ops.gemm_with(&g, &a, &b, &mut dg_fused, Epilogue::SwiGluBackward { gate: &gate, up: &up_, d_up: &mut du_fused }).unwrap();
+            ops.gemm_with(&g, &a, &b, &mut dg_fused, Epilogue::SwiGluBackward { gate: &gate, up: &up_, d_up: (&mut du_fused).into() }).unwrap();
             assert_eq!(dg_fused.download().unwrap(), dg.download().unwrap(), "SwiGLU backward d(gate), {case}");
             assert_eq!(du_fused.download().unwrap(), du.download().unwrap(), "SwiGLU backward d(up), {case}");
         }
@@ -311,7 +311,7 @@ fn fused_epilogues_reject_bad_arguments() {
     assert!(bad(Gemm::new(4, 4, 4).accumulate(), &mut c, res(&x)));
     assert!(bad(Gemm::new(4, 4, 4), &mut c, Epilogue::Residual { x: &x, p: 1.0, seed: 0 }));
     let mut h = dev.alloc::<f32>(15).unwrap();
-    assert!(bad(Gemm::new(4, 4, 4), &mut c, Epilogue::SwiGlu { gate: &x, h: &mut h }));
+    assert!(bad(Gemm::new(4, 4, 4), &mut c, Epilogue::SwiGlu { gate: &x, h: (&mut h).into() }));
     ops.gemm_with(&Gemm::new(4, 4, 4), &a, &b, &mut c, res(&x)).unwrap();
 }
 

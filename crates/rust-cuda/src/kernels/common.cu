@@ -2,6 +2,16 @@
 // attention.cu and ops.cu, so the dropout mask and SwiGLU have one definition.
 
 typedef unsigned long long u64;
+typedef unsigned short u16;
+
+// bf16 rounding in portable C (any architecture): to nearest, ties to even, as
+// `cvt.rn.bf16.f32` and `Bf16::from_f32`; NaN stays NaN.
+__device__ __forceinline__ u16 bf16_rn(float x) {
+    unsigned u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u16)((u >> 16) | 0x40);
+    return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+__device__ __forceinline__ float bf16_f(u16 h) { return __uint_as_float((unsigned)h << 16); }
 
 __device__ __forceinline__ u64 splitmix64(u64 z) {
     z += 0x9e3779b97f4a7c15ull;

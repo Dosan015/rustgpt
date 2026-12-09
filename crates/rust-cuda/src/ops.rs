@@ -1,5 +1,7 @@
 //! Training kernels (stage G2): GEMM, element-wise ops, RMSNorm, RoPE, attention softmax,
-//! cross-entropy, embedding, dropout and AdamW, all on `f32` device buffers.
+//! cross-entropy, embedding, dropout and AdamW on `f32` device buffers. Since G7 the products
+//! also take bf16 operands ([`Ops::gemm_bf16`]), and RMSNorm, dropout, cross-entropy and the
+//! fused attention also store [`Bf16`] activations ([`Activation`]).
 //!
 //! [`Ops`] compiles the CUDA C sources in `src/kernels/` once per device and checks every
 //! call: buffer lengths against the given dimensions, devices, and token ids against the
@@ -11,6 +13,7 @@
 
 use crate::buffer::DeviceBuffer;
 use crate::device::Device;
+use crate::driver::Bf16;
 use crate::error::{Error, Result};
 use crate::kernel::{Kernel, KernelArg, LaunchConfig};
 use std::cell::RefCell;
@@ -19,6 +22,7 @@ use std::cell::RefCell;
 const COMMON_SRC: &str = include_str!("kernels/common.cu");
 const GEMM_SRC: &str = include_str!("kernels/gemm.cu");
 const GEMM_BF16_SRC: &str = include_str!("kernels/gemm_bf16.cu");
+const GEMM_BF16_CP_SRC: &str = include_str!("kernels/gemm_bf16_cp.cu");
 const ATTENTION_SRC: &str = include_str!("kernels/attention.cu");
 /// Head size of the fused attention kernels.
 pub const FLASH_HEAD_DIM: usize = 64;
@@ -93,8 +97,8 @@ pub enum Epilogue<'a> {
     SwiGlu {
         /// The gate projection.
         gate: &'a DeviceBuffer<f32>,
-        /// The SwiGLU output.
-        h: &'a mut DeviceBuffer<f32>,
+        /// The SwiGLU output (bf16 only from [`Ops::gemm_bf16`]).
+        h: Output<'a>,
     },
     /// With `v` = d(h): `C` = d(gate) and `d_up`, as [`Ops::silu_mul_backward`].
     SwiGluBackward {
@@ -102,8 +106,8 @@ pub enum Epilogue<'a> {
         gate: &'a DeviceBuffer<f32>,
         /// The up projection.
         up: &'a DeviceBuffer<f32>,
-        /// Gradient of the up projection.
-        d_up: &'a mut DeviceBuffer<f32>,
+        /// Gradient of the up projection (bf16 only from [`Ops::gemm_bf16`]).
+        d_up: Output<'a>,
     },
     /// `C = rope(v)`: C is `[b, t, heads, head_dim]` (rows `b·t`, head size from the
     /// tables), rotated as [`Ops::rope`] does at offset 0. Fused into bf16 products whose
@@ -114,6 +118,88 @@ pub enum Epilogue<'a> {
         /// Positions per sequence (the rows of C are `b · t`).
         t: usize,
     },
+}
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for f32 {}
+    impl Sealed for crate::driver::Bf16 {}
+}
+
+/// Element types of activations, `f32` and [`Bf16`]: ops generic over it (RMSNorm output,
+/// dropout output, cross-entropy logits, fused attention) pick the kernel for the type. bf16
+/// kernels compute in `f32` and round what they write to bf16.
+pub trait Activation: crate::DeviceCopy + private::Sealed {
+    /// Whether the type is [`Bf16`].
+    const IS_BF16: bool;
+}
+
+impl Activation for f32 {
+    const IS_BF16: bool = false;
+}
+
+impl Activation for Bf16 {
+    const IS_BF16: bool = true;
+}
+
+/// A buffer a product writes: `f32`, or [`Bf16`] (rounded to nearest even) for the
+/// products of [`Ops::gemm_bf16`].
+pub enum Output<'a> {
+    /// An `f32` buffer.
+    F32(&'a mut DeviceBuffer<f32>),
+    /// A bf16 buffer.
+    Bf16(&'a mut DeviceBuffer<Bf16>),
+}
+
+impl Output<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Output::F32(b) => b.len(),
+            Output::Bf16(b) => b.len(),
+        }
+    }
+
+    fn arg(&self) -> KernelArg {
+        match self {
+            Output::F32(b) => b.arg(),
+            Output::Bf16(b) => b.arg(),
+        }
+    }
+
+    fn is_bf16(&self) -> bool {
+        matches!(self, Output::Bf16(_))
+    }
+
+    fn is_on(&self, device: &Device) -> bool {
+        match self {
+            Output::F32(b) => b.is_on(device),
+            Output::Bf16(b) => b.is_on(device),
+        }
+    }
+}
+
+impl<'a> From<&'a mut DeviceBuffer<f32>> for Output<'a> {
+    fn from(b: &'a mut DeviceBuffer<f32>) -> Self {
+        Output::F32(b)
+    }
+}
+
+impl<'a> From<&'a mut DeviceBuffer<Bf16>> for Output<'a> {
+    fn from(b: &'a mut DeviceBuffer<Bf16>) -> Self {
+        Output::Bf16(b)
+    }
+}
+
+/// The kernel arguments of an epilogue, checked against the product.
+struct EpiArgs {
+    kind: i32,
+    e0: KernelArg,
+    e1: KernelArg,
+    e2: KernelArg,
+    e2_bf16: bool,
+    p: f32,
+    seed: u64,
+    rope: (usize, usize),
 }
 
 impl Gemm {
@@ -297,12 +383,20 @@ impl Tokens {
     }
 }
 
+struct Bf16Kernels {
+    /// f32 operands rounded to bf16 as they are staged.
+    staged: [Kernel; 4],
+    /// bf16 operands copied with cp.async.
+    cp: [Kernel; 4],
+    to_bf16: Kernel,
+}
+
 struct Compiled {
     gemm: [Kernel; 4],
     /// `None` below compute capability 8.0.
-    gemm_bf16: Option<[Kernel; 4]>,
-    /// Forward, delta, dQ, dK/dV; `None` below compute capability 8.0.
-    flash: Option<[Kernel; 4]>,
+    gemm_bf16: Option<Bf16Kernels>,
+    /// Forward, delta, dQ, dK/dV for f32, then for bf16; `None` below compute capability 8.0.
+    flash: Option<[Kernel; 8]>,
     gemm_reduce: Kernel,
     add: Kernel,
     axpy: Kernel,
@@ -310,9 +404,11 @@ struct Compiled {
     silu_mul: Kernel,
     silu_mul_backward: Kernel,
     dropout: Kernel,
+    dropout_bf16: Kernel,
     embedding: Kernel,
     embedding_backward: Kernel,
     rms_norm: Kernel,
+    rms_norm_bf16: Kernel,
     rms_norm_backward: Kernel,
     rms_norm_weight_partial: Kernel,
     column_sum: Kernel,
@@ -321,6 +417,7 @@ struct Compiled {
     causal_softmax: Kernel,
     softmax_backward: Kernel,
     cross_entropy: Kernel,
+    cross_entropy_bf16: Kernel,
     adamw: Kernel,
     sum_squares: Kernel,
 }
@@ -359,14 +456,20 @@ impl Ops {
     pub fn new(device: &Device) -> Result<Self> {
         let gemm = device.compile(&format!("{COMMON_SRC}\n{GEMM_SRC}"), "gemm.cu", &[])?;
         let gemm_bf16 = if device.info().compute_capability.0 >= 8 {
-            let m = device.compile(&format!("{COMMON_SRC}\n{GEMM_BF16_SRC}"), "gemm_bf16.cu", &[])?;
-            Some([m.kernel("gemm_bf16_nn")?, m.kernel("gemm_bf16_nt")?, m.kernel("gemm_bf16_tn")?, m.kernel("gemm_bf16_tt")?])
+            let m = device.compile(&format!("{COMMON_SRC}\n{GEMM_BF16_SRC}\n{GEMM_BF16_CP_SRC}"), "gemm_bf16.cu", &[])?;
+            Some(Bf16Kernels {
+                staged: [m.kernel("gemm_bf16_nn")?, m.kernel("gemm_bf16_nt")?, m.kernel("gemm_bf16_tn")?, m.kernel("gemm_bf16_tt")?],
+                cp: [m.kernel("gemm_bf16_cp_nn")?, m.kernel("gemm_bf16_cp_nt")?, m.kernel("gemm_bf16_cp_tn")?, m.kernel("gemm_bf16_cp_tt")?],
+                to_bf16: m.kernel("to_bf16_kernel")?,
+            })
         } else {
             None
         };
         let flash = if device.info().compute_capability.0 >= 8 {
             let m = device.compile(&format!("{COMMON_SRC}\n{ATTENTION_SRC}"), "attention.cu", &[])?;
-            Some([m.kernel("flash_forward")?, m.kernel("flash_delta")?, m.kernel("flash_backward_dq")?, m.kernel("flash_backward_dkv")?])
+            let names = ["flash_forward", "flash_delta", "flash_backward_dq", "flash_backward_dkv"];
+            let k = |sfx: &str, i: usize| m.kernel(&format!("{}{sfx}", names[i]));
+            Some([k("", 0)?, k("", 1)?, k("", 2)?, k("", 3)?, k("_bf16", 0)?, k("_bf16", 1)?, k("_bf16", 2)?, k("_bf16", 3)?])
         } else {
             None
         };
@@ -383,9 +486,11 @@ impl Ops {
             silu_mul: o("silu_mul")?,
             silu_mul_backward: o("silu_mul_backward")?,
             dropout: o("dropout")?,
+            dropout_bf16: o("dropout_bf16")?,
             embedding: o("embedding")?,
             embedding_backward: o("embedding_backward")?,
             rms_norm: o("rms_norm")?,
+            rms_norm_bf16: o("rms_norm_bf16")?,
             rms_norm_backward: o("rms_norm_backward")?,
             rms_norm_weight_partial: o("rms_norm_weight_partial")?,
             column_sum: o("column_sum")?,
@@ -394,6 +499,7 @@ impl Ops {
             causal_softmax: o("causal_softmax")?,
             softmax_backward: o("softmax_backward")?,
             cross_entropy: o("cross_entropy")?,
+            cross_entropy_bf16: o("cross_entropy_bf16")?,
             adamw: o("adamw")?,
             sum_squares: o("sum_squares")?,
         };
@@ -474,39 +580,12 @@ impl Ops {
     pub fn gemm_with(&self, g: &Gemm, a: &DeviceBuffer<f32>, b: &DeviceBuffer<f32>, c: &mut DeviceBuffer<f32>, ep: Epilogue<'_>) -> Result<()> {
         g.check(a.len(), b.len(), c.len())?;
         self.on_device(&[a, b, c])?;
-        let null = KernelArg::Ptr(0);
-        let mut rope = (0, 0);
-        let (kind, e0, e1, e2, p, seed, extra): (i32, KernelArg, KernelArg, KernelArg, f32, u64, Vec<&DeviceBuffer<f32>>) = match &ep {
-            Epilogue::Plain => (0, null, null, null, 0.0, 0, vec![]),
-            Epilogue::Rope { tables, t } => {
-                let hd = 2 * tables.half;
-                if *t == 0 || !g.m.is_multiple_of(*t) || !g.n.is_multiple_of(hd) || tables.positions < *t {
-                    return Err(Error::Config(format!("RoPE epilogue: {}×{} is not [b·{t}, heads·{hd}] within {} positions", g.m, g.n, tables.positions)));
-                }
-                rope = (*t, tables.half);
-                self.on_device(&[&tables.cos, &tables.sin])?;
-                (4, tables.cos.arg(), tables.sin.arg(), null, 0.0, 0, vec![])
-            }
-            Epilogue::Residual { x, p, seed } => {
-                if !(0.0..1.0).contains(p) {
-                    return Err(Error::Config(format!("dropout probability must be in [0, 1), got {p}")));
-                }
-                (1, x.arg(), null, null, *p, *seed, vec![*x])
-            }
-            Epilogue::SwiGlu { gate, h } => (2, gate.arg(), null, h.arg(), 0.0, 0, vec![*gate, &**h]),
-            Epilogue::SwiGluBackward { gate, up, d_up } => (3, gate.arg(), up.arg(), d_up.arg(), 0.0, 0, vec![*gate, *up, &**d_up]),
-        };
-        if kind != 0 {
-            let mn = g.m * g.n;
-            if g.batch != 1 || g.beta != 0.0 || g.ldc != g.n {
-                return Err(Error::Config("a fused GEMM epilogue needs one product, beta 0 and a contiguous C".into()));
-            }
-            same_len("GEMM epilogue output", mn, c.len())?;
-            for e in &extra {
-                same_len("GEMM epilogue matrix", mn, e.len())?;
-            }
-            self.on_device(&extra)?;
+        let e = self.epilogue_args(g, c.len(), &ep)?;
+        if e.e2_bf16 {
+            return Err(Error::Config("bf16 epilogue outputs need Ops::gemm_bf16".into()));
         }
+        let (kind, e0, e1, e2, p, seed, rope) = (e.kind, e.e0, e.e1, e.e2, e.p, e.seed, e.rope);
+        let null = KernelArg::Ptr(0);
         let splits = self.gemm_splits(g);
         if let Epilogue::Rope { tables, t } = &ep
             && !(g.bf16 && splits == 1 && TILE.is_multiple_of(2 * tables.half) && tables.half.is_multiple_of(4))
@@ -523,7 +602,7 @@ impl Ops {
             let Some(k) = &self.k.gemm_bf16 else {
                 return Err(Error::Config("bf16 GEMM needs compute capability 8.0 or newer".into()));
             };
-            &k[which]
+            &k.staged[which]
         } else {
             &self.k.gemm[which]
         };
@@ -547,6 +626,141 @@ impl Ops {
         let config = LaunchConfig { grid: [blocks, u32_of("batch", g.batch)?, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
         let args = [i(g.m), i(g.n), p.arg(), i(splits), c.arg(), i(g.ldc), l(g.stride_c), g.alpha.into(), g.beta.into()];
         self.k.gemm_reduce.launch(config, &[&args[..], &epi].concat())
+    }
+
+    /// Checks a fused epilogue against the product (`c_len` elements of C) and returns its
+    /// kernel arguments.
+    fn epilogue_args(&self, g: &Gemm, c_len: usize, ep: &Epilogue<'_>) -> Result<EpiArgs> {
+        let null = KernelArg::Ptr(0);
+        let plain = EpiArgs { kind: 0, e0: null, e1: null, e2: null, e2_bf16: false, p: 0.0, seed: 0, rope: (0, 0) };
+        let mut extra: Vec<&DeviceBuffer<f32>> = vec![];
+        let mut out: Option<&Output<'_>> = None;
+        let e = match ep {
+            Epilogue::Plain => return Ok(plain),
+            Epilogue::Rope { tables, t } => {
+                let hd = 2 * tables.half;
+                if *t == 0 || !g.m.is_multiple_of(*t) || !g.n.is_multiple_of(hd) || tables.positions < *t {
+                    return Err(Error::Config(format!("RoPE epilogue: {}×{} is not [b·{t}, heads·{hd}] within {} positions", g.m, g.n, tables.positions)));
+                }
+                self.on_device(&[&tables.cos, &tables.sin])?;
+                EpiArgs { kind: 4, e0: tables.cos.arg(), e1: tables.sin.arg(), rope: (*t, tables.half), ..plain }
+            }
+            Epilogue::Residual { x, p, seed } => {
+                if !(0.0..1.0).contains(p) {
+                    return Err(Error::Config(format!("dropout probability must be in [0, 1), got {p}")));
+                }
+                extra.push(x);
+                EpiArgs { kind: 1, e0: x.arg(), p: *p, seed: *seed, ..plain }
+            }
+            Epilogue::SwiGlu { gate, h } => {
+                extra.push(gate);
+                out = Some(h);
+                EpiArgs { kind: 2, e0: gate.arg(), e2: h.arg(), e2_bf16: h.is_bf16(), ..plain }
+            }
+            Epilogue::SwiGluBackward { gate, up, d_up } => {
+                extra.extend([*gate, *up]);
+                out = Some(d_up);
+                EpiArgs { kind: 3, e0: gate.arg(), e1: up.arg(), e2: d_up.arg(), e2_bf16: d_up.is_bf16(), ..plain }
+            }
+        };
+        let mn = g.m * g.n;
+        if g.batch != 1 || g.beta != 0.0 || g.ldc != g.n {
+            return Err(Error::Config("a fused GEMM epilogue needs one product, beta 0 and a contiguous C".into()));
+        }
+        same_len("GEMM epilogue output", mn, c_len)?;
+        for x in &extra {
+            same_len("GEMM epilogue matrix", mn, x.len())?;
+        }
+        self.on_device(&extra)?;
+        if let Some(o) = out {
+            same_len("GEMM epilogue matrix", mn, o.len())?;
+            if !o.is_on(&self.device) {
+                return Err(Error::Config("a buffer belongs to another device".into()));
+            }
+        }
+        Ok(e)
+    }
+
+    /// A product of bf16 matrices on the tensor cores (compute capability 8.0 or newer):
+    /// `C = alpha · op(A) · op(B) + beta · C` as described by `g` (its `bf16` flag is
+    /// ignored), with f32 sums and an `f32` or bf16 `C`, and an optional fused epilogue.
+    /// The operands are copied to shared memory with `cp.async` in a three-stage pipeline,
+    /// so the contiguous dimension of A and B as stored (`k`, or `m`/`n` when transposed),
+    /// their leading dimensions and batch strides must be multiples of 8. A bf16 C is only
+    /// written (`beta` 0). On the same (rounded) values an f32 C has the bits of
+    /// [`Ops::gemm_with`] with [`Gemm::bf16`]; fused epilogues and a bf16 C are written by one
+    /// pass without split-K.
+    ///
+    /// # Errors
+    /// As [`Ops::gemm_with`]; also `Error::Config` below compute capability 8.0, if a
+    /// dimension, leading dimension or stride is not a multiple of 8 as above, if a bf16 C
+    /// has `beta ≠ 0`, or a RoPE epilogue's head size does not divide 128 or its half is not
+    /// a multiple of 4.
+    pub fn gemm_bf16(&self, g: &Gemm, a: &DeviceBuffer<Bf16>, b: &DeviceBuffer<Bf16>, c: Output<'_>, ep: Epilogue<'_>) -> Result<()> {
+        let Some(k) = &self.k.gemm_bf16 else {
+            return Err(Error::Config("bf16 GEMM needs compute capability 8.0 or newer".into()));
+        };
+        let g = &Gemm { bf16: true, ..*g };
+        g.check(a.len(), b.len(), c.len())?;
+        if !(a.is_on(&self.device) && b.is_on(&self.device) && c.is_on(&self.device)) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        let a_cols = if g.trans_a { g.m } else { g.k };
+        let b_cols = if g.trans_b { g.k } else { g.n };
+        let strides = if g.batch > 1 { [g.stride_a, g.stride_b] } else { [0, 0] };
+        if ![a_cols, b_cols, g.lda, g.ldb, strides[0], strides[1]].iter().all(|v| v.is_multiple_of(8)) {
+            return Err(Error::Config(format!("gemm_bf16 {g:?}: rows, leading dimensions and strides of A and B must be multiples of 8")));
+        }
+        if c.is_bf16() && g.beta != 0.0 {
+            return Err(Error::Config("gemm_bf16: a bf16 C cannot be accumulated (beta must be 0)".into()));
+        }
+        let e = self.epilogue_args(g, c.len(), &ep)?;
+        if e.kind == 4 && !(TILE.is_multiple_of(2 * e.rope.1) && e.rope.1.is_multiple_of(4)) {
+            return Err(Error::Config(format!("gemm_bf16: a RoPE epilogue needs a head size dividing {TILE} and a multiple of 8")));
+        }
+        // fused epilogues and bf16 outputs are written by the product itself: no split-K
+        let splits = if e.kind != 0 || c.is_bf16() { 1 } else { self.gemm_splits(g) };
+        let rope_args = [u32_of("rope positions", e.rope.0).map(|v| KernelArg::I32(v as i32))?, KernelArg::I32(e.rope.1 as i32)];
+        let flags = KernelArg::I32(i32::from(c.is_bf16()) | (i32::from(e.e2_bf16) << 1));
+        let epi = [flags, KernelArg::I32(e.kind), e.e0, e.e1, e.e2, e.p.into(), (1.0 / (1.0 - e.p)).into(), e.seed.into(), rope_args[0], rope_args[1]];
+        let kernel = &k.cp[usize::from(g.trans_a) * 2 + usize::from(g.trans_b)];
+        let grid_xy = [u32_of("n tiles", g.n.div_ceil(TILE))?, u32_of("m tiles", g.m.div_ceil(TILE))?];
+        let i = |v: usize| KernelArg::I32(v as i32);
+        let l = |v: usize| KernelArg::I64(v as i64);
+        if splits == 1 {
+            let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch", g.batch)?], block: [THREADS, 1, 1], shared_bytes: 0 };
+            let args = [i(g.m), i(g.n), i(g.k), a.arg(), i(g.lda), b.arg(), i(g.ldb), c.arg(), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), g.beta.into(), i(1), i(g.k)];
+            return kernel.launch(config, &[&args[..], &epi].concat());
+        }
+        let chunk = g.k.div_ceil(splits).next_multiple_of(BK_BF16);
+        let mn = g.m * g.n;
+        let scratch = self.scratch(g.batch * splits * mn)?;
+        let p = scratch.as_ref().expect("allocated");
+        let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch × splits", g.batch * splits)?], block: [THREADS, 1, 1], shared_bytes: 0 };
+        let args = [i(g.m), i(g.n), i(g.k), a.arg(), i(g.lda), b.arg(), i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), 0.0f32.into(), i(splits), i(chunk)];
+        let null = KernelArg::Ptr(0);
+        let plain = [KernelArg::I32(0), KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0)];
+        kernel.launch(config, &[&args[..], &plain].concat())?;
+        let blocks = mn.div_ceil(THREADS as usize).min(self.device.info().multiprocessors as usize * 8) as u32;
+        let config = LaunchConfig { grid: [blocks, u32_of("batch", g.batch)?, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
+        let args = [i(g.m), i(g.n), p.arg(), i(splits), c.arg(), i(g.ldc), l(g.stride_c), g.alpha.into(), g.beta.into()];
+        self.k.gemm_reduce.launch(config, &[&args[..], &epi[1..]].concat())
+    }
+
+    /// `y = bf16(x)` (round to nearest even, as [`Bf16::from_f32`]).
+    ///
+    /// # Errors
+    /// `Error::Config` below compute capability 8.0, on a length mismatch or another
+    /// device; `Error::Driver` if the launch fails.
+    pub fn to_bf16(&self, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<Bf16>) -> Result<()> {
+        let Some(k) = &self.k.gemm_bf16 else {
+            return Err(Error::Config("bf16 conversion needs compute capability 8.0 or newer".into()));
+        };
+        same_len("to_bf16", x.len(), y.len())?;
+        if !(x.is_on(&self.device) && y.is_on(&self.device)) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        k.to_bf16.launch(self.elementwise(x.len()), &[x.arg(), y.arg(), KernelArg::I64(x.len() as i64)])
     }
 
     // ------------------------------------------------------------------ element-wise
@@ -627,19 +841,22 @@ impl Ops {
 
     /// Inverted dropout `y = mask · x / (1 − p)` with a counter-based mask: element `i` is
     /// dropped when `uniform(seed, i) < p`. Calling it on the output gradient with the same
-    /// seed is the backward pass. `p == 0` copies.
+    /// seed is the backward pass. `p == 0` copies. A [`Bf16`] `y` receives the values rounded
+    /// (with `p == 0`: `x` rounded to bf16).
     ///
     /// # Errors
     /// `Error::Config` unless `0 ≤ p < 1`, on a length mismatch or another device;
     /// `Error::Driver` if the launch fails.
-    pub fn dropout(&self, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, p: f32, seed: u64) -> Result<()> {
+    pub fn dropout<E: Activation>(&self, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<E>, p: f32, seed: u64) -> Result<()> {
         if !(0.0..1.0).contains(&p) {
             return Err(Error::Config(format!("dropout probability must be in [0, 1), got {p}")));
         }
         same_len("dropout", x.len(), y.len())?;
-        self.on_device(&[x, y])?;
+        self.on_device(&[x])?;
+        self.on_device(&[&*y])?;
         let args = [x.arg(), y.arg(), KernelArg::U64(x.len() as u64), p.into(), (1.0 / (1.0 - p)).into(), seed.into()];
-        self.k.dropout.launch(self.elementwise(x.len()), &args)
+        let kernel = if E::IS_BF16 { &self.k.dropout_bf16 } else { &self.k.dropout };
+        kernel.launch(self.elementwise(x.len()), &args)
     }
 
     /// [`Ops::dropout`] in place.
@@ -741,19 +958,21 @@ impl Ops {
     // ------------------------------------------------------------------ RMSNorm
 
     /// RMSNorm over rows of `w.len()`: `y = x · rstd · w`; `rstd` (one per row) is kept for
-    /// the backward pass.
+    /// the backward pass. A [`Bf16`] `y` receives the f32 values rounded.
     ///
     /// # Errors
     /// `Error::Config` if `x` is not whole rows, `y` or `rstd` have the wrong length, or a
     /// buffer is on another device; `Error::Driver` if the launch fails.
-    pub fn rms_norm(&self, x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rstd: &mut DeviceBuffer<f32>, eps: f32) -> Result<()> {
+    pub fn rms_norm<E: Activation>(&self, x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, y: &mut DeviceBuffer<E>, rstd: &mut DeviceBuffer<f32>, eps: f32) -> Result<()> {
         let d = w.len();
         let rows = rows_of("rms_norm", x.len(), d)?;
         same_len("rms_norm output", x.len(), y.len())?;
         same_len("rms_norm rstd", rows, rstd.len())?;
-        self.on_device(&[x, w, y, rstd])?;
+        self.on_device(&[x, w, rstd])?;
+        self.on_device(&[&*y])?;
         let args = [x.arg(), w.arg(), y.arg(), rstd.arg(), u32_of("d", d)?.into(), eps.into()];
-        self.k.rms_norm.launch(self.per_row(rows, d)?, &args)
+        let kernel = if E::IS_BF16 { &self.k.rms_norm_bf16 } else { &self.k.rms_norm };
+        kernel.launch(self.per_row(rows, d)?, &args)
     }
 
     /// Gradients of [`Ops::rms_norm`]: writes `dx` and adds the weight gradient to `dw`.
@@ -855,7 +1074,7 @@ impl Ops {
         self.k.flash.is_some()
     }
 
-    fn flash_check(&self, what: &str, bufs: &[&DeviceBuffer<f32>], stats: &[&DeviceBuffer<f32>], dims: [usize; 3], p: f32) -> Result<&[Kernel; 4]> {
+    fn flash_check<E: Activation>(&self, what: &str, bufs: &[&DeviceBuffer<E>], stats: &[&DeviceBuffer<f32>], dims: [usize; 3], p: f32) -> Result<&[Kernel]> {
         let Some(k) = &self.k.flash else {
             return Err(Error::Config(format!("{what} needs compute capability 8.0 or newer")));
         };
@@ -872,9 +1091,9 @@ impl Ops {
         for x in stats {
             same_len(what, b * h * t, x.len())?;
         }
-        let all: Vec<&DeviceBuffer<f32>> = bufs.iter().chain(stats).copied().collect();
-        self.on_device(&all)?;
-        Ok(k)
+        self.on_device(bufs)?;
+        self.on_device(stats)?;
+        Ok(if E::IS_BF16 { &k[4..] } else { &k[..4] })
     }
 
     /// Fused causal attention for heads of [`FLASH_HEAD_DIM`] (= 64) on the bf16 tensor
@@ -882,13 +1101,15 @@ impl Ops {
     /// the projections' layout `[b, t, h, 64]` (`dims = [b, t, h]`); `lse` (`[b·h, t]`)
     /// receives each row's log-sum-exp for the backward pass. The dropout mask is
     /// [`Ops::dropout`]'s on the `[b·h, t, t]` probabilities with `seed`, as in the unfused
-    /// attention.
+    /// attention. The tensors are all `f32` (rounded to bf16 as they are staged) or all
+    /// [`Bf16`] (copied as they are, `o` rounded): on the same values both give the same
+    /// sums, and the same `lse`.
     ///
     /// # Errors
     /// `Error::Config` below compute capability 8.0, unless `0 ≤ p < 1`, on a length
     /// mismatch or another device; `Error::Driver` if the launch fails.
     #[allow(clippy::too_many_arguments)]
-    pub fn flash_attention(&self, q: &DeviceBuffer<f32>, k: &DeviceBuffer<f32>, v: &DeviceBuffer<f32>, o: &mut DeviceBuffer<f32>, lse: &mut DeviceBuffer<f32>, dims: [usize; 3], scale: f32, p: f32, seed: u64) -> Result<()> {
+    pub fn flash_attention<E: Activation>(&self, q: &DeviceBuffer<E>, k: &DeviceBuffer<E>, v: &DeviceBuffer<E>, o: &mut DeviceBuffer<E>, lse: &mut DeviceBuffer<f32>, dims: [usize; 3], scale: f32, p: f32, seed: u64) -> Result<()> {
         let kernels = self.flash_check("flash_attention", &[q, k, v, o], &[lse], dims, p)?;
         let [b, t, h] = dims;
         let config = LaunchConfig { grid: [u32_of("query tiles", t.div_ceil(64))?, u32_of("heads", b * h)?, 1], block: [128, 1, 1], shared_bytes: 0 };
@@ -900,22 +1121,23 @@ impl Ops {
     /// (`dq`, `dk`, `dv`, layout `[b, t, h, 64]`) are overwritten; `delta` (`[b·h, t]`) is
     /// scratch. With `rope`, `dq` and `dk` are rotated back by the inverse RoPE (positions
     /// from 0) as they are written: the gradients of the projections before the rotation,
-    /// with the bits of a separate inverse [`Ops::rope`].
+    /// with the bits of a separate inverse [`Ops::rope`]. [`Bf16`] tensors as in
+    /// [`Ops::flash_attention`]: the gradients are the f32 kernel's, rounded.
     ///
     /// # Errors
     /// As [`Ops::flash_attention`]; also `Error::Config` if the RoPE tables are not for
     /// head size 64 or cover fewer than `t` positions.
     #[allow(clippy::too_many_arguments)]
-    pub fn flash_attention_backward(
+    pub fn flash_attention_backward<E: Activation>(
         &self,
-        q: &DeviceBuffer<f32>,
-        k: &DeviceBuffer<f32>,
-        v: &DeviceBuffer<f32>,
-        o: &DeviceBuffer<f32>,
-        d_o: &DeviceBuffer<f32>,
+        q: &DeviceBuffer<E>,
+        k: &DeviceBuffer<E>,
+        v: &DeviceBuffer<E>,
+        o: &DeviceBuffer<E>,
+        d_o: &DeviceBuffer<E>,
         lse: &DeviceBuffer<f32>,
         delta: &mut DeviceBuffer<f32>,
-        grads: [&mut DeviceBuffer<f32>; 3],
+        grads: [&mut DeviceBuffer<E>; 3],
         dims: [usize; 3],
         scale: f32,
         p: f32,
@@ -979,19 +1201,22 @@ impl Ops {
 
     /// Cross-entropy of `logits: [n, v]` against `targets`: writes each row's loss to
     /// `losses` and replaces the logits by their gradient `(softmax − onehot) · grad_scale`
-    /// (`1 / n` for a mean loss).
+    /// (`1 / n` for a mean loss). [`Bf16`] logits are read exactly, the arithmetic is f32
+    /// and the gradient is rounded to bf16.
     ///
     /// # Errors
     /// `Error::Config` if the shapes do not match (`v` must be the targets' vocabulary) or
     /// a buffer is on another device; `Error::Driver` if the launch fails.
-    pub fn cross_entropy(&self, logits: &mut DeviceBuffer<f32>, targets: &Tokens, losses: &mut DeviceBuffer<f32>, grad_scale: f32) -> Result<()> {
+    pub fn cross_entropy<E: Activation>(&self, logits: &mut DeviceBuffer<E>, targets: &Tokens, losses: &mut DeviceBuffer<f32>, grad_scale: f32) -> Result<()> {
         let v = targets.vocab;
         same_len("cross_entropy logits", targets.len() * v, logits.len())?;
         same_len("cross_entropy losses", targets.len(), losses.len())?;
-        self.on_device(&[logits, losses])?;
+        self.on_device(&[&*logits])?;
+        self.on_device(&[&*losses])?;
         self.on_device(&[&targets.ids])?;
         let config = LaunchConfig { grid: [u32_of("rows", targets.len())?, 1, 1], block: [256, 1, 1], shared_bytes: 0 };
-        self.k.cross_entropy.launch(config, &[logits.arg(), targets.ids.arg(), losses.arg(), u32_of("v", v)?.into(), grad_scale.into()])
+        let kernel = if E::IS_BF16 { &self.k.cross_entropy_bf16 } else { &self.k.cross_entropy };
+        kernel.launch(config, &[logits.arg(), targets.ids.arg(), losses.arg(), u32_of("v", v)?.into(), grad_scale.into()])
     }
 
     // ------------------------------------------------------------------ optimiser

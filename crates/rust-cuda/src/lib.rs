@@ -36,6 +36,13 @@
 //! host memory while the backward pass runs ([`train::train_data_parallel`],
 //! `rustgpt-gpu train --device 0,1`).
 //!
+//! v0.8.0 (stage G7) stores activations in bf16: [`Ops::gemm_bf16`] multiplies [`Bf16`]
+//! matrices whose tiles are copied with `cp.async` in a three-stage pipeline (f32 or bf16
+//! output, the same epilogues), and RMSNorm, dropout, cross-entropy and the fused attention
+//! read and write bf16 tensors ([`Activation`]). [`GpuModel`] keeps every product operand in
+//! bf16 ([`GpuModel::uses_bf16_activations`]); the residual stream, weights, gradients and
+//! optimiser stay f32.
+//!
 //! ```no_run
 //! use rust_cuda::{Device, LaunchConfig};
 //! let dev = Device::new(0)?;
@@ -73,9 +80,9 @@ pub mod cli;
 
 pub use buffer::DeviceBuffer;
 pub use device::{Device, DeviceInfo, Event};
-pub use driver::DeviceCopy;
+pub use driver::{Bf16, DeviceCopy};
 pub use error::{Error, Result};
 pub use kernel::{Kernel, KernelArg, LaunchConfig, Module};
 pub use model::GpuModel;
 pub use parallel::{DataParallel, MicroBatch};
-pub use ops::{AdamWStep, Epilogue, Gemm, Ops, RopeTables, Tokens, FLASH_HEAD_DIM};
+pub use ops::{Activation, AdamWStep, Epilogue, Gemm, Ops, Output, RopeTables, Tokens, FLASH_HEAD_DIM};

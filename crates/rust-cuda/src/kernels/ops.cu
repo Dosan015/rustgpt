@@ -110,6 +110,13 @@ extern "C" __global__ void dropout(const float* x, float* y, u64 n, float p, flo
     }
 }
 
+// dropout's values rounded to bf16 (p = 0, keep_scale = 1: only the rounding).
+extern "C" __global__ void dropout_bf16(const float* __restrict__ x, u16* __restrict__ y, u64 n, float p, float keep_scale, u64 seed) {
+    GRID_LOOP(i, n) {
+        y[i] = bf16_rn(dropped(seed, p, i) ? 0.0f : x[i] * keep_scale);
+    }
+}
+
 // ---------------------------------------------------------------- embedding
 
 // out[r, :] = table[ids[r], :]
@@ -139,16 +146,29 @@ extern "C" __global__ void embedding_backward(const float* __restrict__ dout, co
 
 // y = x · rstd · w per row, rstd = 1 / sqrt(mean(x²) + eps). Float sums in a fixed
 // order (the CPU sums in f64; the difference is rounding).
-extern "C" __global__ void rms_norm(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
-                                    float* __restrict__ rstd_out, unsigned d, float eps) {
+__device__ __forceinline__ void put(float* y, u64 i, float v) { y[i] = v; }
+__device__ __forceinline__ void put(u16* y, u64 i, float v) { y[i] = bf16_rn(v); }
+
+template <typename E>
+__device__ __forceinline__ void rms_norm_t(const float* __restrict__ x, const float* __restrict__ w, E* __restrict__ y,
+                                           float* __restrict__ rstd_out, unsigned d, float eps) {
     const float* row = x + (u64)blockIdx.x * d;
-    float* out = y + (u64)blockIdx.x * d;
+    E* out = y + (u64)blockIdx.x * d;
     float ss = 0.0f;
     for (unsigned j = threadIdx.x; j < d; j += blockDim.x) ss = fmaf(row[j], row[j], ss);
     ss = block_sum_f(ss);
     float rstd = rsqrtf(ss / d + eps);
-    for (unsigned j = threadIdx.x; j < d; j += blockDim.x) out[j] = row[j] * rstd * w[j];
+    for (unsigned j = threadIdx.x; j < d; j += blockDim.x) put(out, j, row[j] * rstd * w[j]);
     if (threadIdx.x == 0) rstd_out[blockIdx.x] = rstd;
+}
+
+extern "C" __global__ void rms_norm(const float* x, const float* w, float* y, float* rstd_out, unsigned d, float eps) {
+    rms_norm_t(x, w, y, rstd_out, d, eps);
+}
+
+// rms_norm with the output rounded to bf16 (the f32 kernel's values, rounded).
+extern "C" __global__ void rms_norm_bf16(const float* x, const float* w, u16* y, float* rstd_out, unsigned d, float eps) {
+    rms_norm_t(x, w, y, rstd_out, d, eps);
 }
 
 // dx = rstd · (dy·w − x̂ · mean(dy·w·x̂)), x̂ = x · rstd (accumulate: dx += that, as the
@@ -263,24 +283,37 @@ extern "C" __global__ void softmax_backward(const float* __restrict__ p, float* 
 
 // Per row of logits [N, V]: loss[r] = logsumexp(x) − x[target]; then the logits are
 // replaced by their gradient (softmax − onehot) · grad_scale.
-extern "C" __global__ void cross_entropy(float* logits, const unsigned* __restrict__ targets, float* __restrict__ loss, unsigned V,
-                                         float grad_scale) {
+__device__ __forceinline__ float get(const float* x, u64 i) { return x[i]; }
+__device__ __forceinline__ float get(const u16* x, u64 i) { return bf16_f(x[i]); }
+
+template <typename E>
+__device__ __forceinline__ void cross_entropy_t(E* logits, const unsigned* __restrict__ targets, float* __restrict__ loss, unsigned V,
+                                                float grad_scale) {
     u64 base = (u64)blockIdx.x * V;
-    float* x = logits + base;
+    E* x = logits + base;
     float m = NEG_INF;
-    for (unsigned j = threadIdx.x; j < V; j += blockDim.x) m = fmaxf(m, x[j]);
+    for (unsigned j = threadIdx.x; j < V; j += blockDim.x) m = fmaxf(m, get(x, j));
     m = block_max(m);
     float sum = 0.0f;
-    for (unsigned j = threadIdx.x; j < V; j += blockDim.x) sum += expf(x[j] - m);
+    for (unsigned j = threadIdx.x; j < V; j += blockDim.x) sum += expf(get(x, j) - m);
     sum = block_sum_f(sum);
     unsigned t = targets[blockIdx.x];
     float lse = m + logf(sum);
-    if (threadIdx.x == 0) loss[blockIdx.x] = lse - x[t];
+    if (threadIdx.x == 0) loss[blockIdx.x] = lse - get(x, t);
     __syncthreads();  // x[t] is read above before it is overwritten below
     for (unsigned j = threadIdx.x; j < V; j += blockDim.x) {
-        float p = expf(x[j] - lse);
-        x[j] = (j == t ? p - 1.0f : p) * grad_scale;
+        float p = expf(get(x, j) - lse);
+        put(x, j, (j == t ? p - 1.0f : p) * grad_scale);
     }
+}
+
+extern "C" __global__ void cross_entropy(float* logits, const unsigned* targets, float* loss, unsigned V, float grad_scale) {
+    cross_entropy_t(logits, targets, loss, V, grad_scale);
+}
+
+// cross_entropy on bf16 logits (f32 arithmetic), the gradient rounded to bf16 in place.
+extern "C" __global__ void cross_entropy_bf16(u16* logits, const unsigned* targets, float* loss, unsigned V, float grad_scale) {
+    cross_entropy_t(logits, targets, loss, V, grad_scale);
 }
 
 // ---------------------------------------------------------------- optimiser

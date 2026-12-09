@@ -1,0 +1,316 @@
+//! The bf16 path (stage G7): bf16 operands copied with cp.async (`Ops::gemm_bf16`) and bf16
+//! activations (RMSNorm, dropout, cross-entropy, fused attention). Each bf16 kernel computes
+//! what its f32 counterpart computes on the same rounded inputs, so the results are checked
+//! bit for bit: f32 outputs equal the f32 kernel's, bf16 outputs equal its values rounded.
+//! Without CUDA (or below compute capability 8.0) the tests skip, unless
+//! `RUST_CUDA_REQUIRED=1`.
+
+use rust_cuda::{Bf16, Device, DeviceBuffer, Epilogue, Error, Gemm, Ops, Output};
+use rust_grad::nn::Rope;
+use rust_math::Rng;
+use std::sync::OnceLock;
+
+/// Kernels on a device with bf16 tensor cores, or `None` (skipped).
+fn ops() -> Option<Ops> {
+    let skip = |msg: String| {
+        if std::env::var("RUST_CUDA_REQUIRED").as_deref() == Ok("1") {
+            panic!("{msg}");
+        }
+        static ONCE: OnceLock<()> = OnceLock::new();
+        ONCE.get_or_init(|| eprintln!("skipped: {msg}"));
+        None
+    };
+    match Device::new(0) {
+        Ok(d) if d.info().compute_capability.0 >= 8 => Some(Ops::new(&d).unwrap()),
+        Ok(d) => {
+            // below 8.0 the bf16 entry points refuse
+            let ops = Ops::new(&d).unwrap();
+            let x = d.alloc::<f32>(8).unwrap();
+            let mut y = d.alloc::<Bf16>(8).unwrap();
+            assert!(matches!(ops.to_bf16(&x, &mut y), Err(Error::Config(_))));
+            None
+        }
+        Err(Error::Unavailable(msg)) => skip(msg),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn rand(n: usize, seed: u64) -> Vec<f32> {
+    let mut rng = Rng::new(seed);
+    (0..n).map(|_| rng.uniform(-1.0f32, 1.0).unwrap()).collect()
+}
+
+fn to16(x: &[f32]) -> Vec<Bf16> {
+    x.iter().map(|&v| Bf16::from_f32(v)).collect()
+}
+
+/// `x` rounded to bf16, as f32 values.
+fn rounded(x: &[f32]) -> Vec<f32> {
+    x.iter().map(|&v| Bf16::from_f32(v).to_f32()).collect()
+}
+
+fn bits(x: &[f32]) -> Vec<u32> {
+    x.iter().map(|v| v.to_bits()).collect()
+}
+
+fn down16(x: &DeviceBuffer<Bf16>) -> Vec<f32> {
+    x.download().unwrap().iter().map(|v| v.to_f32()).collect()
+}
+
+#[test]
+fn bf16_conversion_rounds_to_nearest_even() {
+    let cases = [
+        (1.0f32, 0x3f80u16),
+        (f32::from_bits(0x3f80_8000), 0x3f80), // tie, even stays
+        (f32::from_bits(0x3f81_8000), 0x3f82), // tie, odd rounds up
+        (f32::from_bits(0x3f80_8001), 0x3f81),
+        (-2.5, 0xc020),
+        (f32::INFINITY, 0x7f80),
+        (f32::NEG_INFINITY, 0xff80),
+        (f32::MAX, 0x7f80), // rounds to infinity
+        (0.0, 0),
+        (-0.0, 0x8000),
+    ];
+    for (x, b) in cases {
+        assert_eq!(Bf16::from_f32(x), Bf16(b), "{x:e}");
+    }
+    assert!(Bf16::from_f32(f32::NAN).to_f32().is_nan());
+    assert_eq!(Bf16(0x3f80).to_f32(), 1.0);
+
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    let mut x = rand(10_000, 1);
+    x.extend(cases.iter().map(|c| c.0));
+    x.push(f32::from_bits(1)); // subnormal
+    let xd = dev.upload(&x).unwrap();
+    let mut y = dev.alloc::<Bf16>(x.len()).unwrap();
+    ops.to_bf16(&xd, &mut y).unwrap();
+    assert_eq!(y.download().unwrap(), to16(&x));
+    // dropout without dropout is the same rounding (portable C, not the cvt instruction)
+    let mut z = dev.alloc::<Bf16>(x.len()).unwrap();
+    ops.dropout(&xd, &mut z, 0.0, 9).unwrap();
+    assert_eq!(z.download().unwrap(), to16(&x));
+    let mut short = dev.alloc::<Bf16>(3).unwrap();
+    assert!(matches!(ops.to_bf16(&xd, &mut short), Err(Error::Config(_))));
+}
+
+/// The staged kernel on f32 inputs that are already bf16 values, against `gemm_bf16` on
+/// the same values stored as bf16: an f32 C bit for bit, a bf16 C rounded from it (a bf16 C
+/// is written by one unsplit pass, so after split-K only to within rounding).
+fn check_operands(ops: &Ops, g: Gemm, seed: u64) {
+    let dev = ops.device();
+    let (ar, ac) = if g.trans_a { (g.k, g.m) } else { (g.m, g.k) };
+    let (br, bc) = if g.trans_b { (g.n, g.k) } else { (g.k, g.n) };
+    let a_len = (g.batch - 1) * g.stride_a + (ar - 1) * g.lda + ac;
+    let b_len = (g.batch - 1) * g.stride_b + (br - 1) * g.ldb + bc;
+    let c_len = (g.batch - 1) * g.stride_c + (g.m - 1) * g.ldc + g.n;
+    let (a, b, c0) = (rand(a_len, seed), rand(b_len, seed + 1), rand(c_len, seed + 2));
+    let (a16, b16) = (dev.upload(&to16(&a)).unwrap(), dev.upload(&to16(&b)).unwrap());
+    let (ar32, br32) = (dev.upload(&rounded(&a)).unwrap(), dev.upload(&rounded(&b)).unwrap());
+    let mut staged = dev.upload(&c0).unwrap();
+    ops.gemm(&g.bf16(), &ar32, &br32, &mut staged).unwrap();
+    let staged = staged.download().unwrap();
+    let mut cp = dev.upload(&c0).unwrap();
+    ops.gemm_bf16(&g, &a16, &b16, (&mut cp).into(), Epilogue::Plain).unwrap();
+    assert_eq!(bits(&cp.download().unwrap()), bits(&staged), "{g:?}");
+    if g.beta == 0.0 {
+        let mut c16 = dev.alloc::<Bf16>(c_len).unwrap();
+        ops.gemm_bf16(&g, &a16, &b16, (&mut c16).into(), Epilogue::Plain).unwrap();
+        let got = c16.download().unwrap();
+        let split = ops.gemm_splits(&g.bf16()) > 1;
+        // only the elements of C; the gaps between rows and matrices are not written
+        for p in 0..g.batch {
+            for i in 0..g.m {
+                let at = p * g.stride_c + i * g.ldc;
+                if split {
+                    for (x, y) in got[at..at + g.n].iter().zip(&staged[at..at + g.n]) {
+                        assert!((x.to_f32() - y).abs() <= 1e-2 * y.abs().max(1.0), "{g:?} bf16 C after split-K");
+                    }
+                } else {
+                    assert_eq!(got[at..at + g.n], to16(&staged[at..at + g.n])[..], "{g:?} bf16 C");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bf16_operand_gemm_gives_the_bits_of_the_staged_kernel() {
+    let Some(ops) = ops() else { return };
+    let mut seed = 1;
+    // partial tiles in m and n, K steps of 32 with a partial last one, exact tiles
+    for (m, n, k) in [(8, 8, 8), (136, 80, 40), (200, 264, 72), (256, 256, 64), (24, 512, 8)] {
+        for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut g = Gemm::new(m, n, k);
+            if ta {
+                g = g.trans_a();
+            }
+            if tb {
+                g = g.trans_b();
+            }
+            check_operands(&ops, g, seed);
+            check_operands(&ops, g.batched(3).scale(0.5, -1.5), seed + 10);
+            seed += 100;
+        }
+    }
+    // leading dimensions and strides (multiples of 8), a shared operand, odd ldc, split-K
+    check_operands(&ops, Gemm::new(40, 24, 16).leading(24, 40, 27), 1);
+    check_operands(&ops, Gemm::new(40, 24, 16).trans_a().trans_b().leading(48, 32, 30), 2);
+    check_operands(&ops, Gemm::new(16, 8, 32).batched(4).strides(16 * 32, 0, 16 * 8 + 5), 3);
+    let g = Gemm::new(64, 96, 4104).trans_a();
+    assert!(ops.gemm_splits(&g.bf16()) > 1);
+    check_operands(&ops, g.accumulate(), 8);
+    check_operands(&ops, g, 9);
+}
+
+#[test]
+fn bf16_operand_epilogues_give_the_bits_of_the_staged_ones() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    // fused epilogues run unsplit: shapes whose staged product is not split
+    for &(m, n, k) in &[(200, 336, 72), (256, 256, 64), (128, 64, 504)] {
+        let g = Gemm::new(m, n, k);
+        let case = format!("{m}×{n}×{k}");
+        assert_eq!(ops.gemm_splits(&g.bf16()), 1, "{case}");
+        let (a, b) = (rounded(&rand(m * k, 1)), rounded(&rand(k * n, 2)));
+        let (a32, b32) = (dev.upload(&a).unwrap(), dev.upload(&b).unwrap());
+        let (a16, b16) = (dev.upload(&to16(&a)).unwrap(), dev.upload(&to16(&b)).unwrap());
+        let gate: Vec<f32> = rand(m * n, 4).iter().map(|v| v * 6.0).collect();
+        let (x, gate, up) = (dev.upload(&rand(m * n, 3)).unwrap(), dev.upload(&gate).unwrap(), dev.upload(&rand(m * n, 5)).unwrap());
+        let z32 = || dev.alloc::<f32>(m * n).unwrap();
+        let z16 = || dev.alloc::<Bf16>(m * n).unwrap();
+        for p in [0.0, 0.3] {
+            let (mut want, mut got, mut got16) = (z32(), z32(), z16());
+            ops.gemm_with(&g.bf16(), &a32, &b32, &mut want, Epilogue::Residual { x: &x, p, seed: 77 }).unwrap();
+            ops.gemm_bf16(&g, &a16, &b16, (&mut got).into(), Epilogue::Residual { x: &x, p, seed: 77 }).unwrap();
+            ops.gemm_bf16(&g, &a16, &b16, (&mut got16).into(), Epilogue::Residual { x: &x, p, seed: 77 }).unwrap();
+            let want = want.download().unwrap();
+            assert_eq!(bits(&got.download().unwrap()), bits(&want), "residual p {p}, {case}");
+            assert_eq!(got16.download().unwrap(), to16(&want), "bf16 residual p {p}, {case}");
+        }
+        let (mut u, mut h) = (z32(), z32());
+        ops.gemm_with(&g.bf16(), &a32, &b32, &mut u, Epilogue::SwiGlu { gate: &gate, h: (&mut h).into() }).unwrap();
+        let (mut u2, mut h2) = (z32(), z16());
+        ops.gemm_bf16(&g, &a16, &b16, (&mut u2).into(), Epilogue::SwiGlu { gate: &gate, h: (&mut h2).into() }).unwrap();
+        assert_eq!(bits(&u2.download().unwrap()), bits(&u.download().unwrap()), "SwiGLU product, {case}");
+        assert_eq!(h2.download().unwrap(), to16(&h.download().unwrap()), "SwiGLU, {case}");
+        let (mut dg, mut du) = (z32(), z32());
+        ops.gemm_with(&g.bf16(), &a32, &b32, &mut dg, Epilogue::SwiGluBackward { gate: &gate, up: &up, d_up: (&mut du).into() }).unwrap();
+        let (mut dg2, mut du2) = (z16(), z16());
+        ops.gemm_bf16(&g, &a16, &b16, (&mut dg2).into(), Epilogue::SwiGluBackward { gate: &gate, up: &up, d_up: (&mut du2).into() }).unwrap();
+        assert_eq!(dg2.download().unwrap(), to16(&dg.download().unwrap()), "SwiGLU backward d(gate), {case}");
+        assert_eq!(du2.download().unwrap(), to16(&du.download().unwrap()), "SwiGLU backward d(up), {case}");
+    }
+    // RoPE: heads of 64 and 32 inside the 128-column tiles, f32 and bf16 outputs
+    for &(b, t, heads, hd, k) in &[(2, 70, 3, 64, 40), (1, 130, 4, 32, 64), (1, 64, 1, 64, 256)] {
+        let (m, n) = (b * t, heads * hd);
+        let rope = Rope::<f32>::new(hd, t + 1, 10_000.0).unwrap();
+        let tables = ops.rope_tables(rope.cos().as_slice(), rope.sin().as_slice(), hd / 2).unwrap();
+        let (a, w) = (rounded(&rand(m * k, 1)), rounded(&rand(k * n, 2)));
+        let (a16, w16) = (dev.upload(&to16(&a)).unwrap(), dev.upload(&to16(&w)).unwrap());
+        let mut want = dev.alloc::<f32>(m * n).unwrap();
+        ops.gemm(&Gemm::new(m, n, k).bf16(), &dev.upload(&a).unwrap(), &dev.upload(&w).unwrap(), &mut want).unwrap();
+        ops.rope(&mut want, &tables, [b, t, heads, hd], 0, false).unwrap();
+        let want = want.download().unwrap();
+        let (mut got, mut got16) = (dev.alloc::<f32>(m * n).unwrap(), dev.alloc::<Bf16>(m * n).unwrap());
+        ops.gemm_bf16(&Gemm::new(m, n, k), &a16, &w16, (&mut got).into(), Epilogue::Rope { tables: &tables, t }).unwrap();
+        ops.gemm_bf16(&Gemm::new(m, n, k), &a16, &w16, (&mut got16).into(), Epilogue::Rope { tables: &tables, t }).unwrap();
+        assert_eq!(bits(&got.download().unwrap()), bits(&want), "RoPE [{b}, {t}, {heads}, {hd}]");
+        assert_eq!(got16.download().unwrap(), to16(&want), "bf16 RoPE [{b}, {t}, {heads}, {hd}]");
+    }
+}
+
+#[test]
+fn bf16_operand_gemm_rejects_bad_arguments() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    let a = dev.alloc::<Bf16>(1024).unwrap();
+    let mut c = dev.alloc::<f32>(1024).unwrap();
+    let mut c16 = dev.alloc::<Bf16>(1024).unwrap();
+    let bad = |g: Gemm, c: Output<'_>, ep| matches!(ops.gemm_bf16(&g, &a, &a, c, ep), Err(Error::Config(_)));
+    assert!(bad(Gemm::new(8, 8, 12), (&mut c).into(), Epilogue::Plain)); // k: rows of A
+    assert!(bad(Gemm::new(8, 12, 8), (&mut c).into(), Epilogue::Plain)); // n: rows of B
+    assert!(bad(Gemm::new(12, 8, 8).trans_a(), (&mut c).into(), Epilogue::Plain)); // m: rows of Aᵀ
+    assert!(bad(Gemm::new(8, 8, 8).leading(12, 8, 8), (&mut c).into(), Epilogue::Plain));
+    assert!(bad(Gemm::new(8, 8, 8).batched(2).strides(68, 64, 64), (&mut c).into(), Epilogue::Plain));
+    assert!(bad(Gemm::new(8, 8, 8).accumulate(), (&mut c16).into(), Epilogue::Plain)); // bf16 C with beta
+    assert!(bad(Gemm::new(8, 8, 256), (&mut c).into(), Epilogue::Plain)); // A too short
+    let rope = Rope::<f32>::new(48, 8, 10_000.0).unwrap();
+    let tables = ops.rope_tables(rope.cos().as_slice(), rope.sin().as_slice(), 24).unwrap();
+    assert!(bad(Gemm::new(8, 48, 8), (&mut c).into(), Epilogue::Rope { tables: &tables, t: 8 })); // 128 % 48 ≠ 0
+    ops.gemm_bf16(&Gemm::new(8, 8, 8).accumulate(), &a, &a, (&mut c).into(), Epilogue::Plain).unwrap();
+    ops.gemm_bf16(&Gemm::new(32, 32, 32), &a, &a, (&mut c16).into(), Epilogue::Plain).unwrap();
+}
+
+#[test]
+fn bf16_norm_dropout_and_loss_round_the_f32_results() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    let (rows, d) = (37, 200);
+    let x = dev.upload(&rand(rows * d, 1)).unwrap();
+    let w = dev.upload(&rand(d, 2)).unwrap();
+    let (mut y, mut rstd) = (dev.alloc::<f32>(rows * d).unwrap(), dev.alloc::<f32>(rows).unwrap());
+    ops.rms_norm(&x, &w, &mut y, &mut rstd, 1e-5).unwrap();
+    let (mut y16, mut rstd16) = (dev.alloc::<Bf16>(rows * d).unwrap(), dev.alloc::<f32>(rows).unwrap());
+    ops.rms_norm(&x, &w, &mut y16, &mut rstd16, 1e-5).unwrap();
+    assert_eq!(y16.download().unwrap(), to16(&y.download().unwrap()));
+    assert_eq!(bits(&rstd16.download().unwrap()), bits(&rstd.download().unwrap()));
+
+    let mut dropped = dev.alloc::<f32>(rows * d).unwrap();
+    ops.dropout(&x, &mut dropped, 0.3, 5).unwrap();
+    let mut dropped16 = dev.alloc::<Bf16>(rows * d).unwrap();
+    ops.dropout(&x, &mut dropped16, 0.3, 5).unwrap();
+    assert_eq!(dropped16.download().unwrap(), to16(&dropped.download().unwrap()));
+
+    // cross-entropy on bf16 logits: the f32 kernel's losses on the same values, gradients rounded
+    let v = 1000;
+    let logits: Vec<f32> = rounded(&rand(rows * v, 3).iter().map(|x| x * 8.0).collect::<Vec<_>>());
+    let ids: Vec<usize> = (0..rows).map(|i| (i * 37) % v).collect();
+    let targets = ops.tokens(&ids, v).unwrap();
+    let mut l32 = dev.upload(&logits).unwrap();
+    let mut l16 = dev.upload(&to16(&logits)).unwrap();
+    let (mut loss32, mut loss16) = (dev.alloc::<f32>(rows).unwrap(), dev.alloc::<f32>(rows).unwrap());
+    ops.cross_entropy(&mut l32, &targets, &mut loss32, 0.25).unwrap();
+    ops.cross_entropy(&mut l16, &targets, &mut loss16, 0.25).unwrap();
+    assert_eq!(bits(&loss16.download().unwrap()), bits(&loss32.download().unwrap()));
+    assert_eq!(l16.download().unwrap(), to16(&l32.download().unwrap()));
+}
+
+#[test]
+fn bf16_flash_attention_gives_the_rounded_bits_of_the_f32_kernels() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    let hd = rust_cuda::FLASH_HEAD_DIM;
+    for ([b, t, h], p, seed) in [([1, 150, 3], 0.0f32, 1u64), ([2, 65, 2], 0.1, 9)] {
+        let n = b * t * h * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let (q, k, v, d_o) = (rounded(&rand(n, seed)), rounded(&rand(n, seed + 1)), rounded(&rand(n, seed + 2)), rounded(&rand(n, seed + 3)));
+        let up32 = |x: &[f32]| dev.upload(x).unwrap();
+        let up16 = |x: &[f32]| dev.upload(&to16(x)).unwrap();
+        let (q32, k32, v32) = (up32(&q), up32(&k), up32(&v));
+        let (q16, k16, v16) = (up16(&q), up16(&k), up16(&v));
+        let (mut o32, mut lse32) = (dev.alloc::<f32>(n).unwrap(), dev.alloc::<f32>(b * h * t).unwrap());
+        ops.flash_attention(&q32, &k32, &v32, &mut o32, &mut lse32, [b, t, h], scale, p, seed).unwrap();
+        let (mut o16, mut lse16) = (dev.alloc::<Bf16>(n).unwrap(), dev.alloc::<f32>(b * h * t).unwrap());
+        ops.flash_attention(&q16, &k16, &v16, &mut o16, &mut lse16, [b, t, h], scale, p, seed).unwrap();
+        let o = o32.download().unwrap();
+        assert_eq!(o16.download().unwrap(), to16(&o), "o {:?}", [b, t, h]);
+        assert_eq!(bits(&lse16.download().unwrap()), bits(&lse32.download().unwrap()), "lse");
+
+        // the backward pass reads the rounded output, as the bf16 path stores it
+        let o_r = up32(&rounded(&o));
+        let rope = Rope::<f32>::new(hd, t, 10_000.0).unwrap();
+        let tables = ops.rope_tables(rope.cos().as_slice(), rope.sin().as_slice(), hd / 2).unwrap();
+        let mut delta = dev.alloc::<f32>(b * h * t).unwrap();
+        let (mut dq, mut dk, mut dv) = (dev.alloc::<f32>(n).unwrap(), dev.alloc::<f32>(n).unwrap(), dev.alloc::<f32>(n).unwrap());
+        ops.flash_attention_backward(&q32, &k32, &v32, &o_r, &up32(&d_o), &lse32, &mut delta, [&mut dq, &mut dk, &mut dv], [b, t, h], scale, p, seed, Some(&tables)).unwrap();
+        let (mut dq16, mut dk16, mut dv16) = (dev.alloc::<Bf16>(n).unwrap(), dev.alloc::<Bf16>(n).unwrap(), dev.alloc::<Bf16>(n).unwrap());
+        ops.flash_attention_backward(&q16, &k16, &v16, &o16, &up16(&d_o), &lse16, &mut delta, [&mut dq16, &mut dk16, &mut dv16], [b, t, h], scale, p, seed, Some(&tables)).unwrap();
+        assert_eq!(dq16.download().unwrap(), to16(&dq.download().unwrap()), "dq");
+        assert_eq!(dk16.download().unwrap(), to16(&dk.download().unwrap()), "dk");
+        assert_eq!(dv16.download().unwrap(), to16(&dv.download().unwrap()), "dv");
+        // and the values are those of the f32 tensors (within bf16 rounding)
+        let max_err = down16(&dv16).iter().zip(dv.download().unwrap()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-2, "dv rounding {max_err}");
+    }
+}

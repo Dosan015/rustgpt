@@ -9,9 +9,15 @@
 //!
 //! Dropout uses the GPU's counter-based masks, not the CPU generator: with dropout the
 //! two models differ (each is correct), without it they agree to rounding.
+//!
+//! With bf16 products and the fused attention (G7, [`GpuModel::uses_bf16_activations`]) the
+//! activations that feed matrix products are stored in bf16 and multiplied against bf16
+//! copies of the weights (rounded again whenever the parameters change); the residual
+//! stream, the parameters, their gradients and the optimiser stay f32.
 
 use crate::buffer::DeviceBuffer;
 use crate::device::Device;
+use crate::driver::Bf16;
 use crate::error::{Error, Result};
 use crate::ops::{Epilogue, Gemm, Ops, RopeTables, Tokens};
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition, ROPE_THETA};
@@ -22,6 +28,7 @@ use rust_math::Tensor;
 const RMS_EPS: f32 = 1e-5;
 
 type Buf = DeviceBuffer<f32>;
+type B16 = DeviceBuffer<Bf16>;
 
 /// Parameter indices of one block, in `Gpt::parameters()` order.
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +94,51 @@ struct Acts {
     du: Buf,
 }
 
+/// What one block keeps in the bf16 path: the residual stream (`x`, `xm`) and the SwiGLU
+/// inputs (`g`, `u`) stay f32; every matrix-product operand is bf16. `q`, `k`, `v`, `o` are
+/// in the projections' layout `[b, t, h, hd]` (q and k rotated).
+struct FastLayer {
+    x: Buf,
+    rstd1: Buf,
+    xn1: B16,
+    q: B16,
+    k: B16,
+    v: B16,
+    lse: Buf,
+    o: B16,
+    xm: Buf,
+    rstd2: Buf,
+    xn2: B16,
+    g: Buf,
+    u: Buf,
+    h: B16,
+}
+
+/// Activations and scratch of the bf16 path for one `(batch, t)` shape.
+struct FastActs {
+    b: usize,
+    t: usize,
+    dropout: bool,
+    layers: Vec<FastLayer>,
+    x_out: Buf,
+    rstd_f: Buf,
+    xf: B16,
+    /// Logits, then (after the loss) their gradient.
+    logits: B16,
+    losses: Buf,
+    dx: Buf,
+    dy: Buf,
+    /// dropout(dx) as a product operand.
+    dz: B16,
+    d_o: B16,
+    dq: B16,
+    dk: B16,
+    dv: B16,
+    delta: Buf,
+    dg: B16,
+    du: B16,
+}
+
 /// A Llama `Gpt` (pre-norm, RoPE, RMSNorm, SwiGLU, no biases) on the GPU.
 pub struct GpuModel {
     ops: Ops,
@@ -98,6 +150,12 @@ pub struct GpuModel {
     layers: Vec<LayerParams>,
     rope: RopeTables,
     acts: Option<Acts>,
+    /// Activations of the bf16 path ([`GpuModel::uses_bf16_activations`]).
+    fast: Option<FastActs>,
+    /// bf16 copies of the weight matrices (`None` for the embedding and the norms).
+    weights16: Vec<Option<B16>>,
+    /// Whether `weights16` may differ from the parameters.
+    weights16_stale: bool,
     training: bool,
     /// Dropout seed of the last forward pass (the backward pass reuses its masks).
     seed: u64,
@@ -167,7 +225,7 @@ impl GpuModel {
         let hd = config.head_dim();
         let rope = Rope::<f32>::new(hd, config.block_size, ROPE_THETA).map_err(|e| Error::Config(e.to_string()))?;
         let rope = ops.rope_tables(rope.cos().as_slice(), rope.sin().as_slice(), hd / 2)?;
-        Ok(Self { ops, config, ffn: f, shapes: expected, params, grads, layers, rope, acts: None, training: true, seed: 0, tokens: None, targets: None, ready: false, pending_loss: false, bf16: false, fused: true })
+        Ok(Self { ops, config, ffn: f, shapes: expected, params, grads, layers, rope, acts: None, fast: None, weights16: Vec::new(), weights16_stale: true, training: true, seed: 0, tokens: None, targets: None, ready: false, pending_loss: false, bf16: false, fused: true })
     }
 
     /// The model's configuration.
@@ -187,6 +245,7 @@ impl GpuModel {
 
     /// The kernels, the parameters (mutably) and their gradients, for the optimiser.
     pub fn parameters_and_gradients(&mut self) -> (&Ops, &mut [Buf], &[Buf]) {
+        self.weights16_stale = true;
         (&self.ops, &mut self.params, &self.grads)
     }
 
@@ -229,6 +288,7 @@ impl GpuModel {
     /// the copy fails.
     pub fn set_parameter(&mut self, index: usize, values: &[f32]) -> Result<()> {
         let n = self.params.len();
+        self.weights16_stale = true;
         self.params.get_mut(index).ok_or_else(|| Error::Config(format!("parameter {index} of {n}")))?.copy_from_host(values)
     }
 
@@ -266,6 +326,16 @@ impl GpuModel {
     /// head size of [`FLASH_HEAD_DIM`](crate::FLASH_HEAD_DIM).
     pub fn uses_flash(&self) -> bool {
         self.bf16 && self.fused && self.config.head_dim() == crate::FLASH_HEAD_DIM && self.ops.has_flash_attention()
+    }
+
+    /// Whether the bf16 path runs: [`GpuModel::uses_flash`], and the vocabulary and the MLP
+    /// width are multiples of 8. Every matrix-product operand (normalised activations, q, k,
+    /// v, attention output, SwiGLU output, logits and the gradients that meet the weights) is
+    /// then stored in bf16 and multiplied by [`Ops::gemm_bf16`] against bf16 copies of the
+    /// weights; the residual stream, the parameters, their gradients and the optimiser stay
+    /// f32.
+    pub fn uses_bf16_activations(&self) -> bool {
+        self.uses_flash() && self.config.vocab_size.is_multiple_of(8) && self.ffn.is_multiple_of(8)
     }
 
     /// Allows (default) or forbids the fused attention; without it, bf16 attention runs
@@ -315,6 +385,7 @@ impl GpuModel {
             return Ok(());
         }
         self.acts = None; // free the old shape first
+        self.fast = None;
         let dev = self.ops.device().clone();
         let (d, f, v, h) = (self.config.n_embd, self.ffn, self.config.vocab_size, self.config.n_head);
         let n = b * t;
@@ -382,6 +453,15 @@ impl GpuModel {
         };
         let tokens = refill(&self.ops, self.tokens.take(), ids)?;
         let target_tokens = refill(&self.ops, self.targets.take(), targets)?;
+        if self.uses_bf16_activations() {
+            let result = self.forward_fast(&tokens, &target_tokens, batch, t, grad_scale, seed);
+            self.tokens = Some(tokens);
+            self.targets = Some(target_tokens);
+            result?;
+            self.ready = true;
+            self.pending_loss = true;
+            return Ok(());
+        }
         self.ensure_acts(batch, t)?;
         self.ready = false;
         self.seed = seed;
@@ -449,7 +529,7 @@ impl GpuModel {
             mm.gemm_with(&Gemm::new(n, d, d), &la.o, &params[lp.wo], &mut la.xm, Epilogue::Residual { x: &la.x, p: p_res, seed: site_seed(seed, 2 + 3 * li) })?;
             ops.rms_norm(&la.xm, &params[lp.ln2], &mut la.xn2, &mut la.rstd2, RMS_EPS)?;
             mm.gemm(&Gemm::new(n, f, d), &la.xn2, &params[lp.gate], &mut la.g)?;
-            mm.gemm_with(&Gemm::new(n, f, d), &la.xn2, &params[lp.up], &mut la.u, Epilogue::SwiGlu { gate: &la.g, h: &mut la.h })?;
+            mm.gemm_with(&Gemm::new(n, f, d), &la.xn2, &params[lp.up], &mut la.u, Epilogue::SwiGlu { gate: &la.g, h: (&mut la.h).into() })?;
             let next = match rest.first_mut() {
                 Some(next) => &mut next.x,
                 None => &mut a.x_out,
@@ -472,7 +552,10 @@ impl GpuModel {
         if !std::mem::take(&mut self.pending_loss) {
             return Err(Error::Config("no forward pass has a loss to read".into()));
         }
-        let losses = self.acts.as_ref().expect("allocated").losses.download()?;
+        let losses = match &self.fast {
+            Some(f) => f.losses.download()?,
+            None => self.acts.as_ref().expect("allocated").losses.download()?,
+        };
         Ok(losses.iter().map(|&l| l as f64).sum::<f64>() / losses.len() as f64)
     }
 
@@ -495,6 +578,9 @@ impl GpuModel {
             return Err(Error::Config("backward needs a forward pass first".into()));
         }
         self.ready = false;
+        if self.fast.is_some() {
+            return self.backward_fast(done);
+        }
         let Self { ops, config, ffn, params, grads, layers, rope, acts, seed, tokens, bf16, .. } = self;
         let mm = Mm { ops, bf16: *bf16 };
         let a = acts.as_mut().expect("allocated");
@@ -521,7 +607,7 @@ impl GpuModel {
             }
             let dm = if a.dropout { &a.dz } else { &a.dx };
             mm.gemm(&Gemm::new(f, d, n).trans_a().accumulate(), &la.h, dm, &mut grads[lp.down])?;
-            let swiglu = Epilogue::SwiGluBackward { gate: &la.g, up: &la.u, d_up: &mut a.du };
+            let swiglu = Epilogue::SwiGluBackward { gate: &la.g, up: &la.u, d_up: (&mut a.du).into() };
             mm.gemm_with(&Gemm::new(n, f, d).trans_b(), dm, &params[lp.down], &mut a.dg, swiglu)?;
             mm.gemm(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.dg, &mut grads[lp.gate])?;
             mm.gemm(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.du, &mut grads[lp.up])?;
@@ -567,6 +653,179 @@ impl GpuModel {
                 mm.gemm(&Gemm::new(d, d, n).trans_a().accumulate(), &la.xn1, src, &mut grads[w])?;
                 let g = if w == lp.wq { Gemm::new(n, d, d).trans_b() } else { Gemm::new(n, d, d).trans_b().accumulate() };
                 mm.gemm(&g, src, &params[w], &mut a.dy)?;
+            }
+            ops.rms_norm_backward_add(&la.x, &params[lp.ln1], &la.rstd1, &a.dy, &mut a.dx, &mut grads[lp.ln1])?; // gradient of x
+            done(bucket, grads)?;
+        }
+        if a.dropout {
+            ops.dropout_in_place(&mut a.dx, p_drop, site_seed(seed, 0))?;
+        }
+        let tokens = tokens.as_ref().expect("set by the forward pass");
+        ops.embedding_backward(&a.dx, tokens, &mut grads[0], d)?;
+        done(layers.len() + 1, grads)
+    }
+
+    /// Allocates the bf16 path's activations for `(b, t)` (and frees the other path's).
+    fn ensure_fast(&mut self, b: usize, t: usize) -> Result<()> {
+        let dropout = self.training && self.config.dropout > 0.0;
+        if self.fast.as_ref().is_some_and(|a| a.b == b && a.t == t && a.dropout == dropout) {
+            return Ok(());
+        }
+        self.fast = None;
+        self.acts = None;
+        let dev = self.ops.device().clone();
+        let (d, f, v, h) = (self.config.n_embd, self.ffn, self.config.vocab_size, self.config.n_head);
+        let n = b * t;
+        let z = |len: usize| dev.alloc::<f32>(len);
+        let z16 = |len: usize| dev.alloc::<Bf16>(len);
+        let layers = (0..self.config.n_layer)
+            .map(|_| {
+                Ok(FastLayer {
+                    x: z(n * d)?,
+                    rstd1: z(n)?,
+                    xn1: z16(n * d)?,
+                    q: z16(n * d)?,
+                    k: z16(n * d)?,
+                    v: z16(n * d)?,
+                    lse: z(b * h * t)?,
+                    o: z16(n * d)?,
+                    xm: z(n * d)?,
+                    rstd2: z(n)?,
+                    xn2: z16(n * d)?,
+                    g: z(n * f)?,
+                    u: z(n * f)?,
+                    h: z16(n * f)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.fast = Some(FastActs {
+            b,
+            t,
+            dropout,
+            layers,
+            x_out: z(n * d)?,
+            rstd_f: z(n)?,
+            xf: z16(n * d)?,
+            logits: z16(n * v)?,
+            losses: z(n)?,
+            dx: z(n * d)?,
+            dy: z(n * d)?,
+            dz: z16(n * d)?,
+            d_o: z16(n * d)?,
+            dq: z16(n * d)?,
+            dk: z16(n * d)?,
+            dv: z16(n * d)?,
+            delta: z(b * h * t)?,
+            dg: z16(n * f)?,
+            du: z16(n * f)?,
+        });
+        Ok(())
+    }
+
+    /// Rounds the weight matrices to their bf16 copies if the parameters changed.
+    fn refresh_weights16(&mut self) -> Result<()> {
+        if self.weights16.is_empty() {
+            let dev = self.ops.device().clone();
+            self.weights16 = self.shapes.iter().enumerate().map(|(i, s)| if i > 0 && s.len() == 2 { dev.alloc::<Bf16>(s.iter().product()).map(Some) } else { Ok(None) }).collect::<Result<_>>()?;
+            self.weights16_stale = true;
+        }
+        if std::mem::take(&mut self.weights16_stale) {
+            for (p, w) in self.params.iter().zip(&mut self.weights16) {
+                if let Some(w) = w {
+                    self.ops.to_bf16(p, w)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The forward pass and the loss of the bf16 path (see [`GpuModel::forward_loss`]).
+    fn forward_fast(&mut self, tokens: &Tokens, targets: &Tokens, batch: usize, t: usize, grad_scale: f32, seed: u64) -> Result<()> {
+        self.ensure_fast(batch, t)?;
+        self.refresh_weights16()?;
+        self.ready = false;
+        self.seed = seed;
+        let Self { ops, config, ffn, params, layers, rope, fast, weights16, .. } = self;
+        let a = fast.as_mut().expect("allocated");
+        let w = |i: usize| weights16[i].as_ref().expect("a weight matrix");
+        let (b, d, f, h) = (batch, config.n_embd, *ffn, config.n_head);
+        let n = b * t;
+        let p_drop = config.dropout as f32;
+        let p = if a.dropout { p_drop } else { 0.0 };
+        let scale = 1.0 / (config.head_dim() as f32).sqrt();
+
+        ops.embedding(&params[0], tokens, &mut a.layers[0].x, d)?;
+        if a.dropout {
+            ops.dropout_in_place(&mut a.layers[0].x, p_drop, site_seed(seed, 0))?;
+        }
+        for (li, lp) in layers.iter().enumerate() {
+            let (la, rest) = a.layers[li..].split_first_mut().expect("layer exists");
+            ops.rms_norm(&la.x, &params[lp.ln1], &mut la.xn1, &mut la.rstd1, RMS_EPS)?;
+            let g = Gemm::new(n, d, d);
+            ops.gemm_bf16(&g, &la.xn1, w(lp.wq), (&mut la.q).into(), Epilogue::Rope { tables: rope, t })?;
+            ops.gemm_bf16(&g, &la.xn1, w(lp.wk), (&mut la.k).into(), Epilogue::Rope { tables: rope, t })?;
+            ops.gemm_bf16(&g, &la.xn1, w(lp.wv), (&mut la.v).into(), Epilogue::Plain)?;
+            ops.flash_attention(&la.q, &la.k, &la.v, &mut la.o, &mut la.lse, [b, t, h], scale, p, site_seed(seed, 1 + 3 * li))?;
+            ops.gemm_bf16(&g, &la.o, w(lp.wo), (&mut la.xm).into(), Epilogue::Residual { x: &la.x, p, seed: site_seed(seed, 2 + 3 * li) })?;
+            ops.rms_norm(&la.xm, &params[lp.ln2], &mut la.xn2, &mut la.rstd2, RMS_EPS)?;
+            let up = Gemm::new(n, f, d);
+            ops.gemm_bf16(&up, &la.xn2, w(lp.gate), (&mut la.g).into(), Epilogue::Plain)?;
+            ops.gemm_bf16(&up, &la.xn2, w(lp.up), (&mut la.u).into(), Epilogue::SwiGlu { gate: &la.g, h: (&mut la.h).into() })?;
+            let next = match rest.first_mut() {
+                Some(next) => &mut next.x,
+                None => &mut a.x_out,
+            };
+            ops.gemm_bf16(&Gemm::new(n, d, f), &la.h, w(lp.down), next.into(), Epilogue::Residual { x: &la.xm, p, seed: site_seed(seed, 3 + 3 * li) })?;
+        }
+        let last = params.len() - 2;
+        ops.rms_norm(&a.x_out, &params[last], &mut a.xf, &mut a.rstd_f, RMS_EPS)?;
+        ops.gemm_bf16(&Gemm::new(n, config.vocab_size, d), &a.xf, w(last + 1), (&mut a.logits).into(), Epilogue::Plain)?;
+        ops.cross_entropy(&mut a.logits, targets, &mut a.losses, grad_scale)
+    }
+
+    /// The backward pass of the bf16 path (see [`GpuModel::backward`]).
+    fn backward_fast(&mut self, done: &mut dyn FnMut(usize, &[Buf]) -> Result<()>) -> Result<()> {
+        let Self { ops, config, ffn, params, grads, layers, rope, fast, weights16, seed, tokens, .. } = self;
+        let a = fast.as_mut().expect("allocated");
+        let w = |i: usize| weights16[i].as_ref().expect("a weight matrix");
+        let (b, t, d, f, h) = (a.b, a.t, config.n_embd, *ffn, config.n_head);
+        let (n, v) = (b * t, config.vocab_size);
+        let p_drop = config.dropout as f32;
+        let p = if a.dropout { p_drop } else { 0.0 };
+        let scale = 1.0 / (config.head_dim() as f32).sqrt();
+        let seed = *seed;
+
+        // lm_head and the final norm
+        let last = params.len() - 2;
+        ops.gemm_bf16(&Gemm::new(d, v, n).trans_a().accumulate(), &a.xf, &a.logits, (&mut grads[last + 1]).into(), Epilogue::Plain)?;
+        ops.gemm_bf16(&Gemm::new(n, d, v).trans_b(), &a.logits, w(last + 1), (&mut a.dy).into(), Epilogue::Plain)?;
+        ops.rms_norm_backward(&a.x_out, &params[last], &a.rstd_f, &a.dy, &mut a.dx, &mut grads[last])?;
+        done(0, grads)?;
+
+        for (bucket, (li, lp)) in (1..).zip(layers.iter().enumerate().rev()) {
+            let la = &a.layers[li];
+            // ---- MLP: x_next = xm + dropout(h · down)
+            ops.dropout(&a.dx, &mut a.dz, p, site_seed(seed, 3 + 3 * li))?;
+            ops.gemm_bf16(&Gemm::new(f, d, n).trans_a().accumulate(), &la.h, &a.dz, (&mut grads[lp.down]).into(), Epilogue::Plain)?;
+            let swiglu = Epilogue::SwiGluBackward { gate: &la.g, up: &la.u, d_up: (&mut a.du).into() };
+            ops.gemm_bf16(&Gemm::new(n, f, d).trans_b(), &a.dz, w(lp.down), (&mut a.dg).into(), swiglu)?;
+            ops.gemm_bf16(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.dg, (&mut grads[lp.gate]).into(), Epilogue::Plain)?;
+            ops.gemm_bf16(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.du, (&mut grads[lp.up]).into(), Epilogue::Plain)?;
+            ops.gemm_bf16(&Gemm::new(n, d, f).trans_b(), &a.dg, w(lp.gate), (&mut a.dy).into(), Epilogue::Plain)?;
+            ops.gemm_bf16(&Gemm::new(n, d, f).trans_b().accumulate(), &a.du, w(lp.up), (&mut a.dy).into(), Epilogue::Plain)?;
+            ops.rms_norm_backward_add(&la.xm, &params[lp.ln2], &la.rstd2, &a.dy, &mut a.dx, &mut grads[lp.ln2])?; // gradient of xm
+
+            // ---- attention: xm = x + dropout(o · wo)
+            ops.dropout(&a.dx, &mut a.dz, p, site_seed(seed, 2 + 3 * li))?;
+            ops.gemm_bf16(&Gemm::new(d, d, n).trans_a().accumulate(), &la.o, &a.dz, (&mut grads[lp.wo]).into(), Epilogue::Plain)?;
+            ops.gemm_bf16(&Gemm::new(n, d, d).trans_b(), &a.dz, w(lp.wo), (&mut a.d_o).into(), Epilogue::Plain)?;
+            // dq, dk, dv in the projections' layout; dq and dk rotated back as they are written
+            let grads_qkv = [&mut a.dq, &mut a.dk, &mut a.dv];
+            ops.flash_attention_backward(&la.q, &la.k, &la.v, &la.o, &a.d_o, &la.lse, &mut a.delta, grads_qkv, [b, t, h], scale, p, site_seed(seed, 1 + 3 * li), Some(rope))?;
+            for (dw, wi) in [(&a.dq, lp.wq), (&a.dk, lp.wk), (&a.dv, lp.wv)] {
+                ops.gemm_bf16(&Gemm::new(d, d, n).trans_a().accumulate(), &la.xn1, dw, (&mut grads[wi]).into(), Epilogue::Plain)?;
+                let g = if wi == lp.wq { Gemm::new(n, d, d).trans_b() } else { Gemm::new(n, d, d).trans_b().accumulate() };
+                ops.gemm_bf16(&g, dw, w(wi), (&mut a.dy).into(), Epilogue::Plain)?;
             }
             ops.rms_norm_backward_add(&la.x, &params[lp.ln1], &la.rstd1, &a.dy, &mut a.dx, &mut grads[lp.ln1])?; // gradient of x
             done(bucket, grads)?;
@@ -633,10 +892,15 @@ impl GpuModel {
         result?;
         self.ready = false;
         self.pending_loss = false;
-        let a = self.acts.as_ref().expect("allocated");
-        let mut logits = self.ops.device().alloc::<f32>(a.logits.len())?;
         let last = self.params.len() - 1;
         let n = ids.len();
+        let mut logits = self.ops.device().alloc::<f32>(n * self.config.vocab_size)?;
+        if let Some(f) = &self.fast {
+            let w = self.weights16[last].as_ref().expect("converted by the forward pass");
+            self.ops.gemm_bf16(&Gemm::new(n, self.config.vocab_size, self.config.n_embd), &f.xf, w, (&mut logits).into(), Epilogue::Plain)?;
+            return logits.download();
+        }
+        let a = self.acts.as_ref().expect("allocated");
         self.ops.gemm(&Gemm::new(n, self.config.vocab_size, self.config.n_embd).with_bf16(self.bf16), &a.xf, &self.params[last], &mut logits)?;
         logits.download()
     }
