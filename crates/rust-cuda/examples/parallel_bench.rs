@@ -3,8 +3,10 @@
 //! every micro-batch, the gradient sum across GPUs and AdamW.
 //!
 //! ```sh
-//! cargo run -p rust-cuda --release --example parallel_bench -- [GPUS] [BATCH] [MICRO_PER_GPU]
+//! cargo run -p rust-cuda --release --example parallel_bench -- [GPUS] [BATCH] [MICRO_PER_GPU] [BF16_GRADS]
 //! ```
+//!
+//! `BF16_GRADS` 1 exchanges the gradients as bf16 (`DataParallel::set_bf16_gradients`).
 
 use rust_cuda::train::GpuAdamW;
 use rust_cuda::{DataParallel, Device, MicroBatch, Result};
@@ -22,6 +24,7 @@ fn main() -> Result<()> {
     let devices = (0..gpus).map(Device::new).collect::<Result<Vec<_>>>()?;
     let mut dp = DataParallel::new(&devices, &gpt)?;
     dp.set_bf16(true)?;
+    dp.set_bf16_gradients(args.get(3) == Some(&1))?;
     let mut opts = dp.replicas().iter().map(GpuAdamW::new).collect::<Result<Vec<_>>>()?;
     let micro = gpus * per_gpu;
     let data: Vec<(Vec<usize>, Vec<usize>)> = (0..micro)
@@ -48,7 +51,8 @@ fn main() -> Result<()> {
     }
     let secs = start.elapsed().as_secs_f64() / steps as f64;
     let tokens = micro * b * t;
-    println!("{gpus} GPU(s), {per_gpu} micro-batch(es) of {b} × {t} each: {tokens} tokens per step");
+    let grads = if dp.bf16_gradients() { "bf16" } else { "f32" };
+    println!("{gpus} GPU(s), {per_gpu} micro-batch(es) of {b} × {t} each: {tokens} tokens per step, {grads} gradients");
     println!("step {:.1} ms → {:.0} tokens/s", secs * 1e3, tokens as f64 / secs);
     Ok(())
 }

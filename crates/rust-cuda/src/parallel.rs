@@ -16,12 +16,16 @@
 //! The sums have a fixed order, `((g₀ + g₁) + g₂) + …` by replica index, on every device, so
 //! a run is reproducible bit for bit on the same devices. It is not bit-identical to a run
 //! on one GPU (that one adds the micro-batches in another order), only equal to rounding.
+//!
+//! With [`DataParallel::set_bf16_gradients`] the gradients travel as bf16, half the bytes.
+//! Every replica then rounds its own gradients too before the sum, so the replicas still add
+//! the same values in the same order and stay identical; the sums themselves are f32.
 
 use std::ops::Range;
 
 use rust_gpt::model::Gpt;
 
-use crate::driver::{Event, PinnedHost, Stream};
+use crate::driver::{Bf16, Event, PinnedHost, Stream};
 use crate::{Device, DeviceBuffer, Error, GpuModel, Result};
 
 type Buf = DeviceBuffer<f32>;
@@ -43,6 +47,7 @@ pub struct MicroBatch<'a> {
 pub struct DataParallel {
     replicas: Vec<GpuModel>,
     comm: Option<AllReduce>,
+    bf16_gradients: bool,
 }
 
 impl DataParallel {
@@ -57,8 +62,8 @@ impl DataParallel {
             return Err(Error::Config("data parallelism needs at least one device".into()));
         }
         let replicas = devices.iter().map(|d| GpuModel::new(d, gpt)).collect::<Result<Vec<_>>>()?;
-        let comm = if replicas.len() > 1 { Some(AllReduce::new(&replicas)?) } else { None };
-        Ok(Self { replicas, comm })
+        let comm = if replicas.len() > 1 { Some(AllReduce::new(&replicas, false)?) } else { None };
+        Ok(Self { replicas, comm, bf16_gradients: false })
     }
 
     /// The number of replicas.
@@ -88,6 +93,29 @@ impl DataParallel {
     /// `Error::Config` if a device is older than compute capability 8.0.
     pub fn set_bf16(&mut self, on: bool) -> Result<()> {
         self.replicas.iter_mut().try_for_each(|r| r.set_bf16(on))
+    }
+
+    /// Exchanges the gradients as bf16 (`true`) or f32 (`false`, the default). bf16 halves
+    /// the bytes copied through host memory; every replica rounds its own gradients to bf16
+    /// too, so all replicas still hold the same sums. Changing it reallocates the exchange
+    /// buffers: set it before training, not between steps of a measured run.
+    ///
+    /// # Errors
+    /// The errors of allocations.
+    pub fn set_bf16_gradients(&mut self, on: bool) -> Result<()> {
+        if let Some(c) = &self.comm {
+            if c.half.is_some() != on {
+                self.comm = None; // free the old buffers first
+                self.comm = Some(AllReduce::new(&self.replicas, on)?);
+            }
+        }
+        self.bf16_gradients = on;
+        Ok(())
+    }
+
+    /// Whether gradients are exchanged as bf16 ([`DataParallel::set_bf16_gradients`]).
+    pub fn bf16_gradients(&self) -> bool {
+        self.bf16_gradients
     }
 
     /// [`GpuModel::set_training`] on every replica.
@@ -151,9 +179,9 @@ pub(crate) fn step(replicas: &mut [GpuModel], mut comm: Option<&mut AllReduce>, 
         }
         match comm.as_deref_mut() {
             Some(c) if j / n + 1 == rounds => {
-                replicas[k].queue_forward_backward(mb.ids, mb.targets, mb.batch, grad_scale, mb.seed, &mut |b, grads| c.send(k, b, grads))?
+                replicas[k].queue_forward_backward(mb.ids, mb.targets, mb.batch, grad_scale, mb.seed, &mut |b, ops, grads| c.send(k, b, ops, grads))?
             }
-            _ => replicas[k].queue_forward_backward(mb.ids, mb.targets, mb.batch, grad_scale, mb.seed, &mut |_, _| Ok(()))?,
+            _ => replicas[k].queue_forward_backward(mb.ids, mb.targets, mb.batch, grad_scale, mb.seed, &mut |_, _, _| Ok(()))?,
         }
         pending[k] = Some(j);
     }
@@ -179,11 +207,13 @@ pub(crate) struct AllReduce {
     /// others' in and adds them.
     send: Vec<Stream>,
     recv: Vec<Stream>,
-    /// Per replica: all its gradients, in host memory.
+    /// Per replica: all its gradients, in host memory (f32, or bf16 with `half`).
     staging: Vec<PinnedHost>,
     /// `scratch[k][d][p]`: replica `d`'s gradient of parameter `p` on replica `k`'s device
-    /// (empty for `d == k`).
+    /// (empty for `d == k`). With `half` only `scratch[k][0]` for `k ≥ 2`: the running sum.
     scratch: Vec<Vec<Vec<Buf>>>,
+    /// The bf16 exchange, if chosen.
+    half: Option<Half>,
     /// `ready[k][b]`: replica `k` has queued the gradients of bucket `b` (default stream).
     ready: Vec<Vec<Event>>,
     /// `sent[k][b]`: bucket `b` of replica `k` is in host memory.
@@ -193,7 +223,7 @@ pub(crate) struct AllReduce {
 }
 
 impl AllReduce {
-    fn new(replicas: &[GpuModel]) -> Result<Self> {
+    fn new(replicas: &[GpuModel], bf16: bool) -> Result<Self> {
         let first = &replicas[0];
         let lens: Vec<usize> = first.parameters().iter().map(|p| p.len()).collect();
         if replicas.iter().any(|r| r.parameters().iter().map(|p| p.len()).ne(lens.iter().copied())) {
@@ -201,7 +231,8 @@ impl AllReduce {
         }
         let offsets: Vec<usize> = lens.iter().scan(0, |acc, &l| Some(std::mem::replace(acc, *acc + l))).collect();
         let total = lens.iter().sum::<usize>();
-        let bytes = total.checked_mul(size_of::<f32>()).ok_or_else(|| Error::Config("the model is too large".into()))?;
+        let elem = if bf16 { size_of::<Bf16>() } else { size_of::<f32>() };
+        let bytes = total.checked_mul(elem).ok_or_else(|| Error::Config("the model is too large".into()))?;
         let buckets = first.gradient_buckets();
         let n = replicas.len();
         let ctx = |k: usize| replicas[k].ops().device().context();
@@ -209,11 +240,21 @@ impl AllReduce {
         let mut scratch = Vec::with_capacity(n);
         for (k, r) in replicas.iter().enumerate() {
             let dev = r.ops().device();
+            let needed = |d: usize| if bf16 { d == 0 && k >= 2 } else { d != k };
             let per = (0..n)
-                .map(|d| if d == k { Ok(Vec::new()) } else { lens.iter().map(|&l| dev.alloc::<f32>(l)).collect() })
+                .map(|d| if needed(d) { lens.iter().map(|&l| dev.alloc::<f32>(l)).collect() } else { Ok(Vec::new()) })
                 .collect::<Result<Vec<_>>>()?;
             scratch.push(per);
         }
+        let half = if bf16 {
+            let send = replicas.iter().map(|r| r.ops().device().alloc::<Bf16>(total)).collect::<Result<Vec<_>>>()?;
+            let recv = (0..n)
+                .map(|k| (0..n).map(|d| replicas[k].ops().device().alloc::<Bf16>(if d == k { 1 } else { total })).collect::<Result<Vec<_>>>())
+                .collect::<Result<Vec<_>>>()?;
+            Some(Half { send, recv })
+        } else {
+            None
+        };
         Ok(Self {
             offsets,
             lens,
@@ -221,6 +262,7 @@ impl AllReduce {
             recv: (0..n).map(|k| Stream::new(ctx(k))).collect::<Result<_>>()?,
             staging: (0..n).map(|k| PinnedHost::new(ctx(k), bytes)).collect::<Result<_>>()?,
             scratch,
+            half,
             ready: (0..n).map(events).collect::<Result<_>>()?,
             sent: (0..n).map(events).collect::<Result<_>>()?,
             done: (0..n).map(|k| Event::new_marker(ctx(k))).collect::<Result<_>>()?,
@@ -239,14 +281,28 @@ impl AllReduce {
 
     /// Called by replica `k`'s backward pass when bucket `b`'s gradients are queued: copies
     /// them to host memory once they are computed.
-    fn send(&mut self, k: usize, b: usize, grads: &[Buf]) -> Result<()> {
+    fn send(&mut self, k: usize, b: usize, ops: &crate::Ops, grads: &mut [Buf]) -> Result<()> {
         let bucket = self.buckets.get(b).ok_or_else(|| Error::Config(format!("gradient bucket {b} does not exist")))?.clone();
         let (ready, sent, stream) = (&self.ready[k][b], &self.sent[k][b], &self.send[k]);
         ready.record()?;
         stream.wait(ready)?;
-        for p in bucket {
-            let f = size_of::<f32>();
-            grads[p].mem().read_async(0, &self.staging[k], self.offsets[p] * f, self.lens[p] * f, stream)?;
+        match &mut self.half {
+            None => {
+                for p in bucket {
+                    let f = size_of::<f32>();
+                    grads[p].mem().read_async(0, &self.staging[k], self.offsets[p] * f, self.lens[p] * f, stream)?;
+                }
+            }
+            Some(half) => {
+                // the bucket is finished: the default stream does not touch these gradients
+                // again in this step, so they can be rounded in place
+                let h = size_of::<Bf16>();
+                for p in bucket.clone() {
+                    ops.grad_round_bf16_on(stream, &mut grads[p], &mut half.send[k], self.offsets[p])?;
+                }
+                let (start, end) = (self.offsets[bucket.start], self.offsets[bucket.end - 1] + self.lens[bucket.end - 1]);
+                half.send[k].mem().read_async(start * h, &self.staging[k], start * h, (end - start) * h, stream)?;
+            }
         }
         sent.record_on(Some(stream))
     }
@@ -254,6 +310,9 @@ impl AllReduce {
     /// Queues, on every replica, the copies of the other replicas' gradients and the ordered
     /// sums, bucket by bucket as they arrive. The replicas' default streams wait for them.
     fn reduce(&mut self, replicas: &mut [GpuModel]) -> Result<()> {
+        if self.half.is_some() {
+            return self.reduce_bf16(replicas);
+        }
         let n = replicas.len();
         let f = size_of::<f32>();
         for (k, replica) in replicas.iter_mut().enumerate() {
@@ -293,4 +352,54 @@ impl AllReduce {
         }
         Ok(())
     }
+
+    /// [`AllReduce::reduce`] with bf16 gradients: every term (also the own one, rounded by
+    /// `send`) is a bf16 value, the sums are f32 in the same order on every replica.
+    fn reduce_bf16(&mut self, replicas: &mut [GpuModel]) -> Result<()> {
+        let n = replicas.len();
+        let h = size_of::<Bf16>();
+        let half = self.half.as_mut().expect("bf16 exchange");
+        for (k, replica) in replicas.iter_mut().enumerate() {
+            let stream = &self.recv[k];
+            let (ops, grads) = replica.ops_and_gradients();
+            for (b, bucket) in self.buckets.iter().enumerate() {
+                let (start, end) = (self.offsets[bucket.start], self.offsets[bucket.end - 1] + self.lens[bucket.end - 1]);
+                for d in (0..n).filter(|&d| d != k) {
+                    stream.wait(&self.sent[d][b])?;
+                    half.recv[k][d].mem().write_async(start * h, &self.staging[d], start * h, (end - start) * h, stream)?;
+                }
+                stream.wait(&self.sent[k][b])?; // the own gradients are rounded
+                let recv = &half.recv[k];
+                for p in bucket.clone() {
+                    let (own, off) = (&mut grads[p], self.offsets[p]);
+                    if k < 2 {
+                        // ((g₀ + g₁) + g₂)…: for replica 1, g₁ + g₀ is the same sum
+                        for d in (0..n).filter(|&d| d != k) {
+                            ops.add_bf16_on(stream, own, None, &recv[d], off, false)?;
+                        }
+                        continue;
+                    }
+                    let acc = &mut self.scratch[k][0][p];
+                    ops.add_bf16_on(stream, acc, None, &recv[0], off, true)?; // acc = g₀
+                    for (d, other) in recv.iter().enumerate().skip(1) {
+                        match d.cmp(&k) {
+                            std::cmp::Ordering::Less => ops.add_bf16_on(stream, acc, None, other, off, false)?,
+                            std::cmp::Ordering::Equal => ops.sum_into_on(stream, own, acc, true)?,
+                            std::cmp::Ordering::Greater => ops.add_bf16_on(stream, own, None, other, off, false)?,
+                        }
+                    }
+                }
+            }
+            self.done[k].record_on(Some(stream))?;
+            ops.device().context().default_stream_wait(&self.done[k])?;
+        }
+        Ok(())
+    }
+}
+
+/// The bf16 gradient exchange: per replica, its rounded gradients (`send`) and the other
+/// replicas' (`recv[k][d]`, a placeholder for `d == k`), each in the staging layout.
+struct Half {
+    send: Vec<DeviceBuffer<Bf16>>,
+    recv: Vec<Vec<DeviceBuffer<Bf16>>>,
 }

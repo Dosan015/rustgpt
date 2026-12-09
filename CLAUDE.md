@@ -169,6 +169,9 @@ v0.1.0 deliberately had no arithmetic.
   shared tiles, f32 or bf16 C, same epilogues; rows/ld/strides multiples of 8), `Activation` (f32 | `Bf16`) for `rms_norm`, `dropout`,
   `cross_entropy`, `flash_attention[_backward]`, `to_bf16`. `GpuModel::uses_bf16_activations` (flash + V, FFN % 8): every product operand bf16,
   weights rounded to bf16 copies when parameters change. L8: 1 GPU 245K/271K, 2 GPUs 445K/505K tokens/s; sozkz50 281K/505K, 5.6 GB; same val (3.485).
+- `rust-cuda` v0.9.0 (G7 continued): one packed q/k/v GEMM (`Epilogue::Rope { columns }`, `Gemm::offsets`, `to_bf16_block`) read in place by
+  `Ops::flash_attention[_backward]_packed`; SwiGLU inputs g/u in bf16 (`Input`); `DataParallel::set_bf16_gradients` / `--grad-exchange bf16`
+  (opt-in, +1–3%). L8: 1 GPU 267K/294K, 2 GPUs 472K/553K tokens/s; sozkz50 297K/538K, 4.9 GB (torch.compile 327K/556K, 4.6 GB).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -362,7 +365,15 @@ The user works on two machines.
 - bf16 kernels must give, on the same (already rounded) values, the f32 kernel's results rounded once (`tests/bf16_test.rs` checks the bits):
   `gemm_bf16` with an f32 C has the staged kernel's bits (only when neither is split: fused epilogues and bf16 C never split). Round with
   `bf16_rn` (`common.cu`, portable) or `cvt.rn.bf16.f32`; both equal `Bf16::from_f32`. Code that changes parameters must go through
-  `parameters_and_gradients`/`set_parameter`, which mark the bf16 weight copies stale.
+  `parameters_and_gradients`/`set_parameter`, which mark the bf16 weight copies stale. In the fast path the `wq` entry of the bf16
+  copies is the packed `[d, 3d]` matrix `wq|wk|wv` (`to_bf16_block`); `wk`/`wv` have none. Packed and separate flash attention
+  must give the same bits (`packed_flash_attention_gives_the_bits_of_separate_buffers`).
+- bf16 gradient exchange (`DataParallel::set_bf16_gradients`, `--grad-exchange bf16`, off by default): `send` rounds the replica's own
+  gradients in place (the bucket is finished, the default stream no longer touches it) so every replica adds the same rounded terms
+  in the same order. The backward callback gets `(bucket, &Ops, &mut [Buf])` for this. It gained only ≈ 1% (the exchange already
+  overlaps the backward pass).
+- Flash attention stays single-buffered: double-buffering K/V (Q/dO) tiles with cp.async was measured (2026-12-09) and was no faster
+  (the loop is bound by mma and exp; more shared memory fits fewer blocks).
 - `kernels/common.cu` is put in front of every kernel source: the dropout mask (`dropped`), SwiGLU, `rope_one` and the GEMM epilogues live
   there once. A fused epilogue must give the bits of the separate ops (`fused_epilogues_give_the_bits_of_the_separate_ops`); write adds that
   must not become FMAs with `__fadd_rn`/`__fmul_rn`. GEMM epilogues that read memory go through the staged (shared-memory, float4) path:

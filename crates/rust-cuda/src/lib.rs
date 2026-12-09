@@ -43,6 +43,11 @@
 //! bf16 ([`GpuModel::uses_bf16_activations`]); the residual stream, weights, gradients and
 //! optimiser stay f32.
 //!
+//! v0.9.0 projects q, k and v with one product of packed weights (RoPE on its first two
+//! thirds, [`Epilogue::Rope`]'s `columns`) that the fused attention reads in place
+//! ([`Ops::flash_attention_packed`]), keeps the SwiGLU inputs g and u in bf16 ([`Input`]),
+//! and can exchange gradients between GPUs as bf16 ([`DataParallel::set_bf16_gradients`]).
+//!
 //! ```no_run
 //! use rust_cuda::{Device, LaunchConfig};
 //! let dev = Device::new(0)?;
@@ -85,4 +90,4 @@ pub use error::{Error, Result};
 pub use kernel::{Kernel, KernelArg, LaunchConfig, Module};
 pub use model::GpuModel;
 pub use parallel::{DataParallel, MicroBatch};
-pub use ops::{Activation, AdamWStep, Epilogue, Gemm, Ops, Output, RopeTables, Tokens, FLASH_HEAD_DIM};
+pub use ops::{Activation, AdamWStep, Epilogue, Gemm, Input, Ops, Output, RopeTables, Tokens, FLASH_HEAD_DIM};

@@ -61,9 +61,9 @@ __device__ __forceinline__ float keep(u64 seed, float p, float keep_scale, u64 b
     return dropped(seed, p, idx) ? 0.0f : keep_scale;
 }
 
-// Start of head bh's row 0 in [B, T, H, 64]; consecutive rows are rs = H·64 apart.
-__device__ __forceinline__ u64 head_offset(int bh, unsigned T, unsigned H) {
-    return ((u64)(bh / H) * T * H + bh % H) * HD;
+// Start of head bh's row 0 in [B, T, ·] with rows rs elements apart (head h at column h·64).
+__device__ __forceinline__ u64 head_offset(int bh, unsigned T, unsigned H, unsigned rs) {
+    return (u64)(bh / H) * T * rs + (u64)(bh % H) * HD;
 }
 
 // Rows row0.. row0+63 of a head (rows rs apart) into shared bf16 [64][ROW]; zeros past T.
@@ -147,12 +147,15 @@ __device__ __forceinline__ void mul_nn(float (&acc)[8][4], const float (&p)[8][4
 // Grid: (query tiles, BH).
 template <typename E>
 __device__ __forceinline__ void flash_forward_t(const E* __restrict__ Q, const E* __restrict__ K, const E* __restrict__ V, E* __restrict__ O,
-                                                float* __restrict__ lse, unsigned T, unsigned H, float scale, float p, float keep_scale, u64 seed) {
+                                                float* __restrict__ lse, unsigned T, unsigned H, unsigned rs, unsigned rso, float scale, float p,
+                                                float keep_scale, u64 seed) {
+    // One K/V tile pair at a time. (Double-buffering them with cp.async was measured: no
+    // faster, since the loop is bound by the products and exp, and the larger shared memory
+    // fits fewer blocks per SM.)
     __shared__ __align__(16) u16 Qs[TQ * ROW], Ks[TQ * ROW], Vs[TQ * ROW];
     const int qt = blockIdx.x, bh = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
-    const u64 off = head_offset(bh, T, H);
-    const unsigned rs = H * HD;
+    const u64 off = head_offset(bh, T, H, rs), offo = head_offset(bh, T, H, rso);
     stage(Qs, Q + off, qt * TQ, T, rs);
     __syncthreads();
     u32 qf[4][4];
@@ -220,7 +223,7 @@ __device__ __forceinline__ void flash_forward_t(const E* __restrict__ Q, const E
     for (int h = 0; h < 2; h++) {
         if (row[h] >= (int)T) continue;
         float inv = 1.0f / l[h];
-        E* out = O + off + (u64)row[h] * rs;
+        E* out = O + offo + (u64)row[h] * rso;
 #pragma unroll
         for (int nt = 0; nt < 8; nt++) put2(out + nt * 8 + 2 * t, o[nt][2 * h] * inv, o[nt][2 * h + 1] * inv);
         if (t == 0) lse[(u64)bh * T + row[h]] = m[h] + logf(l[h]);
@@ -230,11 +233,11 @@ __device__ __forceinline__ void flash_forward_t(const E* __restrict__ Q, const E
 // delta[bh, i] = Σ_d dO · O of row i of head bh (= Σ_j P̃·dP̃ of the row), one warp per row.
 template <typename E>
 __device__ __forceinline__ void flash_delta_t(const E* __restrict__ dO, const E* __restrict__ O, float* __restrict__ delta, u64 rows,
-                                              unsigned T, unsigned H) {
+                                              unsigned T, unsigned H, unsigned rso) {
     u64 r = (u64)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     int lane = threadIdx.x & 31;
     if (r >= rows) return;
-    u64 at = head_offset((int)(r / T), T, H) + (r % T) * H * HD;
+    u64 at = head_offset((int)(r / T), T, H, rso) + (r % T) * rso;
     float s = elem(dO, at + lane) * elem(O, at + lane) + elem(dO, at + lane + 32) * elem(O, at + lane + 32);
     for (int o = 16; o > 0; o /= 2) s += __shfl_xor_sync(0xffffffff, s, o);
     if (lane == 0) delta[r] = s;
@@ -271,16 +274,15 @@ __device__ __forceinline__ void store_row(E* out, const float (&acc)[8][4], int 
 template <typename E>
 __device__ __forceinline__ void flash_backward_dq_t(const E* __restrict__ Q, const E* __restrict__ K, const E* __restrict__ V, const E* __restrict__ dO,
                                                     const float* __restrict__ lse, const float* __restrict__ delta, E* __restrict__ dQ, unsigned T,
-                                                    unsigned H, float scale, float p, float keep_scale, u64 seed,
+                                                    unsigned H, unsigned rs, unsigned rso, float scale, float p, float keep_scale, u64 seed,
                                                     const float* __restrict__ rope_cos, const float* __restrict__ rope_sin) {
     __shared__ __align__(16) u16 Qs[TQ * ROW], Ks[TQ * ROW], Vs[TQ * ROW];
     const int qt = blockIdx.x, bh = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
-    const u64 off = head_offset(bh, T, H);
-    const unsigned rs = H * HD;
+    const u64 off = head_offset(bh, T, H, rs), offo = head_offset(bh, T, H, rso);
     u32 qf[4][4], df[4][4];
     stage(Qs, Q + off, qt * TQ, T, rs);
-    stage(Ks, dO + off, qt * TQ, T, rs);  // dO staged in Ks for its fragments
+    stage(Ks, dO + offo, qt * TQ, T, rso);  // dO staged in Ks for its fragments
     __syncthreads();
     load_a(qf, Qs, warp * 16);
     load_a(df, Ks, warp * 16);
@@ -330,15 +332,14 @@ __device__ __forceinline__ void flash_backward_dq_t(const E* __restrict__ Q, con
 template <typename E>
 __device__ __forceinline__ void flash_backward_dkv_t(const E* __restrict__ Q, const E* __restrict__ K, const E* __restrict__ V,
                                                      const E* __restrict__ dO, const float* __restrict__ lse, const float* __restrict__ delta,
-                                                     E* __restrict__ dK, E* __restrict__ dV, unsigned T, unsigned H, float scale, float p,
-                                                     float keep_scale, u64 seed, const float* __restrict__ rope_cos,
-                                                     const float* __restrict__ rope_sin) {
+                                                     E* __restrict__ dK, E* __restrict__ dV, unsigned T, unsigned H, unsigned rs,
+                                                     unsigned rso, float scale, float p, float keep_scale, u64 seed,
+                                                     const float* __restrict__ rope_cos, const float* __restrict__ rope_sin) {
     __shared__ __align__(16) u16 Qs[TQ * ROW], Ds[TQ * ROW];
     __shared__ float ls[TQ], dl[TQ];
     const int kt = blockIdx.x, bh = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
-    const u64 off = head_offset(bh, T, H);
-    const unsigned rs = H * HD;
+    const u64 off = head_offset(bh, T, H, rs), offo = head_offset(bh, T, H, rso);
     const int nq = (T + TQ - 1) / TQ;
     u32 kf[4][4], vf[4][4];
     stage(Qs, K + off, kt * TQ, T, rs);
@@ -355,7 +356,7 @@ __device__ __forceinline__ void flash_backward_dkv_t(const E* __restrict__ Q, co
     for (int qt = kt; qt < nq; qt++) {
         __syncthreads();
         stage(Qs, Q + off, qt * TQ, T, rs);
-        stage(Ds, dO + off, qt * TQ, T, rs);
+        stage(Ds, dO + offo, qt * TQ, T, rso);
         if (threadIdx.x < TQ) {
             int i = qt * TQ + threadIdx.x;
             ls[threadIdx.x] = i < (int)T ? lse[(u64)bh * T + i] : 0.0f;
@@ -393,24 +394,24 @@ __device__ __forceinline__ void flash_backward_dkv_t(const E* __restrict__ Q, co
 // Entry points: f32 tensors (flash_*) and bf16 tensors (flash_*_bf16).
 #define FLASH_ENTRIES(E, sfx)                                                                                                         \
     extern "C" __global__ void __launch_bounds__(128)                                                                                 \
-        flash_forward##sfx(const E* Q, const E* K, const E* V, E* O, float* lse, unsigned T, unsigned H, float scale, float p,       \
-                           float keep_scale, u64 seed) {                                                                              \
-        flash_forward_t<E>(Q, K, V, O, lse, T, H, scale, p, keep_scale, seed);                                                        \
+        flash_forward##sfx(const E* Q, const E* K, const E* V, E* O, float* lse, unsigned T, unsigned H, unsigned rs, unsigned rso, \
+                           float scale, float p, float keep_scale, u64 seed) {                                                        \
+        flash_forward_t<E>(Q, K, V, O, lse, T, H, rs, rso, scale, p, keep_scale, seed);                                               \
     }                                                                                                                                 \
-    extern "C" __global__ void flash_delta##sfx(const E* dO, const E* O, float* delta, u64 rows, unsigned T, unsigned H) {             \
-        flash_delta_t<E>(dO, O, delta, rows, T, H);                                                                                   \
+    extern "C" __global__ void flash_delta##sfx(const E* dO, const E* O, float* delta, u64 rows, unsigned T, unsigned H, unsigned rso) { \
+        flash_delta_t<E>(dO, O, delta, rows, T, H, rso);                                                                              \
     }                                                                                                                                 \
     extern "C" __global__ void __launch_bounds__(128)                                                                                 \
         flash_backward_dq##sfx(const E* Q, const E* K, const E* V, const E* dO, const float* lse, const float* delta, E* dQ,         \
-                               unsigned T, unsigned H, float scale, float p, float keep_scale, u64 seed, const float* rope_cos,      \
-                               const float* rope_sin) {                                                                               \
-        flash_backward_dq_t<E>(Q, K, V, dO, lse, delta, dQ, T, H, scale, p, keep_scale, seed, rope_cos, rope_sin);                   \
+                               unsigned T, unsigned H, unsigned rs, unsigned rso, float scale, float p, float keep_scale, u64 seed,  \
+                               const float* rope_cos, const float* rope_sin) {                                                        \
+        flash_backward_dq_t<E>(Q, K, V, dO, lse, delta, dQ, T, H, rs, rso, scale, p, keep_scale, seed, rope_cos, rope_sin);          \
     }                                                                                                                                 \
     extern "C" __global__ void __launch_bounds__(128)                                                                                 \
         flash_backward_dkv##sfx(const E* Q, const E* K, const E* V, const E* dO, const float* lse, const float* delta, E* dK, E* dV, \
-                                unsigned T, unsigned H, float scale, float p, float keep_scale, u64 seed, const float* rope_cos,     \
-                                const float* rope_sin) {                                                                              \
-        flash_backward_dkv_t<E>(Q, K, V, dO, lse, delta, dK, dV, T, H, scale, p, keep_scale, seed, rope_cos, rope_sin);              \
+                                unsigned T, unsigned H, unsigned rs, unsigned rso, float scale, float p, float keep_scale, u64 seed, \
+                                const float* rope_cos, const float* rope_sin) {                                                       \
+        flash_backward_dkv_t<E>(Q, K, V, dO, lse, delta, dK, dV, T, H, rs, rso, scale, p, keep_scale, seed, rope_cos, rope_sin);     \
     }
 
 FLASH_ENTRIES(float, )

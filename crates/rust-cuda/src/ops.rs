@@ -74,6 +74,12 @@ pub struct Gemm {
     /// Round A and B to bf16 and multiply on the tensor cores (f32 sums; compute
     /// capability 8.0 or newer). Memory stays f32.
     pub bf16: bool,
+    /// Elements before the first A matrix in its buffer.
+    pub offset_a: usize,
+    /// Elements before the first B matrix in its buffer.
+    pub offset_b: usize,
+    /// Elements before the first C matrix in its buffer.
+    pub offset_c: usize,
 }
 
 /// What a product does with its output `v = alpha · op(A) · op(B)` besides writing it:
@@ -95,28 +101,32 @@ pub enum Epilogue<'a> {
     },
     /// `C = v` (the up projection) and `h = silu(gate) · v`, as [`Ops::silu_mul`].
     SwiGlu {
-        /// The gate projection.
-        gate: &'a DeviceBuffer<f32>,
+        /// The gate projection (bf16 only for [`Ops::gemm_bf16`]).
+        gate: Input<'a>,
         /// The SwiGLU output (bf16 only from [`Ops::gemm_bf16`]).
         h: Output<'a>,
     },
     /// With `v` = d(h): `C` = d(gate) and `d_up`, as [`Ops::silu_mul_backward`].
     SwiGluBackward {
-        /// The gate projection.
-        gate: &'a DeviceBuffer<f32>,
-        /// The up projection.
-        up: &'a DeviceBuffer<f32>,
+        /// The gate projection (bf16 only for [`Ops::gemm_bf16`], and then `up` too).
+        gate: Input<'a>,
+        /// The up projection (the same type as `gate`).
+        up: Input<'a>,
         /// Gradient of the up projection (bf16 only from [`Ops::gemm_bf16`]).
         d_up: Output<'a>,
     },
-    /// `C = rope(v)`: C is `[b, t, heads, head_dim]` (rows `b·t`, head size from the
-    /// tables), rotated as [`Ops::rope`] does at offset 0. Fused into bf16 products whose
-    /// 128-column tiles hold whole heads; otherwise a separate [`Ops::rope`] follows.
+    /// `C = rope(v)` for the first `columns` columns (whole heads; the others are written
+    /// plain): they are `[b, t, heads, head_dim]` (rows `b·t`, head size from the tables),
+    /// rotated as [`Ops::rope`] does at offset 0. Fused into bf16 products whose 128-column
+    /// tiles hold whole heads; otherwise a separate [`Ops::rope`] follows (then `columns`
+    /// must be `n`).
     Rope {
         /// The rotation tables.
         tables: &'a RopeTables,
         /// Positions per sequence (the rows of C are `b · t`).
         t: usize,
+        /// Leading columns to rotate: `n`, or e.g. the q and k parts of a packed q/k/v.
+        columns: usize,
     },
 }
 
@@ -190,6 +200,54 @@ impl<'a> From<&'a mut DeviceBuffer<Bf16>> for Output<'a> {
     }
 }
 
+/// A matrix an epilogue reads: `f32`, or [`Bf16`] for [`Ops::gemm_bf16`].
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    /// An `f32` buffer.
+    F32(&'a DeviceBuffer<f32>),
+    /// A bf16 buffer.
+    Bf16(&'a DeviceBuffer<Bf16>),
+}
+
+impl Input<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Input::F32(b) => b.len(),
+            Input::Bf16(b) => b.len(),
+        }
+    }
+
+    fn arg(&self) -> KernelArg {
+        match self {
+            Input::F32(b) => b.arg(),
+            Input::Bf16(b) => b.arg(),
+        }
+    }
+
+    fn is_bf16(&self) -> bool {
+        matches!(self, Input::Bf16(_))
+    }
+
+    fn is_on(&self, device: &Device) -> bool {
+        match self {
+            Input::F32(b) => b.is_on(device),
+            Input::Bf16(b) => b.is_on(device),
+        }
+    }
+}
+
+impl<'a> From<&'a DeviceBuffer<f32>> for Input<'a> {
+    fn from(b: &'a DeviceBuffer<f32>) -> Self {
+        Input::F32(b)
+    }
+}
+
+impl<'a> From<&'a DeviceBuffer<Bf16>> for Input<'a> {
+    fn from(b: &'a DeviceBuffer<Bf16>) -> Self {
+        Input::Bf16(b)
+    }
+}
+
 /// The kernel arguments of an epilogue, checked against the product.
 struct EpiArgs {
     kind: i32,
@@ -197,15 +255,18 @@ struct EpiArgs {
     e1: KernelArg,
     e2: KernelArg,
     e2_bf16: bool,
+    /// The SwiGLU inputs are bf16.
+    inputs_bf16: bool,
     p: f32,
     seed: u64,
-    rope: (usize, usize),
+    /// Positions, half head, rotated columns.
+    rope: (usize, usize, usize),
 }
 
 impl Gemm {
     /// `C = A · B` for contiguous `m × k` and `k × n` matrices.
     pub fn new(m: usize, n: usize, k: usize) -> Self {
-        Self { m, n, k, trans_a: false, trans_b: false, batch: 1, lda: k, ldb: n, ldc: n, stride_a: m * k, stride_b: k * n, stride_c: m * n, alpha: 1.0, beta: 0.0, bf16: false }
+        Self { m, n, k, trans_a: false, trans_b: false, batch: 1, lda: k, ldb: n, ldc: n, stride_a: m * k, stride_b: k * n, stride_c: m * n, alpha: 1.0, beta: 0.0, bf16: false, offset_a: 0, offset_b: 0, offset_c: 0 }
     }
 
     /// A is stored transposed (contiguous `k × m`).
@@ -238,6 +299,13 @@ impl Gemm {
     /// Sets the leading dimensions.
     pub fn leading(mut self, lda: usize, ldb: usize, ldc: usize) -> Self {
         (self.lda, self.ldb, self.ldc) = (lda, ldb, ldc);
+        self
+    }
+
+    /// Sets the offsets (in elements) of the first A, B and C matrices in their buffers,
+    /// e.g. to multiply column blocks of a wider matrix.
+    pub fn offsets(mut self, a: usize, b: usize, c: usize) -> Self {
+        (self.offset_a, self.offset_b, self.offset_c) = (a, b, c);
         self
     }
 
@@ -288,10 +356,11 @@ impl Gemm {
             let one = (rows - 1).checked_mul(ld)?.checked_add(cols)?;
             (self.batch - 1).checked_mul(stride)?.checked_add(one)
         };
+        let at = |offset: usize, e: Option<usize>| e.and_then(|e| e.checked_add(offset));
         for (name, need, have) in [
-            ("A", extent(a_rows, a_cols, self.lda, self.stride_a), a),
-            ("B", extent(b_rows, b_cols, self.ldb, self.stride_b), b),
-            ("C", extent(self.m, self.n, self.ldc, self.stride_c), c),
+            ("A", at(self.offset_a, extent(a_rows, a_cols, self.lda, self.stride_a)), a),
+            ("B", at(self.offset_b, extent(b_rows, b_cols, self.ldb, self.stride_b)), b),
+            ("C", at(self.offset_c, extent(self.m, self.n, self.ldc, self.stride_c)), c),
         ] {
             match need {
                 Some(need) if need <= have => {}
@@ -389,6 +458,7 @@ struct Bf16Kernels {
     /// bf16 operands copied with cp.async.
     cp: [Kernel; 4],
     to_bf16: Kernel,
+    to_bf16_block: Kernel,
 }
 
 struct Compiled {
@@ -399,6 +469,9 @@ struct Compiled {
     flash: Option<[Kernel; 8]>,
     gemm_reduce: Kernel,
     add: Kernel,
+    grad_round_bf16: Kernel,
+    add_bf16: Kernel,
+    widen_bf16: Kernel,
     axpy: Kernel,
     scale: Kernel,
     silu_mul: Kernel,
@@ -431,6 +504,15 @@ pub struct Ops {
     scratch64: RefCell<Option<DeviceBuffer<f64>>>,
 }
 
+/// A buffer argument `offset` elements of `size` bytes into the buffer (in bounds: checked
+/// by the caller).
+fn at(arg: KernelArg, offset: usize, size: usize) -> KernelArg {
+    match arg {
+        KernelArg::Ptr(p) => KernelArg::Ptr(p + (offset * size) as u64),
+        other => other,
+    }
+}
+
 fn u32_of(what: &str, v: usize) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Config(format!("{what} = {v} does not fit in u32")))
 }
@@ -461,6 +543,7 @@ impl Ops {
                 staged: [m.kernel("gemm_bf16_nn")?, m.kernel("gemm_bf16_nt")?, m.kernel("gemm_bf16_tn")?, m.kernel("gemm_bf16_tt")?],
                 cp: [m.kernel("gemm_bf16_cp_nn")?, m.kernel("gemm_bf16_cp_nt")?, m.kernel("gemm_bf16_cp_tn")?, m.kernel("gemm_bf16_cp_tt")?],
                 to_bf16: m.kernel("to_bf16_kernel")?,
+                to_bf16_block: m.kernel("to_bf16_block")?,
             })
         } else {
             None
@@ -481,6 +564,9 @@ impl Ops {
             flash,
             gemm_reduce: gemm.kernel("gemm_reduce")?,
             add: o("add")?,
+            grad_round_bf16: o("grad_round_bf16")?,
+            add_bf16: o("add_bf16")?,
+            widen_bf16: o("widen_bf16")?,
             axpy: o("axpy")?,
             scale: o("scale")?,
             silu_mul: o("silu_mul")?,
@@ -581,22 +667,25 @@ impl Ops {
         g.check(a.len(), b.len(), c.len())?;
         self.on_device(&[a, b, c])?;
         let e = self.epilogue_args(g, c.len(), &ep)?;
-        if e.e2_bf16 {
-            return Err(Error::Config("bf16 epilogue outputs need Ops::gemm_bf16".into()));
+        if e.e2_bf16 || e.inputs_bf16 {
+            return Err(Error::Config("bf16 epilogue matrices need Ops::gemm_bf16".into()));
         }
         let (kind, e0, e1, e2, p, seed, rope) = (e.kind, e.e0, e.e1, e.e2, e.p, e.seed, e.rope);
         let null = KernelArg::Ptr(0);
         let splits = self.gemm_splits(g);
-        if let Epilogue::Rope { tables, t } = &ep
+        if let Epilogue::Rope { tables, t, columns } = &ep
             && !(g.bf16 && splits == 1 && TILE.is_multiple_of(2 * tables.half) && tables.half.is_multiple_of(4))
         {
+            if *columns != g.n {
+                return Err(Error::Config("RoPE epilogue: rotating some columns needs the fused (bf16) path".into()));
+            }
             // the rotation needs the element half a head away: only the staged bf16 epilogue has it
             self.gemm_with(g, a, b, c, Epilogue::Plain)?;
             let hd = 2 * tables.half;
             return self.rope(c, tables, [g.m / t, *t, g.n / hd, hd], 0, false);
         }
-        let rope_args = [u32_of("rope positions", rope.0).map(|v| KernelArg::I32(v as i32))?, KernelArg::I32(rope.1 as i32)];
-        let epi = [KernelArg::I32(kind), e0, e1, e2, p.into(), (1.0 / (1.0 - p)).into(), seed.into(), rope_args[0], rope_args[1]];
+        let rope_args = [u32_of("rope positions", rope.0).map(|v| KernelArg::I32(v as i32))?, KernelArg::I32(rope.1 as i32), KernelArg::I32(rope.2 as i32)];
+        let epi = [KernelArg::I32(kind), e0, e1, e2, p.into(), (1.0 / (1.0 - p)).into(), seed.into(), rope_args[0], rope_args[1], rope_args[2]];
         let which = usize::from(g.trans_a) * 2 + usize::from(g.trans_b);
         let kernel = if g.bf16 {
             let Some(k) = &self.k.gemm_bf16 else {
@@ -611,7 +700,7 @@ impl Ops {
         let l = |v: usize| KernelArg::I64(v as i64);
         if splits == 1 {
             let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch", g.batch)?], block: [THREADS, 1, 1], shared_bytes: 0 };
-            let args = [i(g.m), i(g.n), i(g.k), a.arg(), i(g.lda), b.arg(), i(g.ldb), c.arg(), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), g.beta.into(), i(1), i(g.k)];
+            let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 4), i(g.lda), at(b.arg(), g.offset_b, 4), i(g.ldb), at(c.arg(), g.offset_c, 4), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), g.beta.into(), i(1), i(g.k)];
             return kernel.launch(config, &[&args[..], &epi].concat());
         }
         let chunk = g.k.div_ceil(splits).next_multiple_of(if g.bf16 { BK_BF16 } else { BK });
@@ -619,12 +708,12 @@ impl Ops {
         let scratch = self.scratch(g.batch * splits * mn)?;
         let p = scratch.as_ref().expect("allocated");
         let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch × splits", g.batch * splits)?], block: [THREADS, 1, 1], shared_bytes: 0 };
-        let args = [i(g.m), i(g.n), i(g.k), a.arg(), i(g.lda), b.arg(), i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), 0.0f32.into(), i(splits), i(chunk)];
-        let plain = [KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0)];
+        let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 4), i(g.lda), at(b.arg(), g.offset_b, 4), i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), 0.0f32.into(), i(splits), i(chunk)];
+        let plain = [KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0), KernelArg::I32(0)];
         kernel.launch(config, &[&args[..], &plain].concat())?;
         let blocks = mn.div_ceil(THREADS as usize).min(self.device.info().multiprocessors as usize * 8) as u32;
         let config = LaunchConfig { grid: [blocks, u32_of("batch", g.batch)?, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
-        let args = [i(g.m), i(g.n), p.arg(), i(splits), c.arg(), i(g.ldc), l(g.stride_c), g.alpha.into(), g.beta.into()];
+        let args = [i(g.m), i(g.n), p.arg(), i(splits), at(c.arg(), g.offset_c, 4), i(g.ldc), l(g.stride_c), g.alpha.into(), g.beta.into()];
         self.k.gemm_reduce.launch(config, &[&args[..], &epi].concat())
     }
 
@@ -632,46 +721,51 @@ impl Ops {
     /// kernel arguments.
     fn epilogue_args(&self, g: &Gemm, c_len: usize, ep: &Epilogue<'_>) -> Result<EpiArgs> {
         let null = KernelArg::Ptr(0);
-        let plain = EpiArgs { kind: 0, e0: null, e1: null, e2: null, e2_bf16: false, p: 0.0, seed: 0, rope: (0, 0) };
-        let mut extra: Vec<&DeviceBuffer<f32>> = vec![];
+        let plain = EpiArgs { kind: 0, e0: null, e1: null, e2: null, e2_bf16: false, inputs_bf16: false, p: 0.0, seed: 0, rope: (0, 0, 0) };
+        let mut extra: Vec<Input<'_>> = vec![];
         let mut out: Option<&Output<'_>> = None;
         let e = match ep {
             Epilogue::Plain => return Ok(plain),
-            Epilogue::Rope { tables, t } => {
+            Epilogue::Rope { tables, t, columns } => {
                 let hd = 2 * tables.half;
-                if *t == 0 || !g.m.is_multiple_of(*t) || !g.n.is_multiple_of(hd) || tables.positions < *t {
-                    return Err(Error::Config(format!("RoPE epilogue: {}×{} is not [b·{t}, heads·{hd}] within {} positions", g.m, g.n, tables.positions)));
+                if *t == 0 || !g.m.is_multiple_of(*t) || !g.n.is_multiple_of(hd) || tables.positions < *t || *columns > g.n || !columns.is_multiple_of(hd) {
+                    return Err(Error::Config(format!("RoPE epilogue: {}×{} is not [b·{t}, heads·{hd}] within {} positions, or {columns} columns are not whole heads", g.m, g.n, tables.positions)));
                 }
                 self.on_device(&[&tables.cos, &tables.sin])?;
-                EpiArgs { kind: 4, e0: tables.cos.arg(), e1: tables.sin.arg(), rope: (*t, tables.half), ..plain }
+                EpiArgs { kind: 4, e0: tables.cos.arg(), e1: tables.sin.arg(), rope: (*t, tables.half, *columns), ..plain }
             }
             Epilogue::Residual { x, p, seed } => {
                 if !(0.0..1.0).contains(p) {
                     return Err(Error::Config(format!("dropout probability must be in [0, 1), got {p}")));
                 }
-                extra.push(x);
+                extra.push(Input::F32(x));
                 EpiArgs { kind: 1, e0: x.arg(), p: *p, seed: *seed, ..plain }
             }
             Epilogue::SwiGlu { gate, h } => {
-                extra.push(gate);
+                extra.push(*gate);
                 out = Some(h);
-                EpiArgs { kind: 2, e0: gate.arg(), e2: h.arg(), e2_bf16: h.is_bf16(), ..plain }
+                EpiArgs { kind: 2, e0: gate.arg(), e2: h.arg(), e2_bf16: h.is_bf16(), inputs_bf16: gate.is_bf16(), ..plain }
             }
             Epilogue::SwiGluBackward { gate, up, d_up } => {
+                if gate.is_bf16() != up.is_bf16() {
+                    return Err(Error::Config("SwiGLU backward epilogue: gate and up must have the same type".into()));
+                }
                 extra.extend([*gate, *up]);
                 out = Some(d_up);
-                EpiArgs { kind: 3, e0: gate.arg(), e1: up.arg(), e2: d_up.arg(), e2_bf16: d_up.is_bf16(), ..plain }
+                EpiArgs { kind: 3, e0: gate.arg(), e1: up.arg(), e2: d_up.arg(), e2_bf16: d_up.is_bf16(), inputs_bf16: gate.is_bf16(), ..plain }
             }
         };
         let mn = g.m * g.n;
-        if g.batch != 1 || g.beta != 0.0 || g.ldc != g.n {
-            return Err(Error::Config("a fused GEMM epilogue needs one product, beta 0 and a contiguous C".into()));
+        if g.batch != 1 || g.beta != 0.0 || g.ldc != g.n || g.offset_c != 0 {
+            return Err(Error::Config("a fused GEMM epilogue needs one product, beta 0 and a contiguous C at offset 0".into()));
         }
         same_len("GEMM epilogue output", mn, c_len)?;
         for x in &extra {
             same_len("GEMM epilogue matrix", mn, x.len())?;
+            if !x.is_on(&self.device) {
+                return Err(Error::Config("a buffer belongs to another device".into()));
+            }
         }
-        self.on_device(&extra)?;
         if let Some(o) = out {
             same_len("GEMM epilogue matrix", mn, o.len())?;
             if !o.is_on(&self.device) {
@@ -708,8 +802,9 @@ impl Ops {
         let a_cols = if g.trans_a { g.m } else { g.k };
         let b_cols = if g.trans_b { g.k } else { g.n };
         let strides = if g.batch > 1 { [g.stride_a, g.stride_b] } else { [0, 0] };
-        if ![a_cols, b_cols, g.lda, g.ldb, strides[0], strides[1]].iter().all(|v| v.is_multiple_of(8)) {
-            return Err(Error::Config(format!("gemm_bf16 {g:?}: rows, leading dimensions and strides of A and B must be multiples of 8")));
+        let c_size = if c.is_bf16() { 2 } else { 4 };
+        if ![a_cols, b_cols, g.lda, g.ldb, strides[0], strides[1], g.offset_a, g.offset_b].iter().all(|v| v.is_multiple_of(8)) {
+            return Err(Error::Config(format!("gemm_bf16 {g:?}: rows, leading dimensions, strides and offsets of A and B must be multiples of 8")));
         }
         if c.is_bf16() && g.beta != 0.0 {
             return Err(Error::Config("gemm_bf16: a bf16 C cannot be accumulated (beta must be 0)".into()));
@@ -720,16 +815,16 @@ impl Ops {
         }
         // fused epilogues and bf16 outputs are written by the product itself: no split-K
         let splits = if e.kind != 0 || c.is_bf16() { 1 } else { self.gemm_splits(g) };
-        let rope_args = [u32_of("rope positions", e.rope.0).map(|v| KernelArg::I32(v as i32))?, KernelArg::I32(e.rope.1 as i32)];
-        let flags = KernelArg::I32(i32::from(c.is_bf16()) | (i32::from(e.e2_bf16) << 1));
-        let epi = [flags, KernelArg::I32(e.kind), e.e0, e.e1, e.e2, e.p.into(), (1.0 / (1.0 - e.p)).into(), e.seed.into(), rope_args[0], rope_args[1]];
+        let rope_args = [u32_of("rope positions", e.rope.0).map(|v| KernelArg::I32(v as i32))?, KernelArg::I32(e.rope.1 as i32), KernelArg::I32(e.rope.2 as i32)];
+        let flags = KernelArg::I32(i32::from(c.is_bf16()) | (i32::from(e.e2_bf16) << 1) | (i32::from(e.inputs_bf16) << 2));
+        let epi = [flags, KernelArg::I32(e.kind), e.e0, e.e1, e.e2, e.p.into(), (1.0 / (1.0 - e.p)).into(), e.seed.into(), rope_args[0], rope_args[1], rope_args[2]];
         let kernel = &k.cp[usize::from(g.trans_a) * 2 + usize::from(g.trans_b)];
         let grid_xy = [u32_of("n tiles", g.n.div_ceil(TILE))?, u32_of("m tiles", g.m.div_ceil(TILE))?];
         let i = |v: usize| KernelArg::I32(v as i32);
         let l = |v: usize| KernelArg::I64(v as i64);
         if splits == 1 {
             let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch", g.batch)?], block: [THREADS, 1, 1], shared_bytes: 0 };
-            let args = [i(g.m), i(g.n), i(g.k), a.arg(), i(g.lda), b.arg(), i(g.ldb), c.arg(), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), g.beta.into(), i(1), i(g.k)];
+            let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 2), i(g.lda), at(b.arg(), g.offset_b, 2), i(g.ldb), at(c.arg(), g.offset_c, c_size), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), g.beta.into(), i(1), i(g.k)];
             return kernel.launch(config, &[&args[..], &epi].concat());
         }
         let chunk = g.k.div_ceil(splits).next_multiple_of(BK_BF16);
@@ -737,14 +832,37 @@ impl Ops {
         let scratch = self.scratch(g.batch * splits * mn)?;
         let p = scratch.as_ref().expect("allocated");
         let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch × splits", g.batch * splits)?], block: [THREADS, 1, 1], shared_bytes: 0 };
-        let args = [i(g.m), i(g.n), i(g.k), a.arg(), i(g.lda), b.arg(), i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), 0.0f32.into(), i(splits), i(chunk)];
+        let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 2), i(g.lda), at(b.arg(), g.offset_b, 2), i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), 0.0f32.into(), i(splits), i(chunk)];
         let null = KernelArg::Ptr(0);
-        let plain = [KernelArg::I32(0), KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0)];
+        let plain = [KernelArg::I32(0), KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0), KernelArg::I32(0)];
         kernel.launch(config, &[&args[..], &plain].concat())?;
         let blocks = mn.div_ceil(THREADS as usize).min(self.device.info().multiprocessors as usize * 8) as u32;
         let config = LaunchConfig { grid: [blocks, u32_of("batch", g.batch)?, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
-        let args = [i(g.m), i(g.n), p.arg(), i(splits), c.arg(), i(g.ldc), l(g.stride_c), g.alpha.into(), g.beta.into()];
+        let args = [i(g.m), i(g.n), p.arg(), i(splits), at(c.arg(), g.offset_c, 4), i(g.ldc), l(g.stride_c), g.alpha.into(), g.beta.into()];
         self.k.gemm_reduce.launch(config, &[&args[..], &epi[1..]].concat())
+    }
+
+    /// Rounds the `rows × cols` matrix `x` to bf16 into a column block of `y`: element
+    /// `(r, c)` goes to `y[offset + r · ld + c]` (e.g. weight matrices side by side).
+    ///
+    /// # Errors
+    /// `Error::Config` below compute capability 8.0, if `x` is not `rows × cols` for some
+    /// `rows`, `ld < cols`, the block does not fit in `y`, or a buffer is on another device;
+    /// `Error::Driver` if the launch fails.
+    pub fn to_bf16_block(&self, x: &DeviceBuffer<f32>, cols: usize, y: &mut DeviceBuffer<Bf16>, ld: usize, offset: usize) -> Result<()> {
+        let Some(k) = &self.k.gemm_bf16 else {
+            return Err(Error::Config("bf16 conversion needs compute capability 8.0 or newer".into()));
+        };
+        let rows = rows_of("to_bf16_block", x.len(), cols)?;
+        let end = (rows - 1).checked_mul(ld).and_then(|v| v.checked_add(offset + cols));
+        if ld < cols || end.is_none_or(|e| e > y.len()) {
+            return Err(Error::Config(format!("to_bf16_block: {rows}×{cols} at {offset} with row length {ld} does not fit in {} elements", y.len())));
+        }
+        if !(x.is_on(&self.device) && y.is_on(&self.device)) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        let args = [x.arg(), at(y.arg(), offset, 2), KernelArg::I64(x.len() as i64), KernelArg::I64(cols as i64), KernelArg::I64(ld as i64)];
+        k.to_bf16_block.launch(self.elementwise(x.len()), &args)
     }
 
     /// `y = bf16(x)` (round to nearest even, as [`Bf16::from_f32`]).
@@ -794,6 +912,43 @@ impl Ops {
         self.on_device(&[x, y])?;
         let (a, b) = if x_first { (x.arg(), y.arg()) } else { (y.arg(), x.arg()) };
         self.k.add.launch_on(stream, self.elementwise(y.len()), &[a, b, y.arg(), KernelArg::U64(y.len() as u64)])
+    }
+
+    /// On `stream`: rounds `x` to bf16 in place and writes its bits to `y[offset..]` (the
+    /// bf16 gradient exchange of [`crate::DataParallel`]).
+    pub(crate) fn grad_round_bf16_on(&self, stream: &crate::driver::Stream, x: &mut DeviceBuffer<f32>, y: &mut DeviceBuffer<Bf16>, offset: usize) -> Result<()> {
+        self.check_slice("grad_round_bf16", x, y, offset)?;
+        self.k.grad_round_bf16.launch_on(stream, self.elementwise(x.len()), &[x.arg(), at(y.arg(), offset, 2), KernelArg::U64(x.len() as u64)])
+    }
+
+    /// On `stream`: `y = a + x[offset..]` with `a` = `y` when `None`, or `y = x[offset..]`
+    /// widened when `widen`.
+    pub(crate) fn add_bf16_on(&self, stream: &crate::driver::Stream, y: &mut DeviceBuffer<f32>, a: Option<&DeviceBuffer<f32>>, x: &DeviceBuffer<Bf16>, offset: usize, widen: bool) -> Result<()> {
+        self.check_slice("add_bf16", y, x, offset)?;
+        let n = KernelArg::U64(y.len() as u64);
+        if widen {
+            return self.k.widen_bf16.launch_on(stream, self.elementwise(y.len()), &[at(x.arg(), offset, 2), y.arg(), n]);
+        }
+        let a = match a {
+            Some(a) => {
+                same_len("add_bf16", y.len(), a.len())?;
+                self.on_device(&[a])?;
+                a.arg()
+            }
+            None => y.arg(),
+        };
+        self.k.add_bf16.launch_on(stream, self.elementwise(y.len()), &[a, at(x.arg(), offset, 2), y.arg(), n])
+    }
+
+    /// `x` (f32) and `y[offset..offset + x.len()]` (bf16) on this device.
+    fn check_slice(&self, what: &str, x: &DeviceBuffer<f32>, y: &DeviceBuffer<Bf16>, offset: usize) -> Result<()> {
+        if offset.checked_add(x.len()).is_none_or(|e| e > y.len()) {
+            return Err(Error::Config(format!("{what}: {} elements at {offset} do not fit in {}", x.len(), y.len())));
+        }
+        if !(x.is_on(&self.device) && y.is_on(&self.device)) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        Ok(())
     }
 
     /// `y += alpha · x`.
@@ -1074,7 +1229,7 @@ impl Ops {
         self.k.flash.is_some()
     }
 
-    fn flash_check<E: Activation>(&self, what: &str, bufs: &[&DeviceBuffer<E>], stats: &[&DeviceBuffer<f32>], dims: [usize; 3], p: f32) -> Result<&[Kernel]> {
+    fn flash_kernels<E: Activation>(&self, what: &str, dims: [usize; 3], p: f32) -> Result<&[Kernel]> {
         let Some(k) = &self.k.flash else {
             return Err(Error::Config(format!("{what} needs compute capability 8.0 or newer")));
         };
@@ -1085,15 +1240,19 @@ impl Ops {
         if !(0.0..1.0).contains(&p) {
             return Err(Error::Config(format!("dropout probability must be in [0, 1), got {p}")));
         }
-        for x in bufs {
-            same_len(what, b * t * h * FLASH_HEAD_DIM, x.len())?;
+        Ok(if E::IS_BF16 { &k[4..] } else { &k[..4] })
+    }
+
+    fn flash_check<E: Activation>(&self, what: &str, bufs: &[(&DeviceBuffer<E>, usize)], stats: &[&DeviceBuffer<f32>], dims: [usize; 3]) -> Result<()> {
+        let [b, t, h] = dims;
+        for (x, heads) in bufs {
+            same_len(what, b * t * heads * FLASH_HEAD_DIM, x.len())?;
+            self.on_device(&[*x])?;
         }
         for x in stats {
             same_len(what, b * h * t, x.len())?;
         }
-        self.on_device(bufs)?;
-        self.on_device(stats)?;
-        Ok(if E::IS_BF16 { &k[4..] } else { &k[..4] })
+        self.on_device(stats)
     }
 
     /// Fused causal attention for heads of [`FLASH_HEAD_DIM`] (= 64) on the bf16 tensor
@@ -1102,18 +1261,44 @@ impl Ops {
     /// receives each row's log-sum-exp for the backward pass. The dropout mask is
     /// [`Ops::dropout`]'s on the `[b·h, t, t]` probabilities with `seed`, as in the unfused
     /// attention. The tensors are all `f32` (rounded to bf16 as they are staged) or all
-    /// [`Bf16`] (copied as they are, `o` rounded): on the same values both give the same
-    /// sums, and the same `lse`.
+    /// [`Bf16`] (copied as they are with `cp.async`, `o` rounded): on the same values both
+    /// give the same sums, and the same `lse`.
     ///
     /// # Errors
     /// `Error::Config` below compute capability 8.0, unless `0 ≤ p < 1`, on a length
     /// mismatch or another device; `Error::Driver` if the launch fails.
     #[allow(clippy::too_many_arguments)]
     pub fn flash_attention<E: Activation>(&self, q: &DeviceBuffer<E>, k: &DeviceBuffer<E>, v: &DeviceBuffer<E>, o: &mut DeviceBuffer<E>, lse: &mut DeviceBuffer<f32>, dims: [usize; 3], scale: f32, p: f32, seed: u64) -> Result<()> {
-        let kernels = self.flash_check("flash_attention", &[q, k, v, o], &[lse], dims, p)?;
+        let kernels = self.flash_kernels::<E>("flash_attention", dims, p)?;
+        let h = dims[2];
+        self.flash_check("flash_attention", &[(q, h), (k, h), (v, h), (&*o, h)], &[lse], dims)?;
+        self.flash_forward_launch(kernels, [q.arg(), k.arg(), v.arg()], h * FLASH_HEAD_DIM, o, lse, dims, scale, p, seed)
+    }
+
+    /// [`Ops::flash_attention`] with `q`, `k` and `v` packed in one tensor `qkv` of
+    /// `[b, t, 3·h·64]` (each row: the h query heads, the h key heads, the h value heads), as
+    /// one product with the three weight matrices side by side writes them. `o` is
+    /// `[b, t, h, 64]`.
+    ///
+    /// # Errors
+    /// As [`Ops::flash_attention`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_packed<E: Activation>(&self, qkv: &DeviceBuffer<E>, o: &mut DeviceBuffer<E>, lse: &mut DeviceBuffer<f32>, dims: [usize; 3], scale: f32, p: f32, seed: u64) -> Result<()> {
+        let kernels = self.flash_kernels::<E>("flash_attention_packed", dims, p)?;
+        let h = dims[2];
+        self.flash_check("flash_attention_packed", &[(qkv, 3 * h), (&*o, h)], &[lse], dims)?;
+        let d = h * FLASH_HEAD_DIM;
+        let size = size_of::<E>();
+        let parts = [qkv.arg(), at(qkv.arg(), d, size), at(qkv.arg(), 2 * d, size)];
+        self.flash_forward_launch(kernels, parts, 3 * d, o, lse, dims, scale, p, seed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_forward_launch<E: Activation>(&self, kernels: &[Kernel], qkv: [KernelArg; 3], rs: usize, o: &mut DeviceBuffer<E>, lse: &mut DeviceBuffer<f32>, dims: [usize; 3], scale: f32, p: f32, seed: u64) -> Result<()> {
         let [b, t, h] = dims;
         let config = LaunchConfig { grid: [u32_of("query tiles", t.div_ceil(64))?, u32_of("heads", b * h)?, 1], block: [128, 1, 1], shared_bytes: 0 };
-        let args = [q.arg(), k.arg(), v.arg(), o.arg(), lse.arg(), u32_of("t", t)?.into(), u32_of("h", h)?.into(), scale.into(), p.into(), (1.0 / (1.0 - p)).into(), seed.into()];
+        let [q, k, v] = qkv;
+        let args = [q, k, v, o.arg(), lse.arg(), u32_of("t", t)?.into(), u32_of("h", h)?.into(), u32_of("row", rs)?.into(), u32_of("row", h * FLASH_HEAD_DIM)?.into(), scale.into(), p.into(), (1.0 / (1.0 - p)).into(), seed.into()];
         kernels[0].launch(config, &args)
     }
 
@@ -1145,7 +1330,60 @@ impl Ops {
         rope: Option<&RopeTables>,
     ) -> Result<()> {
         let [dq, dk, dv] = grads;
-        let kernels = self.flash_check("flash_attention_backward", &[q, k, v, o, d_o, dq, dk, dv], &[lse, delta], dims, p)?;
+        let kernels = self.flash_kernels::<E>("flash_attention_backward", dims, p)?;
+        let h = dims[2];
+        self.flash_check("flash_attention_backward", &[(q, h), (k, h), (v, h), (o, h), (d_o, h), (&*dq, h), (&*dk, h), (&*dv, h)], &[lse, delta], dims)?;
+        let inputs = [q.arg(), k.arg(), v.arg()];
+        let outputs = [dq.arg(), dk.arg(), dv.arg()];
+        self.flash_backward_launch(kernels, inputs, outputs, h * FLASH_HEAD_DIM, o, d_o, lse, delta, dims, scale, p, seed, rope)
+    }
+
+    /// Gradients of [`Ops::flash_attention_packed`]: `dqkv` (`[b, t, 3·h·64]`, packed as
+    /// `qkv`) is overwritten, as [`Ops::flash_attention_backward`] does.
+    ///
+    /// # Errors
+    /// As [`Ops::flash_attention_backward`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_backward_packed<E: Activation>(
+        &self,
+        qkv: &DeviceBuffer<E>,
+        o: &DeviceBuffer<E>,
+        d_o: &DeviceBuffer<E>,
+        lse: &DeviceBuffer<f32>,
+        delta: &mut DeviceBuffer<f32>,
+        dqkv: &mut DeviceBuffer<E>,
+        dims: [usize; 3],
+        scale: f32,
+        p: f32,
+        seed: u64,
+        rope: Option<&RopeTables>,
+    ) -> Result<()> {
+        let kernels = self.flash_kernels::<E>("flash_attention_backward_packed", dims, p)?;
+        let h = dims[2];
+        self.flash_check("flash_attention_backward_packed", &[(qkv, 3 * h), (o, h), (d_o, h), (&*dqkv, 3 * h)], &[lse, delta], dims)?;
+        let d = h * FLASH_HEAD_DIM;
+        let size = size_of::<E>();
+        let split = |x: KernelArg| [x, at(x, d, size), at(x, 2 * d, size)];
+        self.flash_backward_launch(kernels, split(qkv.arg()), split(dqkv.arg()), 3 * d, o, d_o, lse, delta, dims, scale, p, seed, rope)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flash_backward_launch<E: Activation>(
+        &self,
+        kernels: &[Kernel],
+        inputs: [KernelArg; 3],
+        outputs: [KernelArg; 3],
+        rs: usize,
+        o: &DeviceBuffer<E>,
+        d_o: &DeviceBuffer<E>,
+        lse: &DeviceBuffer<f32>,
+        delta: &mut DeviceBuffer<f32>,
+        dims: [usize; 3],
+        scale: f32,
+        p: f32,
+        seed: u64,
+        rope: Option<&RopeTables>,
+    ) -> Result<()> {
         let [b, t, h] = dims;
         let (rope_cos, rope_sin) = match rope {
             None => (KernelArg::Ptr(0), KernelArg::Ptr(0)),
@@ -1158,14 +1396,17 @@ impl Ops {
             }
         };
         let (rows, t32, h32) = (b * h * t, u32_of("t", t)?, u32_of("h", h)?);
+        let (rs, rso) = (u32_of("row", rs)?, u32_of("row", h * FLASH_HEAD_DIM)?);
         let config = LaunchConfig { grid: [u32_of("rows", rows.div_ceil(8))?, 1, 1], block: [256, 1, 1], shared_bytes: 0 };
-        kernels[1].launch(config, &[d_o.arg(), o.arg(), delta.arg(), KernelArg::U64(rows as u64), t32.into(), h32.into()])?;
+        kernels[1].launch(config, &[d_o.arg(), o.arg(), delta.arg(), KernelArg::U64(rows as u64), t32.into(), h32.into(), rso.into()])?;
         let config = LaunchConfig { grid: [u32_of("tiles", t.div_ceil(64))?, u32_of("heads", b * h)?, 1], block: [128, 1, 1], shared_bytes: 0 };
-        let tail: [KernelArg; 8] = [t32.into(), h32.into(), scale.into(), p.into(), (1.0 / (1.0 - p)).into(), seed.into(), rope_cos, rope_sin];
-        let mut args = vec![q.arg(), k.arg(), v.arg(), d_o.arg(), lse.arg(), delta.arg(), dq.arg()];
+        let tail: [KernelArg; 10] = [t32.into(), h32.into(), rs.into(), rso.into(), scale.into(), p.into(), (1.0 / (1.0 - p)).into(), seed.into(), rope_cos, rope_sin];
+        let [q, k, v] = inputs;
+        let [dq, dk, dv] = outputs;
+        let mut args = vec![q, k, v, d_o.arg(), lse.arg(), delta.arg(), dq];
         args.extend(tail);
         kernels[2].launch(config, &args)?;
-        let mut args = vec![q.arg(), k.arg(), v.arg(), d_o.arg(), lse.arg(), delta.arg(), dk.arg(), dv.arg()];
+        let mut args = vec![q, k, v, d_o.arg(), lse.arg(), delta.arg(), dk, dv];
         args.extend(tail);
         kernels[3].launch(config, &args)
     }

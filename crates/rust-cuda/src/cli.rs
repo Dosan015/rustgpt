@@ -33,7 +33,9 @@ of the number of GPUs (--batch 16 --grad-accum 2 on two GPUs: 16 sequences on ea
 step). --precision bf16|f32: matrix products on the bf16 tensor cores with fused
 attention (default where the GPU has them, compute capability 8.0+), or in f32 (matches the
 CPU to rounding). Weights, gradients and optimiser state are f32 either way; a run resumes
-bit for bit with the same precision. Generate and tokenize with `rustgpt`: the checkpoint files are the same, and
+bit for bit with the same precision. --grad-exchange bf16|f32 (several GPUs): send the
+gradients between GPUs as bf16 (half the bytes, each GPU rounds its own too) or f32
+(default, exact sums); resume with the same choice to stay bit for bit. Generate and tokenize with `rustgpt`: the checkpoint files are the same, and
 `rustgpt train --resume` can continue a GPU run (and the other way round).";
 
 /// A parsed `rustgpt-gpu` command line.
@@ -45,19 +47,22 @@ pub struct Invocation {
     pub devices: Vec<usize>,
     /// `Some(true)`: bf16 products, `Some(false)`: f32, `None`: bf16 where supported.
     pub bf16: Option<bool>,
+    /// Gradients exchanged between GPUs as bf16 (`--grad-exchange bf16`).
+    pub bf16_gradients: bool,
 }
 
-/// Parses arguments (without the program name): `--device N[,M…]` and `--precision bf16|f32`
-/// anywhere, the rest as `rust_gpt::cli::parse`.
+/// Parses arguments (without the program name): `--device N[,M…]`, `--precision bf16|f32`
+/// and `--grad-exchange bf16|f32` anywhere, the rest as `rust_gpt::cli::parse`.
 ///
 /// # Errors
 /// `Error::Gpt(rust_gpt::Error::Config)` for anything `rust_gpt::cli::parse` rejects, a bad
-/// `--device` (also a repeated ordinal) or `--precision`, a command other than `train` and `help`, a training
+/// `--device` (also a repeated ordinal), `--precision` or `--grad-exchange`, a command other than `train` and `help`, a training
 /// architecture other than pre-norm Llama, or a `--grad-accum` that is not a multiple of the number of devices.
 pub fn parse(args: &[String]) -> Result<Invocation> {
     let config = |msg: String| Error::Gpt(rust_gpt::Error::Config(msg));
     let mut device = None;
     let mut bf16 = None;
+    let mut exchange = None;
     let mut rest = Vec::with_capacity(args.len());
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -81,6 +86,16 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
             if bf16.replace(on).is_some() {
                 return Err(config("--precision given twice".into()));
             }
+        } else if a == "--grad-exchange" {
+            let on = match it.next().map(String::as_str) {
+                Some("bf16") => true,
+                Some("f32") => false,
+                Some(v) => return Err(config(format!("--grad-exchange must be bf16 or f32, got {v:?}"))),
+                None => return Err(config("--grad-exchange needs a value".into())),
+            };
+            if exchange.replace(on).is_some() {
+                return Err(config("--grad-exchange given twice".into()));
+            }
         } else {
             rest.push(a.clone());
         }
@@ -101,11 +116,11 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
             )));
         }
         Command::Train(_) | Command::Resume(_) => {}
-        Command::Help if !explicit && bf16.is_none() => {}
-        Command::Help => return Err(config("--device and --precision need a command".into())),
+        Command::Help if !explicit && bf16.is_none() && exchange.is_none() => {}
+        Command::Help => return Err(config("--device, --precision and --grad-exchange need a command".into())),
         _ => return Err(config("rustgpt-gpu only trains; use rustgpt to generate, tokenize or benchmark".into())),
     }
-    Ok(Invocation { command, devices, bf16 })
+    Ok(Invocation { command, devices, bf16, bf16_gradients: exchange.unwrap_or(false) })
 }
 
 /// Runs a parsed command, writing progress to `out`.
@@ -113,9 +128,9 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
 /// # Errors
 /// Any error of the run: CUDA, data, checkpoint files, I/O.
 pub fn run(invocation: Invocation, out: &mut dyn Write) -> Result<()> {
-    match invocation.command {
-        Command::Train(a) => run_train(a, &invocation.devices, invocation.bf16, out),
-        Command::Resume(a) => run_resume(a, &invocation.devices, invocation.bf16, out),
+    match invocation.command.clone() {
+        Command::Train(a) => run_train(a, &invocation, out),
+        Command::Resume(a) => run_resume(a, &invocation, out),
         _ => {
             writeln!(out, "{USAGE}\n\nOPTIONS (as rustgpt):\n{}", rust_gpt::cli::USAGE)?;
             Ok(())
@@ -136,14 +151,14 @@ fn open(ordinals: &[usize]) -> Result<(Vec<Device>, String)> {
     Ok((devices, label))
 }
 
-fn run_train(a: TrainArgs, device: &[usize], bf16: Option<bool>, out: &mut dyn Write) -> Result<()> {
+fn run_train(a: TrainArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()> {
     if checkpoint::has_training(&a.out) {
         return Err(Error::Gpt(rust_gpt::Error::Config(format!(
             "{0} holds an unfinished run: continue it with --resume {0}, or choose another --out",
             a.out.display()
         ))));
     }
-    let (devices, label) = open(device)?;
+    let (devices, label) = open(&inv.devices)?;
     let text = load_corpus(&a.data, &a.key)?;
     let tokenizer = build_tokenizer(&text, a.tokenizer)?;
     let data = TokenDataset::new(tokenizer.encode(&text)?);
@@ -159,11 +174,11 @@ fn run_train(a: TrainArgs, device: &[usize], bf16: Option<bool>, out: &mut dyn W
         label
     )?;
     let job = TrainJob { gpt, tokenizer, data, config: a.train, dir: a.out, log_interval: a.log_interval };
-    job.run(&devices, bf16, None, out)
+    job.run(&devices, inv, None, out)
 }
 
-fn run_resume(a: ResumeArgs, device: &[usize], bf16: Option<bool>, out: &mut dyn Write) -> Result<()> {
-    let (devices, label) = open(device)?;
+fn run_resume(a: ResumeArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()> {
+    let (devices, label) = open(&inv.devices)?;
     let run = checkpoint::load_training::<f32>(&a.dir)?;
     let data = TokenDataset::new(run.tokenizer.encode(&load_corpus(&a.data, &a.key)?)?);
     if DataFingerprint::new(data.tokens()) != run.data {
@@ -182,7 +197,7 @@ fn run_resume(a: ResumeArgs, device: &[usize], bf16: Option<bool>, out: &mut dyn
         label
     )?;
     let job = TrainJob { gpt: run.gpt, tokenizer: run.tokenizer, data, config, dir: a.dir, log_interval: a.log_interval };
-    job.run(&devices, bf16, Some(run.state), out)
+    job.run(&devices, inv, Some(run.state), out)
 }
 
 /// A training run, fresh or resumed. `gpt` is the host copy used for checkpoints.
@@ -196,7 +211,7 @@ struct TrainJob {
 }
 
 impl TrainJob {
-    fn run(&self, devices: &[Device], bf16: Option<bool>, resume: Option<TrainState<f32>>, out: &mut dyn Write) -> Result<()> {
+    fn run(&self, devices: &[Device], inv: &Invocation, resume: Option<TrainState<f32>>, out: &mut dyn Write) -> Result<()> {
         if !self.config.grad_accum.is_multiple_of(devices.len()) {
             return Err(Error::Gpt(rust_gpt::Error::Config(format!(
                 "this run accumulates {} micro-batches per step, which {} GPUs cannot share: use a number of GPUs that divides it",
@@ -205,13 +220,19 @@ impl TrainJob {
             ))));
         }
         let mut model = DataParallel::new(devices, &self.gpt)?;
-        model.set_bf16(bf16.unwrap_or_else(|| devices.iter().all(|d| d.info().compute_capability.0 >= 8)))?;
+        model.set_bf16(inv.bf16.unwrap_or_else(|| devices.iter().all(|d| d.info().compute_capability.0 >= 8)))?;
+        model.set_bf16_gradients(inv.bf16_gradients)?;
         let first = &model.replicas()[0];
         writeln!(
             out,
-            "products: {}, attention: {}",
+            "products: {}, attention: {}{}",
             if first.bf16() { "bf16 tensor cores" } else { "f32" },
-            if first.uses_flash() { "fused" } else { "unfused" }
+            if first.uses_flash() { "fused" } else { "unfused" },
+            match (devices.len() > 1, model.bf16_gradients()) {
+                (false, _) => "",
+                (true, true) => ", gradients between GPUs: bf16",
+                (true, false) => ", gradients between GPUs: f32",
+            }
         )?;
         let (train_set, val_set) = self.data.split(0.9)?;
         let fingerprint = DataFingerprint::new(self.data.tokens());

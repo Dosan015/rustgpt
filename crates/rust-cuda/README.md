@@ -18,6 +18,13 @@ RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен**
 - Жаңа машинада бәрін бір командамен тексеруге болады: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
 - Генерация үшін керек `rustgpt` бинарына CUDA мүлдем қажет емес.
 
+## v0.9.0 — бір qkv GEMM, bf16 g/u, bf16 градиент алмасу
+
+- q, k, v бір көбейтіндімен есептеледі: салмақтардың bf16 көшірмесінде `wq|wk|wv` бір `[d, 3d]` матрица (`Ops::to_bf16_block`), RoPE тек алғашқы 2d бағанға (`Epilogue::Rope { columns }`). Біріктірілген attention оларды сол буферден оқиды: `Ops::flash_attention_packed`, `flash_attention_backward_packed`. `Gemm::offsets` буфер ішіндегі операндтарды береді.
+- SwiGLU-дің g мен u кірістері bf16-да сақталады (`Input`): bf16 кіріс сол мәндердегі f32 кірістің биттерін береді.
+- `--grad-exchange bf16` (`DataParallel::set_bf16_gradients`): GPU-лар арасында градиенттер bf16-да жіберіледі, әр GPU өзінікін де дөңгелектейді, сондықтан көшірмелер бірдей қалады. Пайдасы 1–3% қана, әдепкісі f32.
+- L40S, `rustgpt-gpu train`, L8: 1 GPU B=16 **267K**, B=32 **294K**; 2 GPU B=16×2 **472K** (bf16 градиентпен 488K), B=32×2 **553K** токен/с. sozkz50: 1 GPU 297K (4.9 ГБ), 2 GPU 538K. PyTorch `torch.compile` (327K / 556K) бізден 1 GPU-да 9%, 2 GPU-да 3% жылдам.
+
 ## v0.8.0 — bf16 активациялар (G7)
 
 - `Ops::gemm_bf16`: операндтары жадта bf16 (`Bf16`) болатын GEMM. Тайлдар shared memory-ге `cp.async`-пен 3 сатылы конвейерде көшіріледі, padding орнына XOR-swizzle қолданылады. C f32 немесе bf16, epilogue-лар бұрынғыдай. A мен B-ның жол ұзындығы, leading dimension және stride 8-ге еселі болуы керек. Бірдей мәндерде f32 C бұрынғы ядроның биттерін береді. L40S-те GEMM 80–110-нан 120–170 TFLOP/с-ке өсті.

@@ -257,12 +257,12 @@ fn fused_epilogues_give_the_bits_of_the_separate_ops() {
             }
             let (mut h, mut u, mut h_fused) = (zeros(), zeros(), zeros());
             ops.silu_mul(&gate, &product, &mut h).unwrap();
-            ops.gemm_with(&g, &a, &b, &mut u, Epilogue::SwiGlu { gate: &gate, h: (&mut h_fused).into() }).unwrap();
+            ops.gemm_with(&g, &a, &b, &mut u, Epilogue::SwiGlu { gate: (&gate).into(), h: (&mut h_fused).into() }).unwrap();
             assert_eq!(u.download().unwrap(), product.download().unwrap(), "SwiGLU product, {case}");
             assert_eq!(h_fused.download().unwrap(), h.download().unwrap(), "SwiGLU, {case}");
             let (mut dg, mut du, mut dg_fused, mut du_fused) = (zeros(), zeros(), zeros(), zeros());
             ops.silu_mul_backward(&gate, &up_, &product, &mut dg, &mut du).unwrap();
-            ops.gemm_with(&g, &a, &b, &mut dg_fused, Epilogue::SwiGluBackward { gate: &gate, up: &up_, d_up: (&mut du_fused).into() }).unwrap();
+            ops.gemm_with(&g, &a, &b, &mut dg_fused, Epilogue::SwiGluBackward { gate: (&gate).into(), up: (&up_).into(), d_up: (&mut du_fused).into() }).unwrap();
             assert_eq!(dg_fused.download().unwrap(), dg.download().unwrap(), "SwiGLU backward d(gate), {case}");
             assert_eq!(du_fused.download().unwrap(), du.download().unwrap(), "SwiGLU backward d(up), {case}");
         }
@@ -286,11 +286,11 @@ fn rope_epilogue_gives_the_bits_of_a_separate_rope() {
             let (mut separate, mut fused) = (dev.alloc::<f32>(m * n).unwrap(), dev.alloc::<f32>(m * n).unwrap());
             ops.gemm(&g, &a, &w, &mut separate).unwrap();
             ops.rope(&mut separate, &tables, [b, t, heads, hd], 0, false).unwrap();
-            ops.gemm_with(&g, &a, &w, &mut fused, Epilogue::Rope { tables: &tables, t }).unwrap();
+            ops.gemm_with(&g, &a, &w, &mut fused, Epilogue::Rope { tables: &tables, t, columns: n }).unwrap();
             assert_eq!(fused.download().unwrap(), separate.download().unwrap(), "[{b}, {t}, {heads}, {hd}] k {k} bf16 {bf16}");
         }
         let mut c = dev.alloc::<f32>(m * n).unwrap();
-        let bad = Epilogue::Rope { tables: &tables, t: t + 2 }; // more positions than the tables
+        let bad = Epilogue::Rope { tables: &tables, t: t + 2, columns: n }; // more positions than the tables
         assert!(matches!(ops.gemm_with(&Gemm::new(m, n, k), &a, &w, &mut c, bad), Err(Error::Config(_))));
     }
 }
@@ -311,7 +311,7 @@ fn fused_epilogues_reject_bad_arguments() {
     assert!(bad(Gemm::new(4, 4, 4).accumulate(), &mut c, res(&x)));
     assert!(bad(Gemm::new(4, 4, 4), &mut c, Epilogue::Residual { x: &x, p: 1.0, seed: 0 }));
     let mut h = dev.alloc::<f32>(15).unwrap();
-    assert!(bad(Gemm::new(4, 4, 4), &mut c, Epilogue::SwiGlu { gate: &x, h: (&mut h).into() }));
+    assert!(bad(Gemm::new(4, 4, 4), &mut c, Epilogue::SwiGlu { gate: (&x).into(), h: (&mut h).into() }));
     ops.gemm_with(&Gemm::new(4, 4, 4), &a, &b, &mut c, res(&x)).unwrap();
 }
 

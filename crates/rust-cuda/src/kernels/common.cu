@@ -56,11 +56,12 @@ __device__ __forceinline__ float rope_one(float x, float partner, float c, float
 //   2 SwiGLU:           C = v, e2 = swiglu(e0, v)   (C is the up projection, e0 the gate)
 //   3 SwiGLU backward:  v is d(h); C = d(gate), e2 = d(up), from e0 = gate, e1 = up
 //   4 RoPE:             C = rope(v), e0/e1 the cos/sin tables [positions, rope_half],
-//                       position = row % rope_t (only the staged bf16 epilogue: it needs
-//                       the element half a head away; `epilogue` itself never sees 4)
+//                       position = row % rope_t, for columns below rope_cols (the others
+//                       plain; only the staged bf16 epilogues: they need the element half a
+//                       head away; `epilogue` itself never sees 4)
 #define EPI_PARAMS int ep, const float* __restrict__ e0, const float* __restrict__ e1, float* __restrict__ e2, float p, float keep_scale, u64 seed, \
-                   int rope_t, int rope_half
-#define EPI_ARGS ep, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half
+                   int rope_t, int rope_half, int rope_cols
+#define EPI_ARGS ep, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half, rope_cols
 
 __device__ __forceinline__ void epilogue(float* C, long long i, float v, float beta, EPI_PARAMS) {
     switch (ep) {

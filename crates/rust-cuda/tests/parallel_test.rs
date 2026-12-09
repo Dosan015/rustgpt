@@ -115,6 +115,65 @@ fn every_replica_gets_the_ordered_sum_of_all_gradients() {
     }
 }
 
+/// `x` rounded to bf16 (to nearest, ties to even), as f32.
+fn round_bf16(x: f32) -> f32 {
+    rust_cuda::Bf16::from_f32(x).to_f32()
+}
+
+#[test]
+fn bf16_gradients_are_the_ordered_sums_of_rounded_gradients() {
+    let Some((d0, d1)) = devices() else { return };
+    let gpt = Gpt::<f32>::new(model_config(0.1)).unwrap();
+    let mut dp = DataParallel::new(&[d0.clone(), d1, d0.clone()], &gpt).unwrap();
+    assert!(!dp.bf16_gradients());
+    dp.set_bf16_gradients(true).unwrap();
+    assert!(dp.bf16_gradients());
+    dp.set_training(true);
+    let (train, _) = data();
+    let mut rng = Rng::new(9);
+    let mut reference = GpuModel::new(&d0, &gpt).unwrap();
+    for round in 0..2 {
+        let batches: Vec<(Batch, u64)> = (0..6).map(|j| (train.random_batch(4, 16, &mut rng).unwrap(), 100 * round + j)).collect();
+        dp.zero_grad().unwrap();
+        dp.forward_backward(&micro(&batches), 0.25).unwrap();
+        let mut parts = Vec::new();
+        for k in 0..3 {
+            reference.zero_grad().unwrap();
+            for j in [k, k + 3] {
+                let (b, seed) = &batches[j];
+                reference.forward_backward(&b.inputs, &b.targets, 4, 0.25, *seed).unwrap();
+            }
+            parts.push(gradients(&reference));
+        }
+        // ((r(g0) + r(g1)) + r(g2)) on every replica
+        let mut sum: Vec<Vec<f32>> = parts[0].iter().map(|g| g.iter().map(|&v| round_bf16(v)).collect()).collect();
+        for part in &parts[1..] {
+            for (s, g) in sum.iter_mut().zip(part) {
+                s.iter_mut().zip(g).for_each(|(a, &b)| *a += round_bf16(b));
+            }
+        }
+        for (k, replica) in dp.replicas().iter().enumerate() {
+            assert_eq!(gradients(replica), sum, "round {round}, replica {k}");
+        }
+    }
+    // and back to f32 sums
+    dp.set_bf16_gradients(false).unwrap();
+    let batches: Vec<(Batch, u64)> = (0..3).map(|j| (train.random_batch(4, 16, &mut rng).unwrap(), j)).collect();
+    dp.zero_grad().unwrap();
+    dp.forward_backward(&micro(&batches), 1.0).unwrap();
+    let mut sum: Option<Vec<Vec<f32>>> = None;
+    for (b, seed) in &batches {
+        reference.zero_grad().unwrap();
+        reference.forward_backward(&b.inputs, &b.targets, 4, 1.0, *seed).unwrap();
+        let g = gradients(&reference);
+        match &mut sum {
+            None => sum = Some(g),
+            Some(s) => s.iter_mut().zip(&g).for_each(|(s, g)| s.iter_mut().zip(g).for_each(|(a, b)| *a += b)),
+        }
+    }
+    assert_eq!(gradients(&dp.replicas()[2]), sum.unwrap());
+}
+
 #[test]
 fn shares_must_be_equal() {
     let Some((d0, d1)) = devices() else { return };
@@ -239,7 +298,14 @@ fn command_line_trains_on_two_gpus_and_resumes_bit_for_bit() {
     cli::run(cli::parse(&args(&format!("train {flags}"))).unwrap(), &mut out).unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains(&format!("GPU: {} × 2", d0.info().name)) && out.contains("step     5"), "{out}");
+    assert!(out.contains("gradients between GPUs: f32"), "{out}");
     let (finished, _) = checkpoint::load::<f32>(&full).unwrap();
+    // with bf16 gradients the run trains too
+    let mut out = Vec::new();
+    let half = format!("{TRAIN_FLAGS} --data {} --out {} --device 0,1 --grad-exchange bf16", corpus.display(), dir.join("half").display());
+    cli::run(cli::parse(&args(&format!("train {half}"))).unwrap(), &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("gradients between GPUs: bf16") && out.contains("step     5"), "{out}");
 
     // the same run stopped after step 3, then continued by the command line
     let part = dir.join("part");

@@ -17,7 +17,8 @@
 //   mn-major tile [32 k][128 cols] (Aᵀ, B):   chunk c of row r at c ^ (r & 7)
 //
 // C (and the epilogue's e2) may be bf16: flags bit 0 (C) and bit 1 (e2), then the pointers
-// are u16*. Epilogue kinds as in common.cu; a bf16 C needs beta 0 and one split.
+// are u16*; bit 2: the SwiGLU inputs e0/e1 are bf16. Epilogue kinds as in common.cu; a bf16
+// C needs beta 0 and one split.
 
 #define CP_STAGES 3
 #define CP_TILE 4096  // halves per operand tile (128 × 32)
@@ -54,8 +55,17 @@ __device__ __forceinline__ void store1(void* C, bool bf, long long i, float v) {
     else reinterpret_cast<float*>(C)[i] = v;
 }
 
-// The epilogue of common.cu for four elements, with bf16 outputs allowed.
-__device__ __forceinline__ void epilogue_cp4(void* C, bool cbf, void* E2, bool ebf, long long i, float4 v, float beta, int ep,
+// Four (one) elements of an epilogue input, f32 or bf16.
+__device__ __forceinline__ float4 in4(const float* p, bool bf, long long i) {
+    if (!bf) return *reinterpret_cast<const float4*>(p + i);
+    uint2 v = *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(p) + i);
+    return make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u), __uint_as_float(v.y << 16),
+                       __uint_as_float(v.y & 0xffff0000u));
+}
+__device__ __forceinline__ float in1(const float* p, bool bf, long long i) { return bf ? from_bf16(reinterpret_cast<const u16*>(p)[i]) : p[i]; }
+
+// The epilogue of common.cu for four elements, with bf16 outputs and SwiGLU inputs allowed.
+__device__ __forceinline__ void epilogue_cp4(void* C, bool cbf, void* E2, bool ebf, bool ibf, long long i, float4 v, float beta, int ep,
                                              const float* __restrict__ e0, const float* __restrict__ e1, float p, float keep_scale,
                                              u64 seed) {
     switch (ep) {
@@ -71,13 +81,13 @@ __device__ __forceinline__ void epilogue_cp4(void* C, bool cbf, void* E2, bool e
             break;
         }
         case 2: {
-            float4 g = *reinterpret_cast<const float4*>(e0 + i);
+            float4 g = in4(e0, ibf, i);
             store4(C, cbf, i, v);
             store4(E2, ebf, i, make_float4(swiglu(g.x, v.x), swiglu(g.y, v.y), swiglu(g.z, v.z), swiglu(g.w, v.w)));
             break;
         }
         case 3: {
-            float4 g = *reinterpret_cast<const float4*>(e0 + i), u = *reinterpret_cast<const float4*>(e1 + i);
+            float4 g = in4(e0, ibf, i), u = in4(e1, ibf, i);
             float4 dg, du;
             swiglu_backward(g.x, u.x, v.x, dg.x, du.x);
             swiglu_backward(g.y, u.y, v.y, dg.y, du.y);
@@ -96,7 +106,7 @@ __device__ __forceinline__ void epilogue_cp4(void* C, bool cbf, void* E2, bool e
     }
 }
 
-__device__ __forceinline__ void epilogue_cp1(void* C, bool cbf, void* E2, bool ebf, long long i, float v, float beta, int ep,
+__device__ __forceinline__ void epilogue_cp1(void* C, bool cbf, void* E2, bool ebf, bool ibf, long long i, float v, float beta, int ep,
                                              const float* __restrict__ e0, const float* __restrict__ e1, float p, float keep_scale,
                                              u64 seed) {
     switch (ep) {
@@ -107,11 +117,11 @@ __device__ __forceinline__ void epilogue_cp1(void* C, bool cbf, void* E2, bool e
         }
         case 2:
             store1(C, cbf, i, v);
-            store1(E2, ebf, i, swiglu(e0[i], v));
+            store1(E2, ebf, i, swiglu(in1(e0, ibf, i), v));
             break;
         case 3: {
             float dg, du;
-            swiglu_backward(e0[i], e1[i], v, dg, du);
+            swiglu_backward(in1(e0, ibf, i), in1(e1, ibf, i), v, dg, du);
             store1(C, cbf, i, dg);
             store1(E2, ebf, i, du);
             break;
@@ -126,7 +136,7 @@ __device__ __forceinline__ void gemm_cp_tile(int M, int N, int K, const u16* __r
                                              int ldb, void* C, int ldc, long long sa, long long sb, long long sc, float alpha,
                                              float beta, int splits, int kchunk, int flags, int ep, const float* __restrict__ e0,
                                              const float* __restrict__ e1, void* e2, float p, float keep_scale, u64 seed, int rope_t,
-                                             int rope_half) {
+                                             int rope_half, int rope_cols) {
     __shared__ __align__(128) u16 smem[CP_STAGES * 2 * CP_TILE];  // 48 KiB
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -136,7 +146,7 @@ __device__ __forceinline__ void gemm_cp_tile(int M, int N, int K, const u16* __r
     const int m0 = blockIdx.y * TBM, n0 = blockIdx.x * TBN;
     const int kbegin = split * kchunk;
     const int kend = min(K, kbegin + kchunk);
-    const bool cbf = flags & 1, ebf = flags & 2;
+    const bool cbf = flags & 1, ebf = flags & 2, ibf = flags & 4;
     A += batch * sa;
     B += batch * sb;
     const long long cbase = (long long)z * sc;
@@ -247,8 +257,8 @@ __device__ __forceinline__ void gemm_cp_tile(int M, int N, int K, const u16* __r
             if (gm >= M || gn >= N) continue;
             float4 v = *reinterpret_cast<const float4*>(&out[row * OUT_ROW + col]);
             long long at = cbase + (long long)gm * ldc + gn;
-            int kind = ep;
-            if (ep == 4) {  // RoPE: heads lie inside the tile (128 % head size = 0, ops.rs)
+            int kind = ep == 4 ? 0 : ep;
+            if (ep == 4 && gn < rope_cols) {  // RoPE: heads lie inside the tile (128 % head size = 0, ops.rs)
                 int j = gn % (2 * rope_half), pos = gm % rope_t;
                 bool first = j < rope_half;
                 float4 pv = *reinterpret_cast<const float4*>(&out[row * OUT_ROW + col + (first ? rope_half : -rope_half)]);
@@ -256,13 +266,12 @@ __device__ __forceinline__ void gemm_cp_tile(int M, int N, int K, const u16* __r
                 const float* sn = e1 + (long long)pos * rope_half + (first ? j : j - rope_half);
                 v = make_float4(rope_one(v.x, pv.x, cs[0], sn[0], first), rope_one(v.y, pv.y, cs[1], sn[1], first),
                                 rope_one(v.z, pv.z, cs[2], sn[2], first), rope_one(v.w, pv.w, cs[3], sn[3], first));
-                kind = 0;
             }
             if (vec && gn + 3 < N) {
-                epilogue_cp4(C, cbf, e2, ebf, at, v, beta, kind, e0, e1, p, keep_scale, seed);
+                epilogue_cp4(C, cbf, e2, ebf, ibf, at, v, beta, kind, e0, e1, p, keep_scale, seed);
             } else {
                 float w[4] = {v.x, v.y, v.z, v.w};
-                for (int e = 0; e < 4 && gn + e < N; e++) epilogue_cp1(C, cbf, e2, ebf, at + e, w[e], beta, kind, e0, e1, p, keep_scale, seed);
+                for (int e = 0; e < 4 && gn + e < N; e++) epilogue_cp1(C, cbf, e2, ebf, ibf, at + e, w[e], beta, kind, e0, e1, p, keep_scale, seed);
             }
         }
     }
@@ -272,9 +281,9 @@ __device__ __forceinline__ void gemm_cp_tile(int M, int N, int K, const u16* __r
     extern "C" __global__ void __launch_bounds__(256, 2)                                                                         \
         name(int M, int N, int K, const u16* A, int lda, const u16* B, int ldb, void* C, int ldc, long long sa, long long sb,     \
              long long sc, float alpha, float beta, int splits, int kchunk, int flags, int ep, const float* e0, const float* e1, \
-             void* e2, float p, float keep_scale, u64 seed, int rope_t, int rope_half) {                                         \
+             void* e2, float p, float keep_scale, u64 seed, int rope_t, int rope_half, int rope_cols) {                          \
         gemm_cp_tile<ta, tb>(M, N, K, A, lda, B, ldb, C, ldc, sa, sb, sc, alpha, beta, splits, kchunk, flags, ep, e0, e1, e2, p, \
-                             keep_scale, seed, rope_t, rope_half);                                                               \
+                             keep_scale, seed, rope_t, rope_half, rope_cols);                                                    \
     }
 
 GEMM_CP_ENTRY(gemm_bf16_cp_nn, false, false)
@@ -285,4 +294,10 @@ GEMM_CP_ENTRY(gemm_bf16_cp_tt, true, true)
 // y = bf16(x), n elements (round to nearest even, as the staged kernels).
 extern "C" __global__ void to_bf16_kernel(const float* __restrict__ x, u16* __restrict__ y, long long n) {
     for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) y[i] = to_bf16(x[i]);
+}
+
+// y[r · ld + c] = bf16(x[r · cols + c]): a matrix into a column block of a wider one.
+extern "C" __global__ void to_bf16_block(const float* __restrict__ x, u16* __restrict__ y, long long n, long long cols, long long ld) {
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x)
+        y[(i / cols) * ld + i % cols] = to_bf16(x[i]);
 }

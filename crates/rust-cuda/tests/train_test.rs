@@ -224,10 +224,19 @@ fn parses_the_command_line() {
     assert!(config_error("train --data d.txt --arch llama --precision"));
     assert!(config_error("train --data d.txt --arch llama --precision f32 --precision f32"));
     assert!(config_error("train --data d.txt --arch llama --threads 2"));
+    // the gradient exchange between GPUs
+    assert!(!cli::parse(&args("train --data d.txt --arch llama")).unwrap().bf16_gradients);
+    let inv = cli::parse(&args("train --data d.txt --arch llama --device 0,1 --grad-accum 2 --grad-exchange bf16")).unwrap();
+    assert!(inv.bf16_gradients);
+    assert!(!cli::parse(&args("train --resume m --data d.txt --grad-exchange f32")).unwrap().bf16_gradients);
+    assert!(config_error("train --data d.txt --arch llama --grad-exchange"));
+    assert!(config_error("train --data d.txt --arch llama --grad-exchange f16"));
+    assert!(config_error("train --data d.txt --arch llama --grad-exchange f32 --grad-exchange bf16"));
+    assert!(config_error("--grad-exchange bf16"));
     let mut help = Vec::new();
     cli::run(cli::parse(&args("help")).unwrap(), &mut help).unwrap();
     let help = String::from_utf8(help).unwrap();
-    assert!(help.contains("rustgpt-gpu train") && help.contains("--grad-accum") && help.contains("--precision"));
+    assert!(help.contains("rustgpt-gpu train") && help.contains("--grad-accum") && help.contains("--precision") && help.contains("--grad-exchange"));
 }
 
 fn temp_dir(name: &str) -> PathBuf {

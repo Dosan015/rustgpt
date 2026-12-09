@@ -193,8 +193,8 @@ __device__ __forceinline__ void gemm_bf16_tile(int M, int N, int K, const float*
             if (gm >= M || gn >= N) continue;
             float4 v = *reinterpret_cast<const float4*>(&out[row * OUT_ROW + col]);
             long long at = (long long)gm * ldc + gn;
-            int kind = ep;
-            if (ep == 4) {  // RoPE: heads lie inside the tile (128 % head size = 0, ops.rs)
+            int kind = ep == 4 ? 0 : ep;
+            if (ep == 4 && gn < rope_cols) {  // RoPE: heads lie inside the tile (128 % head size = 0, ops.rs)
                 int j = gn % (2 * rope_half), pos = gm % rope_t;
                 bool first = j < rope_half;
                 float4 pv = *reinterpret_cast<const float4*>(&out[row * OUT_ROW + col + (first ? rope_half : -rope_half)]);
@@ -202,13 +202,12 @@ __device__ __forceinline__ void gemm_bf16_tile(int M, int N, int K, const float*
                 const float* sn = e1 + (long long)pos * rope_half + (first ? j : j - rope_half);
                 v = make_float4(rope_one(v.x, pv.x, cs[0], sn[0], first), rope_one(v.y, pv.y, cs[1], sn[1], first),
                                 rope_one(v.z, pv.z, cs[2], sn[2], first), rope_one(v.w, pv.w, cs[3], sn[3], first));
-                kind = 0;
             }
             if (vec && gn + 3 < N) {
-                epilogue4(C, at, v, beta, kind, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half);
+                epilogue4(C, at, v, beta, kind, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half, rope_cols);
             } else {
                 float w[4] = {v.x, v.y, v.z, v.w};
-                for (int e = 0; e < 4 && gn + e < N; e++) epilogue(C, at + e, w[e], beta, kind, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half);
+                for (int e = 0; e < 4 && gn + e < N; e++) epilogue(C, at + e, w[e], beta, kind, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half, rope_cols);
             }
         }
     }

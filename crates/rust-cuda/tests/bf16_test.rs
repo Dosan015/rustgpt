@@ -189,15 +189,15 @@ fn bf16_operand_epilogues_give_the_bits_of_the_staged_ones() {
             assert_eq!(got16.download().unwrap(), to16(&want), "bf16 residual p {p}, {case}");
         }
         let (mut u, mut h) = (z32(), z32());
-        ops.gemm_with(&g.bf16(), &a32, &b32, &mut u, Epilogue::SwiGlu { gate: &gate, h: (&mut h).into() }).unwrap();
+        ops.gemm_with(&g.bf16(), &a32, &b32, &mut u, Epilogue::SwiGlu { gate: (&gate).into(), h: (&mut h).into() }).unwrap();
         let (mut u2, mut h2) = (z32(), z16());
-        ops.gemm_bf16(&g, &a16, &b16, (&mut u2).into(), Epilogue::SwiGlu { gate: &gate, h: (&mut h2).into() }).unwrap();
+        ops.gemm_bf16(&g, &a16, &b16, (&mut u2).into(), Epilogue::SwiGlu { gate: (&gate).into(), h: (&mut h2).into() }).unwrap();
         assert_eq!(bits(&u2.download().unwrap()), bits(&u.download().unwrap()), "SwiGLU product, {case}");
         assert_eq!(h2.download().unwrap(), to16(&h.download().unwrap()), "SwiGLU, {case}");
         let (mut dg, mut du) = (z32(), z32());
-        ops.gemm_with(&g.bf16(), &a32, &b32, &mut dg, Epilogue::SwiGluBackward { gate: &gate, up: &up, d_up: (&mut du).into() }).unwrap();
+        ops.gemm_with(&g.bf16(), &a32, &b32, &mut dg, Epilogue::SwiGluBackward { gate: (&gate).into(), up: (&up).into(), d_up: (&mut du).into() }).unwrap();
         let (mut dg2, mut du2) = (z16(), z16());
-        ops.gemm_bf16(&g, &a16, &b16, (&mut dg2).into(), Epilogue::SwiGluBackward { gate: &gate, up: &up, d_up: (&mut du2).into() }).unwrap();
+        ops.gemm_bf16(&g, &a16, &b16, (&mut dg2).into(), Epilogue::SwiGluBackward { gate: (&gate).into(), up: (&up).into(), d_up: (&mut du2).into() }).unwrap();
         assert_eq!(dg2.download().unwrap(), to16(&dg.download().unwrap()), "SwiGLU backward d(gate), {case}");
         assert_eq!(du2.download().unwrap(), to16(&du.download().unwrap()), "SwiGLU backward d(up), {case}");
     }
@@ -213,8 +213,8 @@ fn bf16_operand_epilogues_give_the_bits_of_the_staged_ones() {
         ops.rope(&mut want, &tables, [b, t, heads, hd], 0, false).unwrap();
         let want = want.download().unwrap();
         let (mut got, mut got16) = (dev.alloc::<f32>(m * n).unwrap(), dev.alloc::<Bf16>(m * n).unwrap());
-        ops.gemm_bf16(&Gemm::new(m, n, k), &a16, &w16, (&mut got).into(), Epilogue::Rope { tables: &tables, t }).unwrap();
-        ops.gemm_bf16(&Gemm::new(m, n, k), &a16, &w16, (&mut got16).into(), Epilogue::Rope { tables: &tables, t }).unwrap();
+        ops.gemm_bf16(&Gemm::new(m, n, k), &a16, &w16, (&mut got).into(), Epilogue::Rope { tables: &tables, t, columns: n }).unwrap();
+        ops.gemm_bf16(&Gemm::new(m, n, k), &a16, &w16, (&mut got16).into(), Epilogue::Rope { tables: &tables, t, columns: n }).unwrap();
         assert_eq!(bits(&got.download().unwrap()), bits(&want), "RoPE [{b}, {t}, {heads}, {hd}]");
         assert_eq!(got16.download().unwrap(), to16(&want), "bf16 RoPE [{b}, {t}, {heads}, {hd}]");
     }
@@ -237,7 +237,7 @@ fn bf16_operand_gemm_rejects_bad_arguments() {
     assert!(bad(Gemm::new(8, 8, 256), (&mut c).into(), Epilogue::Plain)); // A too short
     let rope = Rope::<f32>::new(48, 8, 10_000.0).unwrap();
     let tables = ops.rope_tables(rope.cos().as_slice(), rope.sin().as_slice(), 24).unwrap();
-    assert!(bad(Gemm::new(8, 48, 8), (&mut c).into(), Epilogue::Rope { tables: &tables, t: 8 })); // 128 % 48 ≠ 0
+    assert!(bad(Gemm::new(8, 48, 8), (&mut c).into(), Epilogue::Rope { tables: &tables, t: 8, columns: 48 })); // 128 % 48 ≠ 0
     ops.gemm_bf16(&Gemm::new(8, 8, 8).accumulate(), &a, &a, (&mut c).into(), Epilogue::Plain).unwrap();
     ops.gemm_bf16(&Gemm::new(32, 32, 32), &a, &a, (&mut c16).into(), Epilogue::Plain).unwrap();
 }
@@ -313,4 +313,144 @@ fn bf16_flash_attention_gives_the_rounded_bits_of_the_f32_kernels() {
         let max_err = down16(&dv16).iter().zip(dv.download().unwrap()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_err < 1e-2, "dv rounding {max_err}");
     }
+}
+
+#[test]
+fn packed_qkv_gemm_with_offsets_and_partial_rope_matches_separate_products() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    // x [b·t, d] · [wq | wk | wv] (one [d, 3d] matrix): RoPE on the first 2d columns only
+    let (b, t, heads, hd, d) = (2, 70, 2, 64, 128);
+    let (m, n) = (b * t, 3 * d);
+    let rope = Rope::<f32>::new(hd, t, 10_000.0).unwrap();
+    let tables = ops.rope_tables(rope.cos().as_slice(), rope.sin().as_slice(), hd / 2).unwrap();
+    let (x, w) = (rounded(&rand(m * d, 1)), rounded(&rand(d * n, 2)));
+    let (x32, w32) = (dev.upload(&x).unwrap(), dev.upload(&w).unwrap());
+    let (x16, w16) = (dev.upload(&to16(&x)).unwrap(), dev.upload(&to16(&w)).unwrap());
+    // the three blocks through B offsets and a leading dimension of 3d, f32 and bf16 operands
+    let block = |j: usize| Gemm::new(m, d, d).leading(d, n, d).offsets(0, j * d, 0);
+    let mut want = Vec::new();
+    for j in 0..3 {
+        let mut c = dev.alloc::<f32>(m * d).unwrap();
+        ops.gemm(&block(j).bf16(), &x32, &w32, &mut c).unwrap();
+        let mut c2 = dev.alloc::<f32>(m * d).unwrap();
+        ops.gemm_bf16(&block(j), &x16, &w16, (&mut c2).into(), Epilogue::Plain).unwrap();
+        assert_eq!(bits(&c2.download().unwrap()), bits(&c.download().unwrap()), "block {j}");
+        if j < 2 {
+            ops.rope(&mut c, &tables, [b, t, heads, hd], 0, false).unwrap();
+        }
+        want.push(c.download().unwrap());
+    }
+    let want: Vec<f32> = (0..m).flat_map(|r| (0..3).flat_map(|j| want[j][r * d..(r + 1) * d].to_vec()).collect::<Vec<_>>()).collect();
+    let mut got = dev.alloc::<Bf16>(m * n).unwrap();
+    ops.gemm_bf16(&Gemm::new(m, n, d), &x16, &w16, (&mut got).into(), Epilogue::Rope { tables: &tables, t, columns: 2 * d }).unwrap();
+    assert_eq!(got.download().unwrap(), to16(&want));
+    // a C offset writes the product into a larger buffer
+    let mut c = dev.upload(&vec![7.0f32; m * d + 8]).unwrap();
+    ops.gemm_bf16(&block(2).offsets(0, 2 * d, 8), &x16, &w16, (&mut c).into(), Epilogue::Plain).unwrap();
+    let c = c.download().unwrap();
+    assert_eq!(bits(&c[..8]), bits(&[7.0; 8]));
+    assert_eq!(bits(&c[8..]), bits(&(0..m).flat_map(|r| want[r * n + 2 * d..(r + 1) * n].to_vec()).collect::<Vec<_>>()));
+    // bf16 offsets of A and B must be multiples of 8; the columns to rotate must fit in C
+    let mut c = dev.alloc::<f32>(m * d).unwrap();
+    assert!(matches!(ops.gemm_bf16(&block(0).offsets(0, 4, 0), &x16, &w16, (&mut c).into(), Epilogue::Plain), Err(Error::Config(_))));
+    assert!(matches!(ops.gemm_bf16(&block(0).offsets(4, 0, 0), &x16, &w16, (&mut c).into(), Epilogue::Plain), Err(Error::Config(_))));
+    assert!(matches!(ops.gemm_bf16(&block(1).offsets(0, 2 * d + 8, 0), &x16, &w16, (&mut c).into(), Epilogue::Plain), Err(Error::Config(_))));
+    let mut c = dev.alloc::<f32>(m * n).unwrap();
+    let rope_ep = Epilogue::Rope { tables: &tables, t, columns: n + 64 };
+    assert!(matches!(ops.gemm_bf16(&Gemm::new(m, n, d), &x16, &w16, (&mut c).into(), rope_ep), Err(Error::Config(_))));
+}
+
+#[test]
+fn bf16_swiglu_inputs_give_the_bits_of_rounded_f32_inputs() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    let (m, n, k) = (130, 192, 64);
+    let g = Gemm::new(m, n, k);
+    let (a16, b16) = (dev.upload(&to16(&rand(m * k, 1))).unwrap(), dev.upload(&to16(&rand(k * n, 2))).unwrap());
+    let gate = rounded(&rand(m * n, 3).iter().map(|v| v * 6.0).collect::<Vec<_>>());
+    let up = rounded(&rand(m * n, 4));
+    let (gate32, up32) = (dev.upload(&gate).unwrap(), dev.upload(&up).unwrap());
+    let (gate16, up16) = (dev.upload(&to16(&gate)).unwrap(), dev.upload(&to16(&up)).unwrap());
+    let z16 = || dev.alloc::<Bf16>(m * n).unwrap();
+    let (mut u, mut h, mut u2, mut h2) = (z16(), z16(), z16(), z16());
+    ops.gemm_bf16(&g, &a16, &b16, (&mut u).into(), Epilogue::SwiGlu { gate: (&gate32).into(), h: (&mut h).into() }).unwrap();
+    ops.gemm_bf16(&g, &a16, &b16, (&mut u2).into(), Epilogue::SwiGlu { gate: (&gate16).into(), h: (&mut h2).into() }).unwrap();
+    assert_eq!(u2.download().unwrap(), u.download().unwrap());
+    assert_eq!(h2.download().unwrap(), h.download().unwrap());
+    let (mut dg, mut du, mut dg2, mut du2) = (z16(), z16(), z16(), z16());
+    ops.gemm_bf16(&g, &a16, &b16, (&mut dg).into(), Epilogue::SwiGluBackward { gate: (&gate32).into(), up: (&up32).into(), d_up: (&mut du).into() }).unwrap();
+    ops.gemm_bf16(&g, &a16, &b16, (&mut dg2).into(), Epilogue::SwiGluBackward { gate: (&gate16).into(), up: (&up16).into(), d_up: (&mut du2).into() }).unwrap();
+    assert_eq!(dg2.download().unwrap(), dg.download().unwrap());
+    assert_eq!(du2.download().unwrap(), du.download().unwrap());
+    // gate and up of different types, and bf16 inputs to the f32-operand GEMM, are refused
+    let mixed = Epilogue::SwiGluBackward { gate: (&gate16).into(), up: (&up32).into(), d_up: (&mut du2).into() };
+    assert!(matches!(ops.gemm_bf16(&g, &a16, &b16, (&mut dg2).into(), mixed), Err(Error::Config(_))));
+    let (a32, b32) = (dev.alloc::<f32>(m * k).unwrap(), dev.alloc::<f32>(k * n).unwrap());
+    let mut c = dev.alloc::<f32>(m * n).unwrap();
+    let mut h32 = dev.alloc::<f32>(m * n).unwrap();
+    let ep = Epilogue::SwiGlu { gate: (&gate16).into(), h: (&mut h32).into() };
+    assert!(matches!(ops.gemm_with(&g.bf16(), &a32, &b32, &mut c, ep), Err(Error::Config(_))));
+}
+
+#[test]
+fn to_bf16_block_writes_rounded_rows_into_a_wider_matrix() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    let (rows, cols, ld, offset) = (5, 24, 72, 32);
+    let x = rand(rows * cols, 1);
+    let mut y = dev.upload(&vec![Bf16(0x7777); rows * ld]).unwrap();
+    ops.to_bf16_block(&dev.upload(&x).unwrap(), cols, &mut y, ld, offset).unwrap();
+    let y = y.download().unwrap();
+    for r in 0..rows {
+        for c in 0..ld {
+            let want = if (offset..offset + cols).contains(&c) { Bf16::from_f32(x[r * cols + c - offset]) } else { Bf16(0x7777) };
+            assert_eq!(y[r * ld + c], want, "row {r}, column {c}");
+        }
+    }
+    let mut y = dev.alloc::<Bf16>(rows * ld).unwrap();
+    let x = dev.upload(&x).unwrap();
+    assert!(matches!(ops.to_bf16_block(&x, cols, &mut y, ld, ld - cols + 1), Err(Error::Config(_)))); // past the end
+    assert!(matches!(ops.to_bf16_block(&x, cols, &mut y, cols - 1, 0), Err(Error::Config(_)))); // ld < cols
+    assert!(matches!(ops.to_bf16_block(&x, 7, &mut y, ld, 0), Err(Error::Config(_)))); // 120 % 7 ≠ 0
+}
+
+#[test]
+fn packed_flash_attention_gives_the_bits_of_separate_buffers() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    let hd = rust_cuda::FLASH_HEAD_DIM;
+    let ([b, t, h], p, seed) = ([2, 75, 3], 0.1f32, 4u64);
+    let (n, d) = (b * t * h * hd, h * hd);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let parts: Vec<Vec<f32>> = (0..3).map(|j| rounded(&rand(n, seed + j))).collect();
+    let d_o = rounded(&rand(n, seed + 3));
+    // qkv rows [q | k | v]
+    let packed: Vec<f32> = (0..b * t).flat_map(|r| (0..3).flat_map(|j| parts[j][r * d..(r + 1) * d].to_vec()).collect::<Vec<_>>()).collect();
+    let rope = Rope::<f32>::new(hd, t, 10_000.0).unwrap();
+    let tables = ops.rope_tables(rope.cos().as_slice(), rope.sin().as_slice(), hd / 2).unwrap();
+    let unpack = |x: &[Bf16], j: usize| (0..b * t).flat_map(|r| x[r * 3 * d + j * d..r * 3 * d + (j + 1) * d].to_vec()).collect::<Vec<_>>();
+    let up16 = |x: &[f32]| dev.upload(&to16(x)).unwrap();
+    let (q, k, v) = (up16(&parts[0]), up16(&parts[1]), up16(&parts[2]));
+    let (mut o, mut lse) = (dev.alloc::<Bf16>(n).unwrap(), dev.alloc::<f32>(b * h * t).unwrap());
+    ops.flash_attention(&q, &k, &v, &mut o, &mut lse, [b, t, h], scale, p, seed).unwrap();
+    let qkv = up16(&packed);
+    let (mut o2, mut lse2) = (dev.alloc::<Bf16>(n).unwrap(), dev.alloc::<f32>(b * h * t).unwrap());
+    ops.flash_attention_packed(&qkv, &mut o2, &mut lse2, [b, t, h], scale, p, seed).unwrap();
+    assert_eq!(o2.download().unwrap(), o.download().unwrap());
+    assert_eq!(bits(&lse2.download().unwrap()), bits(&lse.download().unwrap()));
+
+    let d_o = up16(&d_o);
+    let mut delta = dev.alloc::<f32>(b * h * t).unwrap();
+    let (mut dq, mut dk, mut dv) = (dev.alloc::<Bf16>(n).unwrap(), dev.alloc::<Bf16>(n).unwrap(), dev.alloc::<Bf16>(n).unwrap());
+    ops.flash_attention_backward(&q, &k, &v, &o, &d_o, &lse, &mut delta, [&mut dq, &mut dk, &mut dv], [b, t, h], scale, p, seed, Some(&tables)).unwrap();
+    let mut dqkv = dev.alloc::<Bf16>(3 * n).unwrap();
+    ops.flash_attention_backward_packed(&qkv, &o2, &d_o, &lse2, &mut delta, &mut dqkv, [b, t, h], scale, p, seed, Some(&tables)).unwrap();
+    let dqkv = dqkv.download().unwrap();
+    assert_eq!(unpack(&dqkv, 0), dq.download().unwrap(), "dq");
+    assert_eq!(unpack(&dqkv, 1), dk.download().unwrap(), "dk");
+    assert_eq!(unpack(&dqkv, 2), dv.download().unwrap(), "dv");
+    // a packed buffer of the wrong length is refused
+    let short = dev.alloc::<Bf16>(3 * n - d).unwrap();
+    assert!(matches!(ops.flash_attention_packed(&short, &mut o2, &mut lse2, [b, t, h], scale, p, seed), Err(Error::Config(_))));
 }

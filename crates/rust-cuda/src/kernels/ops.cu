@@ -78,6 +78,26 @@ extern "C" __global__ void add(const float* a, const float* b, float* y, u64 n) 
     GRID_LOOP(i, n) y[i] = a[i] + b[i];
 }
 
+// Gradients exchanged in bf16 (DataParallel): x is rounded in place and its bits go to y,
+// so the own term of every sum is the value the other replicas receive.
+extern "C" __global__ void grad_round_bf16(float* x, u16* y, u64 n) {
+    GRID_LOOP(i, n) {
+        u16 v = bf16_rn(x[i]);
+        y[i] = v;
+        x[i] = bf16_f(v);
+    }
+}
+
+// y = a + x with a bf16 x (a may be y)
+extern "C" __global__ void add_bf16(const float* a, const u16* x, float* y, u64 n) {
+    GRID_LOOP(i, n) y[i] = a[i] + bf16_f(x[i]);
+}
+
+// y = x widened to f32
+extern "C" __global__ void widen_bf16(const u16* x, float* y, u64 n) {
+    GRID_LOOP(i, n) y[i] = bf16_f(x[i]);
+}
+
 // y += alpha · x
 extern "C" __global__ void axpy(float* y, const float* __restrict__ x, float alpha, u64 n) {
     GRID_LOOP(i, n) y[i] = fmaf(alpha, x[i], y[i]);
