@@ -186,6 +186,7 @@ footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border
     <li><a href="#speed">Жылдамдық: телефон мен компьютер</a></li>
     <li><a href="#phone">Телефонда кішкентай модель</a></li>
     <li><a href="#recipe">Рецепт: қазақ Уикипедиясы</a></li>
+    <li><a href="#gpu">GPU-да оқыту</a></li>
     <li><a href="#experiments">Эксперимент жүргізу тәртібі</a></li>
     <li><a href="#trouble">Ақаулар және шешімдер</a></li>
     <li><a href="#glossary">Сөздік</a></li>
@@ -201,8 +202,9 @@ footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border
   <div class="meta">
     <span class="chip">rust-gpt v0.7.0</span>
     <span class="chip">rust-math v0.21.0</span>
-    <span class="chip">Termux (Android) және Fedora</span>
-    <span class="chip">2026-12-06</span>
+    <span class="chip">rust-cuda v0.6.0</span>
+    <span class="chip">Termux (Android), Fedora және NVIDIA GPU</span>
+    <span class="chip">2026-12-09</span>
   </div>
 </header>
 
@@ -660,8 +662,64 @@ You more stround be husband to me.</span></pre></div>
 </section>
 
 <!-- 13 -->
+<section id="gpu">
+<h2><span class="num">13</span>GPU-да оқыту</h2>
+<p class="lead">NVIDIA GPU-да <code>rustgpt-gpu train</code> L8-ді (46 млн параметр) бір сағатқа жетпей оқытады. Fedora-ның CPU-ында бұл ≈ 300 сағат алар еді. Файлдар <code>rustgpt</code>-тікімен бірдей, сондықтан GPU-да оқытқан модельден мәтінді кәдімгі <code>rustgpt generate</code> шығарады.</p>
+<h3>Не керек</h3>
+<ul>
+  <li><strong>NVIDIA GPU және драйвер.</strong> Сонымен бірге CUDA-ның екі кітапханасы керек: <code>libcuda.so.1</code> (драйвермен бірге келеді) және <code>libnvrtc.so</code> (CUDA toolkit). Олар іске қосылған кезде <code>dlopen</code> арқылы жүктеледі, сондықтан жинауға CUDA керек емес. Ешқандай қосымша crate, cuBLAS немесе cuDNN қолданылмайды.</li>
+  <li><strong>Compute capability 8.0+</strong> (A10G, A100, RTX 30xx/40xx): bf16 тензорлық ядролар мен біріктірілген attention осыларда ғана жұмыс істейді. Ескі GPU-лар тек f32 режимінде, шамамен 2.7 есе баяу оқытады.</li>
+  <li><strong>Тек Llama.</strong> GPU тек <code>--arch llama</code> (pre-norm) моделін оқытады.</li>
+</ul>
+<div class="code"><pre>cargo run -p rust-cuda --release --example gpu_info   <span class="c"># GPU көріне ме, қанша жад бар</span>
+cargo build --release -p rust-cuda</pre></div>
+<h3>L8 рецепті (A10G, 2026-12-09)</h3>
+<div class="code"><pre>./target/release/rustgpt-gpu train --data data/kazakh_full.txt --out models/l8-gpu \
+  --arch llama --tokenizer bpe --vocab-size 8192 \
+  --layers 12 --embd 512 --heads 8 --block 512 --dropout 0.1 \
+  --batch 16 --steps 28000 --lr 6e-4 --min-lr 6e-5 --warmup 200 \
+  --eval-interval 500 --save-interval 500 --seed 1
+
+./target/release/rustgpt-gpu train --resume models/l8-gpu --data data/kazakh_full.txt   <span class="c"># үзілсе</span>
+./target/release/rustgpt generate --model models/l8-gpu --prompt "Қазақстан" --temperature 0.8 --top-k 50</pre></div>
+<div class="table-wrap"><table>
+<tr><th>Не</th><th>Мәні</th></tr>
+<tr><td>Корпус</td><td>Қазақ Уикипедиясы (<code>kkwiki-20261201</code>, <code>scripts/kkwiki_extract.py</code>): 129 126 мақала, 212 млн таңба → 63.5 млн токен (BPE 8192)</td></tr>
+<tr><td>Модель</td><td>12 қабат, D=512, 8 head, T=512 → 46.3 млн параметр</td></tr>
+<tr><td>Оқыту</td><td>28 000 қадам × 8192 токен = 229 млн токен ≈ 4 эпоха</td></tr>
+<tr><td>Уақыт</td><td><strong>58 мин</strong> (rust-cuda v0.5.0, ≈ 72K токен/с, eval пен сақтауды қоса). v0.6.0-де ≈ 50 мин болады.</td></tr>
+<tr><td>Нәтиже</td><td>val 2.779 (≈ 0.83 nat/таңба). Мәтіні грамматикалық тұрғыдан дұрыс, Википедия стилінде, бірақ фактілер ойдан шығарылған.</td></tr>
+</table></div>
+<h3>Параметрлер</h3>
+<ul>
+  <li>Барлық флагтар <code>rustgpt train</code>-дікі (<a href="#hparams">6-бөлім</a>), оның ішінде <code>--grad-accum</code> бар. <code>--threads</code> мұнда әсер етпейді.</li>
+  <li><code>--device N</code>: бірнеше GPU болса, қайсысын қолдану (әдепкі 0).</li>
+  <li><code>--precision bf16|f32</code>: әдепкісі bf16 (compute capability 8.0+). f32 режимі CPU-мен дөңгелектеу дәлдігінде сәйкес келеді, бірақ 2.7 есе баяу. Тексеру үшін ғана керек.</li>
+</ul>
+<div class="note why"><strong>bf16 сапаны бұзбай ма?</strong>
+bf16-да тек матрицаларды көбейту жүреді: көбейткіштер bf16-ға дөңгелектенеді, ал қосындылар f32-де жиналады. Салмақтар, градиенттер және AdamW f32-де қалады. Салыстыру үшін бірдей 1500 қадам жүргізілді: bf16 val 4.83 (187 с), f32 val 4.95 (391 с). Айырма шу деңгейінде, ал уақыт екі есе аз.</div>
+<h3>Жылдамдық (A10G 24 ГБ, L8, T=512)</h3>
+<div class="table-wrap"><table>
+<tr><th>Нұсқа</th><th class="num">B=16, токен/с</th><th class="num">B=32, токен/с</th><th>Не өзгерді</th></tr>
+<tr><td>Fedora CPU (2 ағын)</td><td class="num">≈ 215</td><td class="num">–</td><td>салыстыру үшін</td></tr>
+<tr><td>rust-cuda v0.4.0, f32</td><td class="num">29 000</td><td class="num">–</td><td>алғашқы GPU оқытуы</td></tr>
+<tr><td>rust-cuda v0.5.0, bf16</td><td class="num">74 000</td><td class="num">81 000</td><td>тензорлық ядролар, біріктірілген attention</td></tr>
+<tr><td><strong>rust-cuda v0.6.0</strong>, bf16</td><td class="num"><strong>84 000</strong></td><td class="num"><strong>92 000</strong></td><td>element-wise ядролар көбейтуге біріктірілді</td></tr>
+</table></div>
+<p>B=16 кезінде GPU-да 4.6 ГБ, B=32 кезінде ≈ 8.4 ГБ жад керек. Лог жолының соңында токен/с көрсетіледі. Осы санды <a href="#speed">калькуляторға</a> қоюға болады: бір қадамның уақыты = B·T / (токен/с).</p>
+<h3>Сақтау және жалғастыру</h3>
+<ul>
+  <li><code>train_state.bin</code> CPU-дағымен бірдей. <code>rustgpt train --resume</code> GPU-да басталған оқытуды CPU-да жалғастыра алады, кері бағытта да солай. Бірақ нәтиже бит-бітімен бірдей болмайды: dropout маскалары мен дөңгелектеу әртүрлі.</li>
+  <li>Бит-бітімен бірдей жалғастыру үшін сол GPU типі мен сол <code>--precision</code> керек (тест мұны тексереді).</li>
+  <li>Checkpoint-ті сақтау L8-де ≈ 7 с алады (<code>train_state.bin</code> ≈ 555 МБ). <code>--save-interval 500</code> жеткілікті: бұл шамамен 50 секунд сайын.</li>
+</ul>
+<div class="note tip"><strong>Жалға алынған машинада</strong>
+Оқытуды фонда іске қосыңыз, сонда SSH үзілсе де ол тоқтамайды: <code>nohup ./target/release/rustgpt-gpu train … &gt; train.log 2&gt;&amp;1 &amp;</code>. Машинаны тоқтатпас бұрын <code>models/</code>-ты көшіріп алыңыз: жалға алынған дискідегі файлдар машинамен бірге жоғалуы мүмкін.</div>
+</section>
+
+<!-- 14 -->
 <section id="experiments">
-<h2><span class="num">13</span>Эксперимент жүргізу тәртібі</h2>
+<h2><span class="num">14</span>Эксперимент жүргізу тәртібі</h2>
 <ol class="steps">
   <li><strong>Тізбекті тексеріңіз.</strong> Кішкентай модельді 200 қадам оқытыңыз. Loss ln(V)-дан басталып, төмендеуі керек.</li>
   <li><strong>Overfit тесті.</strong> Шағын мәтінге (мысалы, 10 КБ) модельді әдейі жаттатыңыз. Train loss 1-ден төмен түспесе, кодта немесе параметрлерде қате бар.</li>
@@ -674,9 +732,9 @@ You more stround be husband to me.</span></pre></div>
 Телефонда жылдамдықты әртүрлі уақыттағы жүгірістер арасында салыстыруға болмайды: қызу мен своп нәтижені өзгертеді. А мен Б нұсқаларын кезекпен (А, Б, А, Б) жүргізіп, ең жақсы нәтижені алыңыз.</div>
 </section>
 
-<!-- 14 -->
+<!-- 15 -->
 <section id="trouble">
-<h2><span class="num">14</span>Ақаулар және шешімдер</h2>
+<h2><span class="num">15</span>Ақаулар және шешімдер</h2>
 <details><summary><code>holds an unfinished run</code></summary>
 <p><code>--out</code> қалтасында аяқталмаған оқыту бар (<code>train_state.bin</code>). Оны ұмытып, үстінен жазып жібермеу үшін бағдарлама тоқтайды. Не <code>--resume ҚАЛТА</code> арқылы жалғастырыңыз, не басқа <code>--out</code> таңдаңыз.</p></details>
 <details><summary>Корпус fingerprint-і сәйкес емес</summary>
@@ -694,13 +752,17 @@ You more stround be husband to me.</span></pre></div>
 <p>Loss корпустың <em>unigram энтропиясына</em> тең болса, модель тек «қай токен жиі кездеседі» дегенді үйренген, контексті қолданбайды. Бірінші L8 оқытуы дәл осылай 8.2-де 300 қадам тұрды. Себебі терең (12 қабат) модельдегі Xavier инициализациясы еді: блоктардың шығысы токеннің өз векторын шуға батырады. v0.7.0-ден Llama салмақтары N(0, 0.02²)-ден басталады, ал residual проекциялары 1/√(2L)-ге кішірейтілген (GPT-2/Llama тәсілі). Терең модельге <code>--arch llama</code> алыңыз; GPT-2 (<code>gpt2</code>) Xavier-де қалды, ол 4–6 қабатқа жарайды.</p></details>
 <details><summary>Генерацияланған мәтін мағынасыз</summary>
 <p>Оқыту аз болды (val loss әлі жоғары) немесе модель тым кішкентай. Салыстыру үшін: қазақ моделінде val loss 4.5 болғанда (500-қадам) мәтін әлі бұрмаланған еді, ал 2.98-де сөздер негізінен дұрыс шықты. Temperature-ді 0.7-ге түсіріп көріңіз.</p></details>
+<details><summary><code>rustgpt-gpu</code>: CUDA табылмады (<code>Unavailable</code>)</summary>
+<p><code>libcuda.so.1</code> немесе <code>libnvrtc.so</code> табылмады. <code>nvidia-smi</code> жұмыс істей ме, тексеріңіз. NVRTC әдетте <code>/usr/local/cuda/lib64</code>-те тұрады: оны <code>LD_LIBRARY_PATH</code>-қа қосыңыз.</p></details>
+<details><summary>GPU жады жетпеді</summary>
+<p><code>--batch</code>-ты азайтып, <code>--grad-accum</code>-ты сонша есе көбейтіңіз (мысалы, <code>--batch 8 --grad-accum 2</code>). Тиімді batch сол күйі қалады. Жадтың көбі активацияларға кетеді, олар B мен T-ға пропорционал.</p></details>
 <details><summary>Ағындар жылдамдатпайды</summary>
 <p>Модель тым шағын (D=64, B=4). Көбейтінділер кішкентай, сондықтан ағындарды үйлестіру уақыты пайдадан асып кетеді. <code>benchmark</code> арқылы 1 мен 4 ағынды кезектестіріп өлшеңіз.</p></details>
 </section>
 
-<!-- 15 -->
+<!-- 16 -->
 <section id="glossary">
-<h2><span class="num">15</span>Сөздік</h2>
+<h2><span class="num">16</span>Сөздік</h2>
 <div class="table-wrap"><table>
 <tr><th>Термин</th><th>Түсініктеме</th></tr>
 <tr><td>Токен</td><td>Модельдің мәтін бірлігі: таңба, сөз бөлігі немесе байт тіркесі.</td></tr>
@@ -714,6 +776,8 @@ You more stround be husband to me.</span></pre></div>
 <tr><td>Epoch</td><td>Корпусты бір рет толық айналып өту.</td></tr>
 <tr><td>Overfitting</td><td>Модель жалпы заңдылықты емес, оқыту мәтінін жаттап алады.</td></tr>
 <tr><td>Perplexity</td><td>e<sup>loss</sup>: модельдің әр қадамдағы «таңдау нұсқаларының» тиімді саны.</td></tr>
+<tr><td>bf16</td><td>16 биттік сан: f32-нің экспонентасы бар, бірақ мантиссасы 8 бит қана. GPU-ның тензорлық ядролары bf16 матрицаларын f32-ден бірнеше есе жылдам көбейтеді.</td></tr>
+<tr><td>Біріктірілген (fused) attention</td><td>Attention-ды бір ядрода есептеу. [T,T] ықтималдықтар матрицасы жадқа жазылмайды, сондықтан жад та, уақыт та үнемделеді.</td></tr>
 <tr><td>KV cache</td><td>Генерация кезінде алдыңғы токендердің key/value мәндерін сақтап, қайта есептемеу.</td></tr>
 </table></div>
 </section>

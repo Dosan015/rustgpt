@@ -1,0 +1,125 @@
+# rust-cuda
+
+RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен** (SPEC §5d). Crate-тер де, `build.rs` да жоқ. CUDA driver (`libcuda.so.1`) пен NVRTC (`libnvrtc.so`) іске қосу кезінде `dlopen` арқылы жүктеледі. Сондықтан crate кез келген машинада жиналады, ал CUDA жоқ жерде `Error::Unavailable` қайтарады. Ядролар CUDA C тілінде жазылады, NVRTC оларды қолдағы GPU-ға компиляциялайды. cuBLAS пен cuDNN қолданылмайды.
+
+## v0.6.0 — GEMM epilogue-ларына біріктіру (G5 жалғасы)
+
+- `Ops::gemm_with(g, a, b, c, Epilogue::…)`: көбейтінді жазылмай тұрып өңделеді.
+  - `Residual { x, p, seed }`: `x + dropout(v)`.
+  - `SwiGlu { gate, h }`.
+  - `SwiGluBackward { gate, up, d_up }`.
+  - `Rope { tables, t }`.
+  - Бөлек ядролардың биттерін береді. Формулалар бір файлда: `kernels/common.cu`.
+- bf16 GEMM нәтижесін shared memory арқылы float4-пен жазады: 4096³ 37 → 47, logits 25 → 36 TFLOP/с.
+- `flash_attention_backward(…, Some(&rope))`: dq/dk кері RoPE-мен жазылады. `rms_norm_backward_add`: `dx +=`.
+- L8, B=16: `model_bench` 112.7 → **99.1 мс (82 700 токен/с)**. `rustgpt-gpu train`: B=16 84K, B=32 92K токен/с.
+
+## v0.5.0 — жылдамдық (G5)
+
+| Өзгеріс | Нәтиже |
+|---|---|
+| `Gemm::bf16()`: `mma.sync` bf16 тензорлық ядролары, `ldmatrix`, f32 жинақтау, жадта f32 | L8 пішіндері 25–40 TFLOP/с (f32: 13–17) |
+| f32 редукциялар (cross_entropy, rms_norm, softmax; FP64 A10G-де 64× баяу) | cross_entropy 11.5 → 2.1 мс, rms_norm 5× |
+| `Ops::flash_attention[_backward]` (hd 64, causal, dropout, `[b,t,h,64]`, `atomicAdd`-сыз) | [T,T] сақталмайды, 8 permute жоқ |
+
+- `GpuModel::set_bf16(true)`: барлық көбейтулер bf16-да; hd = 64 болса attention біріктіріледі (`uses_flash`). Салмақтар, градиенттер және AdamW f32.
+- `rustgpt-gpu --precision bf16|f32` (әдепкісі bf16, compute capability 8.0+).
+- L8 (46.3M, B=16, T=512), `model_bench -- 16 bf16`: 293 → **112.7 мс, 72 700 токен/с**, 8.0 → 4.6 ГБ. B=32: 75 500. `rustgpt-gpu train`: B=16 74K, B=32 81K токен/с.
+- Сапа: 1500 қадам (20M байт), bf16 val 4.83, f32 4.95; уақыт 187 с және 391 с.
+
+## v0.4.0 — `rustgpt-gpu train` (G4)
+
+```sh
+cargo build --release -p rust-cuda
+target/release/rustgpt-gpu train --data data/kazakh_full.txt --out models/l8 --arch llama \
+    --tokenizer bpe --vocab-size 8192 --layers 12 --embd 512 --heads 8 --block 512 --batch 16
+target/release/rustgpt-gpu train --resume models/l8 --data data/kazakh_full.txt
+target/release/rustgpt generate --model models/l8 --prompt "Қазақстан"
+```
+
+- Флагтар мен файлдар `rustgpt train`-дікі (`config.json`, `vocab.json`, `weights.bin`, `train_state.bin`). Қосымша тек `--device N` бар. Тек `--arch llama` (pre-norm) оқытылады.
+- `train::train_resumable` CPU тренерін қайталайды: батчтар сол `Rng`-нен алынады, LR кестесі, accumulation, clipping және валидация да сол. `GpuAdamW` моменттерін GPU-да ұстайды.
+- GPU-дағы resume бит-бітімен бірдей. `rustgpt train --resume` GPU-да басталған оқытуды жалғастыра алады, кері бағытта да солай (бірақ бит-бітімен емес).
+- A10G, L8 өлшемі (46.3M параметр, B=16, T=512): ≈ 29 000 токен/с. 400 қадам (3.3M токен) 2 минут алды, `small.txt`-те val 8.32 → 6.69.
+
+## v0.3.0 — GPU-дағы Llama (G3)
+
+`GpuModel::new(&device, &gpt)` `rust_gpt::Gpt<f32>` моделін (Llama, pre-norm) GPU-ға көшіреді. Параметрлер `Gpt::parameters()` ретімен сақталады. Forward, loss және backward `Ops` арқылы қолмен жазылған, `Gpt` autograd-пен есептейтін математиканың дәл өзі.
+
+- `forward_backward(ids, targets, batch, grad_scale, seed)` орташа loss-ты қайтарады және градиенттерді `+=` арқылы қосады. Сондықтан градиент жинау өзінен-өзі жұмыс істейді (`grad_scale = 1/N`). `zero_grad`, `loss` (градиентсіз), `logits`, `copy_to(&gpt)` (checkpoint үшін), `set_parameter`, `set_training` бар.
+- Dropout GPU-дың counter-based маскасын қолданады (бөлек `seed`), сондықтан dropout-пен CPU мен GPU нәтижелері әртүрлі болады. Dropout-сыз немесе eval режимінде олар дөңгелектеу дәлдігімен сәйкес келеді.
+- Тесттер (`tests/model_test.rs`):
+  - logits, loss және **әр параметрдің градиенті** CPU f64 моделімен салыстырылады (2 және 3 қабат, 2 және 4 head, T < block және T = block; қате < 2·10⁻⁴);
+  - екі жарты градиенттің қосындысы бүтін градиентке бит-бітімен тең;
+  - dropout-пен нәтиже бит-бітімен қайталанады;
+  - dropout-пен градиент ақырлы айырымдармен сәйкес келеді (1%).
+- `cargo run -p rust-cuda --release --example model_bench -- 16` (A10G, L8: 12 қабат, D 512, T 512, V 8192, 46.3M параметр, dropout 0.1): 8192 токендік қадам **293 мс → 28 000 токен/с**, 8.0 ГБ (B=8: 25 000 токен/с, 4.4 ГБ). Fedora CPU-да ≈ 215 токен/с еді, яғни ≈ 130 есе жылдам.
+
+## v0.2.0 — оқыту ядролары (G2)
+
+`Ops::new(&device)` барлық ядроны бір рет компиляциялайды (A10G-де ≈ 0.5 с). Әр шақыру буфер ұзындығын өлшемдермен, құрылғыны және токен id-лерін сөздікпен салыстырып тексереді, сондықтан ядро ешқашан өз буферінен тыс оқымайды да, жазбайды да.
+
+| Операция | Forward | Backward | CPU-мен салыстыру |
+|---|---|---|---|
+| `gemm` (`Gemm`: NN/NT/TN/TT, batched, `ld`, stride, α/β, split-K) | ✅ | (сол GEMM-дер) | f64, қате ≤ 2·10⁻⁶·Σ\|a·b\| |
+| `embedding` (`Tokens`: id + CSR индекс) | ✅ | ✅ `+=` | f32 бит-бітімен |
+| `rms_norm` (жолдардың сомасы f64-те) | ✅ | ✅ dx, dw `+=` | 1e-6 / 1e-5 |
+| `rope` (`RopeTables`, `[b,t,h,hd]`, offset), `permute_heads` | ✅ | ✅ (кері бұру) | 1e-6 |
+| `silu_mul` (SwiGLU) | ✅ | ✅ | 1e-6 |
+| `causal_softmax`, `softmax_backward` | ✅ | ✅ | 1e-6 / 1e-5 |
+| `cross_entropy` (жол loss-тары + градиент орнында) | ✅ | ✅ | 1e-6 |
+| `dropout` (counter-based маска, seed бойынша қайталанады) | ✅ | ✅ | статистика |
+| `adamw` | ✅ | — | f32 **бит-бітімен** (`__fmul_rn` …) |
+| `sum_squares` (градиент нормасы), `add`, `add_assign`, `axpy`, `scale` | ✅ | — | f64 / дәл |
+
+Детерминизм: `atomicAdd` жоқ. Әр шығыс K бойынша өсу ретімен қосылады, ал split-K бөліктері және RMSNorm салмағының жол бөліктері бекітілген ретпен қосылады. Бір GPU-да нәтиже бит-бітімен бірдей. Split саны SM санына тәуелді, сондықтан басқа GPU моделі басқаша дөңгелектеуі мүмкін.
+
+GEMM: 128×128 тайл, 256 ағын, әр ағын 8×8 нәтиже есептейді (екі float4 топ, shared memory-де bank қақтығысы жоқ), K-тайлдары қос буферленген. Тайлдар `2 × SM` санынан аз болса, K бөлінеді. `cargo run -p rust-cuda --release --example gemm_bench` (A10G, 2026-12-09):
+
+| Пішін (L8: 8192 токен, D 512, FFN 1376, V 8192) | TFLOP/с |
+|---|---|
+| шаршы 4096³ | 17.4 |
+| `x·W` NN 8192×512×512 / ×1376×512 / ×512×1376 | 13.1 / 15.9 / 13.7 |
+| lm_head NN 8192×8192×512 | 16.7 |
+| `dy·Wᵀ` NT, `xᵀ·dy` TN (split-K 4) | 14.9–15.2, 14.5–17.3 |
+| attention batched 128 × (512×512×64, 512×64×512) | 6.5–9.9 |
+
+## v0.1.0 — негіз (G1)
+
+```rust
+use rust_cuda::{Device, LaunchConfig};
+let dev = Device::new(0)?;
+let module = dev.compile(r#"
+    extern "C" __global__ void add(const float* a, const float* b, float* c, unsigned n) {
+        unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < n) c[i] = a[i] + b[i];
+    }"#, "add.cu", &[])?;
+let (a, b) = (dev.upload(&[1.0f32, 2.0])?, dev.upload(&[3.0f32, 4.0])?);
+let c = dev.alloc::<f32>(2)?;
+module.kernel("add")?.launch(LaunchConfig::linear(2, 256), &[a.arg(), b.arg(), c.arg(), 2u32.into()])?;
+assert_eq!(c.download()?, [4.0, 6.0]);
+```
+
+- **`Device`**: GPU-дың primary context-і және `DeviceInfo` (атауы, compute capability, жад, SM саны, shared memory шегі). Бір ағынға бір `Device` (`Send` емес).
+- **`DeviceBuffer<T>`**: типтелген GPU жады (`f32`, `f64`, `i32`, `u8` …, sealed `DeviceCopy`). Көшірулер ұзындықты тексереді. Бос буфер болмайды.
+- **`Device::compile` → `Module` → `Kernel`**: NVRTC тікелей cubin жасайды (`sm_XY`, PTX JIT жоқ). `Kernel::launch` аргументтердің санын және әрқайсысының өлшемін `cuFuncGetParamInfo` бойынша тексереді.
+- **`Event`**: GPU-дағы уақытты өлшейді.
+- Буферлер, ядролар және оқиғалар контекстті `Rc` арқылы ұстайды, сондықтан олар `Device`-тан ұзағырақ өмір сүре алады.
+
+### `unsafe` саясаты
+
+`unsafe` тек екі жеке модульде бар: `sys.rs` (`dlopen`/`dlsym`, C функцияларының сигнатуралары) және `driver.rs` (олардың қауіпсіз қаптамалары). Crate-тің қалған бөлігі `#![deny(unsafe_code)]` астында. Хост жады CUDA-ға тек дәл өлшемі бар Rust slice ретінде беріледі. Handle-дар өз иесінен шықпайды. Ядро аргументтерінің массиві ядро параметрлерінен ешқашан қысқа болмайды. Қате ядро GPU жадын бүлдіруі мүмкін, бірақ хост жадының қауіпсіздігін бұза алмайды.
+
+### Тесттер
+
+```sh
+cargo test -p rust-cuda                     # CUDA жоқ болса, тесттер "skipped" деп өтеді
+RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda  # GPU машинасында: CUDA табылмаса, тест құлайды
+cargo run -p rust-cuda --release --example gpu_info
+```
+
+NVRTC іздеу реті: `RUST_CUDA_NVRTC` (толық жол), `$CUDA_HOME/lib64`, `$CUDA_PATH/lib64`, `/usr/local/cuda/lib64`, содан кейін жүйелік `libnvrtc.so`.
+
+### Өлшеулер (Brev, A10G, 2026-12-09)
+
+`gpu_info`: sm_86, 80 SM, 23.7 ГБ, драйвер мен NVRTC 13.2. Хосттан GPU-ға 13.0 ГБ/с, GPU-дан хостқа 10.1 ГБ/с (pageable жад). GPU ішіндегі көшіру ядросы 475 ГБ/с (шыңы 600 ГБ/с).

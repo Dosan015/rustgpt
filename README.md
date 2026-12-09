@@ -1,6 +1,6 @@
 # RustGPT
 
-GPT архитектурасын Rust тілінде **нөлден** жазу жобасы. `unsafe` код тек `rust-math`-та бар: `simd.rs` (NEON/AVX2 matmul ядролары) және `parallel.rs`-тегі ағындар пулы. PyTorch, TensorFlow, Burn, Candle
+GPT архитектурасын Rust тілінде **нөлден** жазу жобасы. `unsafe` код тек `rust-math`-та (`simd.rs`-тегі NEON/AVX2 matmul ядролары және `parallel.rs`-тегі ағындар пулы) және `rust-cuda`-ның FFI қабатында бар. PyTorch, TensorFlow, Burn, Candle
 сияқты дайын ML фреймворктары қолданылмайды: математика, autograd, attention,
 optimizer және tokenizer — бәрі өзіміз жазған код.
 
@@ -13,7 +13,8 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 | `crates/rust-math` | Scalar/Vector/Matrix/Tensor, broadcasting, matmul, transpose, редукциялар (sum/mean/var/max/argmax), exp/ln/sqrt , Rng + Xavier/Kaiming, concat/split | ✅ v0.21.0 (+ NEON және AVX2 FMA matmul/GEMV, slice BLAS, ағындар пулы, Q8/Q4 квантизация) |
 | `crates/rust-grad` | autograd (`Var`, `backward`, `gradcheck`), nn (Linear, Embedding, LayerNorm, Dropout), loss (cross-entropy, MSE), optim (SGD, AdamW, `clip_grad_norm`) | ✅ v0.12.0 (2–5-этаптар, `no_grad`, `Var::custom`, fused операциялар, RMSNorm/SiLU/RoPE) |
 | `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.7.0 (6–20-этаптар, `Decoder`, byte-level BPE, `--arch llama`) |
-| `crates/rust-llm`  | ашық модельдерді (Qwen3, Llama, Qwen3.5) таза Rust-та іске қосу: safetensors, `.rglm` форматы, `rustllm` CLI | 🚧 v0.13.1 (L1 салмақтар, L2 tokenizer, L3 Qwen3, L4 ағындар + Q8/Q4, L5 `rustllm chat`, L7 LoRA, `rustllm eval`, аралас Q4/Q8, калибрленген Q4 (Qwen3.5 да), қысқартылған шығыс сөздігі, Llama архитектурасы, L6 Qwen3.5 гибриді) |
+| `crates/rust-llm`  | ашық модельдерді (Qwen3, Llama, Qwen3.5) таза Rust-та іске қосу: safetensors, `.rglm` форматы, `rustllm` CLI | 🚧 v0.13.2 (L1 салмақтар, L2 tokenizer, L3 Qwen3, L4 ағындар + Q8/Q4, L5 `rustllm chat`, L7 LoRA, `rustllm eval`, аралас Q4/Q8, калибрленген Q4 (Qwen3.5 да), қысқартылған шығыс сөздігі, Llama архитектурасы, L6 Qwen3.5 гибриді) |
+| `crates/rust-cuda` | NVIDIA GPU-да оқыту: CUDA driver + NVRTC (`dlopen` арқылы, тек std), өз ядроларымыз, cuBLAS-сыз | 🚧 v0.6.0 (G1: `Device`, `DeviceBuffer`, NVRTC → `Kernel`, `Event`; G2: оқыту ядролары `Ops`, GEMM 13–17 TFLOP/с; G3: `GpuModel`, L8 forward+backward 28K токен/с; G4: `rustgpt-gpu train`, бит-бітімен `--resume`; G5: bf16 тензорлық ядролар, біріктірілген attention, GEMM epilogue-ларына біріктіру, L8 84–92K токен/с) |
 
 ## Жол картасы
 

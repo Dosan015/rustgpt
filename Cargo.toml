@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rust-math", "crates/rust-grad", "crates/rust-gpt", "crates/rust-llm"]
+members = ["crates/rust-math", "crates/rust-grad", "crates/rust-gpt", "crates/rust-llm", "crates/rust-cuda"]
 
 # Each crate carries its own version.
 [workspace.package]

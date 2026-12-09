@@ -1,0 +1,74 @@
+//! # rust-cuda
+//!
+//! Runs RustGPT on NVIDIA GPUs, **std only** (SPEC §5d). There are no crates and no build
+//! script: the CUDA driver (`libcuda.so.1`) and NVRTC (`libnvrtc.so`) are loaded at run
+//! time with `dlopen`, so the crate builds everywhere and reports
+//! [`Error::Unavailable`] on machines without CUDA. Kernels are CUDA C source compiled by
+//! NVRTC for the device at hand; no cuBLAS or cuDNN.
+//!
+//! v0.1.0 (stage G1) is the foundation:
+//! * [`Device`]: a GPU's primary context and its [`DeviceInfo`];
+//! * [`DeviceBuffer`]: typed device memory with checked copies;
+//! * [`Device::compile`] → [`Module`] → [`Kernel`]: NVRTC compilation and launches with
+//!   typed [`KernelArg`]s, checked against the kernel's parameters;
+//! * [`Event`]: GPU-side timing.
+//!
+//! v0.2.0 (stage G2) adds the training kernels, [`Ops`]: GEMM ([`Gemm`]: NN/NT/TN, batched,
+//! split-K), RMSNorm, RoPE, SwiGLU, causal softmax, cross-entropy, embedding, dropout and
+//! AdamW, forward and backward, each checked against the CPU reference.
+//!
+//! v0.3.0 (stage G3) runs the model: [`GpuModel`] is `rust_gpt::Gpt`'s Llama architecture
+//! (forward pass, cross-entropy, backward pass) on the device, matching the CPU's loss
+//! and gradients.
+//!
+//! v0.4.0 (stage G4) trains it: [`train::train_resumable`] is `rust_gpt`'s training loop
+//! with the AdamW moments on the device ([`train::GpuAdamW`]), saving the same checkpoint
+//! files, and [`cli`] is the `rustgpt-gpu train` command line.
+//!
+//! v0.5.0 (stage G5) makes it fast: bf16 tensor-core products ([`Gemm::bf16`],
+//! [`GpuModel::set_bf16`]), fused causal attention ([`Ops::flash_attention`]) and float
+//! row reductions; weights, gradients and optimiser state stay f32. v0.6.0 fuses the
+//! element-wise work after a product into it ([`Ops::gemm_with`], [`Epilogue`]: residual +
+//! dropout, SwiGLU and its gradient, RoPE) and the inverse RoPE into the attention backward.
+//!
+//! ```no_run
+//! use rust_cuda::{Device, LaunchConfig};
+//! let dev = Device::new(0)?;
+//! let module = dev.compile(r#"
+//!     extern "C" __global__ void add(const float* a, const float* b, float* c, unsigned n) {
+//!         unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+//!         if (i < n) c[i] = a[i] + b[i];
+//!     }"#, "add.cu", &[])?;
+//! let (a, b) = (dev.upload(&[1.0f32, 2.0])?, dev.upload(&[3.0f32, 4.0])?);
+//! let c = dev.alloc::<f32>(2)?;
+//! module.kernel("add")?.launch(LaunchConfig::linear(2, 256), &[a.arg(), b.arg(), c.arg(), 2u32.into()])?;
+//! assert_eq!(c.download()?, [4.0, 6.0]);
+//! # Ok::<(), rust_cuda::Error>(())
+//! ```
+//!
+//! `unsafe` code lives only in the private `sys` (the C entry points) and `driver` (their
+//! safe wrappers) modules; everything else is safe Rust.
+
+#![warn(missing_docs)]
+#![deny(unsafe_code)]
+
+mod buffer;
+mod device;
+#[allow(unsafe_code)]
+mod driver;
+mod error;
+mod kernel;
+mod model;
+mod ops;
+#[allow(unsafe_code)]
+mod sys;
+pub mod train;
+pub mod cli;
+
+pub use buffer::DeviceBuffer;
+pub use device::{Device, DeviceInfo, Event};
+pub use driver::DeviceCopy;
+pub use error::{Error, Result};
+pub use kernel::{Kernel, KernelArg, LaunchConfig, Module};
+pub use model::GpuModel;
+pub use ops::{AdamWStep, Epilogue, Gemm, Ops, RopeTables, Tokens, FLASH_HEAD_DIM};

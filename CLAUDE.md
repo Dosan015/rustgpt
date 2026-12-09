@@ -120,6 +120,9 @@ v0.1.0 deliberately had no arithmetic.
   v0.12.1 `--presence-penalty` (vLLM semantics; the authors use 1.5 at T = 1): stops chat loops.
   `eval` sampling grid (Q4 + vocab, 2 seeds): greedy 127 (p1.5: 130), T 0.7 ≈ 126.5 with or without
   presence 1, T 1 ≈ 123. Recommended chat: `--temperature 0.7 --top-p 0.8`; `chat` defaults to presence 1 (eval stays 0).
+- `rust-llm` v0.13.2: `is_number` uses a generated `NUMBERS` table (UCD 16.0.0); `char::is_numeric`
+  follows the toolchain's Unicode (Rust 1.100 = Unicode 17, 336 more numbers). Never use std's Unicode
+  predicates for tokenizer properties except `is_whitespace` (White_Space is stable).
 - `rust-llm` v0.13.0 / `rust-math` v0.20.1 (transpose tile 16): `calibrate` for Qwen3.5 (`mix::MatrixKind` adds
   the DeltaNet kinds `qkv,z,b,a,out`; `MatrixInput::width(c, layer)`). Fedora, 4000-token held-out texts,
   Q4 → calibrated Q4 vs Q8 PPL: kk wiki +7.1 → +6.4%, kk chat +6.1 → +3.9%, ru +6.6 → +5.2%, en +7.3 → +5.3%.
@@ -127,6 +130,30 @@ v0.1.0 deliberately had no arithmetic.
 - `examples/kk_eval_test.jsonl` (141, the first 41 = `kk_eval.jsonl`; measure only) and
   `kk_eval_dev.jsonl` (48; for training). Phone, 1.7B Q8: test 51/141, Kazakh 122/122. The user is
   checking the facts of the 148 new questions.
+- `rust-cuda` v0.1.0 (G1, SPEC §5d): `Device`/`DeviceInfo`, `DeviceBuffer<T: DeviceCopy>`, `Device::compile`
+  (NVRTC → cubin) → `Module` → `Kernel::launch(LaunchConfig, &[KernelArg])`, `Event`. libcuda/libnvrtc are
+  `dlopen`ed, so the crate builds everywhere and tests skip without CUDA (`RUST_CUDA_REQUIRED=1` makes that fail).
+  A10G: device copy 475 GB/s (peak 600), host↔device 10–13 GB/s.
+- `rust-cuda` v0.2.0 (G2): `Ops` (CUDA C in `src/kernels/{gemm,ops}.cu`): `gemm` (`Gemm` builder, split-K when tiles <
+  2×SMs), `embedding[_backward]` (`Tokens` with a CSR index), `rms_norm[_backward]`, `rope` (`RopeTables`, layout
+  `[b,t,h,hd]`), `permute_heads`, `silu_mul[_backward]`, `causal_softmax`/`softmax_backward`, `cross_entropy`, `dropout`,
+  `adamw` (bit-identical to `rust_grad::AdamW` f32), `sum_squares`. GEMM 13–17 TFLOP/s on L8 shapes (4096³: 17.4).
+- `rust-cuda` v0.3.0 (G3): `GpuModel` (`src/model.rs`), the Llama `Gpt` on the GPU by hand: forward, cross-entropy,
+  backward into `+=` gradients (`forward_backward(ids, targets, batch, grad_scale, seed)`), `copy_to(&gpt)`.
+  Matches the CPU f64 model (gradients < 2e-4). L8 shape: 28K tokens/s, 8 GB at B=16 (Fedora CPU: 215).
+- `rust-cuda` v0.4.0 (G4) / `rust-gpt` v0.7.1 (`cli::build_tokenizer` public): `train::train_resumable` (the CPU loop on the GPU:
+  same `Rng` batches, schedule, f32-rounded clipping, `GpuAdamW`), `rustgpt-gpu train [--resume] [--device N]` (`src/cli.rs`,
+  `src/bin/rustgpt-gpu.rs`; Llama only). `train_state.bin` unchanged: dropout[0] holds the GPU's mask-seed generator, so both
+  binaries can continue each other's runs (bit-identical only on the device that saved). L8 shape 29K tokens/s.
+- `rust-cuda` v0.5.0 (G5): `Gemm::bf16()` (`kernels/gemm_bf16.cu`, mma.sync m16n8k16, f32 memory, bf16 staging), `Ops::flash_attention[_backward]`
+  (`kernels/attention.cu`, hd 64, `[b,t,h,64]`, deterministic two-kernel backward), f32 row reductions, `GpuModel::set_bf16`/`uses_flash`,
+  `rustgpt-gpu --precision bf16|f32` (default bf16 on cc ≥ 8). L8 B=16: 74K tokens/s training (G4 29K), 4.6 GB. bf16 trains as well as f32
+  (1500 steps: val 4.83 vs 4.95). Next (after v0.6.0): GEMM pipeline / bf16 activations.
+- `rust-cuda` v0.6.0 (G5 continued): `Ops::gemm_with` + `Epilogue` (`Residual` x + dropout, `SwiGlu`, `SwiGluBackward`, `Rope`; same bits as the
+  separate ops), the bf16 epilogue staged through shared memory (float4 rows), inverse RoPE in `flash_attention_backward(…, Some(&rope))`,
+  `rms_norm_backward_add`. L8 B=16: 99.1 ms, `rustgpt-gpu train` 84K (B=32 92K) tokens/s. GEMM is now 72% of the step.
+- L8 trained on the GPU (2026-12-09): `models/l8-gpu` (Brev only), 46.3M, 28 000 steps × 8192 tokens ≈ 4 epochs of the 63.5M-token
+  kkwiki corpus, 58 min, val 2.779 (≈ 0.83 nat/char). Fluent Wikipedia-style Kazakh, invented facts.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -144,6 +171,9 @@ cargo run -p rust-grad --example xor          # also: --release --example bigram
 cargo run -p rust-gpt --release --example tiny_gpt
 cargo run -p rust-gpt --release --bin rustgpt -- help   # train / generate / tokenize / benchmark
 cargo bench -p rust-math                     # std-only bench, prints timings (also -p rust-grad)
+RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda  # GPU machine; elsewhere the GPU tests skip
+cargo run -p rust-cuda --release --example gpu_info
+cargo run -p rust-cuda --release --bin rustgpt-gpu -- help   # GPU training (Llama), same files as rustgpt
 ```
 
 Run all three checks (test, clippy, doc) before reporting a milestone as done.
@@ -159,12 +189,18 @@ The user works on two machines.
 - **Fedora, via `claude rc`.** The host target is `x86_64-unknown-linux-gnu`, so
   `.cargo/config.toml` has no effect there. Do not delete it. Rust ≥ 1.87 is needed
   (edition 2024, `is_multiple_of`; declared as `rust-version` in the workspace). If `cargo llvm-cov` is installed, use it to check SPEC's 100 % coverage goal.
+- **Brev GPU machine (rented, since 2026-12-09).** NVIDIA A10G 24 GB (sm_86), driver 595, CUDA
+  12.8–13.2 in `/usr/local` (`libcuda`, `libnvrtc`), 4 CPUs, 16 GB RAM, Rust 1.100. For GPU training
+  (SPEC §5d); more GPUs may come later. `data/` was rebuilt here from `kkwiki-20261201` with
+  `scripts/kkwiki_extract.py` (212M chars, not the same file as Fedora's 96.5M-char `kazakh_full.txt`:
+  compare losses only within one machine's corpus). `models/` is empty here.
 
 ## `unsafe` policy
 
 - `unsafe` is allowed **only** in `crates/rust-math/src/simd.rs` (the user approved it on
   2026-12-02) and in the `pool` module of `crates/rust-math/src/parallel.rs` (approved
-  2026-12-03, one block that erases a job's lifetime). Every `unsafe` block carries a
+  2026-12-03, one block that erases a job's lifetime) and in the CUDA FFI layer of `crates/rust-cuda`
+  (approved 2026-12-09: the `extern "C"` declarations and one safe wrapper module; SPEC §5d). Every `unsafe` block carries a
   `// SAFETY:` comment, and all bounds are checked with `assert!` in safe code before
   entering it. Diagnostic tools that need `unsafe` (e.g. a counting `GlobalAlloc`) live
   outside the repository.
@@ -280,6 +316,37 @@ The user works on two machines.
 - `Tokenizer::encode` never adds the BOS token (Llama). Whole documents (perplexity windows,
   calibration, plain `generate`, fine-tuning `text`) start with `bos_token()`; chat templates write
   it themselves. Llama's Jinja template is not in the repo (Meta's licence); it is recognised by hash.
+
+## Code conventions (rust-cuda)
+
+- `unsafe` only in `src/sys.rs` (C signatures, `dlopen`) and `src/driver.rs` (safe wrappers); the crate root
+  has `#![deny(unsafe_code)]`. Every driver function must be sound for any argument: host memory goes to CUDA
+  only as a slice with its exact byte length, handles stay inside their owning types (kept alive by `Rc`),
+  and modules are loaded only from NVRTC's own output (no public "load these bytes").
+- No cuBLAS/cuDNN/NCCL and no `build.rs`. Kernels are CUDA C strings compiled by NVRTC (`Device::compile`).
+  NVRTC has no standard headers (no `INFINITY`, `<cmath>`): use built-ins such as `__int_as_float(0xff800000)`.
+  Kernels that must match a CPU f32 result bit for bit use `__fmul_rn`/`__fadd_rn`/… (never contracted to FMA).
+- Every `Ops` method validates lengths, devices and ids before launching; new ops follow suit and get a test
+  against `rust-grad` in `tests/ops_test.rs`.
+- Every kernel is checked against the CPU reference (`rust-math`/`rust-grad`/`rust_gpt::Gpt`). Reductions are
+  deterministic (fixed splits, no `atomicAdd`), so a GPU run is reproducible bit for bit.
+- GPU tests start with `let Some(dev) = device() else { return };`. On the GPU machine run them with
+  `RUST_CUDA_REQUIRED=1` so a missing library fails instead of skipping.
+- `src/model.rs` re-implements `rust_gpt::Gpt` (Llama) on the GPU: when the Llama maths in `rust-gpt`/`rust-grad`
+  changes (norm, RoPE, MLP, init-independent parts), change it too; `tests/model_test.rs` compares logits, loss and
+  every gradient with the CPU model and catches a mismatch.
+- f32 mode stays the CPU-exact reference (model tests compare it with f64 to 2e-4); bf16 products and fused attention are checked
+  with bf16 tolerances (≈ 1e-2) and against the f32 path. The fused attention's dropout mask must stay the `dropout` kernel's
+  hash of `(b·h·T + i)·T + j`, so both paths drop the same entries (`bf16_with_fused_attention_matches_the_cpu_model`).
+- `kernels/common.cu` is put in front of every kernel source: the dropout mask (`dropped`), SwiGLU, `rope_one` and the GEMM epilogues live
+  there once. A fused epilogue must give the bits of the separate ops (`fused_epilogues_give_the_bits_of_the_separate_ops`); write adds that
+  must not become FMAs with `__fadd_rn`/`__fmul_rn`. GEMM epilogues that read memory go through the staged (shared-memory, float4) path:
+  per-element reads from the fragment layout made the GEMMs 50% slower. The bf16 GEMM sits at 128 registers: an extra live value (e.g. a
+  block swizzle's m0/n0) spills and costs more than it gains; check `nvcc --resource-usage` on `common.cu + gemm_bf16.cu`.
+- Avoid `double` in per-element kernel code: FP64 runs at 1/64 rate on A10G (double cross-entropy took 11.5 ms). Keep
+  reductions in fixed-order float trees; register pressure matters (`__launch_bounds__(256, 2)` made bf16 NN GEMM 20–25% faster).
+- Device errors are asynchronous: a kernel fault shows up at the next synchronising call and can make the
+  context unusable for the rest of the process. Never write a test that faults on purpose.
 
 ## Code conventions (rust-gpt)
 

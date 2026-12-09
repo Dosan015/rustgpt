@@ -10,7 +10,7 @@ mod tables;
 use std::borrow::Cow;
 
 pub use tables::UNICODE_VERSION;
-use tables::{COMBINING_CLASS, COMPOSITION, DECOMPOSITION, LETTERS, MARKS};
+use tables::{COMBINING_CLASS, COMPOSITION, DECOMPOSITION, LETTERS, MARKS, NUMBERS};
 
 /// Whether `c` has general category L (`\p{L}`: Lu, Ll, Lt, Lm or Lo).
 pub fn is_letter(c: char) -> bool {
@@ -32,8 +32,15 @@ fn in_ranges(ranges: &[(u32, u32)], cp: u32) -> bool {
 }
 
 /// Whether `c` has general category N (`\p{N}`: Nd, Nl or No).
+///
+/// From the tables, not `char::is_numeric`, which follows the Unicode version of the
+/// Rust toolchain (Rust 1.100 has Unicode 17 and 336 more numbers).
 pub fn is_number(c: char) -> bool {
-    c.is_numeric()
+    let cp = c as u32;
+    if cp < 0x80 {
+        return c.is_ascii_digit();
+    }
+    in_ranges(NUMBERS, cp)
 }
 
 /// Whether `c` has the White_Space property (`\s` in Unicode regular expressions).

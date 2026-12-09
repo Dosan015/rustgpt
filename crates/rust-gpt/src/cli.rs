@@ -376,7 +376,11 @@ pub fn parse(args: &[String]) -> Result<Command> {
     }
 }
 
-fn build_tokenizer(text: &str, kind: TokenizerKind) -> Result<AnyTokenizer> {
+/// Trains the tokenizer `train` builds from a corpus (also used by `rustgpt-gpu`).
+///
+/// # Errors
+/// [`Error::Config`] for an invalid vocabulary size; tokenizer training errors.
+pub fn build_tokenizer(text: &str, kind: TokenizerKind) -> Result<AnyTokenizer> {
     Ok(match kind {
         TokenizerKind::Char => AnyTokenizer::Char(CharTokenizer::from_text(text)),
         TokenizerKind::Bpe(n) => AnyTokenizer::Bpe(BpeTokenizer::train(text, n)?),

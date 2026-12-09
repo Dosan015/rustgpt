@@ -1,7 +1,7 @@
 [package]
 name = "rust-llm"
 description = "Runs open-weight LLMs in pure Rust (std only): weight files, tokenizer, inference"
-version = "0.13.1"
+version = "0.13.2"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

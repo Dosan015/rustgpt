@@ -157,7 +157,7 @@ impl ActivationStats {
         if file.tensors().len() != c.num_layers * MatrixInput::ALL.len() {
             return Err(Error::Config(format!("{}: the statistics belong to a model of another shape", path.display())));
         }
-        for layer in 0..c.num_layers {
+        for (layer, sums) in stats.sums.iter_mut().enumerate() {
             for input in MatrixInput::ALL {
                 let name = format!("layers.{layer}.{}", input.name());
                 let t = file.get(&name).ok_or_else(|| Error::Config(format!("{}: {name} is missing; the statistics belong to another model", path.display())))?;
@@ -168,7 +168,7 @@ impl ActivationStats {
                 if let Some(v) = means.iter().find(|v| !(v.is_finite() && **v >= 0.0)) {
                     return Err(bad(format!("{name} holds {v}")));
                 }
-                stats.sums[layer][input as usize] = means.iter().map(|&m| m as f64 * tokens as f64).collect();
+                sums[input as usize] = means.iter().map(|&m| m as f64 * tokens as f64).collect();
             }
         }
         Ok(stats)

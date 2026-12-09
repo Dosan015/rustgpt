@@ -45,14 +45,8 @@ fn letters_match_python() {
 #[test]
 fn numbers_match_python() {
     let ranges = parse_ranges(NUMBERS);
-    // `char::is_numeric` follows the Unicode version of the Rust standard library, which
-    // may be newer than 16.0.0: only code points unassigned in 16.0.0 may differ.
-    let mismatches: Vec<char> = all_chars().filter(|&c| is_number(c) != in_ranges(&ranges, c as u32)).collect();
-    let letters = parse_ranges(LETTERS);
-    for c in &mismatches {
-        assert!(!in_ranges(&letters, *c as u32), "{:X} is a letter in 16.0.0", *c as u32);
-    }
-    assert!(mismatches.len() < 50, "{} mismatches: {:X?}", mismatches.len(), mismatches.iter().map(|&c| c as u32).collect::<Vec<_>>());
+    let mut mismatches = all_chars().filter(|&c| is_number(c) != in_ranges(&ranges, c as u32));
+    assert_eq!(mismatches.next(), None);
 }
 
 #[test]

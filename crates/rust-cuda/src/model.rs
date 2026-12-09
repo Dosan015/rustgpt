@@ -1,0 +1,598 @@
+//! The Llama model of `rust-gpt` on the GPU (stage G3): forward pass, loss and backward
+//! pass written out by hand with [`Ops`], as `rust_gpt::Gpt` computes them with autograd.
+//!
+//! The parameters live on the device in `Gpt::parameters()` order and are copied from and
+//! back to a CPU [`Gpt`], so checkpoints stay `rust-gpt`'s. Gradients accumulate (`+=`) until
+//! [`GpuModel::zero_grad`], which makes gradient accumulation free. Activations of every
+//! layer are kept for the backward pass; they are allocated for one `(batch, t)` shape and
+//! reallocated when it changes.
+//!
+//! Dropout uses the GPU's counter-based masks, not the CPU generator: with dropout the
+//! two models differ (each is correct), without it they agree to rounding.
+
+use crate::buffer::DeviceBuffer;
+use crate::device::Device;
+use crate::error::{Error, Result};
+use crate::ops::{Epilogue, Gemm, Ops, RopeTables, Tokens};
+use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition, ROPE_THETA};
+use rust_grad::nn::{Module, Rope};
+use rust_math::Tensor;
+
+/// RMSNorm epsilon of `rust_grad::nn::RmsNorm`.
+const RMS_EPS: f32 = 1e-5;
+
+type Buf = DeviceBuffer<f32>;
+
+/// Parameter indices of one block, in `Gpt::parameters()` order.
+#[derive(Debug, Clone, Copy)]
+struct LayerParams {
+    ln1: usize,
+    wq: usize,
+    wk: usize,
+    wv: usize,
+    wo: usize,
+    ln2: usize,
+    gate: usize,
+    up: usize,
+    down: usize,
+}
+
+/// What one block keeps for its backward pass. `q`, `k`, `v` are in `[b, h, t, hd]` (q and
+/// k rotated); `o` is the merged attention output (input of `wo`). The unfused attention
+/// keeps the probabilities `p` (and `pd` after dropout); the fused one keeps only the row
+/// log-sum-exp `lse`, and its `q`, `k`, `v` stay in the projections' `[b, t, h, hd]` layout.
+struct LayerActs {
+    x: Buf,
+    rstd1: Buf,
+    xn1: Buf,
+    q: Buf,
+    k: Buf,
+    v: Buf,
+    p: Option<Buf>,
+    pd: Option<Buf>,
+    lse: Option<Buf>,
+    o: Buf,
+    xm: Buf,
+    rstd2: Buf,
+    xn2: Buf,
+    g: Buf,
+    u: Buf,
+    h: Buf,
+}
+
+/// Activations and scratch for one `(batch, t)` shape.
+struct Acts {
+    b: usize,
+    t: usize,
+    dropout: bool,
+    /// Fused attention (bf16 products, head size 64).
+    flash: bool,
+    layers: Vec<LayerActs>,
+    x_out: Buf,
+    rstd_f: Buf,
+    xf: Buf,
+    logits: Buf,
+    losses: Buf,
+    tmp: Buf,
+    tmp2: Buf,
+    dx: Buf,
+    dy: Buf,
+    dz: Buf,
+    dqh: Buf,
+    dkh: Buf,
+    dvh: Buf,
+    /// Unfused: gradient of the scores. Fused: `delta` per row (`[b·h·t]`).
+    ds: Buf,
+    dg: Buf,
+    du: Buf,
+}
+
+/// A Llama `Gpt` (pre-norm, RoPE, RMSNorm, SwiGLU, no biases) on the GPU.
+pub struct GpuModel {
+    ops: Ops,
+    config: GptConfig,
+    ffn: usize,
+    shapes: Vec<Vec<usize>>,
+    params: Vec<Buf>,
+    grads: Vec<Buf>,
+    layers: Vec<LayerParams>,
+    rope: RopeTables,
+    acts: Option<Acts>,
+    training: bool,
+    /// Dropout seed of the last forward pass (the backward pass reuses its masks).
+    seed: u64,
+    tokens: Option<Tokens>,
+    targets: Option<Tokens>,
+    /// Whether the activations hold a forward pass with gradients pending.
+    ready: bool,
+    /// Products on the bf16 tensor cores.
+    bf16: bool,
+    /// Fused attention allowed (with bf16 and head size 64).
+    fused: bool,
+}
+
+/// The model's products, on the tensor cores when `bf16` is set.
+struct Mm<'a> {
+    ops: &'a Ops,
+    bf16: bool,
+}
+
+impl Mm<'_> {
+    fn gemm(&self, g: &Gemm, a: &Buf, b: &Buf, c: &mut Buf) -> Result<()> {
+        self.ops.gemm(&g.with_bf16(self.bf16), a, b, c)
+    }
+
+    fn gemm_with(&self, g: &Gemm, a: &Buf, b: &Buf, c: &mut Buf, ep: Epilogue<'_>) -> Result<()> {
+        self.ops.gemm_with(&g.with_bf16(self.bf16), a, b, c, ep)
+    }
+}
+
+fn site_seed(base: u64, site: usize) -> u64 {
+    base.wrapping_add((site as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+impl GpuModel {
+    /// Copies `gpt` (a Llama, pre-norm model) to `device` and compiles the kernels.
+    ///
+    /// # Errors
+    /// `Error::Config` if `gpt` is not a pre-norm Llama or its parameters do not have the
+    /// expected shapes; the errors of [`Ops::new`] and of uploads.
+    pub fn new(device: &Device, gpt: &Gpt<f32>) -> Result<Self> {
+        let config = gpt.config().clone();
+        if config.arch != Architecture::Llama || config.norm != NormPosition::Pre {
+            return Err(Error::Config("the GPU model supports the pre-norm Llama architecture only (--arch llama)".into()));
+        }
+        let (v, d, f, l) = (config.vocab_size, config.n_embd, config.ffn_hidden(), config.n_layer);
+        let mut expected = vec![vec![v, d]];
+        for _ in 0..l {
+            expected.extend([vec![d], vec![d, d], vec![d, d], vec![d, d], vec![d, d], vec![d], vec![d, f], vec![d, f], vec![f, d]]);
+        }
+        expected.extend([vec![d], vec![d, v]]);
+        let cpu = gpt.parameters();
+        let shapes: Vec<Vec<usize>> = cpu.iter().map(|p| p.value().layout().dims().to_vec()).collect();
+        if shapes != expected {
+            return Err(Error::Config(format!("unexpected parameter shapes {shapes:?}")));
+        }
+        let ops = Ops::new(device)?;
+        let params = cpu.iter().map(|p| device.upload(p.value().as_slice())).collect::<Result<Vec<_>>>()?;
+        let grads = expected.iter().map(|s| device.alloc(s.iter().product())).collect::<Result<Vec<_>>>()?;
+        let layers = (0..l)
+            .map(|i| {
+                let b = 1 + 9 * i;
+                LayerParams { ln1: b, wq: b + 1, wk: b + 2, wv: b + 3, wo: b + 4, ln2: b + 5, gate: b + 6, up: b + 7, down: b + 8 }
+            })
+            .collect();
+        let hd = config.head_dim();
+        let rope = Rope::<f32>::new(hd, config.block_size, ROPE_THETA).map_err(|e| Error::Config(e.to_string()))?;
+        let rope = ops.rope_tables(rope.cos().as_slice(), rope.sin().as_slice(), hd / 2)?;
+        Ok(Self { ops, config, ffn: f, shapes: expected, params, grads, layers, rope, acts: None, training: true, seed: 0, tokens: None, targets: None, ready: false, bf16: false, fused: true })
+    }
+
+    /// The model's configuration.
+    pub fn config(&self) -> &GptConfig {
+        &self.config
+    }
+
+    /// The kernels (for the optimiser).
+    pub fn ops(&self) -> &Ops {
+        &self.ops
+    }
+
+    /// Parameters on the device, in `Gpt::parameters()` order.
+    pub fn parameters(&self) -> &[Buf] {
+        &self.params
+    }
+
+    /// The kernels, the parameters (mutably) and their gradients, for the optimiser.
+    pub fn parameters_and_gradients(&mut self) -> (&Ops, &mut [Buf], &[Buf]) {
+        (&self.ops, &mut self.params, &self.grads)
+    }
+
+    /// Parameter shapes, in parameter order (as `Gpt::parameters()`).
+    pub fn parameter_shapes(&self) -> &[Vec<usize>] {
+        &self.shapes
+    }
+
+    /// Global L2 norm of the accumulated gradients (sums in `f64`, as
+    /// `rust_grad::optim::clip_grad_norm`). Waits for the device.
+    ///
+    /// # Errors
+    /// `Error::Driver` if a launch or the copy fails.
+    pub fn gradient_norm(&self) -> Result<f64> {
+        Ok(self.ops.sum_squares(&self.grads.iter().collect::<Vec<_>>())?.sqrt())
+    }
+
+    /// Multiplies every gradient by `alpha` (in `f32`, as `Tensor::scale`).
+    ///
+    /// # Errors
+    /// `Error::Driver` if a launch fails.
+    pub fn scale_gradients(&mut self, alpha: f32) -> Result<()> {
+        let Self { ops, grads, .. } = self;
+        grads.iter_mut().try_for_each(|g| ops.scale(g, alpha))
+    }
+
+    /// Accumulated gradients, in parameter order.
+    pub fn gradients(&self) -> &[Buf] {
+        &self.grads
+    }
+
+    /// Overwrites parameter `index` with `values`.
+    ///
+    /// # Errors
+    /// `Error::Config` if `index` is out of range or the length differs; `Error::Driver` if
+    /// the copy fails.
+    pub fn set_parameter(&mut self, index: usize, values: &[f32]) -> Result<()> {
+        let n = self.params.len();
+        self.params.get_mut(index).ok_or_else(|| Error::Config(format!("parameter {index} of {n}")))?.copy_from_host(values)
+    }
+
+    /// Copies the parameters into `gpt` (same configuration up to the initialisation
+    /// seed), e.g. to save a checkpoint.
+    ///
+    /// # Errors
+    /// `Error::Config` if `gpt` has another configuration; `Error::Driver` if a copy fails.
+    pub fn copy_to(&self, gpt: &Gpt<f32>) -> Result<()> {
+        if (GptConfig { seed: self.config.seed, ..gpt.config().clone() }) != self.config {
+            return Err(Error::Config("copy_to: the CPU model has another configuration".into()));
+        }
+        for (p, buf) in gpt.parameters().iter().zip(&self.params) {
+            let shape = p.value().shape().clone();
+            p.set_value(Tensor::new(shape, buf.download()?).map_err(|e| Error::Config(e.to_string()))?).map_err(|e| Error::Config(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Runs every matrix product on the tensor cores with bf16 inputs and f32 sums
+    /// (mixed precision; weights, activations and gradients stay f32). Off by default: the
+    /// f32 products match the CPU model to rounding.
+    ///
+    /// # Errors
+    /// `Error::Config` if the device is older than compute capability 8.0.
+    pub fn set_bf16(&mut self, on: bool) -> Result<()> {
+        if on && self.ops.device().info().compute_capability.0 < 8 {
+            return Err(Error::Config("bf16 products need compute capability 8.0 or newer".into()));
+        }
+        self.bf16 = on;
+        Ok(())
+    }
+
+    /// Whether attention runs fused ([`Ops::flash_attention`]): with bf16 products and a
+    /// head size of [`FLASH_HEAD_DIM`](crate::FLASH_HEAD_DIM).
+    pub fn uses_flash(&self) -> bool {
+        self.bf16 && self.fused && self.config.head_dim() == crate::FLASH_HEAD_DIM && self.ops.has_flash_attention()
+    }
+
+    /// Allows (default) or forbids the fused attention; without it, bf16 attention runs
+    /// as separate products, softmax and dropout kernels.
+    pub fn set_fused_attention(&mut self, on: bool) {
+        self.fused = on;
+    }
+
+    /// Whether products use bf16 tensor cores.
+    pub fn bf16(&self) -> bool {
+        self.bf16
+    }
+
+    /// Training mode (dropout on) or evaluation mode.
+    pub fn set_training(&mut self, training: bool) {
+        self.training = training;
+    }
+
+    /// Whether dropout is active.
+    pub fn is_training(&self) -> bool {
+        self.training
+    }
+
+    /// Sets every gradient to zero.
+    ///
+    /// # Errors
+    /// `Error::Driver` if a memset fails.
+    pub fn zero_grad(&mut self) -> Result<()> {
+        self.grads.iter_mut().try_for_each(|g| g.zero())
+    }
+
+    fn check_batch(&self, len: usize, batch: usize) -> Result<usize> {
+        if batch == 0 || len == 0 || !len.is_multiple_of(batch) {
+            return Err(Error::Config(format!("{len} ids cannot form {batch} equal sequences")));
+        }
+        let t = len / batch;
+        if t > self.config.block_size {
+            return Err(Error::Config(format!("sequence length {t} must be in 1..={}", self.config.block_size)));
+        }
+        Ok(t)
+    }
+
+    fn ensure_acts(&mut self, b: usize, t: usize) -> Result<()> {
+        let dropout = self.training && self.config.dropout > 0.0;
+        let flash = self.uses_flash();
+        if self.acts.as_ref().is_some_and(|a| a.b == b && a.t == t && a.dropout == dropout && a.flash == flash) {
+            return Ok(());
+        }
+        self.acts = None; // free the old shape first
+        let dev = self.ops.device().clone();
+        let (d, f, v, h) = (self.config.n_embd, self.ffn, self.config.vocab_size, self.config.n_head);
+        let n = b * t;
+        let z = |len: usize| dev.alloc::<f32>(len);
+        let layers = (0..self.config.n_layer)
+            .map(|_| {
+                Ok(LayerActs {
+                    x: z(n * d)?,
+                    rstd1: z(n)?,
+                    xn1: z(n * d)?,
+                    q: z(n * d)?,
+                    k: z(n * d)?,
+                    v: z(n * d)?,
+                    p: if flash { None } else { Some(z(b * h * t * t)?) },
+                    pd: if dropout && !flash { Some(z(b * h * t * t)?) } else { None },
+                    lse: if flash { Some(z(b * h * t)?) } else { None },
+                    o: z(n * d)?,
+                    xm: z(n * d)?,
+                    rstd2: z(n)?,
+                    xn2: z(n * d)?,
+                    g: z(n * f)?,
+                    u: z(n * f)?,
+                    h: z(n * f)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.acts = Some(Acts {
+            b,
+            t,
+            dropout,
+            flash,
+            layers,
+            x_out: z(n * d)?,
+            rstd_f: z(n)?,
+            xf: z(n * d)?,
+            logits: z(n * v)?,
+            losses: z(n)?,
+            tmp: z(n * d)?,
+            tmp2: z(n * d)?,
+            dx: z(n * d)?,
+            dy: z(n * d)?,
+            dz: z(n * d)?,
+            dqh: z(n * d)?,
+            dkh: z(n * d)?,
+            dvh: z(n * d)?,
+            ds: z(if flash { b * h * t } else { b * h * t * t })?,
+            dg: z(n * f)?,
+            du: z(n * f)?,
+        });
+        Ok(())
+    }
+
+    /// Runs the forward pass and the loss; leaves the gradient of the logits (scaled by
+    /// `grad_scale`) in `acts.logits`. Returns the mean loss.
+    fn forward_loss(&mut self, ids: &[usize], targets: &[usize], batch: usize, grad_scale: f32, seed: u64) -> Result<f64> {
+        if targets.len() != ids.len() {
+            return Err(Error::Config(format!("{} targets for {} inputs", targets.len(), ids.len())));
+        }
+        let t = self.check_batch(ids.len(), batch)?;
+        let v = self.config.vocab_size;
+        let tokens = self.ops.tokens(ids, v)?;
+        let target_tokens = self.ops.tokens(targets, v)?;
+        self.ensure_acts(batch, t)?;
+        self.ready = false;
+        self.seed = seed;
+        let Self { ops, config, ffn, params, layers, rope, acts, bf16, .. } = self;
+        let mm = Mm { ops, bf16: *bf16 };
+        let a = acts.as_mut().expect("allocated");
+        let (b, d, f, h) = (batch, config.n_embd, *ffn, config.n_head);
+        let (n, hd) = (b * t, config.head_dim());
+        let dims = [b, t, h, hd];
+        let bh = b * h;
+        let p_drop = config.dropout as f32;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        ops.embedding(&params[0], &tokens, &mut a.layers[0].x, d)?;
+        if a.dropout {
+            ops.dropout_in_place(&mut a.layers[0].x, p_drop, site_seed(seed, 0))?;
+        }
+        for (li, lp) in layers.iter().enumerate() {
+            let (cur, rest) = a.layers[li..].split_first_mut().expect("layer exists");
+            let la = cur;
+            ops.rms_norm(&la.x, &params[lp.ln1], &mut la.xn1, &mut la.rstd1, RMS_EPS)?;
+            for (w, which) in [(lp.wq, 0), (lp.wk, 1), (lp.wv, 2)] {
+                if a.flash {
+                    // the fused attention reads the projections' layout: no permutation
+                    let dst = match which {
+                        0 => &mut la.q,
+                        1 => &mut la.k,
+                        _ => &mut la.v,
+                    };
+                    let g = Gemm::new(n, d, d);
+                    if which < 2 {
+                        mm.gemm_with(&g, &la.xn1, &params[w], dst, Epilogue::Rope { tables: rope, t })?;
+                    } else {
+                        mm.gemm(&g, &la.xn1, &params[w], dst)?;
+                    }
+                    continue;
+                }
+                mm.gemm(&Gemm::new(n, d, d), &la.xn1, &params[w], &mut a.tmp)?;
+                if which < 2 {
+                    ops.rope(&mut a.tmp, rope, dims, 0, false)?;
+                }
+                let dst = match which {
+                    0 => &mut la.q,
+                    1 => &mut la.k,
+                    _ => &mut la.v,
+                };
+                ops.permute_heads(&a.tmp, dst, dims, true)?;
+            }
+            if let Some(lse) = la.lse.as_mut() {
+                let p_attn = if a.dropout { p_drop } else { 0.0 };
+                ops.flash_attention(&la.q, &la.k, &la.v, &mut la.o, lse, [b, t, h], scale, p_attn, site_seed(seed, 1 + 3 * li))?;
+            } else {
+                let p = la.p.as_mut().expect("unfused attention keeps the probabilities");
+                mm.gemm(&Gemm::new(t, t, hd).trans_b().batched(bh), &la.q, &la.k, p)?;
+                ops.causal_softmax(p, t, scale)?;
+                if let Some(pd) = la.pd.as_mut() {
+                    ops.dropout(p, pd, p_drop, site_seed(seed, 1 + 3 * li))?;
+                }
+                let probs = la.pd.as_ref().unwrap_or(p);
+                mm.gemm(&Gemm::new(t, hd, t).batched(bh), probs, &la.v, &mut a.tmp)?;
+                ops.permute_heads(&a.tmp, &mut la.o, dims, false)?;
+            }
+            // xm = x + dropout(o · wo) and the MLP's residual sum are fused into the products
+            let p_res = if a.dropout { p_drop } else { 0.0 };
+            mm.gemm_with(&Gemm::new(n, d, d), &la.o, &params[lp.wo], &mut la.xm, Epilogue::Residual { x: &la.x, p: p_res, seed: site_seed(seed, 2 + 3 * li) })?;
+            ops.rms_norm(&la.xm, &params[lp.ln2], &mut la.xn2, &mut la.rstd2, RMS_EPS)?;
+            mm.gemm(&Gemm::new(n, f, d), &la.xn2, &params[lp.gate], &mut la.g)?;
+            mm.gemm_with(&Gemm::new(n, f, d), &la.xn2, &params[lp.up], &mut la.u, Epilogue::SwiGlu { gate: &la.g, h: &mut la.h })?;
+            let next = match rest.first_mut() {
+                Some(next) => &mut next.x,
+                None => &mut a.x_out,
+            };
+            mm.gemm_with(&Gemm::new(n, d, f), &la.h, &params[lp.down], next, Epilogue::Residual { x: &la.xm, p: p_res, seed: site_seed(seed, 3 + 3 * li) })?;
+        }
+        let last = params.len() - 2;
+        ops.rms_norm(&a.x_out, &params[last], &mut a.xf, &mut a.rstd_f, RMS_EPS)?;
+        mm.gemm(&Gemm::new(n, config.vocab_size, d), &a.xf, &params[last + 1], &mut a.logits)?;
+        ops.cross_entropy(&mut a.logits, &target_tokens, &mut a.losses, grad_scale)?;
+        let losses = a.losses.download()?;
+        self.tokens = Some(tokens);
+        self.targets = Some(target_tokens);
+        self.ready = true;
+        Ok(losses.iter().map(|&l| l as f64).sum::<f64>() / losses.len() as f64)
+    }
+
+    /// The backward pass of the last forward pass: adds the gradients to `gradients()`.
+    fn backward(&mut self) -> Result<()> {
+        if !self.ready {
+            return Err(Error::Config("backward needs a forward pass first".into()));
+        }
+        self.ready = false;
+        let Self { ops, config, ffn, params, grads, layers, rope, acts, seed, tokens, bf16, .. } = self;
+        let mm = Mm { ops, bf16: *bf16 };
+        let a = acts.as_mut().expect("allocated");
+        let (b, t, d, f, h) = (a.b, a.t, config.n_embd, *ffn, config.n_head);
+        let (n, hd, v) = (b * t, config.head_dim(), config.vocab_size);
+        let dims = [b, t, h, hd];
+        let bh = b * h;
+        let p_drop = config.dropout as f32;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let seed = *seed;
+
+        // lm_head and the final norm
+        let last = params.len() - 2;
+        mm.gemm(&Gemm::new(d, v, n).trans_a().accumulate(), &a.xf, &a.logits, &mut grads[last + 1])?;
+        mm.gemm(&Gemm::new(n, d, v).trans_b(), &a.logits, &params[last + 1], &mut a.dy)?;
+        ops.rms_norm_backward(&a.x_out, &params[last], &a.rstd_f, &a.dy, &mut a.dx, &mut grads[last])?;
+
+        for (li, lp) in layers.iter().enumerate().rev() {
+            let la = &a.layers[li];
+            // ---- MLP: x_next = xm + dropout(h · down)
+            if a.dropout {
+                ops.dropout(&a.dx, &mut a.dz, p_drop, site_seed(seed, 3 + 3 * li))?;
+            }
+            let dm = if a.dropout { &a.dz } else { &a.dx };
+            mm.gemm(&Gemm::new(f, d, n).trans_a().accumulate(), &la.h, dm, &mut grads[lp.down])?;
+            let swiglu = Epilogue::SwiGluBackward { gate: &la.g, up: &la.u, d_up: &mut a.du };
+            mm.gemm_with(&Gemm::new(n, f, d).trans_b(), dm, &params[lp.down], &mut a.dg, swiglu)?;
+            mm.gemm(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.dg, &mut grads[lp.gate])?;
+            mm.gemm(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.du, &mut grads[lp.up])?;
+            mm.gemm(&Gemm::new(n, d, f).trans_b(), &a.dg, &params[lp.gate], &mut a.dy)?;
+            mm.gemm(&Gemm::new(n, d, f).trans_b().accumulate(), &a.du, &params[lp.up], &mut a.dy)?;
+            ops.rms_norm_backward_add(&la.xm, &params[lp.ln2], &la.rstd2, &a.dy, &mut a.dx, &mut grads[lp.ln2])?; // gradient of xm
+
+            // ---- attention: xm = x + dropout(o · wo)
+            if a.dropout {
+                ops.dropout(&a.dx, &mut a.dz, p_drop, site_seed(seed, 2 + 3 * li))?;
+            }
+            let da = if a.dropout { &a.dz } else { &a.dx };
+            mm.gemm(&Gemm::new(d, d, n).trans_a().accumulate(), &la.o, da, &mut grads[lp.wo])?;
+            mm.gemm(&Gemm::new(n, d, d).trans_b(), da, &params[lp.wo], &mut a.dy)?;
+            if let Some(lse) = la.lse.as_ref() {
+                // dq, dk, dv in the projections' layout; dq and dk rotated back as they are written
+                let p_attn = if a.dropout { p_drop } else { 0.0 };
+                let grads_qkv = [&mut a.dqh, &mut a.dkh, &mut a.dvh];
+                ops.flash_attention_backward(&la.q, &la.k, &la.v, &la.o, &a.dy, lse, &mut a.ds, grads_qkv, [b, t, h], scale, p_attn, site_seed(seed, 1 + 3 * li), Some(rope))?;
+            } else {
+                ops.permute_heads(&a.dy, &mut a.tmp2, dims, true)?; // d(o) in heads
+                let p = la.p.as_ref().expect("unfused attention keeps the probabilities");
+                mm.gemm(&Gemm::new(t, t, hd).trans_b().batched(bh), &a.tmp2, &la.v, &mut a.ds)?;
+                if a.dropout {
+                    ops.dropout_in_place(&mut a.ds, p_drop, site_seed(seed, 1 + 3 * li))?;
+                }
+                let probs = la.pd.as_ref().unwrap_or(p);
+                mm.gemm(&Gemm::new(t, hd, t).trans_a().batched(bh), probs, &a.tmp2, &mut a.dvh)?;
+                ops.softmax_backward(p, &mut a.ds, t, scale)?;
+                mm.gemm(&Gemm::new(t, hd, t).batched(bh), &a.ds, &la.k, &mut a.dqh)?;
+                mm.gemm(&Gemm::new(t, hd, t).trans_a().batched(bh), &a.ds, &la.q, &mut a.dkh)?;
+            }
+            for (heads, w, rotated) in [(&a.dqh, lp.wq, true), (&a.dkh, lp.wk, true), (&a.dvh, lp.wv, false)] {
+                let src = if a.flash {
+                    heads
+                } else {
+                    ops.permute_heads(heads, &mut a.tmp, dims, false)?;
+                    if rotated {
+                        ops.rope(&mut a.tmp, rope, dims, 0, true)?;
+                    }
+                    &a.tmp
+                };
+                mm.gemm(&Gemm::new(d, d, n).trans_a().accumulate(), &la.xn1, src, &mut grads[w])?;
+                let g = if w == lp.wq { Gemm::new(n, d, d).trans_b() } else { Gemm::new(n, d, d).trans_b().accumulate() };
+                mm.gemm(&g, src, &params[w], &mut a.dy)?;
+            }
+            ops.rms_norm_backward_add(&la.x, &params[lp.ln1], &la.rstd1, &a.dy, &mut a.dx, &mut grads[lp.ln1])?; // gradient of x
+        }
+        if a.dropout {
+            ops.dropout_in_place(&mut a.dx, p_drop, site_seed(seed, 0))?;
+        }
+        let tokens = tokens.as_ref().expect("set by the forward pass");
+        ops.embedding_backward(&a.dx, tokens, &mut grads[0], d)
+    }
+
+    /// Mean cross-entropy of `targets` given `ids` (`batch` sequences), and its gradient
+    /// times `grad_scale` (1 for a plain step, `1 / accumulation` for accumulated ones)
+    /// added to `gradients()`. `seed` picks the dropout masks (training mode only).
+    ///
+    /// # Errors
+    /// `Error::Config` if the lengths do not form `batch` sequences of at most
+    /// `block_size`, or an id is outside the vocabulary; `Error::Driver` if a kernel fails.
+    pub fn forward_backward(&mut self, ids: &[usize], targets: &[usize], batch: usize, grad_scale: f32, seed: u64) -> Result<f64> {
+        let n = ids.len().max(1) as f32;
+        let loss = self.forward_loss(ids, targets, batch, grad_scale / n, seed)?;
+        self.backward()?;
+        Ok(loss)
+    }
+
+    /// Mean cross-entropy without gradients (dropout only in training mode, seed 0).
+    ///
+    /// # Errors
+    /// As [`GpuModel::forward_backward`].
+    pub fn loss(&mut self, ids: &[usize], targets: &[usize], batch: usize) -> Result<f64> {
+        let loss = self.forward_loss(ids, targets, batch, 0.0, 0)?;
+        self.ready = false;
+        Ok(loss)
+    }
+
+    /// The logits `[ids.len(), vocab]` of the last forward pass input, recomputed without
+    /// a loss (for tests and generation).
+    ///
+    /// # Errors
+    /// As [`GpuModel::forward_backward`].
+    pub fn logits(&mut self, ids: &[usize], batch: usize) -> Result<Vec<f32>> {
+        // the loss kernel overwrites the logits with gradients; a zero target and scale 0
+        // would destroy them, so run the forward pass up to the logits by hand
+        let targets = vec![0; ids.len()];
+        let was = self.training;
+        self.training = false;
+        let result = self.forward_loss(ids, &targets, batch, 0.0, 0);
+        self.training = was;
+        result?;
+        self.ready = false;
+        let a = self.acts.as_ref().expect("allocated");
+        let mut logits = self.ops.device().alloc::<f32>(a.logits.len())?;
+        let last = self.params.len() - 1;
+        let n = ids.len();
+        self.ops.gemm(&Gemm::new(n, self.config.vocab_size, self.config.n_embd).with_bf16(self.bf16), &a.xf, &self.params[last], &mut logits)?;
+        logits.download()
+    }
+}
+
+impl std::fmt::Debug for GpuModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuModel").field("config", &self.config).field("parameters", &self.params.len()).finish()
+    }
+}
