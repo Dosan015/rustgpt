@@ -5,7 +5,7 @@
 //! Without CUDA (or below compute capability 8.0) the tests skip, unless
 //! `RUST_CUDA_REQUIRED=1`.
 
-use rust_cuda::{Bf16, Device, DeviceBuffer, Epilogue, Error, Gemm, Ops, Output};
+use rust_cuda::{Bf16, Device, DeviceBuffer, Epilogue, Error, Gemm, Ops, Output, RmsBackward};
 use rust_grad::nn::Rope;
 use rust_math::Rng;
 use std::sync::OnceLock;
@@ -453,4 +453,96 @@ fn packed_flash_attention_gives_the_bits_of_separate_buffers() {
     // a packed buffer of the wrong length is refused
     let short = dev.alloc::<Bf16>(3 * n - d).unwrap();
     assert!(matches!(ops.flash_attention_packed(&short, &mut o2, &mut lse2, [b, t, h], scale, p, seed), Err(Error::Config(_))));
+}
+
+#[test]
+fn gemm_rms_backward_gives_the_bits_of_the_separate_ops() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    // (rows, d, k): split over K (slices summed in the norm's kernel), unsplit, a row width
+    // without the one-pass kernel (d not a multiple of 4)
+    for (case, &(rows, d, k)) in [(64, 96, 4096), (256, 512, 64), (40, 10, 1024), (16, 576, 2048)].iter().enumerate() {
+        let a = to16(&rand(rows * k, 1));
+        let b = to16(&rand(d * k, 2));
+        let (a16, b16) = (dev.upload(&a).unwrap(), dev.upload(&b).unwrap());
+        let x = rand(rows * d, 3);
+        let w: Vec<f32> = rand(d, 4).iter().map(|v| 1.0 + 0.5 * v).collect();
+        let (x, w) = (dev.upload(&x).unwrap(), dev.upload(&w).unwrap());
+        let (mut y, mut rstd) = (dev.alloc::<f32>(rows * d).unwrap(), dev.alloc::<f32>(rows).unwrap());
+        ops.rms_norm(&x, &w, &mut y, &mut rstd, 1e-5).unwrap();
+        let (dy0, dx0, dw0) = (rand(rows * d, 5), rand(rows * d, 6), rand(d, 7));
+        for (g, add, p, z16) in [
+            (Gemm::new(rows, d, k).trans_b(), false, 0.0, true),
+            (Gemm::new(rows, d, k).trans_b().accumulate().scale(0.5, 1.0), true, 0.25, true),
+            (Gemm::new(rows, d, k).trans_b().accumulate(), true, 0.1, false),
+        ] {
+            if case == 0 {
+                assert!(ops.gemm_splits(&g.bf16()) > 1, "{g:?}");
+            }
+            if case == 1 {
+                assert_eq!(ops.gemm_splits(&g.bf16()), 1, "{g:?}");
+            }
+            let seed = 99;
+            // separate: product, backward pass, dropout
+            let (mut dy, mut dx, mut dw) = (dev.upload(&dy0).unwrap(), dev.upload(&dx0).unwrap(), dev.upload(&dw0).unwrap());
+            ops.gemm_bf16(&g, &a16, &b16, (&mut dy).into(), Epilogue::Plain).unwrap();
+            if add {
+                ops.rms_norm_backward_add(&x, &w, &rstd, &dy, &mut dx, &mut dw).unwrap();
+            } else {
+                ops.rms_norm_backward(&x, &w, &rstd, &dy, &mut dx, &mut dw).unwrap();
+            }
+            let (mut z_a16, mut z_a32) = (dev.alloc::<Bf16>(rows * d).unwrap(), dev.alloc::<f32>(rows * d).unwrap());
+            if z16 {
+                ops.dropout(&dx, &mut z_a16, p, seed).unwrap();
+            } else {
+                ops.dropout(&dx, &mut z_a32, p, seed).unwrap();
+            }
+            // fused
+            let (mut dy2, mut dx2, mut dw2) = (dev.upload(&dy0).unwrap(), dev.upload(&dx0).unwrap(), dev.upload(&dw0).unwrap());
+            let (mut z_b16, mut z_b32) = (dev.alloc::<Bf16>(rows * d).unwrap(), dev.alloc::<f32>(rows * d).unwrap());
+            let z: Output<'_> = if z16 { (&mut z_b16).into() } else { (&mut z_b32).into() };
+            let norm = RmsBackward { x: &x, w: &w, rstd: &rstd, dx: &mut dx2, dw: &mut dw2, add, dropout: Some((z, p, seed)) };
+            ops.gemm_bf16_rms_backward(&g, &a16, &b16, &mut dy2, norm).unwrap();
+            let what = format!("{rows}×{d}×{k} {g:?}");
+            assert_eq!(bits(&dx2.download().unwrap()), bits(&dx.download().unwrap()), "dx {what}");
+            assert_eq!(bits(&dw2.download().unwrap()), bits(&dw.download().unwrap()), "dw {what}");
+            if z16 {
+                assert_eq!(z_b16.download().unwrap(), z_a16.download().unwrap(), "z {what}");
+            } else {
+                assert_eq!(bits(&z_b32.download().unwrap()), bits(&z_a32.download().unwrap()), "z {what}");
+            }
+            // without dropout
+            let (mut dy3, mut dx3, mut dw3) = (dev.upload(&dy0).unwrap(), dev.upload(&dx0).unwrap(), dev.upload(&dw0).unwrap());
+            let norm = RmsBackward { x: &x, w: &w, rstd: &rstd, dx: &mut dx3, dw: &mut dw3, add, dropout: None };
+            ops.gemm_bf16_rms_backward(&g, &a16, &b16, &mut dy3, norm).unwrap();
+            assert_eq!(bits(&dx3.download().unwrap()), bits(&dx.download().unwrap()), "dx without dropout {what}");
+        }
+    }
+}
+
+#[test]
+fn gemm_rms_backward_rejects_bad_arguments() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    let (rows, d, k) = (8, 16, 32);
+    let (a16, b16) = (dev.upload(&to16(&rand(rows * k, 1))).unwrap(), dev.upload(&to16(&rand(d * k, 2))).unwrap());
+    let (x, w, rstd) = (dev.upload(&rand(rows * d, 3)).unwrap(), dev.upload(&rand(d, 4)).unwrap(), dev.upload(&rand(rows, 5)).unwrap());
+    let dx0 = rand(rows * d, 6);
+    let mut dy = dev.alloc::<f32>(rows * d).unwrap();
+    let mut z = dev.alloc::<Bf16>(rows * d).unwrap();
+    let mut short = dev.alloc::<Bf16>(rows * d - 1).unwrap();
+    let cases: [(Gemm, Option<f32>, bool); 5] = [
+        (Gemm::new(rows + 8, d, k).trans_b(), None, false),  // rows differ from x
+        (Gemm::new(rows, d, k).trans_b().batched(2), None, false),
+        (Gemm::new(rows, d, k).trans_b().leading(k, k, d + 4), None, false),
+        (Gemm::new(rows, d, k).trans_b(), Some(1.0), false), // dropout probability
+        (Gemm::new(rows, d, k).trans_b(), Some(0.1), true),  // dropout output too short
+    ];
+    for (g, p, use_short) in cases {
+        let (mut dx, mut dw) = (dev.upload(&dx0).unwrap(), dev.alloc::<f32>(d).unwrap());
+        let dropout = p.map(|p| (if use_short { (&mut short).into() } else { (&mut z).into() }, p, 1));
+        let norm = RmsBackward { x: &x, w: &w, rstd: &rstd, dx: &mut dx, dw: &mut dw, add: true, dropout };
+        assert!(matches!(ops.gemm_bf16_rms_backward(&g, &a16, &b16, &mut dy, norm), Err(Error::Config(_))), "{g:?}");
+        assert_eq!(dx.download().unwrap(), dx0, "nothing runs: {g:?}");
+    }
 }

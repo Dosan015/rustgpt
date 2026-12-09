@@ -221,6 +221,151 @@ extern "C" __global__ void rms_norm_weight_partial(const float* __restrict__ x, 
     partial[(u64)c * d + j] = s;
 }
 
+// RMSNorm backward in one pass, one warp per row (d a multiple of 4, VEC = ⌈d / 128⌉ float4
+// per lane): dx as `rms_norm_backward` (the row sum in a fixed warp tree), and the weight
+// gradient's partial sums of the block's rows, partial[block, j] = Σ_warps Σ_rows
+// dy·x·rstd (each warp its rows in order, then the 8 warps in order), for `column_sum`.
+// Blocks own `rows_per_block` rows, a number that depends on the row count only.
+//
+// With `splits` > 0, dy is not read from memory: it is the split-K product's output,
+// alpha · Σ_s P[s] + beta · dy (slices P[s] of rows × d, summed in order), with the bits
+// `gemm_reduce` would write to dy. With z_kind 1 (f32) or 2 (bf16), z also receives
+// dropout(dx) (the `dropout` kernel's mask and values: the next op's input).
+template <int VEC>
+__device__ __forceinline__ void rms_backward_rows(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ rstd_in,
+                                                  const float* __restrict__ dy, float* __restrict__ dx, double* __restrict__ partial,
+                                                  unsigned rows, unsigned d, unsigned rows_per_block, int accumulate,
+                                                  const float* __restrict__ P, int splits, float alpha, float beta,
+                                                  void* __restrict__ z, int z_kind, float p, float keep_scale, u64 seed) {
+    __shared__ __align__(16) float sums[8][VEC * 128];
+    const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32, quads = d / 4;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    const float4* dy4 = reinterpret_cast<const float4*>(dy);
+    const float4* p4 = reinterpret_cast<const float4*>(P);
+    float4* dx4 = reinterpret_cast<float4*>(dx);
+    const u64 slice = (u64)rows * quads;
+    float4 wv[VEC], acc[VEC];
+#pragma unroll
+    for (int k = 0; k < VEC; k++) {
+        unsigned q = lane + 32 * k;
+        wv[k] = q < quads ? reinterpret_cast<const float4*>(w)[q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        acc[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    unsigned r0 = blockIdx.x * rows_per_block, r1 = min(rows, r0 + rows_per_block);
+    for (unsigned r = r0 + warp; r < r1; r += 8) {
+        const float rstd = rstd_in[r];
+        float4 xv[VEC], gv[VEC];
+        float along = 0.0f;
+#pragma unroll
+        for (int k = 0; k < VEC; k++) {
+            unsigned q = lane + 32 * k;
+            if (q >= quads) continue;
+            u64 e = (u64)r * quads + q;
+            xv[k] = x4[e];
+            if (splits > 0) {
+                float4 s = p4[e];
+                s = make_float4(0.0f + s.x, 0.0f + s.y, 0.0f + s.z, 0.0f + s.w);
+                for (int i = 1; i < splits; i++) {
+                    float4 a = p4[(u64)i * slice + e];
+                    s.x += a.x;
+                    s.y += a.y;
+                    s.z += a.z;
+                    s.w += a.w;
+                }
+                float4 v = make_float4(alpha * s.x, alpha * s.y, alpha * s.z, alpha * s.w);
+                if (beta != 0.0f) {
+                    float4 c = dy4[e];
+                    v = make_float4(v.x + beta * c.x, v.y + beta * c.y, v.z + beta * c.z, v.w + beta * c.w);
+                }
+                gv[k] = v;
+            } else {
+                gv[k] = dy4[e];
+            }
+            along = fmaf(gv[k].x * wv[k].x, xv[k].x * rstd, along);
+            along = fmaf(gv[k].y * wv[k].y, xv[k].y * rstd, along);
+            along = fmaf(gv[k].z * wv[k].z, xv[k].z * rstd, along);
+            along = fmaf(gv[k].w * wv[k].w, xv[k].w * rstd, along);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o /= 2) along += __shfl_xor_sync(0xffffffff, along, o);
+        along = along / d;
+#pragma unroll
+        for (int k = 0; k < VEC; k++) {
+            unsigned q = lane + 32 * k;
+            if (q >= quads) continue;
+            u64 e = (u64)r * quads + q;
+            float4 g = gv[k], xx = xv[k], v;
+            float h;
+            h = xx.x * rstd; v.x = rstd * (g.x * wv[k].x - h * along); acc[k].x = fmaf(g.x, h, acc[k].x);
+            h = xx.y * rstd; v.y = rstd * (g.y * wv[k].y - h * along); acc[k].y = fmaf(g.y, h, acc[k].y);
+            h = xx.z * rstd; v.z = rstd * (g.z * wv[k].z - h * along); acc[k].z = fmaf(g.z, h, acc[k].z);
+            h = xx.w * rstd; v.w = rstd * (g.w * wv[k].w - h * along); acc[k].w = fmaf(g.w, h, acc[k].w);
+            if (accumulate) {
+                float4 o = dx4[e];
+                v = make_float4(__fadd_rn(o.x, v.x), __fadd_rn(o.y, v.y), __fadd_rn(o.z, v.z), __fadd_rn(o.w, v.w));  // the bits of `add`
+            }
+            dx4[e] = v;
+            if (z_kind != 0) {
+                u64 i = e * 4;
+                float4 y;
+                y.x = dropped(seed, p, i) ? 0.0f : v.x * keep_scale;
+                y.y = dropped(seed, p, i + 1) ? 0.0f : v.y * keep_scale;
+                y.z = dropped(seed, p, i + 2) ? 0.0f : v.z * keep_scale;
+                y.w = dropped(seed, p, i + 3) ? 0.0f : v.w * keep_scale;
+                if (z_kind == 2) {
+                    ushort4 h = make_ushort4(bf16_rn(y.x), bf16_rn(y.y), bf16_rn(y.z), bf16_rn(y.w));
+                    reinterpret_cast<ushort4*>(z)[e] = h;
+                } else {
+                    reinterpret_cast<float4*>(z)[e] = y;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < VEC; k++) reinterpret_cast<float4*>(sums[warp])[lane + 32 * k] = acc[k];
+    __syncthreads();
+    for (unsigned j = threadIdx.x; j < d; j += blockDim.x) {
+        float s = sums[0][j];
+#pragma unroll
+        for (int i = 1; i < 8; i++) s += sums[i][j];
+        partial[(u64)blockIdx.x * d + j] = (double)s;
+    }
+}
+
+#define RMS_BACKWARD_ROWS(VEC)                                                                                                      \
+    extern "C" __global__ void __launch_bounds__(256) rms_backward_rows_##VEC(                                                     \
+        const float* x, const float* w, const float* rstd, const float* dy, float* dx, double* partial, unsigned rows, unsigned d, \
+        unsigned rows_per_block, int accumulate, const float* P, int splits, float alpha, float beta, void* z, int z_kind, float p, \
+        float keep_scale, u64 seed) {                                                                                               \
+        rms_backward_rows<VEC>(x, w, rstd, dy, dx, partial, rows, d, rows_per_block, accumulate, P, splits, alpha, beta, z, z_kind, \
+                               p, keep_scale, seed);                                                                                \
+    }
+RMS_BACKWARD_ROWS(1)
+RMS_BACKWARD_ROWS(2)
+RMS_BACKWARD_ROWS(3)
+RMS_BACKWARD_ROWS(4)
+RMS_BACKWARD_ROWS(5)
+RMS_BACKWARD_ROWS(6)
+RMS_BACKWARD_ROWS(7)
+RMS_BACKWARD_ROWS(8)
+
+// out[j] += Σ_c partial[c, j] for many chunks: blocks of 32 columns × 32 threads; thread t
+// sums chunks t, t + 32, … in order (double), then the 32 sums are added in order.
+extern "C" __global__ void __launch_bounds__(1024) column_sum_tree(const double* __restrict__ partial, float* __restrict__ out, unsigned chunks, unsigned d) {
+    __shared__ double sums[32][33];
+    unsigned j = blockIdx.x * 32 + threadIdx.x, t = threadIdx.y;
+    double s = 0.0;
+    if (j < d)
+        for (unsigned c = t; c < chunks; c += 32) s += partial[(u64)c * d + j];
+    sums[t][threadIdx.x] = s;
+    __syncthreads();
+    if (t == 0 && j < d) {
+        double total = 0.0;
+        for (int i = 0; i < 32; i++) total += sums[i][threadIdx.x];
+        out[j] = (float)((double)out[j] + total);
+    }
+}
+
 // out[j] += Σ_c partial[c, j] (chunks in order)
 extern "C" __global__ void column_sum(const double* __restrict__ partial, float* __restrict__ out, unsigned chunks, unsigned d) {
     unsigned j = blockIdx.x * blockDim.x + threadIdx.x;

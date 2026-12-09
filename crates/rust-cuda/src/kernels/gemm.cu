@@ -148,3 +148,37 @@ extern "C" __global__ void gemm_reduce(int M, int N, const float* __restrict__ P
         epilogue(C, batch * sc + (long long)m * ldc + n, alpha * s, beta, EPI_ARGS);
     }
 }
+
+// `gemm_reduce` four elements at a time (N, ldc and sc multiples of 4, C 16-byte aligned):
+// float4 loads of the slices, the same sums in the same order, and 32-bit index arithmetic
+// (M·N < 2³¹, checked by ops.rs).
+extern "C" __global__ void gemm_reduce4(int M, int N, const float* __restrict__ P, int splits, float* __restrict__ C, int ldc,
+                                        long long sc, float alpha, float beta, EPI_PARAMS) {
+    unsigned mn = (unsigned)M * (unsigned)N, quads = mn / 4;
+    int batch = blockIdx.y;
+    const float4* slices = reinterpret_cast<const float4*>(P + (long long)batch * splits * mn);
+    for (unsigned q = blockIdx.x * blockDim.x + threadIdx.x; q < quads; q += gridDim.x * blockDim.x) {
+        const float4* part = slices + q;
+        float4 s = part[0];
+        s = make_float4(0.0f + s.x, 0.0f + s.y, 0.0f + s.z, 0.0f + s.w);  // as gemm_reduce: −0 becomes +0
+        int i = 1;
+        // loads four slices ahead; the adds stay in slice order
+        for (; i + 4 <= splits; i += 4) {
+            float4 a = part[(u64)i * quads], b = part[(u64)(i + 1) * quads], c = part[(u64)(i + 2) * quads], d = part[(u64)(i + 3) * quads];
+            s.x = (((s.x + a.x) + b.x) + c.x) + d.x;
+            s.y = (((s.y + a.y) + b.y) + c.y) + d.y;
+            s.z = (((s.z + a.z) + b.z) + c.z) + d.z;
+            s.w = (((s.w + a.w) + b.w) + c.w) + d.w;
+        }
+        for (; i < splits; i++) {
+            float4 a = part[(u64)i * quads];
+            s.x += a.x;
+            s.y += a.y;
+            s.z += a.z;
+            s.w += a.w;
+        }
+        unsigned e = q * 4, m = e / (unsigned)N, n = e % (unsigned)N;
+        float4 v = make_float4(alpha * s.x, alpha * s.y, alpha * s.z, alpha * s.w);
+        epilogue4(C, batch * sc + (long long)m * ldc + n, v, beta, EPI_ARGS);
+    }
+}

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rust_gpt::checkpoint::{self, DataFingerprint};
-use rust_gpt::cli::{build_tokenizer, Command, ResumeArgs, TrainArgs};
+use rust_gpt::cli::{Command, ResumeArgs, TrainArgs};
 use rust_gpt::dataset::{load_corpus, TokenDataset};
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
 use rust_gpt::tokenizer::{AnyTokenizer, Tokenizer};
@@ -23,7 +23,7 @@ rustgpt-gpu — trains RustGPT models on NVIDIA GPUs
 
 USAGE:
   rustgpt-gpu train --data FILE --arch llama [options]   options and files as `rustgpt train`
-  rustgpt-gpu train --resume DIR --data FILE [--key --save-interval --log]
+  rustgpt-gpu train --resume DIR --data FILE [--key --save-interval --log --cache]
   rustgpt-gpu help
 
 Only the Llama architecture (--arch llama, pre-norm) runs on the GPU. --device N picks the
@@ -160,8 +160,9 @@ fn run_train(a: TrainArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()> 
     }
     let (devices, label) = open(&inv.devices)?;
     let text = load_corpus(&a.data, &a.key)?;
-    let tokenizer = build_tokenizer(&text, a.tokenizer)?;
-    let data = TokenDataset::new(tokenizer.encode(&text)?);
+    let prepared = rust_gpt::token_cache::prepare(&text, a.tokenizer, a.cache.as_deref())?;
+    writeln!(out, "{}", prepared.summary())?;
+    let (tokenizer, data) = (prepared.tokenizer, TokenDataset::new(prepared.tokens));
     let config = GptConfig { vocab_size: tokenizer.vocab_size(), ..a.model };
     let gpt = Gpt::<f32>::new(config)?;
     writeln!(
@@ -180,7 +181,7 @@ fn run_train(a: TrainArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()> 
 fn run_resume(a: ResumeArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()> {
     let (devices, label) = open(&inv.devices)?;
     let run = checkpoint::load_training::<f32>(&a.dir)?;
-    let data = TokenDataset::new(run.tokenizer.encode(&load_corpus(&a.data, &a.key)?)?);
+    let data = TokenDataset::new(rust_gpt::cli::resume_tokens(&a, &run.tokenizer, out)?);
     if DataFingerprint::new(data.tokens()) != run.data {
         return Err(Error::Gpt(rust_gpt::Error::Data(format!("{} is not the corpus this run was started on", a.data.display()))));
     }

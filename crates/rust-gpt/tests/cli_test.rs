@@ -45,6 +45,14 @@ fn parse_commands() {
     let Command::Generate(g) = parse(&args("generate --model m --prompt hi --tokens 5 --temperature 0 --top-k 3 --top-p 0.9")).unwrap() else { panic!() };
     assert_eq!((g.prompt.as_str(), g.tokens, g.sampler.temperature, g.sampler.top_k, g.sampler.top_p), ("hi", 5, 0.0, Some(3), Some(0.9)));
 
+    let Command::Eval(e) = parse(&args("eval --model m --belebele b.jsonl --limit 5")).unwrap() else { panic!() };
+    assert_eq!((e.model, e.belebele, e.sib200, e.limit), (PathBuf::from("m"), Some(PathBuf::from("b.jsonl")), None, Some(5)));
+    let Command::Eval(e) = parse(&args("eval --model m --sib200 s.tsv")).unwrap() else { panic!() };
+    assert_eq!((e.belebele, e.sib200, e.limit), (None, Some(PathBuf::from("s.tsv")), None));
+    for bad in ["eval --model m", "eval --belebele b", "eval --model m --sib200 s --limit 0", "eval --model m --sib200 s --steps 3"] {
+        assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
+    }
+
     let Command::Tokenize(k) = parse(&args("tokenize --data x.txt --text abc")).unwrap() else { panic!() };
     assert_eq!(k.source, TokenizerSource::Data { path: "x.txt".into(), key: "text".into(), kind: TokenizerKind::Char });
     let Command::Tokenize(k) = parse(&args("tokenize --model m --text abc")).unwrap() else { panic!() };
@@ -126,6 +134,24 @@ fn train_generate_tokenize_end_to_end() {
     .unwrap());
     let streamed = output(parse(&args(&format!("generate --model {} --prompt ә --tokens 5 --temperature 0", byte_model.display()))).unwrap());
     assert!(streamed.starts_with('ә'), "{streamed:?}");
+
+    // zero-shot benchmarks run end to end (a byte-level model encodes the Kazakh prompts)
+    let eval_model = dir.join("eval-model");
+    let long = dir.join("long.txt");
+    std::fs::write(&long, "abcdefgh ".repeat(100)).unwrap();
+    output(parse(&args(&format!(
+        "train --data {} --out {} --tokenizer byte-bpe --vocab-size 256 --steps 1 --batch 1 --block 64 --layers 1 --heads 2 --embd 16",
+        long.display(),
+        eval_model.display()
+    )))
+    .unwrap());
+    let bb = dir.join("bb.jsonl");
+    std::fs::write(&bb, r#"{"flores_passage":"abc","question":"q","mc_answer1":"a","mc_answer2":"b","mc_answer3":"c","mc_answer4":"d","correct_answer_num":"3"}"#).unwrap();
+    let sib = dir.join("sib.tsv");
+    std::fs::write(&sib, "index_id\tcategory\ttext\n1\tsports\tabc\n2\thealth\tdef\n").unwrap();
+    let report = output(parse(&args(&format!("eval --model {} --belebele {} --sib200 {}", eval_model.display(), bb.display(), sib.display()))).unwrap());
+    assert!(report.contains("Belebele passages (FLORES): 1 texts, 3 chars") && report.contains("Belebele: 1 items"), "{report}");
+    assert!(report.contains("SIB-200: 2 items, chance 14.3%") && report.contains("per char"), "{report}");
 
     // a Llama model learns the pattern too; config.json keeps the architecture
     let llama = dir.join("llama");

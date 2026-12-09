@@ -3,11 +3,13 @@
 mod bpe;
 mod byte_bpe;
 mod char;
+mod parallel;
 mod vocab;
 
 pub use bpe::BpeTokenizer;
 pub use byte_bpe::{ByteBpeTokenizer, Utf8Stream};
 pub use char::CharTokenizer;
+pub use parallel::encode_parallel;
 pub use vocab::Vocab;
 
 use crate::dataset::json::{self, Json};

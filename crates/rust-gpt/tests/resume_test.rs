@@ -231,6 +231,8 @@ fn cli_resume_end_to_end() {
     run(resume(&corpus), &mut out).unwrap();
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("resuming at step 4 of 9") && text.contains("step     4") && text.contains("saved to"), "{text}");
+    assert!(text.contains("tokens from the cache"), "{text}"); // stored by the first run, beside the corpus
+    assert!(dir.join("c.txt.cache").is_dir());
     let weights = |d: &PathBuf| std::fs::read(d.join("weights.bin")).unwrap();
     assert_eq!(weights(&model), weights(&copy));
     assert!(matches!(run(resume(&corpus), &mut Vec::new()), Err(Error::Io(_))), "the run is complete");
@@ -246,6 +248,17 @@ fn parse_resume_flags() {
         let Command::Train(t) = parse(&args(&format!("train --data c.txt{line}"))).unwrap() else { panic!() };
         assert_eq!(t.train.save_interval, expected);
     }
+    // the token cache: beside the corpus by default, a directory, or off
+    assert_eq!(r.cache, Some(PathBuf::from("c.csv.cache")));
+    let Command::Resume(r) = parse(&args("train --resume m --data d/c.txt --cache off")).unwrap() else { panic!() };
+    assert_eq!(r.cache, None);
+    let Command::Train(t) = parse(&args("train --data d/c.txt")).unwrap() else { panic!() };
+    assert_eq!(t.cache, Some(PathBuf::from("d/c.txt.cache")));
+    let Command::Train(t) = parse(&args("train --data c.txt --cache /tmp/x")).unwrap() else { panic!() };
+    assert_eq!(t.cache, Some(PathBuf::from("/tmp/x")));
+    let Command::Train(t) = parse(&args("train --data c.txt --cache off")).unwrap() else { panic!() };
+    assert_eq!(t.cache, None);
+    assert!(matches!(parse(&args("train --data c.txt --cache")), Err(Error::Config(_))));
     for bad in ["train --resume m", "train --resume m --data c --lr 1", "train --resume m --data c --out x", "train --data c --save-interval x", "train --resume m --data c --grad-accum 2"] {
         assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
     }

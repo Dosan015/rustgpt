@@ -19,7 +19,7 @@ use crate::buffer::DeviceBuffer;
 use crate::device::Device;
 use crate::driver::Bf16;
 use crate::error::{Error, Result};
-use crate::ops::{Epilogue, Gemm, Ops, RopeTables, Tokens};
+use crate::ops::{Epilogue, Gemm, Ops, RmsBackward, RopeTables, Tokens};
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition, ROPE_THETA};
 use rust_grad::nn::{Module, Rope};
 use rust_math::Tensor;
@@ -812,25 +812,28 @@ impl GpuModel {
         // lm_head and the final norm
         let last = params.len() - 2;
         ops.gemm_bf16(&Gemm::new(d, v, n).trans_a().accumulate(), &a.xf, &a.logits, (&mut grads[last + 1]).into(), Epilogue::Plain)?;
-        ops.gemm_bf16(&Gemm::new(n, d, v).trans_b(), &a.logits, w(last + 1), (&mut a.dy).into(), Epilogue::Plain)?;
-        ops.rms_norm_backward(&a.x_out, &params[last], &a.rstd_f, &a.dy, &mut a.dx, &mut grads[last])?;
+        // d(xf) = d(logits) · W, and the final norm's backward pass (fused when split over K)
+        // Each norm's backward pass also writes dz = dropout(dx), the input of the residual
+        // branch below it: here the last layer's MLP.
+        let dropout = Some(((&mut a.dz).into(), p, site_seed(seed, 3 + 3 * (layers.len() - 1))));
+        let norm = RmsBackward { x: &a.x_out, w: &params[last], rstd: &a.rstd_f, dx: &mut a.dx, dw: &mut grads[last], add: false, dropout };
+        ops.gemm_bf16_rms_backward(&Gemm::new(n, d, v).trans_b(), &a.logits, w(last + 1), &mut a.dy, norm)?;
         done(0, ops, grads)?;
 
         for (bucket, (li, lp)) in (1..).zip(layers.iter().enumerate().rev()) {
             let la = &a.layers[li];
-            // ---- MLP: x_next = xm + dropout(h · down)
-            ops.dropout(&a.dx, &mut a.dz, p, site_seed(seed, 3 + 3 * li))?;
+            // ---- MLP: x_next = xm + dropout(h · down); dz = dropout(dx) is ready
             ops.gemm_bf16(&Gemm::new(f, d, n).trans_a().accumulate(), &la.h, &a.dz, (&mut grads[lp.down]).into(), Epilogue::Plain)?;
             let swiglu = Epilogue::SwiGluBackward { gate: (&la.g).into(), up: (&la.u).into(), d_up: (&mut a.du).into() };
             ops.gemm_bf16(&Gemm::new(n, f, d).trans_b(), &a.dz, w(lp.down), (&mut a.dg).into(), swiglu)?;
             ops.gemm_bf16(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.dg, (&mut grads[lp.gate]).into(), Epilogue::Plain)?;
             ops.gemm_bf16(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.du, (&mut grads[lp.up]).into(), Epilogue::Plain)?;
             ops.gemm_bf16(&Gemm::new(n, d, f).trans_b(), &a.dg, w(lp.gate), (&mut a.dy).into(), Epilogue::Plain)?;
-            ops.gemm_bf16(&Gemm::new(n, d, f).trans_b().accumulate(), &a.du, w(lp.up), (&mut a.dy).into(), Epilogue::Plain)?;
-            ops.rms_norm_backward_add(&la.xm, &params[lp.ln2], &la.rstd2, &a.dy, &mut a.dx, &mut grads[lp.ln2])?; // gradient of xm
+            let dropout = Some(((&mut a.dz).into(), p, site_seed(seed, 2 + 3 * li))); // for the attention below
+            let norm = RmsBackward { x: &la.xm, w: &params[lp.ln2], rstd: &la.rstd2, dx: &mut a.dx, dw: &mut grads[lp.ln2], add: true, dropout }; // gradient of xm
+            ops.gemm_bf16_rms_backward(&Gemm::new(n, d, f).trans_b().accumulate(), &a.du, w(lp.up), &mut a.dy, norm)?;
 
-            // ---- attention: xm = x + dropout(o · wo)
-            ops.dropout(&a.dx, &mut a.dz, p, site_seed(seed, 2 + 3 * li))?;
+            // ---- attention: xm = x + dropout(o · wo); dz = dropout(dx) is ready
             ops.gemm_bf16(&Gemm::new(d, d, n).trans_a().accumulate(), &la.o, &a.dz, (&mut grads[lp.wo]).into(), Epilogue::Plain)?;
             ops.gemm_bf16(&Gemm::new(n, d, d).trans_b(), &a.dz, w(lp.wo), (&mut a.d_o).into(), Epilogue::Plain)?;
             // dq, dk, dv packed as qkv; dq and dk rotated back as they are written
@@ -840,8 +843,10 @@ impl GpuModel {
                 ops.gemm_bf16(&g, &la.xn1, &a.dqkv, (&mut grads[wi]).into(), Epilogue::Plain)?;
             }
             // d(xn1) = dq·Wqᵀ + dk·Wkᵀ + dv·Wvᵀ: one product with the packed weights
-            ops.gemm_bf16(&Gemm::new(n, d, 3 * d).trans_b(), &a.dqkv, w(lp.wq), (&mut a.dy).into(), Epilogue::Plain)?;
-            ops.rms_norm_backward_add(&la.x, &params[lp.ln1], &la.rstd1, &a.dy, &mut a.dx, &mut grads[lp.ln1])?; // gradient of x
+            // the next (lower) layer's MLP dropout; the embedding's dropout below is in place
+            let dropout = (li > 0).then(|| ((&mut a.dz).into(), p, site_seed(seed, 3 + 3 * (li - 1))));
+            let norm = RmsBackward { x: &la.x, w: &params[lp.ln1], rstd: &la.rstd1, dx: &mut a.dx, dw: &mut grads[lp.ln1], add: true, dropout }; // gradient of x
+            ops.gemm_bf16_rms_backward(&Gemm::new(n, d, 3 * d).trans_b(), &a.dqkv, w(lp.wq), &mut a.dy, norm)?;
             done(bucket, ops, grads)?;
         }
         if a.dropout {

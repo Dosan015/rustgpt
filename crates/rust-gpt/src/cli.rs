@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -17,7 +17,7 @@ use crate::model::{Architecture, Gpt, GptConfig, NormPosition};
 use crate::sampling::Sampler;
 use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, CharTokenizer, Tokenizer, Utf8Stream};
 use crate::trainer::{train_resumable, TrainConfig, TrainState};
-use crate::{checkpoint, Error, Result};
+use crate::{checkpoint, token_cache, Error, Result};
 
 /// Help text.
 pub const USAGE: &str = "\
@@ -25,13 +25,16 @@ rustgpt — a GPT written from scratch in Rust
 
 USAGE:
   rustgpt train     --data FILE [options]   train a model and save it
-  rustgpt train     --resume DIR --data FILE [--key --save-interval --log]   continue a stopped run
+  rustgpt train     --resume DIR --data FILE [--key --save-interval --log --cache]   continue a stopped run
   rustgpt generate  --model DIR --prompt TEXT [options]
   rustgpt tokenize  (--model DIR | --data FILE) --text TEXT
+  rustgpt eval      --model DIR [--belebele FILE] [--sib200 FILE] [--limit N]   zero-shot benchmarks
   rustgpt benchmark [model options]
   rustgpt help
 
 DATA:      --data FILE (.txt | .jsonl | .csv)   --key NAME (jsonl field / csv column, default text)
+           --cache DIR|off (train: tokenizer and tokens of the corpus, reused by later runs on the
+           same text; default FILE.cache beside the corpus)
 TOKENIZER: --tokenizer char|bpe|byte-bpe (default char)  --vocab-size N (bpe: 256, byte-bpe: 512)
 MODEL:     --block N (64) --layers N (2) --heads N (4) --embd N (64) --dropout F (0.1) --norm pre|post
            --arch gpt2|llama (gpt2; llama: RoPE, RMSNorm, SwiGLU, no biases, pre-norm only)
@@ -41,6 +44,8 @@ TRAINING:  --steps N (1000) --batch N (16) --lr F (3e-3) --min-lr F (3e-4) --war
            sequences, memory of one batch)
            --seed N (42) --out DIR (model) --save-interval N (500, 0 = only at the end)
 GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
+EVAL:      --belebele FILE (Belebele kaz_Cyrl jsonl; also nats/char on its passages)
+           --sib200 FILE (SIB-200 kaz_Cyrl tsv: index_id, category, text) --limit N (first N items)
 BENCHMARK: model options plus --batch N (4) --iters N (5)
 ALL:       --threads N (default 2; 1 = single-threaded; 0 = auto: all cores if that measurably helps)";
 
@@ -72,6 +77,8 @@ pub struct TrainArgs {
     pub train: TrainConfig,
     /// Print a log line every this many steps.
     pub log_interval: usize,
+    /// Tokenizer and token cache directory (`--cache`; `None` with `--cache off`).
+    pub cache: Option<PathBuf>,
 }
 
 /// Arguments of `rustgpt train --resume`. Everything else comes from the saved run.
@@ -87,6 +94,8 @@ pub struct ResumeArgs {
     pub save_interval: Option<usize>,
     /// Print a log line every this many steps.
     pub log_interval: usize,
+    /// Token cache directory (`--cache`; `None` with `--cache off`).
+    pub cache: Option<PathBuf>,
 }
 
 /// Arguments of `rustgpt generate`.
@@ -129,6 +138,19 @@ pub struct TokenizeArgs {
     pub text: String,
 }
 
+/// Arguments of `rustgpt eval`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalArgs {
+    /// Checkpoint directory.
+    pub model: PathBuf,
+    /// Belebele items (JSONL), also the texts for nats per character.
+    pub belebele: Option<PathBuf>,
+    /// A SIB-200 split (TSV).
+    pub sib200: Option<PathBuf>,
+    /// Only the first N items of each task (a quick check).
+    pub limit: Option<usize>,
+}
+
 /// Arguments of `rustgpt benchmark`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BenchmarkArgs {
@@ -158,6 +180,8 @@ pub enum Command {
     Resume(ResumeArgs),
     /// `rustgpt generate`
     Generate(GenerateArgs),
+    /// `rustgpt eval`
+    Eval(EvalArgs),
     /// `rustgpt tokenize`
     Tokenize(TokenizeArgs),
     /// `rustgpt benchmark`
@@ -201,6 +225,15 @@ impl Flags {
                     .map_err(|_| Error::Config(format!("{}: invalid value {v:?} for --{key}", self.command)))
             })
             .transpose()
+    }
+
+    /// `--cache DIR`, `None` for `--cache off`, else the corpus's default cache directory.
+    fn cache(&self, data: &Path) -> Option<PathBuf> {
+        match self.values.get("cache").map(String::as_str) {
+            Some("off") => None,
+            Some(dir) => Some(dir.into()),
+            None => Some(crate::token_cache::default_dir(data)),
+        }
     }
 
     fn get<T: FromStr>(&self, key: &str, default: T) -> Result<T> {
@@ -290,17 +323,19 @@ pub fn parse(args: &[String]) -> Result<Command> {
         "train" => {
             let train_flags: &[&str] = &[
                 "steps", "batch", "lr", "min-lr", "warmup", "weight-decay", "clip", "eval-interval", "log", "out",
-                "save-interval", "resume", "grad-accum",
+                "save-interval", "resume", "grad-accum", "cache",
             ];
             let f = Flags::parse("train", rest, &[MODEL_FLAGS, DATA_FLAGS, train_flags])?;
             if let Some(dir) = f.values.get("resume") {
-                let allowed = ["resume", "data", "key", "save-interval", "log"];
+                let allowed = ["resume", "data", "key", "save-interval", "log", "cache"];
                 if let Some(k) = f.values.keys().filter(|k| !allowed.contains(&k.as_str())).min() {
                     return Err(Error::Config(format!("train: --{k} cannot be changed with --resume")));
                 }
+                let data: PathBuf = f.required("data")?.into();
                 return Ok(Command::Resume(ResumeArgs {
                     dir: dir.into(),
-                    data: f.required("data")?.into(),
+                    cache: f.cache(&data),
+                    data,
                     key: f.get("key", "text".to_string())?,
                     save_interval: f.opt("save-interval")?,
                     log_interval: f.get::<usize>("log", 50)?.max(1),
@@ -323,8 +358,10 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 save_interval: Some(f.get("save-interval", 500)?).filter(|&n| n > 0),
             };
             train.validate()?;
+            let data: PathBuf = f.required("data")?.into();
             Ok(Command::Train(TrainArgs {
-                data: f.required("data")?.into(),
+                cache: f.cache(&data),
+                data,
                 key: f.get("key", "text".to_string())?,
                 out: f.get("out", "model".to_string())?.into(),
                 tokenizer: f.tokenizer()?,
@@ -361,6 +398,22 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 _ => return Err(Error::Config("tokenize: give exactly one of --model or --data".into())),
             };
             Ok(Command::Tokenize(TokenizeArgs { source, text: f.required("text")? }))
+        }
+        "eval" => {
+            let f = Flags::parse("eval", rest, &[&["model", "belebele", "sib200", "limit"]])?;
+            let a = EvalArgs {
+                model: f.required("model")?.into(),
+                belebele: f.opt::<String>("belebele")?.map(PathBuf::from),
+                sib200: f.opt::<String>("sib200")?.map(PathBuf::from),
+                limit: f.opt("limit")?,
+            };
+            if a.belebele.is_none() && a.sib200.is_none() {
+                return Err(Error::Config("eval: give --belebele FILE and/or --sib200 FILE".into()));
+            }
+            if a.limit == Some(0) {
+                return Err(Error::Config("eval: --limit must be > 0".into()));
+            }
+            Ok(Command::Eval(a))
         }
         "benchmark" => {
             let f = Flags::parse("benchmark", rest, &[MODEL_FLAGS, &["batch", "iters"]])?;
@@ -409,6 +462,10 @@ pub fn run(command: Command, out: &mut dyn Write) -> Result<()> {
         Command::Train(a) => run_train(a, out)?,
         Command::Resume(a) => run_resume(a, out)?,
         Command::Generate(a) => run_generate(a, out)?,
+        Command::Eval(a) => {
+            let (gpt, tokenizer) = checkpoint::load::<f32>(&a.model)?;
+            run_eval(&a, &tokenizer, &mut crate::eval::GptScorer::new(&gpt), out)?
+        }
         Command::Tokenize(a) => run_tokenize(a, out)?,
         Command::Benchmark(a) => run_benchmark(a, out)?,
     }
@@ -423,8 +480,9 @@ fn run_train(a: TrainArgs, out: &mut dyn Write) -> Result<()> {
         )));
     }
     let text = load_corpus(&a.data, &a.key)?;
-    let tokenizer = build_tokenizer(&text, a.tokenizer)?;
-    let data = TokenDataset::new(tokenizer.encode(&text)?);
+    let prepared = token_cache::prepare(&text, a.tokenizer, a.cache.as_deref())?;
+    writeln!(out, "{}", prepared.summary())?;
+    let (tokenizer, data) = (prepared.tokenizer, TokenDataset::new(prepared.tokens));
     let config = GptConfig { vocab_size: tokenizer.vocab_size(), ..a.model };
     let gpt = Gpt::<f32>::new(config)?;
     writeln!(
@@ -441,7 +499,7 @@ fn run_train(a: TrainArgs, out: &mut dyn Write) -> Result<()> {
 
 fn run_resume(a: ResumeArgs, out: &mut dyn Write) -> Result<()> {
     let run = checkpoint::load_training::<f32>(&a.dir)?;
-    let data = TokenDataset::new(run.tokenizer.encode(&load_corpus(&a.data, &a.key)?)?);
+    let data = TokenDataset::new(resume_tokens(&a, &run.tokenizer, out)?);
     if DataFingerprint::new(data.tokens()) != run.data {
         return Err(Error::Data(format!("{} is not the corpus this run was started on", a.data.display())));
     }
@@ -452,6 +510,23 @@ fn run_resume(a: ResumeArgs, out: &mut dyn Write) -> Result<()> {
     writeln!(out, "resuming at step {} of {}, model: {} parameters", run.state.step, config.steps, run.gpt.num_parameters())?;
     let job = TrainJob { gpt: run.gpt, tokenizer: run.tokenizer, data, config, dir: a.dir, log_interval: a.log_interval };
     job.run(Some(run.state), out)
+}
+
+/// The corpus of a resumed run, encoded with its tokenizer (through the cache, if any);
+/// a failed cache write is reported on `out`. Also used by `rustgpt-gpu`.
+///
+/// # Errors
+/// The errors of loading and encoding the corpus.
+pub fn resume_tokens(a: &ResumeArgs, tokenizer: &AnyTokenizer, out: &mut dyn Write) -> Result<Vec<usize>> {
+    let text = load_corpus(&a.data, &a.key)?;
+    let (tokens, source, warning) = token_cache::encode(&text, tokenizer, a.cache.as_deref())?;
+    if source == token_cache::Source::Cached {
+        writeln!(out, "tokens from the cache")?;
+    }
+    if let Some(w) = warning {
+        writeln!(out, "cache not written: {w}")?;
+    }
+    Ok(tokens)
 }
 
 /// A training run, fresh or resumed.
@@ -500,6 +575,35 @@ impl TrainJob {
         )?;
         Ok(())
     }
+}
+
+/// Runs the tasks of `a` with `scorer` and writes the report (also used by `rustgpt-gpu`).
+///
+/// # Errors
+/// The errors of loading the task files and of scoring.
+pub fn run_eval(a: &EvalArgs, tokenizer: &AnyTokenizer, scorer: &mut dyn crate::eval::Scorer, out: &mut dyn Write) -> Result<()> {
+    use crate::eval::{evaluate_mc, evaluate_text, load_belebele, load_sib200, report_mc, report_text};
+    let cut = |n: usize| a.limit.map_or(n, |l| l.min(n));
+    let quiet = |_: usize, _: usize| {};
+    if let Some(path) = &a.belebele {
+        let (mut task, mut passages) = load_belebele(path)?;
+        task.items.truncate(cut(task.items.len()));
+        passages.truncate(cut(passages.len()));
+        let start = Instant::now();
+        let text = evaluate_text(&passages, tokenizer, scorer, quiet)?;
+        writeln!(out, "{} ({:.0} s)", report_text("Belebele passages (FLORES)", &text), start.elapsed().as_secs_f64())?;
+        let start = Instant::now();
+        let r = evaluate_mc(&task, tokenizer, scorer, quiet)?;
+        writeln!(out, "{}({:.0} s)", report_mc(&r), start.elapsed().as_secs_f64())?;
+    }
+    if let Some(path) = &a.sib200 {
+        let mut task = load_sib200(path)?;
+        task.items.truncate(cut(task.items.len()));
+        let start = Instant::now();
+        let r = evaluate_mc(&task, tokenizer, scorer, quiet)?;
+        writeln!(out, "{}({:.0} s)", report_mc(&r), start.elapsed().as_secs_f64())?;
+    }
+    Ok(())
 }
 
 fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {

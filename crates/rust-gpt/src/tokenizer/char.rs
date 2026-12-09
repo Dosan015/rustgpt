@@ -11,9 +11,7 @@ pub struct CharTokenizer {
 impl CharTokenizer {
     /// Builds the vocabulary from every distinct character of `text`.
     pub fn from_text(text: &str) -> Self {
-        let mut chars: Vec<char> = text.chars().collect();
-        chars.sort_unstable();
-        chars.dedup();
+        let chars = super::parallel::distinct_chars_in(text, super::parallel::workers(text.len()));
         let mut vocab = Vocab::new();
         for c in chars {
             vocab.push(c.to_string());

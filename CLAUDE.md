@@ -61,6 +61,15 @@ v0.1.0 deliberately had no arithmetic.
   Llama weights start from N(0, 0.02²), residual projections 0.02/√(2L) (`INIT_STD`, `residual_init_std`,
   `rust-grad` `Linear::normal`): with Xavier, 12 layers stayed at the unigram loss (L8 run 1, 380 steps at 8.2).
   `scripts/train_l8.sh` (start/stop/log/status/install) trains L8 in daily sittings; `docs/guide` documents it.
+- `rust-gpt` v0.8.0: `tokenizer::encode_parallel` (texts ≥ 8 MB split only where a new pre-tokenizer piece starts, so ids equal the
+  single-threaded ones for any thread count; also piece counting and the character set) and `token_cache` (`--cache DIR|off`,
+  default `<corpus>.cache`: trained tokenizer + u32 tokens keyed by a text hash; entries are validated and rebuilt if damaged,
+  failed writes only warn). Both `rustgpt` and `rustgpt-gpu` use it. 212M chars, BPE 16K: start-up 41 s → 27 s, cached 4.5 s.
+- `rust-gpt` v0.9.0: `eval` + `rustgpt eval` (zero-shot log-likelihood: Belebele/SIB-200 `kaz_Cyrl` with Kazakh prompts, rules
+  sum/per token/per char/pmi, 95% CI, majority baseline, predicted-class counts; nats/char on the FLORES passages). Matches an
+  independent transformers reference (scratchpad `tools/eval_ref.py`) exactly; Qwen2.5-0.5B `sum` gives 30.3/19.6 (SozKZ paper 30.0/19.1).
+  sozkz50-wiki: Belebele 28.4 (chance), SIB-200 45.6 (SozKZ-50M 27.0/25.5; its SozKZ models are gated `manual`). Always read
+  the predicted-class counts: per token/per char collapse to one class on SIB. Data in `data/eval/` (git-ignored).
 - `rust-gpt` v0.5.1: incremental BPE training (≈50×) and cached encoding. Merges must stay
   identical to `learn_merges_reference` in `bpe.rs`: saved vocabularies depend on it.
 - `rust-llm` v0.1.0 (L1) is done: `safetensors`, `checkpoint` (shards), `dtype`

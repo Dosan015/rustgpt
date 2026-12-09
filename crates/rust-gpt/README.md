@@ -2,6 +2,31 @@
 
 GPT нөлден жазылған. Ол `rust-math` пен `rust-grad` үстіне құрылған және **тек Rust Standard Library** қолданады.
 
+## v0.9.0 — бағалау (`rustgpt eval`)
+
+```sh
+rustgpt eval --model models/kk --belebele data/eval/belebele_kaz_Cyrl.jsonl \
+    --sib200 data/eval/sib200_kaz_Cyrl_test.tsv --threads 24 [--limit 100]
+```
+
+- Логит бойынша zero-shot бағалау (`rust_gpt::eval`): Belebele `kaz_Cyrl` (оқып түсіну, 900 сұрақ), SIB-200 `kaz_Cyrl` (тақырып, 204 сөйлем) және Belebele үзінділеріндегі nat/таңба. Промпттар қазақша, төрт ереже (`sum`, `per token`, `per char`, `pmi`). Әр ереженің жанында 95% сенім аралығы мен әр класқа неше рет жауап бергені шығады: бір класқа жабысқан ереже сенімсіз.
+- Belebele: HF `facebook/belebele`, `kaz_Cyrl.jsonl`. SIB-200: `Davlan/sib200`, `kaz_Cyrl/test.tsv` (бағандар `index_id`, `category`, `text`).
+- Тәуелсіз transformers эталонымен сандары дәл бірдей. Qwen2.5-0.5B `sum`-мен SozKZ мақаласының сандарын береді (30.3/19.6 және 30.0/19.1).
+- sozkz50-wiki (50.7M, kkwiki): nat/таңба 0.977, Belebele 28.4% (кездейсоқ деңгей), SIB-200 45.6% (SozKZ-50M: 27.0/25.5, Qwen2.5-0.5B: 30.3/19.6).
+
+## v0.8.0 — параллель кодтау және корпус кэші
+
+- Үлкен мәтіндерде (≥ 8 МБ) кодтау, таңба жиыны және BPE бөліктерін санау барлық ядрода жүреді (`tokenizer::encode_parallel`). Мәтін тек жаңа бөлік басталатын жерде (бос орыннан бұрын бос емес таңба) бөлінеді, сондықтан нәтиже ағын санына қарамай бір ағындағымен бірдей.
+- `token_cache`: үйретілген токенизатор (`<мәтін хэші>-<түрі>.json`) мен токендер (`<мәтін хэші>-<токенизатор хэші>.tokens`, u32) кэште сақталады. Әдепкі орны — корпус жанындағы `ФАЙЛ.cache`, `--cache ҚАЛТА|off`. Оқылған жазба мәтінге, токенизаторға және сөздік өлшеміне тексеріледі. Сәйкес келмесе не бүлінсе, қайта жасалады. Жазу мүмкін болмаса, ескерту шығады, оқыту тоқтамайды.
+- 212M таңбалық қазақ корпусы (BPE 16K, 24 ядро): бірінші рет 41 → 27 с (қалғаны — BPE біріктірулерін үйрену, ол тізбекті), кэштен 4.5 с.
+
+```sh
+rustgpt train --data data/kk.txt --tokenizer bpe --vocab-size 16384 ...   # data/kk.txt.cache/ жасалады
+rustgpt train --data data/kk.txt --tokenizer bpe --vocab-size 16384 ...   # "tokenizer and tokens from the cache"
+rustgpt train --data data/kk.txt --cache /tmp/kk-cache ...                # басқа қалта
+rustgpt train --data data/kk.txt --cache off ...                          # кэшсіз
+```
+
 ## v0.7.0 — Llama архитектурасы
 
 ```sh

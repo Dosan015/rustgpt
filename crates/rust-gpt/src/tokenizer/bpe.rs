@@ -179,13 +179,10 @@ fn pairs(word: &[usize]) -> impl Iterator<Item = Pair> + '_ {
     word.windows(2).map(|w| (w[0], w[1]))
 }
 
-/// Distinct pieces of `text` (see [`pretokenize`]) with their number of occurrences.
+/// Distinct pieces of `text` (see [`pretokenize`]) with their number of occurrences
+/// (counted on several threads for large texts; the counts do not depend on them).
 pub(crate) fn count_pieces(text: &str) -> HashMap<&str, usize> {
-    let mut counts = HashMap::new();
-    for piece in pretokenize(text) {
-        *counts.entry(piece).or_default() += 1;
-    }
-    counts
+    super::parallel::count_pieces_in(text, super::parallel::workers(text.len()))
 }
 
 /// Encodes `text` piece by piece, calling `encode_piece` once per distinct piece.

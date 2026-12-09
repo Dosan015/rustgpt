@@ -154,6 +154,27 @@ fn gemm_splits_k_when_the_grid_is_small() {
 }
 
 #[test]
+fn vectorised_split_reduction_gives_the_bits_of_the_scalar_one() {
+    let Some(ops) = ops() else { return };
+    // the same split product into C with ldc = n (float4 reduction) and ldc = n + 1 (scalar)
+    for g in [Gemm::new(64, 96, 4100).trans_a(), Gemm::new(40, 48, 3000).batched(2).scale(2.0, 0.25), Gemm::new(64, 96, 4096).trans_a().bf16().accumulate()] {
+        assert!(ops.gemm_splits(&g) > 1, "{g:?}");
+        let (a, b) = (up(&ops, &rand(g.batch * g.m * g.k, 1)), up(&ops, &rand(g.batch * g.k * g.n, 2)));
+        let wide = Gemm { ldc: g.n, stride_c: g.m * g.n, ..g };
+        let narrow = Gemm { ldc: g.n + 1, stride_c: g.m * (g.n + 1), ..g };
+        let c0 = rand(g.batch * g.m * (g.n + 1), 3);
+        let c_wide: Vec<f32> = (0..g.batch * g.m * g.n).map(|e| c0[e / g.n * (g.n + 1) + e % g.n]).collect();
+        let (mut cw, mut cn) = (up(&ops, &c_wide), up(&ops, &c0));
+        ops.gemm(&wide, &a, &b, &mut cw).unwrap();
+        ops.gemm(&narrow, &a, &b, &mut cn).unwrap();
+        let (cw, cn) = (cw.download().unwrap(), cn.download().unwrap());
+        for e in 0..cw.len() {
+            assert_eq!(cw[e].to_bits(), cn[e / g.n * (g.n + 1) + e % g.n].to_bits(), "{g:?} element {e}");
+        }
+    }
+}
+
+#[test]
 fn gemm_is_deterministic() {
     let Some(ops) = ops() else { return };
     for g in [Gemm::new(300, 200, 500), Gemm::new(64, 64, 8192).trans_a()] {
@@ -422,7 +443,9 @@ fn embedding_matches_index_select_bit_for_bit() {
 #[test]
 fn rms_norm_matches_rust_grad() {
     let Some(ops) = ops() else { return };
-    for (rows, d) in [(37, 96), (1, 7), (130, 512), (5000, 64)] {
+    // one-pass kernel (d a multiple of 4 up to 1024: 96, 512, 64, 1000, 576) and the per-row
+    // kernels (7, 2048)
+    for (rows, d) in [(37, 96), (1, 7), (130, 512), (5000, 64), (3, 1000), (40, 2048), (300, 576)] {
         let x = rand(rows * d, 1);
         let w: Vec<f32> = rand(d, 2).iter().map(|v| 1.0 + 0.5 * v).collect();
         let dy = rand(rows * d, 3);

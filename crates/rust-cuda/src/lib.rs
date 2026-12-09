@@ -90,4 +90,4 @@ pub use error::{Error, Result};
 pub use kernel::{Kernel, KernelArg, LaunchConfig, Module};
 pub use model::GpuModel;
 pub use parallel::{DataParallel, MicroBatch};
-pub use ops::{Activation, AdamWStep, Epilogue, Gemm, Input, Ops, Output, RopeTables, Tokens, FLASH_HEAD_DIM};
+pub use ops::{Activation, AdamWStep, Epilogue, Gemm, Input, Ops, Output, RmsBackward, RopeTables, Tokens, FLASH_HEAD_DIM};

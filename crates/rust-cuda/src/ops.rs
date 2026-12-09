@@ -30,6 +30,8 @@ pub const FLASH_HEAD_DIM: usize = 64;
 const BK_BF16: usize = 32;
 const OPS_SRC: &str = include_str!("kernels/ops.cu");
 const TILE: usize = 128;
+/// The widest row of the one-pass RMSNorm backward: 8 float4 per lane (`rms_backward_rows_8`).
+const RMS_ROWS_MAX_VEC: usize = 8;
 const BK: usize = 8;
 const THREADS: u32 = 256;
 /// Blocks of `sum_squares` (each writes one partial sum).
@@ -246,6 +248,32 @@ impl<'a> From<&'a DeviceBuffer<Bf16>> for Input<'a> {
     fn from(b: &'a DeviceBuffer<Bf16>) -> Self {
         Input::Bf16(b)
     }
+}
+
+/// The RMSNorm whose output gradient [`Ops::gemm_bf16_rms_backward`] computes: its input
+/// `x` (rows of `w.len()`), weight `w` and saved `rstd`, and the gradients it writes.
+pub struct RmsBackward<'a> {
+    /// The norm's input.
+    pub x: &'a DeviceBuffer<f32>,
+    /// The norm's weight.
+    pub w: &'a DeviceBuffer<f32>,
+    /// `rstd` from [`Ops::rms_norm`].
+    pub rstd: &'a DeviceBuffer<f32>,
+    /// The input gradient: written, or added to when `add` is set.
+    pub dx: &'a mut DeviceBuffer<f32>,
+    /// The weight gradient, added to.
+    pub dw: &'a mut DeviceBuffer<f32>,
+    /// Add to `dx` (the residual connection's sum) instead of writing it.
+    pub add: bool,
+    /// Also write `dropout(dx)` here, as [`Ops::dropout`] with this probability and seed
+    /// would (the residual branch's dropout gradient, which reads `dx` next).
+    pub dropout: Option<(Output<'a>, f32, u64)>,
+}
+
+/// The float4 count per lane of the one-pass RMSNorm backward for rows of `d`, if it has one.
+fn rms_rows_vec(d: usize) -> Option<usize> {
+    let vec = d.div_ceil(128);
+    (d.is_multiple_of(4) && vec <= RMS_ROWS_MAX_VEC).then_some(vec)
 }
 
 /// The kernel arguments of an epilogue, checked against the product.
@@ -468,6 +496,7 @@ struct Compiled {
     /// Forward, delta, dQ, dK/dV for f32, then for bf16; `None` below compute capability 8.0.
     flash: Option<[Kernel; 8]>,
     gemm_reduce: Kernel,
+    gemm_reduce4: Kernel,
     add: Kernel,
     grad_round_bf16: Kernel,
     add_bf16: Kernel,
@@ -485,6 +514,8 @@ struct Compiled {
     rms_norm_backward: Kernel,
     rms_norm_weight_partial: Kernel,
     column_sum: Kernel,
+    column_sum_tree: Kernel,
+    rms_backward_rows: Vec<Kernel>,
     rope: Kernel,
     permute_heads: Kernel,
     causal_softmax: Kernel,
@@ -563,6 +594,7 @@ impl Ops {
             gemm_bf16,
             flash,
             gemm_reduce: gemm.kernel("gemm_reduce")?,
+            gemm_reduce4: gemm.kernel("gemm_reduce4")?,
             add: o("add")?,
             grad_round_bf16: o("grad_round_bf16")?,
             add_bf16: o("add_bf16")?,
@@ -580,6 +612,8 @@ impl Ops {
             rms_norm_backward: o("rms_norm_backward")?,
             rms_norm_weight_partial: o("rms_norm_weight_partial")?,
             column_sum: o("column_sum")?,
+            column_sum_tree: o("column_sum_tree")?,
+            rms_backward_rows: (1..=RMS_ROWS_MAX_VEC).map(|v| o(&format!("rms_backward_rows_{v}"))).collect::<Result<_>>()?,
             rope: o("rope")?,
             permute_heads: o("permute_heads")?,
             causal_softmax: o("causal_softmax")?,
@@ -634,17 +668,35 @@ impl Ops {
 
     // ------------------------------------------------------------------ GEMM
 
-    /// The number of K splits for `g`: enough blocks to fill the GPU twice over, with at
-    /// least 256 products per output in each split. Depends only on the shape and SM count.
+    /// The number of K splits for `g`, from a cost model: a split product runs
+    /// `⌈blocks · splits / resident⌉` waves of `⌈K / splits⌉` products per output (two blocks
+    /// fit on an SM), and a split adds a reduction that reads every slice (a fixed launch cost
+    /// plus a cost per float, in units of one wave's product of length 1; measured on an
+    /// L40S, 2026-12-09). Products with K < 512 and splits shorter than 256 are not split.
+    /// Depends only on the shape, the precision and the SM count.
     pub fn gemm_splits(&self, g: &Gemm) -> usize {
-        let blocks = g.m.div_ceil(TILE) * g.n.div_ceil(TILE) * g.batch;
-        let target = 2 * self.device.info().multiprocessors as usize;
-        if blocks >= target || g.k < 512 {
+        // (launch, floats per unit): bf16 tensor cores ≈ 26 ns per unit, f32 ≈ 0.55 µs;
+        // the reduction moves ≈ 2 TB/s and starts in ≈ 3 µs
+        let (launch, floats_per_unit) = if g.bf16 { (116, 6_450) } else { (6, 136_000) };
+        let step = if g.bf16 { BK_BF16 } else { BK };
+        let tiles = g.m.div_ceil(TILE) * g.n.div_ceil(TILE) * g.batch;
+        let resident = 2 * self.device.info().multiprocessors as usize;
+        if g.k < 512 || tiles >= resident {
             return 1;
         }
-        let splits = target.div_ceil(blocks).min(g.k / 256).max(1);
-        let chunk = g.k.div_ceil(splits).next_multiple_of(if g.bf16 { BK_BF16 } else { BK });
-        g.k.div_ceil(chunk)
+        let floats = g.m * g.n * g.batch;
+        let mut best = (usize::MAX, 1);
+        for wanted in 1..=g.k / 256 {
+            let chunk = g.k.div_ceil(wanted).next_multiple_of(step);
+            let splits = g.k.div_ceil(chunk);
+            let waves = (tiles * splits).div_ceil(resident);
+            let reduce = if splits > 1 { launch + (splits + 1) * floats / floats_per_unit } else { 0 };
+            let cost = waves * chunk + reduce;
+            if cost < best.0 {
+                best = (cost, splits);
+            }
+        }
+        best.1
     }
 
     /// `C = alpha · op(A) · op(B) + beta · C` as described by `g`.
@@ -711,10 +763,24 @@ impl Ops {
         let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 4), i(g.lda), at(b.arg(), g.offset_b, 4), i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), 0.0f32.into(), i(splits), i(chunk)];
         let plain = [KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0), KernelArg::I32(0)];
         kernel.launch(config, &[&args[..], &plain].concat())?;
-        let blocks = mn.div_ceil(THREADS as usize).min(self.device.info().multiprocessors as usize * 8) as u32;
+        self.reduce_splits(g, p, splits, at(c.arg(), g.offset_c, 4), &epi)
+    }
+
+    /// Adds the `splits` partial products in `p` (contiguous `m × n` slices, `splits` per
+    /// batch entry) in order into C (`c`, at its offset) through the epilogue `epi`. Uses
+    /// float4 loads when the rows, C's layout and the slices allow it; both kernels give the
+    /// same bits.
+    fn reduce_splits(&self, g: &Gemm, p: &DeviceBuffer<f32>, splits: usize, c: KernelArg, epi: &[KernelArg]) -> Result<()> {
+        let mn = g.m * g.n;
+        let i = |v: usize| KernelArg::I32(v as i32);
+        let l = |v: usize| KernelArg::I64(v as i64);
+        let wide = [g.n, g.ldc, g.stride_c, g.offset_c].iter().all(|v| v.is_multiple_of(4)) && mn < 1 << 31;
+        let per_thread = if wide { 4 } else { 1 };
+        let blocks = mn.div_ceil(THREADS as usize * per_thread).min(self.device.info().multiprocessors as usize * 8) as u32;
         let config = LaunchConfig { grid: [blocks, u32_of("batch", g.batch)?, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
-        let args = [i(g.m), i(g.n), p.arg(), i(splits), at(c.arg(), g.offset_c, 4), i(g.ldc), l(g.stride_c), g.alpha.into(), g.beta.into()];
-        self.k.gemm_reduce.launch(config, &[&args[..], &epi].concat())
+        let args = [i(g.m), i(g.n), p.arg(), i(splits), c, i(g.ldc), l(g.stride_c), g.alpha.into(), g.beta.into()];
+        let kernel = if wide { &self.k.gemm_reduce4 } else { &self.k.gemm_reduce };
+        kernel.launch(config, &[&args[..], epi].concat())
     }
 
     /// Checks a fused epilogue against the product (`c_len` elements of C) and returns its
@@ -791,21 +857,13 @@ impl Ops {
     /// has `beta ≠ 0`, or a RoPE epilogue's head size does not divide 128 or its half is not
     /// a multiple of 4.
     pub fn gemm_bf16(&self, g: &Gemm, a: &DeviceBuffer<Bf16>, b: &DeviceBuffer<Bf16>, c: Output<'_>, ep: Epilogue<'_>) -> Result<()> {
-        let Some(k) = &self.k.gemm_bf16 else {
-            return Err(Error::Config("bf16 GEMM needs compute capability 8.0 or newer".into()));
-        };
         let g = &Gemm { bf16: true, ..*g };
-        g.check(a.len(), b.len(), c.len())?;
-        if !(a.is_on(&self.device) && b.is_on(&self.device) && c.is_on(&self.device)) {
+        self.check_bf16_operands(g, a, b, c.len())?;
+        let k = self.k.gemm_bf16.as_ref().expect("checked by check_bf16_operands");
+        if !c.is_on(&self.device) {
             return Err(Error::Config("a buffer belongs to another device".into()));
         }
-        let a_cols = if g.trans_a { g.m } else { g.k };
-        let b_cols = if g.trans_b { g.k } else { g.n };
-        let strides = if g.batch > 1 { [g.stride_a, g.stride_b] } else { [0, 0] };
         let c_size = if c.is_bf16() { 2 } else { 4 };
-        if ![a_cols, b_cols, g.lda, g.ldb, strides[0], strides[1], g.offset_a, g.offset_b].iter().all(|v| v.is_multiple_of(8)) {
-            return Err(Error::Config(format!("gemm_bf16 {g:?}: rows, leading dimensions, strides and offsets of A and B must be multiples of 8")));
-        }
         if c.is_bf16() && g.beta != 0.0 {
             return Err(Error::Config("gemm_bf16: a bf16 C cannot be accumulated (beta must be 0)".into()));
         }
@@ -827,19 +885,46 @@ impl Ops {
             let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 2), i(g.lda), at(b.arg(), g.offset_b, 2), i(g.ldb), at(c.arg(), g.offset_c, c_size), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), g.beta.into(), i(1), i(g.k)];
             return kernel.launch(config, &[&args[..], &epi].concat());
         }
+        let scratch = self.gemm_bf16_slices(g, a, b, kernel, splits)?;
+        let p = scratch.as_ref().expect("allocated");
+        self.reduce_splits(g, p, splits, at(c.arg(), g.offset_c, 4), &epi[1..])
+    }
+
+    /// Checks a bf16 product's shape, operands and alignment (`c_len`: C's length) and that
+    /// the device has the bf16 kernels.
+    fn check_bf16_operands(&self, g: &Gemm, a: &DeviceBuffer<Bf16>, b: &DeviceBuffer<Bf16>, c_len: usize) -> Result<()> {
+        if self.k.gemm_bf16.is_none() {
+            return Err(Error::Config("bf16 GEMM needs compute capability 8.0 or newer".into()));
+        }
+        g.check(a.len(), b.len(), c_len)?;
+        if !(a.is_on(&self.device) && b.is_on(&self.device)) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        let a_cols = if g.trans_a { g.m } else { g.k };
+        let b_cols = if g.trans_b { g.k } else { g.n };
+        let strides = if g.batch > 1 { [g.stride_a, g.stride_b] } else { [0, 0] };
+        if ![a_cols, b_cols, g.lda, g.ldb, strides[0], strides[1], g.offset_a, g.offset_b].iter().all(|v| v.is_multiple_of(8)) {
+            return Err(Error::Config(format!("gemm_bf16 {g:?}: rows, leading dimensions, strides and offsets of A and B must be multiples of 8")));
+        }
+        Ok(())
+    }
+
+    /// Runs the `splits` K slices of a checked bf16 product into the scratch buffer:
+    /// `batch · splits` contiguous `m × n` partial products (alpha 1, beta 0).
+    fn gemm_bf16_slices(&self, g: &Gemm, a: &DeviceBuffer<Bf16>, b: &DeviceBuffer<Bf16>, kernel: &Kernel, splits: usize) -> Result<std::cell::RefMut<'_, Option<DeviceBuffer<f32>>>> {
+        let i = |v: usize| KernelArg::I32(v as i32);
+        let l = |v: usize| KernelArg::I64(v as i64);
         let chunk = g.k.div_ceil(splits).next_multiple_of(BK_BF16);
         let mn = g.m * g.n;
         let scratch = self.scratch(g.batch * splits * mn)?;
         let p = scratch.as_ref().expect("allocated");
-        let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch × splits", g.batch * splits)?], block: [THREADS, 1, 1], shared_bytes: 0 };
+        let grid = [u32_of("n tiles", g.n.div_ceil(TILE))?, u32_of("m tiles", g.m.div_ceil(TILE))?, u32_of("batch × splits", g.batch * splits)?];
+        let config = LaunchConfig { grid, block: [THREADS, 1, 1], shared_bytes: 0 };
         let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 2), i(g.lda), at(b.arg(), g.offset_b, 2), i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), 0.0f32.into(), i(splits), i(chunk)];
         let null = KernelArg::Ptr(0);
         let plain = [KernelArg::I32(0), KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0), KernelArg::I32(0)];
         kernel.launch(config, &[&args[..], &plain].concat())?;
-        let blocks = mn.div_ceil(THREADS as usize).min(self.device.info().multiprocessors as usize * 8) as u32;
-        let config = LaunchConfig { grid: [blocks, u32_of("batch", g.batch)?, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
-        let args = [i(g.m), i(g.n), p.arg(), i(splits), at(c.arg(), g.offset_c, 4), i(g.ldc), l(g.stride_c), g.alpha.into(), g.beta.into()];
-        self.k.gemm_reduce.launch(config, &[&args[..], &epi[1..]].concat())
+        Ok(scratch)
     }
 
     /// Rounds the `rows × cols` matrix `x` to bf16 into a column block of `y`: element
@@ -1149,13 +1234,13 @@ impl Ops {
 
     #[allow(clippy::too_many_arguments)]
     fn rms_norm_backward_with(&self, x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, rstd: &DeviceBuffer<f32>, dy: &DeviceBuffer<f32>, dx: &mut DeviceBuffer<f32>, dw: &mut DeviceBuffer<f32>, accumulate: bool) -> Result<()> {
-        let d = w.len();
-        let rows = rows_of("rms_norm_backward", x.len(), d)?;
+        let rows = self.check_rms_backward(x, w, rstd, dx, dw)?;
         same_len("rms_norm_backward dy", x.len(), dy.len())?;
-        same_len("rms_norm_backward dx", x.len(), dx.len())?;
-        same_len("rms_norm_backward rstd", rows, rstd.len())?;
-        same_len("rms_norm_backward dw", d, dw.len())?;
-        self.on_device(&[x, w, rstd, dy, dx, dw])?;
+        self.on_device(&[dy])?;
+        let d = w.len();
+        if rms_rows_vec(d).is_some() {
+            return self.rms_backward_rows(rows, x, w, rstd, dy, dx, dw, accumulate, None, None);
+        }
         let d32 = u32_of("d", d)?;
         self.k.rms_norm_backward.launch(self.per_row(rows, d)?, &[x.arg(), w.arg(), rstd.arg(), dy.arg(), dx.arg(), d32.into(), KernelArg::I32(i32::from(accumulate))])?;
         // weight gradient: fixed row chunks, then the chunks in order
@@ -1170,6 +1255,99 @@ impl Ops {
         self.k.rms_norm_weight_partial.launch(config, &args)?;
         let config = LaunchConfig { grid: [cols, 1, 1], block: [128, 1, 1], shared_bytes: 0 };
         self.k.column_sum.launch(config, &[partial.arg(), dw.arg(), (chunks as u32).into(), d32.into()])
+    }
+
+    /// Checks the buffers of an RMSNorm backward pass (all but `dy`) and returns the rows.
+    fn check_rms_backward(&self, x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, rstd: &DeviceBuffer<f32>, dx: &DeviceBuffer<f32>, dw: &DeviceBuffer<f32>) -> Result<usize> {
+        let d = w.len();
+        let rows = rows_of("rms_norm_backward", x.len(), d)?;
+        same_len("rms_norm_backward dx", x.len(), dx.len())?;
+        same_len("rms_norm_backward rstd", rows, rstd.len())?;
+        same_len("rms_norm_backward dw", d, dw.len())?;
+        self.on_device(&[x, w, rstd, dx, dw])?;
+        Ok(rows)
+    }
+
+    /// The one-pass RMSNorm backward (`rms_backward_rows`, `d` a multiple of 4 up to 1024):
+    /// dx and the weight gradient's block sums in one kernel, then `column_sum`. With
+    /// `split = Some((slices, splits, alpha, beta))`, dy is the split product of `slices`
+    /// (see [`Ops::gemm_bf16_rms_backward`]) and `dy` is its C.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_backward_rows(&self, rows: usize, x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, rstd: &DeviceBuffer<f32>, dy: &DeviceBuffer<f32>, dx: &mut DeviceBuffer<f32>, dw: &mut DeviceBuffer<f32>, accumulate: bool, split: Option<(&DeviceBuffer<f32>, usize, f32, f32)>, dropout: Option<&(Output<'_>, f32, u64)>) -> Result<()> {
+        let d = w.len();
+        let vec = rms_rows_vec(d).expect("checked by the caller");
+        // about 256 blocks of 8 warps; the row split depends on the row count only
+        let per_block = rows.div_ceil(256).next_multiple_of(8);
+        let blocks = rows.div_ceil(per_block);
+        let partial = self.scratch64(blocks * d)?;
+        let partial = partial.as_ref().expect("allocated");
+        let d32 = u32_of("d", d)?;
+        let (p, splits, alpha, beta) = match split {
+            Some((p, splits, alpha, beta)) => (p.arg(), splits, alpha, beta),
+            None => (KernelArg::Ptr(0), 0, 1.0, 0.0),
+        };
+        let config = LaunchConfig { grid: [u32_of("blocks", blocks)?, 1, 1], block: [256, 1, 1], shared_bytes: 0 };
+        let (z, z_kind, prob, seed) = match dropout {
+            Some((z, prob, seed)) => (z.arg(), 1 + i32::from(z.is_bf16()), *prob, *seed),
+            None => (KernelArg::Ptr(0), 0, 0.0, 0),
+        };
+        let args = [x.arg(), w.arg(), rstd.arg(), dy.arg(), dx.arg(), partial.arg(), u32_of("rows", rows)?.into(), d32.into(), (per_block as u32).into(), KernelArg::I32(i32::from(accumulate)), p, KernelArg::I32(splits as i32), alpha.into(), beta.into(), z, KernelArg::I32(z_kind), prob.into(), (1.0 / (1.0 - prob)).into(), seed.into()];
+        self.k.rms_backward_rows[vec - 1].launch(config, &args)?;
+        let config = LaunchConfig { grid: [d.div_ceil(32) as u32, 1, 1], block: [32, 32, 1], shared_bytes: 0 };
+        self.k.column_sum_tree.launch(config, &[partial.arg(), dw.arg(), (blocks as u32).into(), d32.into()])
+    }
+
+    /// `dy = alpha · op(A) · op(B) + beta · dy` (a bf16 product as [`Ops::gemm_bf16`], one
+    /// matrix of `rows × d`), followed by the RMSNorm backward pass `rms` of that gradient
+    /// ([`Ops::rms_norm_backward`], or [`Ops::rms_norm_backward_add`] with `rms.add`), and
+    /// optionally the dropout of the new `dx` (`rms.dropout`, as [`Ops::dropout`]). When
+    /// the product is split over K, the slices are summed inside the backward kernel, so the
+    /// product is never written: afterwards `dy` holds it only if the product was not split.
+    /// `dx`, `dw` and the dropout output get the bits of the separate product, backward pass
+    /// and dropout.
+    ///
+    /// # Errors
+    /// As [`Ops::gemm_bf16`] and [`Ops::rms_norm_backward`]; also `Error::Config` unless the
+    /// product is one contiguous `rows × d` matrix (batch 1, `ldc = d`, no offset), or the
+    /// dropout's probability or output is wrong. Nothing runs when a check fails.
+    pub fn gemm_bf16_rms_backward(&self, g: &Gemm, a: &DeviceBuffer<Bf16>, b: &DeviceBuffer<Bf16>, dy: &mut DeviceBuffer<f32>, rms: RmsBackward<'_>) -> Result<()> {
+        let RmsBackward { x, w, rstd, dx, dw, add, mut dropout } = rms;
+        let rows = self.check_rms_backward(x, w, rstd, dx, dw)?;
+        if let Some((z, prob, _)) = &dropout {
+            if !(0.0..1.0).contains(prob) {
+                return Err(Error::Config(format!("dropout probability must be in [0, 1), got {prob}")));
+            }
+            same_len("gemm_bf16_rms_backward dropout output", x.len(), z.len())?;
+            if !z.is_on(&self.device) {
+                return Err(Error::Config("a buffer belongs to another device".into()));
+            }
+        }
+        if g.batch != 1 || g.m != rows || g.n != w.len() || g.ldc != g.n || g.offset_c != 0 {
+            return Err(Error::Config(format!("gemm_bf16_rms_backward {g:?}: the product must be one contiguous {rows} × {} matrix", w.len())));
+        }
+        same_len("gemm_bf16_rms_backward dy", x.len(), dy.len())?;
+        let g = &Gemm { bf16: true, ..*g };
+        self.check_bf16_operands(g, a, b, dy.len())?;
+        self.on_device(&[&*dy])?;
+        let splits = self.gemm_splits(g);
+        if rms_rows_vec(g.n).is_none() {
+            // the per-row kernels: product, backward pass and dropout one after another
+            self.gemm_bf16(g, a, b, dy.into(), Epilogue::Plain)?;
+            self.rms_norm_backward_with(x, w, rstd, dy, dx, dw, add)?;
+            return match &mut dropout {
+                Some((Output::F32(z), prob, seed)) => self.dropout(dx, *z, *prob, *seed),
+                Some((Output::Bf16(z), prob, seed)) => self.dropout(dx, *z, *prob, *seed),
+                None => Ok(()),
+            };
+        }
+        if splits == 1 {
+            self.gemm_bf16(g, a, b, dy.into(), Epilogue::Plain)?;
+            return self.rms_backward_rows(rows, x, w, rstd, dy, dx, dw, add, None, dropout.as_ref());
+        }
+        let k = self.k.gemm_bf16.as_ref().expect("checked by check_bf16_operands");
+        let scratch = self.gemm_bf16_slices(g, a, b, &k.cp[usize::from(g.trans_a) * 2 + usize::from(g.trans_b)], splits)?;
+        let p = scratch.as_ref().expect("allocated");
+        self.rms_backward_rows(rows, x, w, rstd, dy, dx, dw, add, Some((p, splits, g.alpha, g.beta)), dropout.as_ref())
     }
 
     // ------------------------------------------------------------------ RoPE and heads
