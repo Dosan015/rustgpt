@@ -302,7 +302,11 @@ fn parses_the_command_line() {
     assert_eq!(t.model.moe.map(|m| m.experts), Some(4));
     let inv = cli::parse(&args("train --data d.txt --arch llama --steps 5 --device 1 --precision f32")).unwrap();
     assert_eq!((inv.devices, inv.bf16), (vec![1], Some(false)));
-    assert_eq!(cli::parse(&args("train --precision bf16 --data d.txt --arch llama")).unwrap().bf16, Some(true));
+    let bf16 = cli::parse(&args("train --precision bf16 --data d.txt --arch llama")).unwrap();
+    assert_eq!((bf16.bf16, bf16.fp8), (Some(true), false));
+    let fp8 = cli::parse(&args("train --precision fp8 --data d.txt --arch llama")).unwrap();
+    assert_eq!((fp8.bf16, fp8.fp8), (Some(true), true));
+    assert!(!inv.fp8);
     let Command::Train(t) = inv.command else { panic!() };
     assert_eq!((t.train.steps, t.model.arch), (5, Architecture::Llama));
     let inv = cli::parse(&args("train --resume m --data d.txt")).unwrap();
@@ -331,6 +335,7 @@ fn parses_the_command_line() {
     assert!(config_error("train --data d.txt --arch llama --precision f16"));
     assert!(config_error("train --data d.txt --arch llama --precision"));
     assert!(config_error("train --data d.txt --arch llama --precision f32 --precision f32"));
+    assert!(config_error("train --data d.txt --arch llama --precision fp8 --precision bf16"));
     assert!(config_error("train --data d.txt --arch llama --threads 2"));
     // the gradient exchange between GPUs
     assert!(!cli::parse(&args("train --data d.txt --arch llama")).unwrap().bf16_gradients);

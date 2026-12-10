@@ -59,11 +59,13 @@ MMA_FP8(0, 1, "e4m3", "e5m2")
 MMA_FP8(1, 0, "e5m2", "e4m3")
 MMA_FP8(1, 1, "e5m2", "e5m2")
 
-template <int FA, int FB>
+template <int FA, int FB, bool EPI, bool GS>
 __device__ __forceinline__ void gemm_fp8_tile(int M, int N, int K, const u8* __restrict__ A, int lda, const u8* __restrict__ B, int ldb,
                                               void* C, int ldc, long long sa, long long sb, long long sc, float alpha,
                                               const float* __restrict__ dqa, const float* __restrict__ dqb, float beta, int splits,
-                                              int kchunk, int flags) {
+                                              int kchunk, int flags, int ep, const float* __restrict__ e0,
+                                              const float* __restrict__ e1, void* e2, float p, float keep_scale, u64 seed, int rope_t,
+                                              int rope_half, int rope_cols, const u8* __restrict__ gsa, int blocks) {
     __shared__ __align__(128) u16 smem[CP_STAGES * 2 * CP_TILE];  // 48 KiB, as gemm_bf16_cp
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -73,7 +75,7 @@ __device__ __forceinline__ void gemm_fp8_tile(int M, int N, int K, const u8* __r
     const int m0 = blockIdx.y * TBM, n0 = blockIdx.x * TBN;
     const int kbegin = split * kchunk;
     const int kend = min(K, kbegin + kchunk);
-    const bool cbf = flags & 1;
+    const bool cbf = flags & 1, ebf = flags & 2, ibf = flags & 4;
     A += batch * sa;
     B += batch * sb;
     const long long cbase = (long long)z * sc;
@@ -115,91 +117,91 @@ __device__ __forceinline__ void gemm_fp8_tile(int M, int N, int K, const u8* __r
         cp_commit();
         const int stage = kt % CP_STAGES;
         const u32 abase = sbase + 2 * (stage * 2 * CP_TILE), bbase = abase + 2 * CP_TILE;
-        u32 af[2][4][4], bf[2][4][2];  // both k-steps of 32 of the tile
+        // A's group factors of this thread's eight rows in this tile: one byte each (a biased
+        // exponent), in one 8-byte load (layout of `GroupScales`; rows past M read padding or
+        // other rows: their sums are never written). Kept in one uint2 for the whole tile:
+        // per-row-block loads were slower.
+        uint2 gs = make_uint2(0, 0);
+        if (GS) gs = __ldg(reinterpret_cast<const uint2*>(gsa) + ((long long)((kbegin >> 6) + kt) * blocks + min((m0 >> 6) + wm, blocks - 1)) * 8 + (lane >> 2));
+        u32 bf[2][4][2];  // B fragments of both k-steps of 32 of the tile
 #pragma unroll
         for (int kk = 0; kk < 2; kk++) {
-            const int ks = 32 * kk;
-#pragma unroll
-            for (int mi = 0; mi < 4; mi++) {
-                // matrices: 0 rows 0-7 k 0-15, 1 rows 8-15 k 0-15, 2 rows 0-7 k 16-31, 3 rows 8-15 k 16-31
-                int m = wm * 64 + mi * 16 + (q & 1) * 8;
-                int k = ks + (q >> 1) * 16;
-                ldsm_x4(abase + 2 * kmaj(m + r, k >> 4), af[kk][mi][0], af[kk][mi][1], af[kk][mi][2], af[kk][mi][3]);
-            }
 #pragma unroll
             for (int nj = 0; nj < 2; nj++) {
                 // matrices: 0 n 0-7 k 0-15, 1 n 0-7 k 16-31, 2 n 8-15 k 0-15, 3 n 8-15 k 16-31
                 int n = wn * 32 + nj * 16 + (q >> 1) * 8;
-                int k = ks + (q & 1) * 16;
+                int k = 32 * kk + (q & 1) * 16;
                 ldsm_x4(bbase + 2 * kmaj(n + r, k >> 4), bf[kk][2 * nj][0], bf[kk][2 * nj][1], bf[kk][2 * nj + 1][0], bf[kk][2 * nj + 1][1]);
             }
         }
 #pragma unroll
         for (int mi = 0; mi < 4; mi++) {
+            // A fragments of this row block only (fewer live registers than all four)
+            u32 af[2][4];
+#pragma unroll
+            for (int kk = 0; kk < 2; kk++) {
+                // matrices: 0 rows 0-7 k 0-15, 1 rows 8-15 k 0-15, 2 rows 0-7 k 16-31, 3 rows 8-15 k 16-31
+                int m = wm * 64 + mi * 16 + (q & 1) * 8;
+                int k = 32 * kk + (q >> 1) * 16;
+                ldsm_x4(abase + 2 * kmaj(m + r, k >> 4), af[kk][0], af[kk][1], af[kk][2], af[kk][3]);
+            }
             // the tile's 64 products of each output in two chained mma from zero, then promoted
+            // (times A's 1 × 64 group factors of the tile's two rows, when A has them)
+            const u32 gw = mi < 2 ? gs.x : gs.y;
+            const float s0 = GS ? __uint_as_float(((gw >> (16 * (mi & 1))) & 0xffu) << 23) : 1.0f;
+            const float s1 = GS ? __uint_as_float(((gw >> (16 * (mi & 1) + 8)) & 0xffu) << 23) : 1.0f;
             float d[4][4];
 #pragma unroll
-            for (int ni = 0; ni < 4; ni++) mma_fp8_zero<FA, FB>(d[ni], af[0][mi], bf[0][ni][0], bf[0][ni][1]);
+            for (int ni = 0; ni < 4; ni++) mma_fp8_zero<FA, FB>(d[ni], af[0], bf[0][ni][0], bf[0][ni][1]);
 #pragma unroll
-            for (int ni = 0; ni < 4; ni++) mma_fp8<FA, FB>(d[ni], af[1][mi], bf[1][ni][0], bf[1][ni][1]);
+            for (int ni = 0; ni < 4; ni++) mma_fp8<FA, FB>(d[ni], af[1], bf[1][ni][0], bf[1][ni][1]);
 #pragma unroll
             for (int ni = 0; ni < 4; ni++)
 #pragma unroll
-                for (int e = 0; e < 4; e++) acc[mi][ni][e] = __fadd_rn(acc[mi][ni][e], d[ni][e]);  // promotion (see the top)
+                for (int e = 0; e < 4; e++) acc[mi][ni][e] = GS ? __fmaf_rn(d[ni][e], e < 2 ? s0 : s1, acc[mi][ni][e]) : __fadd_rn(acc[mi][ni][e], d[ni][e]);
         }
     }
     cp_wait<0>();
 
-    // Epilogue as gemm_bf16_cp.cu (plain: v + beta · C), staged through shared memory.
+    // The epilogues of gemm_bf16_cp.cu, on the dequantised sums
     const float scale = alpha * (dqa ? dqa[0] : 1.0f) * (dqb ? dqb[0] : 1.0f);
-    float* out = reinterpret_cast<float*>(smem);
-    const int g = lane >> 2, t = lane & 3;
-    const int esize = cbf ? 2 : 4;
-    const bool vec = (ldc & 3) == 0 && (((unsigned long long)C + cbase * esize) & (4 * esize - 1)) == 0;
-#pragma unroll
-    for (int half = 0; half < 2; half++) {
-        __syncthreads();
-        if (wm == half) {
-#pragma unroll
-            for (int mi = 0; mi < 4; mi++)
-#pragma unroll
-                for (int h = 0; h < 2; h++)
-#pragma unroll
-                    for (int ni = 0; ni < 4; ni++) {
-                        int row = mi * 16 + g + h * 8, col = wn * 32 + ni * 8 + 2 * t;
-                        *reinterpret_cast<float2*>(&out[row * OUT_ROW + col]) =
-                            make_float2(scale * acc[mi][ni][2 * h], scale * acc[mi][ni][2 * h + 1]);
-                    }
-        }
-        __syncthreads();
-#pragma unroll
-        for (int it = 0; it < 8; it++) {
-            int idx = tid + it * 256, row = idx >> 5, col = (idx & 31) * 4;
-            int gm = m0 + half * 64 + row, gn = n0 + col;
-            if (gm >= M || gn >= N) continue;
-            float4 v = *reinterpret_cast<const float4*>(&out[row * OUT_ROW + col]);
-            long long at = cbase + (long long)gm * ldc + gn;
-            if (vec && gn + 3 < N) {
-                epilogue_cp4(C, cbf, nullptr, false, false, at, v, beta, 0, nullptr, nullptr, 0.0f, 1.0f, 0);
-            } else {
-                float w[4] = {v.x, v.y, v.z, v.w};
-                for (int e = 0; e < 4 && gn + e < N; e++) epilogue_cp1(C, cbf, nullptr, false, false, at + e, w[e], beta, 0, nullptr, nullptr, 0.0f, 1.0f, 0);
-            }
-        }
-    }
+    // (without EPI the plain epilogue is compiled alone: the general one costs 8-15% here)
+    if (EPI)
+        cp_epilogue(acc, scale, smem, m0, n0, M, N, C, ldc, cbase, cbf, ebf, ibf, beta, ep, e0, e1, e2, p, keep_scale, seed, rope_t,
+                    rope_half, rope_cols);
+    else
+        cp_epilogue(acc, scale, smem, m0, n0, M, N, C, ldc, cbase, cbf, false, false, beta, 0, nullptr, nullptr, nullptr, 0.0f, 1.0f, 0,
+                    0, 0, 0);
 }
 
-#define GEMM_FP8_ENTRY(name, fa, fb)                                                                                         \
+// Entries per format pair: plain (`ep` must be 0) or with the fused epilogues (`_epi`), each
+// without or with A's group scales (`_g`; a runtime test cost up to 15% on the plain product).
+#define GEMM_FP8_ENTRY(name, fa, fb, epi, gs)                                                                                   \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                                      \
         name(int M, int N, int K, const u8* A, int lda, const u8* B, int ldb, void* C, int ldc, long long sa, long long sb,    \
-             long long sc, float alpha, const float* dqa, const float* dqb, float beta, int splits, int kchunk, int flags) {   \
-        gemm_fp8_tile<fa, fb>(M, N, K, A, lda, B, ldb, C, ldc, sa, sb, sc, alpha, dqa, dqb, beta, splits, kchunk, flags);    \
+             long long sc, float alpha, const float* dqa, const float* dqb, float beta, int splits, int kchunk, int flags,       \
+             int ep, const float* e0, const float* e1, void* e2, float p, float keep_scale, u64 seed, int rope_t, int rope_half,   \
+             int rope_cols, const u8* gsa, int blocks) {                                                                    \
+        gemm_fp8_tile<fa, fb, epi, gs>(M, N, K, A, lda, B, ldb, C, ldc, sa, sb, sc, alpha, dqa, dqb, beta, splits, kchunk, flags, ep, \
+                                   e0, e1, e2, p, keep_scale, seed, rope_t, rope_half, rope_cols, gsa, blocks);                \
     }
 
-GEMM_FP8_ENTRY(gemm_fp8_e4e4, 0, 0)
-GEMM_FP8_ENTRY(gemm_fp8_e4e5, 0, 1)
-GEMM_FP8_ENTRY(gemm_fp8_e5e4, 1, 0)
-GEMM_FP8_ENTRY(gemm_fp8_e5e5, 1, 1)
+GEMM_FP8_ENTRY(gemm_fp8_e4e4, 0, 0, false, false)
+GEMM_FP8_ENTRY(gemm_fp8_e4e5, 0, 1, false, false)
+GEMM_FP8_ENTRY(gemm_fp8_e5e4, 1, 0, false, false)
+GEMM_FP8_ENTRY(gemm_fp8_e5e5, 1, 1, false, false)
+GEMM_FP8_ENTRY(gemm_fp8_e4e4_epi, 0, 0, true, false)
+GEMM_FP8_ENTRY(gemm_fp8_e4e5_epi, 0, 1, true, false)
+GEMM_FP8_ENTRY(gemm_fp8_e5e4_epi, 1, 0, true, false)
+GEMM_FP8_ENTRY(gemm_fp8_e5e5_epi, 1, 1, true, false)
+GEMM_FP8_ENTRY(gemm_fp8_e4e4_g, 0, 0, false, true)
+GEMM_FP8_ENTRY(gemm_fp8_e4e5_g, 0, 1, false, true)
+GEMM_FP8_ENTRY(gemm_fp8_e5e4_g, 1, 0, false, true)
+GEMM_FP8_ENTRY(gemm_fp8_e5e5_g, 1, 1, false, true)
+GEMM_FP8_ENTRY(gemm_fp8_e4e4_epi_g, 0, 0, true, true)
+GEMM_FP8_ENTRY(gemm_fp8_e4e5_epi_g, 0, 1, true, true)
+GEMM_FP8_ENTRY(gemm_fp8_e5e4_epi_g, 1, 0, true, true)
+GEMM_FP8_ENTRY(gemm_fp8_e5e5_epi_g, 1, 1, true, true)
 
 // ---------------------------------------------------------------- conversion
 
@@ -225,6 +227,17 @@ extern "C" __global__ void fp8_amax(const void* x, int bf, long long n, float* p
     if (threadIdx.x == 0) partial[blockIdx.x] = red[0];
 }
 
+// `Fp8Format::scale_for`: the exponent bits of fmax / amax, clamped to [2⁻¹²⁶, 2¹²⁷]; 1 for amax
+// 0 or not finite.
+__device__ __forceinline__ float fp8_q(float amax, float fmax) {
+    float q = 1.0f;
+    if (amax > 0.0f && amax <= 3.40282347e38f) {
+        float ratio = fminf(fmaxf(__fdiv_rn(fmax, amax), 1.17549435e-38f), 3.40282347e38f);
+        q = __uint_as_float(__float_as_uint(ratio) & 0x7f800000u);
+    }
+    return q;
+}
+
 // One block of 256 threads: amax = max(partial), then scale[0] = q (`Fp8Format::scale_for`:
 // the exponent bits of fmax / amax, clamped to [2⁻¹²⁶, 2¹²⁷]; 1 for amax 0 or not finite),
 // scale[1] = 1 / q (exact), scale[2] = amax.
@@ -239,11 +252,7 @@ extern "C" __global__ void fp8_scale(const float* partial, int blocks, float fma
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        float amax = red[0], q = 1.0f;
-        if (amax > 0.0f && amax <= 3.40282347e38f) {
-            float ratio = fminf(fmaxf(__fdiv_rn(fmax, amax), 1.17549435e-38f), 3.40282347e38f);
-            q = __uint_as_float(__float_as_uint(ratio) & 0x7f800000u);
-        }
+        float amax = red[0], q = fp8_q(amax, fmax);
         scale[0] = q;
         scale[1] = __fdiv_rn(1.0f, q);
         scale[2] = amax;
@@ -280,5 +289,56 @@ extern "C" __global__ void fp8_cast(const void* x, int bf, int rows, int cols, c
     for (int j = 0; j < 32; j += 8) {
         int c = c0 + ty + j, r = r0 + tx;  // output row c, column r
         if (r < rows && c < cols) y[(long long)c * rows + r] = tile[tx][ty + j];
+    }
+}
+
+// ---------------------------------------------------------------- 1 × 64 groups (A2.2)
+//
+// A matrix stored as FP8 with one dequantisation factor per row and group of 64 columns
+// (FP8_GROUP, one K tile of gemm_fp8): codes y = fp8(x · q) with q = scale_for(the group's
+// amax), and dq[row · groups + group] = 1 / q (both exact, q a power of two).
+
+#define FP8_GROUP 64
+
+// The 16 lanes of a half warp hold the 64 values of one group, four consecutive ones each
+// (missing columns as 0). Returns the lane's four codes (first column in the low byte) and
+// the group's 1 / q as its biased exponent. Every lane of the warp must call it.
+__device__ __forceinline__ u32 fp8_group4(float4 v, int format, float fmax, u8* dq) {
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float q = fminf(fp8_q(m, fmax), __uint_as_float(253u << 23));  // Fp8Format::group_scale_for
+    *dq = (u8)(__float_as_uint(__fdiv_rn(1.0f, q)) >> 23);
+    return (u32)to_fp8(v.x * q, format) | ((u32)to_fp8(v.y * q, format) << 8) | ((u32)to_fp8(v.z * q, format) << 16) |
+           ((u32)to_fp8(v.w * q, format) << 24);
+}
+
+// Quantises a rows × cols matrix x (f32 or bf16) in 1 × 64 groups (factors as laid out by
+// `GroupScales`): one warp per row segment of
+// 128 columns (two groups), lane l holding columns 4l..4l+3.
+extern "C" __global__ void fp8_quantize_groups(const void* x, int bf, int rows, int cols, int format, float fmax, u8* y, u8* dq) {
+    const int lane = threadIdx.x & 31;
+    const int segs = (cols + 127) / 128, groups = (cols + FP8_GROUP - 1) / FP8_GROUP;
+    const long long warps = (long long)gridDim.x * (blockDim.x >> 5);
+    for (long long w = blockIdx.x * (long long)(blockDim.x >> 5) + (threadIdx.x >> 5); w < (long long)rows * segs; w += warps) {
+        const int row = (int)(w / segs), seg = (int)(w % segs);
+        const int c = seg * 128 + 4 * lane;
+        const long long at = (long long)row * cols + c;
+        float e[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) e[j] = c + j < cols ? fp8_load(x, bf, at + j) : 0.0f;
+        u8 s;
+        u32 codes = fp8_group4(make_float4(e[0], e[1], e[2], e[3]), format, fmax, &s);
+        if ((cols & 3) == 0 && c < cols) {
+            *reinterpret_cast<u32*>(y + at) = codes;
+        } else {
+            for (int j = 0; j < 4 && c + j < cols; j++) y[at + j] = (u8)(codes >> (8 * j));
+        }
+        const int group = seg * 2 + (lane >> 4);
+        if ((lane & 15) == 0 && group < groups) {
+            // GroupScales::index
+            const int i = row & 63;
+            dq[(((long long)group * ((rows + 63) >> 6) + (row >> 6)) * 8 + (i & 7)) * 8 + (i >> 3)] = s;
+        }
     }
 }

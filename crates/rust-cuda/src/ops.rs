@@ -15,9 +15,9 @@ use crate::buffer::DeviceBuffer;
 use crate::device::Device;
 use crate::driver::Bf16;
 use crate::error::{Error, Result};
-use crate::fp8::Fp8Format;
+use crate::fp8::{Fp8Format, GroupScales};
 use crate::kernel::{Kernel, KernelArg, LaunchConfig};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 /// Put in front of every kernel source (dropout mask, SwiGLU, GEMM epilogues).
 const COMMON_SRC: &str = include_str!("kernels/common.cu");
@@ -270,8 +270,21 @@ pub struct Fp8Operand<'a> {
     pub data: &'a DeviceBuffer<u8>,
     /// Their format.
     pub format: Fp8Format,
-    /// `[q, 1 / q, amax]` from [`Ops::fp8_scale`], or `None` for codes stored unscaled.
-    pub scale: Option<&'a DeviceBuffer<f32>>,
+    /// How the codes are scaled.
+    pub scale: Fp8Scale<'a>,
+}
+
+/// The dequantisation of an FP8 operand of [`Ops::gemm_fp8`].
+#[derive(Clone, Copy)]
+pub enum Fp8Scale<'a> {
+    /// Codes stored unscaled.
+    None,
+    /// One factor for the whole matrix: `[q, 1 / q, amax]` from [`Ops::fp8_scale`].
+    Tensor(&'a DeviceBuffer<f32>),
+    /// One factor `1 / q` per row and group of [`FP8_GROUP`](crate::FP8_GROUP) columns, as laid out by
+    /// [`GroupScales`], from [`Ops::fp8_quantize_groups`]. Only for A, in a single product
+    /// at offset 0.
+    Groups(&'a DeviceBuffer<u8>),
 }
 
 /// The RMSNorm whose output gradient [`Ops::gemm_bf16_rms_backward`] computes: its input
@@ -511,16 +524,16 @@ struct Bf16Kernels {
     cp: [Kernel; 4],
     to_bf16: Kernel,
     to_bf16_block: Kernel,
-    /// `None` below compute capability 8.9.
-    fp8: Option<Fp8Kernels>,
 }
 
 struct Fp8Kernels {
-    /// e4m3·e4m3, e4m3·e5m2, e5m2·e4m3, e5m2·e5m2 (A format, B format).
-    gemm: [Kernel; 4],
+    /// Indexed `[2 · fused epilogues + A group scales][2 · A format + B format]` (e4m3 0,
+    /// e5m2 1).
+    gemm: [[Kernel; 4]; 4],
     amax: Kernel,
     scale: Kernel,
     cast: Kernel,
+    quantize_groups: Kernel,
 }
 
 struct Compiled {
@@ -656,6 +669,8 @@ impl std::fmt::Debug for MoeRouting {
 pub struct Ops {
     device: Device,
     k: Compiled,
+    /// Compiled on first use (compute capability 8.9 or newer).
+    fp8: OnceCell<Fp8Kernels>,
     scratch: RefCell<Option<DeviceBuffer<f32>>>,
     scratch64: RefCell<Option<DeviceBuffer<f64>>>,
 }
@@ -694,21 +709,8 @@ impl Ops {
     pub fn new(device: &Device) -> Result<Self> {
         let gemm = device.compile(&format!("{COMMON_SRC}\n{GEMM_SRC}"), "gemm.cu", &[])?;
         let gemm_bf16 = if device.info().compute_capability.0 >= 8 {
-            let fp8 = device.info().compute_capability >= (8, 9);
-            let src = format!("{COMMON_SRC}\n{GEMM_BF16_SRC}\n{GEMM_BF16_CP_SRC}\n{}", if fp8 { GEMM_FP8_SRC } else { "" });
-            let m = device.compile(&src, "gemm_bf16.cu", &[])?;
-            let fp8 = if fp8 {
-                Some(Fp8Kernels {
-                    gemm: [m.kernel("gemm_fp8_e4e4")?, m.kernel("gemm_fp8_e4e5")?, m.kernel("gemm_fp8_e5e4")?, m.kernel("gemm_fp8_e5e5")?],
-                    amax: m.kernel("fp8_amax")?,
-                    scale: m.kernel("fp8_scale")?,
-                    cast: m.kernel("fp8_cast")?,
-                })
-            } else {
-                None
-            };
+            let m = device.compile(&format!("{COMMON_SRC}\n{GEMM_BF16_SRC}\n{GEMM_BF16_CP_SRC}"), "gemm_bf16.cu", &[])?;
             Some(Bf16Kernels {
-                fp8,
                 staged: [m.kernel("gemm_bf16_nn")?, m.kernel("gemm_bf16_nt")?, m.kernel("gemm_bf16_tn")?, m.kernel("gemm_bf16_tt")?],
                 cp: [m.kernel("gemm_bf16_cp_nn")?, m.kernel("gemm_bf16_cp_nt")?, m.kernel("gemm_bf16_cp_tn")?, m.kernel("gemm_bf16_cp_tt")?],
                 to_bf16: m.kernel("to_bf16_kernel")?,
@@ -771,7 +773,23 @@ impl Ops {
                 scatter: o("moe_scatter")?,
             },
         };
-        Ok(Self { device: device.clone(), k, scratch: RefCell::new(None), scratch64: RefCell::new(None) })
+        Ok(Self { device: device.clone(), k, fp8: OnceCell::new(), scratch: RefCell::new(None), scratch64: RefCell::new(None) })
+    }
+
+    /// Compiles the FP8 kernels (only on first use: they take NVRTC about 20 s).
+    fn compile_fp8(device: &Device) -> Result<Fp8Kernels> {
+        let src = format!("#define HELPERS_ONLY\n{COMMON_SRC}\n{GEMM_BF16_SRC}\n{GEMM_BF16_CP_SRC}\n{GEMM_FP8_SRC}");
+        let m = device.compile(&src, "gemm_fp8.cu", &[])?;
+        let variant = |suffix: &str| -> Result<[Kernel; 4]> {
+            Ok([m.kernel(&format!("gemm_fp8_e4e4{suffix}"))?, m.kernel(&format!("gemm_fp8_e4e5{suffix}"))?, m.kernel(&format!("gemm_fp8_e5e4{suffix}"))?, m.kernel(&format!("gemm_fp8_e5e5{suffix}"))?])
+        };
+        Ok(Fp8Kernels {
+            gemm: [variant("")?, variant("_g")?, variant("_epi")?, variant("_epi_g")?],
+            amax: m.kernel("fp8_amax")?,
+            scale: m.kernel("fp8_scale")?,
+            cast: m.kernel("fp8_cast")?,
+            quantize_groups: m.kernel("fp8_quantize_groups")?,
+        })
     }
 
     /// The device the kernels run on.
@@ -1116,13 +1134,22 @@ impl Ops {
 
     // ------------------------------------------------------------------ FP8
 
-    /// Whether this device has the FP8 kernels (compute capability 8.9 or newer).
+    /// Whether this device has the FP8 kernels (compute capability 8.9 or newer; they are
+    /// compiled on first use, which takes NVRTC about 20 s).
     pub fn has_fp8(&self) -> bool {
-        self.fp8().is_ok()
+        self.device.info().compute_capability >= (8, 9)
     }
 
+    /// The FP8 kernels, compiled on the first call.
     fn fp8(&self) -> Result<&Fp8Kernels> {
-        self.k.gemm_bf16.as_ref().and_then(|k| k.fp8.as_ref()).ok_or_else(|| Error::Config("FP8 needs compute capability 8.9 or newer".into()))
+        if !self.has_fp8() {
+            return Err(Error::Config("FP8 needs compute capability 8.9 or newer".into()));
+        }
+        if let Some(k) = self.fp8.get() {
+            return Ok(k);
+        }
+        let k = Self::compile_fp8(&self.device)?;
+        Ok(self.fp8.get_or_init(|| k))
     }
 
     /// Writes `[q, 1 / q, amax]` for converting `x` to `format` into `scale`: `amax` is the
@@ -1177,69 +1204,169 @@ impl Ops {
         k.cast.launch(config, &args)
     }
 
+    /// Quantises the `rows × cols` matrix `x` to `format` in groups of one row and
+    /// [`FP8_GROUP`](crate::FP8_GROUP) columns: `y = fp8(x · q)` with `q = format.group_scale_for(the group's
+    /// amax)` (NaN ignored in the amax), and the factors `1 / q` in `scales` as laid out by
+    /// [`GroupScales`] (`GroupScales { rows, cols }.len()` bytes), for [`Fp8Scale::Groups`].
+    /// One pass over `x`; nothing is copied to the host.
+    ///
+    /// # Errors
+    /// `Error::Config` below compute capability 8.9, if `x` is not rows of `cols`, `y` has
+    /// another length, `scales` another length than [`GroupScales::len`], or a buffer is on
+    /// another device; `Error::Driver` if the launch fails.
+    pub fn fp8_quantize_groups<E: Activation>(&self, x: &DeviceBuffer<E>, cols: usize, format: Fp8Format, y: &mut DeviceBuffer<u8>, scales: &mut DeviceBuffer<u8>) -> Result<()> {
+        let k = self.fp8()?;
+        let rows = rows_of("fp8_quantize_groups", x.len(), cols)?;
+        same_len("fp8_quantize_groups", x.len(), y.len())?;
+        same_len("fp8_quantize_groups scales", GroupScales { rows, cols }.len(), scales.len())?;
+        if !(x.is_on(&self.device) && y.is_on(&self.device) && scales.is_on(&self.device)) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        if rows > i32::MAX as usize || cols > i32::MAX as usize {
+            return Err(Error::Config(format!("fp8_quantize_groups: {rows} × {cols} is too large")));
+        }
+        let warps = rows * cols.div_ceil(128);
+        let config = self.elementwise(warps * 32);
+        let i = |v: usize| KernelArg::I32(v as i32);
+        let args = [x.arg(), i(usize::from(E::IS_BF16)), i(rows), i(cols), KernelArg::I32(fp8_index(format)), format.max().into(), y.arg(), scales.arg()];
+        k.quantize_groups.launch(config, &args)
+    }
+
     /// An FP8 product on the tensor cores (compute capability 8.9 or newer):
     /// `C = alpha · sa · sb · A · Bᵀ + beta · C` for `g` with `trans_b` and without `trans_a`
     /// (A stored `m × k`, B stored `n × k`; its `bf16` flag is ignored), where `sa`, `sb` are
-    /// the operands' dequantisation factors `1 / q` (1 without a scale). Sums are f32 in a
-    /// fixed order; C is `f32` or bf16 (bf16 only written, `beta` 0). `k`, the leading
-    /// dimensions, offsets and (batched) strides of A and B must be multiples of 16.
+    /// the operands' dequantisation factors `1 / q` (1 without a scale), with the fused
+    /// epilogues of [`Ops::gemm_bf16`] applied to the dequantised sums. Sums are f32 in a
+    /// fixed order, promoted to f32 once per K tile of 64 (see `kernels/gemm_fp8.cu`); C is
+    /// `f32` or bf16 (bf16 only written, `beta` 0). `k`, the leading dimensions, offsets and
+    /// (batched) strides of A and B must be multiples of 16.
     ///
     /// # Errors
-    /// As [`Ops::gemm`]; also `Error::Config` below compute capability 8.9, for a transposed
-    /// A or an untransposed B, a dimension not a multiple of 16 as above, a bf16 C with
-    /// `beta ≠ 0`, or a scale buffer that does not hold [`FP8_SCALE_LEN`] floats.
-    pub fn gemm_fp8(&self, g: &Gemm, a: Fp8Operand<'_>, b: Fp8Operand<'_>, c: Output<'_>) -> Result<()> {
-        let k = self.fp8()?;
+    /// As [`Ops::gemm_bf16`]; also `Error::Config` below compute capability 8.9, for a
+    /// transposed A or an untransposed B, a dimension not a multiple of 16 as above, or a
+    /// scale buffer that does not hold [`FP8_SCALE_LEN`] floats.
+    pub fn gemm_fp8(&self, g: &Gemm, a: Fp8Operand<'_>, b: Fp8Operand<'_>, c: Output<'_>, ep: Epilogue<'_>) -> Result<()> {
+        let e = self.epilogue_args(g, c.len(), &ep)?;
+        let (kernel, dq) = self.check_fp8_operands(g, &a, &b, c.len(), e.kind != 0)?;
         let g = &Gemm { bf16: true, ..*g };
-        if g.trans_a || !g.trans_b {
-            return Err(Error::Config("gemm_fp8: A must be stored m × k and B n × k (trans_b, not trans_a)".into()));
-        }
-        g.check(a.data.len(), b.data.len(), c.len())?;
-        let strides = if g.batch > 1 { [g.stride_a, g.stride_b] } else { [0, 0] };
-        if ![g.k, g.lda, g.ldb, strides[0], strides[1], g.offset_a, g.offset_b].iter().all(|v| v.is_multiple_of(16)) {
-            return Err(Error::Config(format!("gemm_fp8 {g:?}: k, leading dimensions, strides and offsets of A and B must be multiples of 16")));
+        if !c.is_on(&self.device) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
         }
         if c.is_bf16() && g.beta != 0.0 {
             return Err(Error::Config("gemm_fp8: a bf16 C cannot be accumulated (beta must be 0)".into()));
         }
-        let mut args_dq = [KernelArg::Ptr(0), KernelArg::Ptr(0)];
-        for (slot, op) in args_dq.iter_mut().zip([&a, &b]) {
+        if e.kind == 4 && !(TILE.is_multiple_of(2 * e.rope.1) && e.rope.1.is_multiple_of(4)) {
+            return Err(Error::Config(format!("gemm_fp8: a RoPE epilogue needs a head size dividing {TILE} and a multiple of 8")));
+        }
+        let c_size = if c.is_bf16() { 2 } else { 4 };
+        // fused epilogues and bf16 outputs are written by the product itself: no split-K
+        let splits = if e.kind != 0 || c.is_bf16() { 1 } else { self.fp8_splits(g) };
+        let rope_args = [u32_of("rope positions", e.rope.0).map(|v| KernelArg::I32(v as i32))?, KernelArg::I32(e.rope.1 as i32), KernelArg::I32(e.rope.2 as i32)];
+        let flags = KernelArg::I32(i32::from(c.is_bf16()) | (i32::from(e.e2_bf16) << 1) | (i32::from(e.inputs_bf16) << 2));
+        let epi = [flags, KernelArg::I32(e.kind), e.e0, e.e1, e.e2, e.p.into(), (1.0 / (1.0 - e.p)).into(), e.seed.into(), rope_args[0], rope_args[1], rope_args[2]];
+        if splits == 1 {
+            let i = |v: usize| KernelArg::I32(v as i32);
+            let l = |v: usize| KernelArg::I64(v as i64);
+            let grid = [u32_of("n tiles", g.n.div_ceil(TILE))?, u32_of("m tiles", g.m.div_ceil(TILE))?, u32_of("batch", g.batch)?];
+            let config = LaunchConfig { grid, block: [THREADS, 1, 1], shared_bytes: 0 };
+            let (pa, pb) = (at(a.data.arg(), g.offset_a, 1), at(b.data.arg(), g.offset_b, 1));
+            let args = [i(g.m), i(g.n), i(g.k), pa, i(g.lda), pb, i(g.ldb), at(c.arg(), g.offset_c, c_size), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), dq[0], dq[1], g.beta.into(), i(1), i(g.k)];
+            return kernel.launch(config, &[&args[..], &epi, &dq[2..]].concat());
+        }
+        // K slices (dequantised, alpha 1) into the scratch buffer, then alpha and beta in the sum
+        let scratch = self.gemm_fp8_slices(g, &a, &b, kernel, dq, splits)?;
+        let p = scratch.as_ref().expect("allocated");
+        self.reduce_splits(g, p, splits, at(c.arg(), g.offset_c, 4), &epi[1..])
+    }
+
+    /// The number of K splits of an FP8 product: [`Ops::gemm_splits`]' choice, with slices
+    /// rounded to whole K tiles of 64.
+    fn fp8_splits(&self, g: &Gemm) -> usize {
+        let splits = self.gemm_splits(g);
+        g.k.div_ceil(g.k.div_ceil(splits).next_multiple_of(BK_FP8))
+    }
+
+    /// Checks an FP8 product's shape, operands, scales and alignment (`c_len`: C's length)
+    /// and returns its kernel (with the fused epilogues if `fused`) and the dequantisation
+    /// arguments.
+    fn check_fp8_operands(&self, g: &Gemm, a: &Fp8Operand<'_>, b: &Fp8Operand<'_>, c_len: usize, fused: bool) -> Result<(&Kernel, [KernelArg; 4])> {
+        let k = self.fp8()?;
+        if g.trans_a || !g.trans_b {
+            return Err(Error::Config("gemm_fp8: A must be stored m × k and B n × k (trans_b, not trans_a)".into()));
+        }
+        g.check(a.data.len(), b.data.len(), c_len)?;
+        let strides = if g.batch > 1 { [g.stride_a, g.stride_b] } else { [0, 0] };
+        if ![g.k, g.lda, g.ldb, strides[0], strides[1], g.offset_a, g.offset_b].iter().all(|v| v.is_multiple_of(16)) {
+            return Err(Error::Config(format!("gemm_fp8 {g:?}: k, leading dimensions, strides and offsets of A and B must be multiples of 16")));
+        }
+        let mut dq = [KernelArg::Ptr(0), KernelArg::Ptr(0), KernelArg::Ptr(0), KernelArg::I32(0)];
+        for (slot, (op, is_a)) in [(a, true), (b, false)].into_iter().enumerate() {
             if !op.data.is_on(&self.device) {
                 return Err(Error::Config("a buffer belongs to another device".into()));
             }
-            if let Some(s) = op.scale {
-                same_len("gemm_fp8 scale", FP8_SCALE_LEN, s.len())?;
-                self.on_device(&[s])?;
-                *slot = at(s.arg(), 1, 4);
+            match op.scale {
+                Fp8Scale::None => {}
+                Fp8Scale::Tensor(s) => {
+                    same_len("gemm_fp8 scale", FP8_SCALE_LEN, s.len())?;
+                    self.on_device(&[s])?;
+                    dq[slot] = at(s.arg(), 1, 4);
+                }
+                Fp8Scale::Groups(s) => {
+                    if !is_a || g.batch != 1 || g.offset_a != 0 {
+                        return Err(Error::Config("gemm_fp8: group scales are for A only, in one product at offset 0".into()));
+                    }
+                    same_len("gemm_fp8 group scales", GroupScales { rows: g.m, cols: g.k }.len(), s.len())?;
+                    if !s.is_on(&self.device) {
+                        return Err(Error::Config("a buffer belongs to another device".into()));
+                    }
+                    dq[2] = s.arg();
+                    dq[3] = KernelArg::I32(i32::try_from(g.m.div_ceil(64)).map_err(|_| Error::Config("gemm_fp8: m is too large".into()))?);
+                }
             }
         }
-        if !c.is_on(&self.device) {
-            return Err(Error::Config("a buffer belongs to another device".into()));
-        }
-        let kernel = &k.gemm[fp8_index(a.format) as usize * 2 + fp8_index(b.format) as usize];
-        let c_size = if c.is_bf16() { 2 } else { 4 };
-        let splits = if c.is_bf16() { 1 } else { self.gemm_splits(g) };
-        let chunk = g.k.div_ceil(splits).next_multiple_of(BK_FP8);
-        let splits = g.k.div_ceil(chunk);
-        let grid_xy = [u32_of("n tiles", g.n.div_ceil(TILE))?, u32_of("m tiles", g.m.div_ceil(TILE))?];
+        let variant = 2 * usize::from(fused) + usize::from(matches!(a.scale, Fp8Scale::Groups(_)));
+        Ok((&k.gemm[variant][fp8_index(a.format) as usize * 2 + fp8_index(b.format) as usize], dq))
+    }
+
+    /// Runs the `splits` K slices of a checked FP8 product into the scratch buffer:
+    /// `batch · splits` contiguous `m × n` dequantised partial products (alpha 1, beta 0).
+    fn gemm_fp8_slices(&self, g: &Gemm, a: &Fp8Operand<'_>, b: &Fp8Operand<'_>, kernel: &Kernel, dq: [KernelArg; 4], splits: usize) -> Result<std::cell::RefMut<'_, Option<DeviceBuffer<f32>>>> {
         let i = |v: usize| KernelArg::I32(v as i32);
         let l = |v: usize| KernelArg::I64(v as i64);
-        let (pa, pb) = (at(a.data.arg(), g.offset_a, 1), at(b.data.arg(), g.offset_b, 1));
-        if splits == 1 {
-            let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch", g.batch)?], block: [THREADS, 1, 1], shared_bytes: 0 };
-            let args = [i(g.m), i(g.n), i(g.k), pa, i(g.lda), pb, i(g.ldb), at(c.arg(), g.offset_c, c_size), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), args_dq[0], args_dq[1], g.beta.into(), i(1), i(g.k), KernelArg::I32(i32::from(c.is_bf16()))];
-            return kernel.launch(config, &args);
-        }
-        // K slices (scaled, alpha 1) into the scratch buffer, then alpha and beta in the sum
+        let chunk = g.k.div_ceil(splits).next_multiple_of(BK_FP8);
         let mn = g.m * g.n;
         let scratch = self.scratch(g.batch * splits * mn)?;
         let p = scratch.as_ref().expect("allocated");
-        let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch × splits", g.batch * splits)?], block: [THREADS, 1, 1], shared_bytes: 0 };
-        let args = [i(g.m), i(g.n), i(g.k), pa, i(g.lda), pb, i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), args_dq[0], args_dq[1], 0.0f32.into(), i(splits), i(chunk), KernelArg::I32(0)];
-        kernel.launch(config, &args)?;
+        let grid = [u32_of("n tiles", g.n.div_ceil(TILE))?, u32_of("m tiles", g.m.div_ceil(TILE))?, u32_of("batch × splits", g.batch * splits)?];
+        let config = LaunchConfig { grid, block: [THREADS, 1, 1], shared_bytes: 0 };
+        let (pa, pb) = (at(a.data.arg(), g.offset_a, 1), at(b.data.arg(), g.offset_b, 1));
+        let args = [i(g.m), i(g.n), i(g.k), pa, i(g.lda), pb, i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), dq[0], dq[1], 0.0f32.into(), i(splits), i(chunk)];
         let null = KernelArg::Ptr(0);
-        let plain = [KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0), KernelArg::I32(0)];
-        self.reduce_splits(g, p, splits, at(c.arg(), g.offset_c, 4), &plain)
+        let plain = [KernelArg::I32(0), KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0), KernelArg::I32(0)];
+        kernel.launch(config, &[&args[..], &plain, &dq[2..]].concat())?;
+        Ok(scratch)
+    }
+
+    /// [`Ops::gemm_bf16_rms_backward`] with an FP8 product ([`Ops::gemm_fp8`]): `dy = alpha ·
+    /// sa · sb · A · Bᵀ (+ beta · dy)`, then the RMSNorm's backward pass on `dy` and the
+    /// optional dropout of `dx`, fused with the split-K sum where the product is split.
+    ///
+    /// # Errors
+    /// As [`Ops::gemm_bf16_rms_backward`] and [`Ops::gemm_fp8`].
+    pub fn gemm_fp8_rms_backward(&self, g: &Gemm, a: Fp8Operand<'_>, b: Fp8Operand<'_>, dy: &mut DeviceBuffer<f32>, rms: RmsBackward<'_>) -> Result<()> {
+        let rows = self.check_rms_product(g, dy, &rms)?;
+        let (kernel, dq) = self.check_fp8_operands(g, &a, &b, dy.len(), false)?;
+        self.on_device(&[&*dy])?;
+        let g = &Gemm { bf16: true, ..*g };
+        let splits = self.fp8_splits(g);
+        if rms_rows_vec(g.n).is_none() || splits == 1 {
+            self.gemm_fp8(g, a, b, dy.into(), Epilogue::Plain)?;
+            return self.rms_backward_after(rows, dy, rms);
+        }
+        let scratch = self.gemm_fp8_slices(g, &a, &b, kernel, dq, splits)?;
+        let p = scratch.as_ref().expect("allocated");
+        let RmsBackward { x, w, rstd, dx, dw, add, dropout } = rms;
+        self.rms_backward_rows(rows, x, w, rstd, dy, dx, dw, add, Some((p, splits, g.alpha, g.beta)), dropout.as_ref())
     }
 
     // ------------------------------------------------------------------ element-wise
@@ -1587,28 +1714,48 @@ impl Ops {
     /// product is one contiguous `rows × d` matrix (batch 1, `ldc = d`, no offset), or the
     /// dropout's probability or output is wrong. Nothing runs when a check fails.
     pub fn gemm_bf16_rms_backward(&self, g: &Gemm, a: &DeviceBuffer<Bf16>, b: &DeviceBuffer<Bf16>, dy: &mut DeviceBuffer<f32>, rms: RmsBackward<'_>) -> Result<()> {
-        let RmsBackward { x, w, rstd, dx, dw, add, mut dropout } = rms;
+        let rows = self.check_rms_product(g, dy, &rms)?;
+        let g = &Gemm { bf16: true, ..*g };
+        self.check_bf16_operands(g, a, b, dy.len())?;
+        self.on_device(&[&*dy])?;
+        let splits = self.gemm_splits(g);
+        if rms_rows_vec(g.n).is_none() || splits == 1 {
+            self.gemm_bf16(g, a, b, dy.into(), Epilogue::Plain)?;
+            return self.rms_backward_after(rows, dy, rms);
+        }
+        let k = self.k.gemm_bf16.as_ref().expect("checked by check_bf16_operands");
+        let scratch = self.gemm_bf16_slices(g, a, b, &k.cp[usize::from(g.trans_a) * 2 + usize::from(g.trans_b)], splits)?;
+        let p = scratch.as_ref().expect("allocated");
+        let RmsBackward { x, w, rstd, dx, dw, add, dropout } = rms;
+        self.rms_backward_rows(rows, x, w, rstd, dy, dx, dw, add, Some((p, splits, g.alpha, g.beta)), dropout.as_ref())
+    }
+
+    /// Checks the norm of a fused RMSNorm backward product against `g` and `dy`; returns the
+    /// rows.
+    fn check_rms_product(&self, g: &Gemm, dy: &DeviceBuffer<f32>, rms: &RmsBackward<'_>) -> Result<usize> {
+        let RmsBackward { x, w, rstd, dx, dw, dropout, .. } = rms;
         let rows = self.check_rms_backward(x, w, rstd, dx, dw)?;
-        if let Some((z, prob, _)) = &dropout {
+        if let Some((z, prob, _)) = dropout {
             if !(0.0..1.0).contains(prob) {
                 return Err(Error::Config(format!("dropout probability must be in [0, 1), got {prob}")));
             }
-            same_len("gemm_bf16_rms_backward dropout output", x.len(), z.len())?;
+            same_len("RMSNorm backward dropout output", x.len(), z.len())?;
             if !z.is_on(&self.device) {
                 return Err(Error::Config("a buffer belongs to another device".into()));
             }
         }
         if g.batch != 1 || g.m != rows || g.n != w.len() || g.ldc != g.n || g.offset_c != 0 {
-            return Err(Error::Config(format!("gemm_bf16_rms_backward {g:?}: the product must be one contiguous {rows} × {} matrix", w.len())));
+            return Err(Error::Config(format!("RMSNorm backward product {g:?}: the product must be one contiguous {rows} × {} matrix", w.len())));
         }
-        same_len("gemm_bf16_rms_backward dy", x.len(), dy.len())?;
-        let g = &Gemm { bf16: true, ..*g };
-        self.check_bf16_operands(g, a, b, dy.len())?;
-        self.on_device(&[&*dy])?;
-        let splits = self.gemm_splits(g);
-        if rms_rows_vec(g.n).is_none() {
-            // the per-row kernels: product, backward pass and dropout one after another
-            self.gemm_bf16(g, a, b, dy.into(), Epilogue::Plain)?;
+        same_len("RMSNorm backward product dy", x.len(), dy.len())?;
+        Ok(rows)
+    }
+
+    /// The norm's backward pass and the dropout of `dx` after an unsplit product into `dy`.
+    fn rms_backward_after(&self, rows: usize, dy: &DeviceBuffer<f32>, rms: RmsBackward<'_>) -> Result<()> {
+        let RmsBackward { x, w, rstd, dx, dw, add, mut dropout } = rms;
+        if rms_rows_vec(w.len()).is_none() {
+            // the per-row kernels: backward pass and dropout one after another
             self.rms_norm_backward_with(x, w, rstd, dy, dx, dw, add)?;
             return match &mut dropout {
                 Some((Output::F32(z), prob, seed)) => self.dropout(dx, *z, *prob, *seed),
@@ -1616,14 +1763,7 @@ impl Ops {
                 None => Ok(()),
             };
         }
-        if splits == 1 {
-            self.gemm_bf16(g, a, b, dy.into(), Epilogue::Plain)?;
-            return self.rms_backward_rows(rows, x, w, rstd, dy, dx, dw, add, None, dropout.as_ref());
-        }
-        let k = self.k.gemm_bf16.as_ref().expect("checked by check_bf16_operands");
-        let scratch = self.gemm_bf16_slices(g, a, b, &k.cp[usize::from(g.trans_a) * 2 + usize::from(g.trans_b)], splits)?;
-        let p = scratch.as_ref().expect("allocated");
-        self.rms_backward_rows(rows, x, w, rstd, dy, dx, dw, add, Some((p, splits, g.alpha, g.beta)), dropout.as_ref())
+        self.rms_backward_rows(rows, x, w, rstd, dy, dx, dw, add, None, dropout.as_ref())
     }
 
     // ------------------------------------------------------------------ RoPE and heads

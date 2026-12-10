@@ -220,7 +220,10 @@ __device__ __forceinline__ void gemm_bf16_tile(int M, int N, int K, const float*
         gemm_bf16_tile<ta, tb>(M, N, K, A, lda, B, ldb, C, ldc, sa, sb, sc, alpha, beta, splits, kchunk, EPI_ARGS);\
     }
 
+// (HELPERS_ONLY: only the device functions above, for gemm_fp8.cu's own module)
+#ifndef HELPERS_ONLY
 GEMM_BF16_ENTRY(gemm_bf16_nn, false, false)
 GEMM_BF16_ENTRY(gemm_bf16_nt, false, true)
 GEMM_BF16_ENTRY(gemm_bf16_tn, true, false)
 GEMM_BF16_ENTRY(gemm_bf16_tt, true, true)
+#endif

@@ -144,6 +144,76 @@ fn bf16_with_fused_attention_matches_the_cpu_model() {
     }
 }
 
+/// FP8 products (A2.2) against the CPU f64 model and the bf16 path: logits, loss and
+/// gradients within FP8 rounding, parameter changes reaching the FP8 weight copies, and
+/// repeated runs bit for bit.
+#[test]
+fn fp8_matches_the_cpu_model_and_the_bf16_path() {
+    let Some(dev) = device() else { return };
+    let cfg = config(104, 80, 2, 2, 128, 0.0);
+    let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
+    let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
+    if dev.info().compute_capability < (8, 9) {
+        assert!(matches!(gpu.set_fp8(true), Err(Error::Config(_))));
+        return;
+    }
+    gpu.set_fp8(true).unwrap();
+    assert!(gpu.bf16() && gpu.uses_fp8());
+    let mut bf16 = GpuModel::new(&dev, &gpt).unwrap();
+    bf16.set_bf16(true).unwrap();
+    assert!(!bf16.uses_fp8());
+    let reference = cpu64(&gpt);
+    let (b, t) = (2, 80);
+    let (ids, targets) = batch(b * t, cfg.vocab_size, 3);
+    let expected = reference.forward(&ids, b).unwrap();
+    let logits = gpu.logits(&ids, b).unwrap();
+    let err = rel_err(&logits, expected.value().as_slice());
+    let err16 = rel_err(&bf16.logits(&ids, b).unwrap(), expected.value().as_slice());
+    eprintln!("logits: fp8 {err:e}, bf16 {err16:e}");
+    assert!(err < LOGITS, "logits: {err:e}");
+    let loss = gpu.forward_backward(&ids, &targets, b, 1.0, 0).unwrap();
+    let loss16 = bf16.forward_backward(&ids, &targets, b, 1.0, 0).unwrap();
+    let cpu_loss = reference.loss(&ids, &targets, b).unwrap();
+    cpu_loss.backward().unwrap();
+    let cpu_loss = cpu_loss.value().as_slice()[0];
+    eprintln!("loss: fp8 {loss}, bf16 {loss16}, cpu {cpu_loss}");
+    assert!((loss - cpu_loss).abs() < LOSS * cpu_loss, "loss {loss} vs {cpu_loss}");
+    for (i, ((g, g16), p)) in gpu.gradients().iter().zip(bf16.gradients()).zip(reference.parameters()).enumerate() {
+        let err = rel_err(&g.download().unwrap(), p.grad().unwrap().as_slice());
+        let err16 = rel_err(&g16.download().unwrap(), p.grad().unwrap().as_slice());
+        eprintln!("gradient {i} {:?}: fp8 {err:e}, bf16 {err16:e}", p.value().shape().dims());
+        assert!(err < GRADIENTS, "gradient of parameter {i}: {err:e}");
+    }
+    // a changed block matrix (layer 0's wo) reaches the FP8 copies
+    let wo = 5;
+    let w: Vec<f32> = gpt.parameters()[wo].value().as_slice().iter().map(|w| -3.0 * w).collect();
+    gpu.set_parameter(wo, &w).unwrap();
+    let shape = reference.parameters()[wo].value().shape().clone();
+    reference.parameters()[wo].set_value(Tensor::new(shape, w.iter().map(|&x| x as f64).collect()).unwrap()).unwrap();
+    let err = rel_err(&gpu.logits(&ids, b).unwrap(), reference.forward(&ids, b).unwrap().value().as_slice());
+    assert!(err < LOGITS, "logits after set_parameter: {err:e}");
+    // repeated runs are bit for bit, with dropout too
+    let gpt = Gpt::<f32>::new(GptConfig { dropout: 0.3, ..cfg }).unwrap();
+    let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
+    gpu.set_fp8(true).unwrap();
+    let first_loss = gpu.forward_backward(&ids, &targets, b, 1.0, 5).unwrap();
+    let first: Vec<Vec<f32>> = gpu.gradients().iter().map(|g| g.download().unwrap()).collect();
+    gpu.zero_grad().unwrap();
+    assert_eq!(gpu.forward_backward(&ids, &targets, b, 1.0, 5).unwrap().to_bits(), first_loss.to_bits());
+    let second: Vec<Vec<f32>> = gpu.gradients().iter().map(|g| g.download().unwrap()).collect();
+    assert_eq!(first, second);
+    // and off again: the bf16 path
+    gpu.set_fp8(false).unwrap();
+    assert!(gpu.bf16() && !gpu.uses_fp8());
+}
+
+// e4m3 keeps 4 significant bits (bf16 8): measured on the L40S (2026-12-10) logits 4.5e-2
+// (bf16 4.2e-3), loss 9e-5 relative, gradients 3.6e-2 – 1.4e-1 (bf16 3e-3 – 9e-3), about
+// 12× bf16's errors as the 16× coarser rounding predicts. Bounds with ≈ 2× margin.
+const LOGITS: f64 = 0.1;
+const LOSS: f64 = 1e-3;
+const GRADIENTS: f64 = 0.3;
+
 #[test]
 fn matches_the_cpu_model_in_eval_mode_with_dropout() {
     let Some(dev) = device() else { return };

@@ -201,6 +201,13 @@ v0.1.0 deliberately had no arithmetic.
   FP8: one sm_89 FP8 `mma` keeps only 13 fraction bits of its largest term (C included, truncated), so `gemm_fp8` promotes to f32
   once per K tile of 64 (two chained mma from zero, then `__fadd_rn`); per-mma promotion cost 30%. FP8 1.5–1.85× bf16 (sozkz),
   1.7–2.95× (8B). Muon GPU tests pass; the 2-GPU tests skip on a 1-GPU machine.
+- `rust-cuda` v0.13.0 (A2.2 steps 1–3, 2026-12-10): FP8 in the model with **1×64 group scales** (the user's choice). `Ops::fp8_quantize_groups`,
+  `Fp8Scale::Groups`, `GroupScales` (power-of-two factors as one exponent byte, ordered so a product thread reads its 8 rows in one `uint2`),
+  `gemm_fp8` with every epilogue, `gemm_fp8_rms_backward`; kernel variants {plain, epi} × {no groups, groups} (a runtime group test cost 15%).
+  FP8 kernels compile lazily on first use (≈ 20 s NVRTC). `GpuModel::set_fp8` / `uses_fp8`, `--precision fp8`: block forward and dx products
+  in e4m3 (weights per-tensor, two copies `Wᵀ`/`W` from the bf16 copies); dW, attention, lm_head stay bf16. Error vs CPU f64 ≈ 12× bf16's.
+  Speed: L8 +1.5%, D 576 +0.5% only (small K, memory-bound SwiGLU epilogues, standalone quantisation 1.4 ms/step). Next (user decides):
+  fuse quantisation into RMSNorm / SwiGLU / RMS-backward producers (≤ 6%).
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models

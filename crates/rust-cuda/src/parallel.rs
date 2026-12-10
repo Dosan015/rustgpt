@@ -95,6 +95,14 @@ impl DataParallel {
         self.replicas.iter_mut().try_for_each(|r| r.set_bf16(on))
     }
 
+    /// [`GpuModel::set_fp8`] on every replica.
+    ///
+    /// # Errors
+    /// `Error::Config` if a device is older than compute capability 8.9.
+    pub fn set_fp8(&mut self, on: bool) -> Result<()> {
+        self.replicas.iter_mut().try_for_each(|r| r.set_fp8(on))
+    }
+
     /// Exchanges the gradients as bf16 (`true`) or f32 (`false`, the default). bf16 halves
     /// the bytes copied through host memory; every replica rounds its own gradients to bf16
     /// too, so all replicas still hold the same sums. Changing it reallocates the exchange

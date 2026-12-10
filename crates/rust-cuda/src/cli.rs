@@ -30,9 +30,10 @@ Only the Llama architecture (--arch llama, pre-norm) runs on the GPU. --device N
 GPU (default 0); --device 0,1 trains on several, each with a copy of the model: the
 --grad-accum micro-batches of a step are shared by them, so --grad-accum must be a multiple
 of the number of GPUs (--batch 16 --grad-accum 2 on two GPUs: 16 sequences on each, 32 per
-step). --precision bf16|f32: matrix products on the bf16 tensor cores with fused
+step). --precision bf16|f32|fp8: matrix products on the bf16 tensor cores with fused
 attention (default where the GPU has them, compute capability 8.0+), or in f32 (matches the
-CPU to rounding). Weights, gradients and optimiser state are f32 either way; a run resumes
+CPU to rounding), or bf16 with the blocks' forward and input-gradient products on the FP8
+tensor cores (compute capability 8.9+; e4m3 with a scale per 64 values). Weights, gradients and optimiser state are f32 either way; a run resumes
 bit for bit with the same precision. --grad-exchange bf16|f32 (several GPUs): send the
 gradients between GPUs as bf16 (half the bytes, each GPU rounds its own too) or f32
 (default, exact sums); resume with the same choice to stay bit for bit. Generate and tokenize with `rustgpt`: the checkpoint files are the same, and
@@ -47,11 +48,13 @@ pub struct Invocation {
     pub devices: Vec<usize>,
     /// `Some(true)`: bf16 products, `Some(false)`: f32, `None`: bf16 where supported.
     pub bf16: Option<bool>,
+    /// FP8 block products (`--precision fp8`, with `bf16` set).
+    pub fp8: bool,
     /// Gradients exchanged between GPUs as bf16 (`--grad-exchange bf16`).
     pub bf16_gradients: bool,
 }
 
-/// Parses arguments (without the program name): `--device N[,M…]`, `--precision bf16|f32`
+/// Parses arguments (without the program name): `--device N[,M…]`, `--precision bf16|f32|fp8`
 /// and `--grad-exchange bf16|f32` anywhere, the rest as `rust_gpt::cli::parse`.
 ///
 /// # Errors
@@ -62,6 +65,7 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
     let config = |msg: String| Error::Gpt(rust_gpt::Error::Config(msg));
     let mut device = None;
     let mut bf16 = None;
+    let mut fp8 = false;
     let mut exchange = None;
     let mut rest = Vec::with_capacity(args.len());
     let mut it = args.iter();
@@ -80,7 +84,11 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
             let on = match it.next().map(String::as_str) {
                 Some("bf16") => true,
                 Some("f32") => false,
-                Some(v) => return Err(config(format!("--precision must be bf16 or f32, got {v:?}"))),
+                Some("fp8") => {
+                    fp8 = true;
+                    true
+                }
+                Some(v) => return Err(config(format!("--precision must be bf16, f32 or fp8, got {v:?}"))),
                 None => return Err(config("--precision needs a value".into())),
             };
             if bf16.replace(on).is_some() {
@@ -120,7 +128,7 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
         Command::Help => return Err(config("--device, --precision and --grad-exchange need a command".into())),
         _ => return Err(config("rustgpt-gpu only trains; use rustgpt to generate, tokenize or benchmark".into())),
     }
-    Ok(Invocation { command, devices, bf16, bf16_gradients: exchange.unwrap_or(false) })
+    Ok(Invocation { command, devices, bf16, fp8, bf16_gradients: exchange.unwrap_or(false) })
 }
 
 /// Runs a parsed command, writing progress to `out`.
@@ -222,12 +230,26 @@ impl TrainJob {
         }
         let mut model = DataParallel::new(devices, &self.gpt)?;
         model.set_bf16(inv.bf16.unwrap_or_else(|| devices.iter().all(|d| d.info().compute_capability.0 >= 8)))?;
+        if inv.fp8 {
+            model.set_fp8(true)?;
+            if !model.replicas()[0].uses_fp8() {
+                return Err(Error::Config(
+                    "--precision fp8 needs the bf16 path: head size 64, a dense MLP, vocabulary and MLP width multiples of 8, model and MLP width multiples of 16".into(),
+                ));
+            }
+        }
         model.set_bf16_gradients(inv.bf16_gradients)?;
         let first = &model.replicas()[0];
         writeln!(
             out,
             "products: {}, attention: {}, optimizer: {}{}",
-            if first.bf16() { "bf16 tensor cores" } else { "f32" },
+            if first.uses_fp8() {
+                "FP8 (e4m3, 1 × 64 scales) blocks, bf16 lm_head, weight gradients and attention"
+            } else if first.bf16() {
+                "bf16 tensor cores"
+            } else {
+                "f32"
+            },
             if first.uses_flash() { "fused" } else { "unfused" },
             match self.config.optimizer {
                 OptimizerKind::AdamW => "AdamW".to_string(),

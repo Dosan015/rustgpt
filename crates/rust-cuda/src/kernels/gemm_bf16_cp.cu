@@ -131,6 +131,64 @@ __device__ __forceinline__ void epilogue_cp1(void* C, bool cbf, void* E2, bool e
     }
 }
 
+// The staged epilogue of the cp.async kernels (this one and gemm_fp8.cu): the warp tiles' sums
+// `acc` times `scale` go through shared memory in two halves of 64 rows, then every thread
+// writes four columns with the fused epilogue `ep` (RoPE needs the element half a head away,
+// which the staged row has).
+__device__ __forceinline__ void cp_epilogue(const float (&acc)[4][4][4], float scale, u16* smem, int m0, int n0, int M, int N, void* C,
+                                            int ldc, long long cbase, bool cbf, bool ebf, bool ibf, float beta, int ep,
+                                            const float* __restrict__ e0, const float* __restrict__ e1, void* e2, float p,
+                                            float keep_scale, u64 seed, int rope_t, int rope_half, int rope_cols) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp >> 2, wn = warp & 3;
+    float* out = reinterpret_cast<float*>(smem);
+    const int g = lane >> 2, t = lane & 3;
+    const int esize = cbf ? 2 : 4;
+    const bool vec = (ldc & 3) == 0 && (((unsigned long long)C + cbase * esize) & (4 * esize - 1)) == 0 && aligned16(e0) &&
+                     aligned16(e1) && ((unsigned long long)e2 & 15) == 0;
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+        __syncthreads();
+        if (wm == half) {
+#pragma unroll
+            for (int mi = 0; mi < 4; mi++)
+#pragma unroll
+                for (int h = 0; h < 2; h++)
+#pragma unroll
+                    for (int ni = 0; ni < 4; ni++) {
+                        int row = mi * 16 + g + h * 8, col = wn * 32 + ni * 8 + 2 * t;
+                        *reinterpret_cast<float2*>(&out[row * OUT_ROW + col]) =
+                            make_float2(scale * acc[mi][ni][2 * h], scale * acc[mi][ni][2 * h + 1]);
+                    }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int it = 0; it < 8; it++) {
+            int idx = tid + it * 256, row = idx >> 5, col = (idx & 31) * 4;
+            int gm = m0 + half * 64 + row, gn = n0 + col;
+            if (gm >= M || gn >= N) continue;
+            float4 v = *reinterpret_cast<const float4*>(&out[row * OUT_ROW + col]);
+            long long at = cbase + (long long)gm * ldc + gn;
+            int kind = ep == 4 ? 0 : ep;
+            if (ep == 4 && gn < rope_cols) {  // RoPE: heads lie inside the tile (128 % head size = 0, ops.rs)
+                int j = gn % (2 * rope_half), pos = gm % rope_t;
+                bool first = j < rope_half;
+                float4 pv = *reinterpret_cast<const float4*>(&out[row * OUT_ROW + col + (first ? rope_half : -rope_half)]);
+                const float* cs = e0 + (long long)pos * rope_half + (first ? j : j - rope_half);
+                const float* sn = e1 + (long long)pos * rope_half + (first ? j : j - rope_half);
+                v = make_float4(rope_one(v.x, pv.x, cs[0], sn[0], first), rope_one(v.y, pv.y, cs[1], sn[1], first),
+                                rope_one(v.z, pv.z, cs[2], sn[2], first), rope_one(v.w, pv.w, cs[3], sn[3], first));
+            }
+            if (vec && gn + 3 < N) {
+                epilogue_cp4(C, cbf, e2, ebf, ibf, at, v, beta, kind, e0, e1, p, keep_scale, seed);
+            } else {
+                float w[4] = {v.x, v.y, v.z, v.w};
+                for (int e = 0; e < 4 && gn + e < N; e++) epilogue_cp1(C, cbf, e2, ebf, ibf, at + e, w[e], beta, kind, e0, e1, p, keep_scale, seed);
+            }
+        }
+    }
+}
+
 template <bool TA, bool TB>
 __device__ __forceinline__ void gemm_cp_tile(int M, int N, int K, const u16* __restrict__ A, int lda, const u16* __restrict__ B,
                                              int ldb, void* C, int ldc, long long sa, long long sb, long long sc, float alpha,
@@ -229,52 +287,7 @@ __device__ __forceinline__ void gemm_cp_tile(int M, int N, int K, const u16* __r
     cp_wait<0>();
 
     // Epilogue as gemm_bf16.cu: two halves of 64 rows staged through shared memory.
-    float* out = reinterpret_cast<float*>(smem);
-    const int g = lane >> 2, t = lane & 3;
-    const int esize = cbf ? 2 : 4;
-    const bool vec = (ldc & 3) == 0 && (((unsigned long long)C + cbase * esize) & (4 * esize - 1)) == 0 && aligned16(e0) &&
-                     aligned16(e1) && ((unsigned long long)e2 & 15) == 0;
-#pragma unroll
-    for (int half = 0; half < 2; half++) {
-        __syncthreads();
-        if (wm == half) {
-#pragma unroll
-            for (int mi = 0; mi < 4; mi++)
-#pragma unroll
-                for (int h = 0; h < 2; h++)
-#pragma unroll
-                    for (int ni = 0; ni < 4; ni++) {
-                        int row = mi * 16 + g + h * 8, col = wn * 32 + ni * 8 + 2 * t;
-                        *reinterpret_cast<float2*>(&out[row * OUT_ROW + col]) =
-                            make_float2(alpha * acc[mi][ni][2 * h], alpha * acc[mi][ni][2 * h + 1]);
-                    }
-        }
-        __syncthreads();
-#pragma unroll
-        for (int it = 0; it < 8; it++) {
-            int idx = tid + it * 256, row = idx >> 5, col = (idx & 31) * 4;
-            int gm = m0 + half * 64 + row, gn = n0 + col;
-            if (gm >= M || gn >= N) continue;
-            float4 v = *reinterpret_cast<const float4*>(&out[row * OUT_ROW + col]);
-            long long at = cbase + (long long)gm * ldc + gn;
-            int kind = ep == 4 ? 0 : ep;
-            if (ep == 4 && gn < rope_cols) {  // RoPE: heads lie inside the tile (128 % head size = 0, ops.rs)
-                int j = gn % (2 * rope_half), pos = gm % rope_t;
-                bool first = j < rope_half;
-                float4 pv = *reinterpret_cast<const float4*>(&out[row * OUT_ROW + col + (first ? rope_half : -rope_half)]);
-                const float* cs = e0 + (long long)pos * rope_half + (first ? j : j - rope_half);
-                const float* sn = e1 + (long long)pos * rope_half + (first ? j : j - rope_half);
-                v = make_float4(rope_one(v.x, pv.x, cs[0], sn[0], first), rope_one(v.y, pv.y, cs[1], sn[1], first),
-                                rope_one(v.z, pv.z, cs[2], sn[2], first), rope_one(v.w, pv.w, cs[3], sn[3], first));
-            }
-            if (vec && gn + 3 < N) {
-                epilogue_cp4(C, cbf, e2, ebf, ibf, at, v, beta, kind, e0, e1, p, keep_scale, seed);
-            } else {
-                float w[4] = {v.x, v.y, v.z, v.w};
-                for (int e = 0; e < 4 && gn + e < N; e++) epilogue_cp1(C, cbf, e2, ebf, ibf, at + e, w[e], beta, kind, e0, e1, p, keep_scale, seed);
-            }
-        }
-    }
+    cp_epilogue(acc, alpha, smem, m0, n0, M, N, C, ldc, cbase, cbf, ebf, ibf, beta, ep, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half, rope_cols);
 }
 
 #define GEMM_CP_ENTRY(name, ta, tb)                                                                                             \
@@ -286,6 +299,7 @@ __device__ __forceinline__ void gemm_cp_tile(int M, int N, int K, const u16* __r
                              keep_scale, seed, rope_t, rope_half, rope_cols);                                                    \
     }
 
+#ifndef HELPERS_ONLY
 GEMM_CP_ENTRY(gemm_bf16_cp_nn, false, false)
 GEMM_CP_ENTRY(gemm_bf16_cp_nt, false, true)
 GEMM_CP_ENTRY(gemm_bf16_cp_tn, true, false)
@@ -301,3 +315,4 @@ extern "C" __global__ void to_bf16_block(const float* __restrict__ x, u16* __res
     for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x)
         y[(i / cols) * ld + i % cols] = to_bf16(x[i]);
 }
+#endif
