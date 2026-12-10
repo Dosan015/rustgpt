@@ -145,7 +145,7 @@ fn contexts_are_cut_to_the_window_and_unknown_characters_dropped() {
 
 #[test]
 fn the_cpu_scorer_gives_the_model_log_probabilities_for_any_batch() {
-    let config = GptConfig { vocab_size: 11, block_size: 12, n_layer: 2, n_head: 2, n_embd: 16, dropout: 0.3, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 5 };
+    let config = GptConfig { vocab_size: 11, block_size: 12, n_layer: 2, n_head: 2, n_embd: 16, dropout: 0.3, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 5, moe: None };
     let gpt = Gpt::<f32>::new(config).unwrap();
     let mut scorer = GptScorer::new(&gpt); // also turns dropout off
     assert_eq!(scorer.window(), 12);

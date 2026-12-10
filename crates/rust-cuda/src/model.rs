@@ -195,12 +195,15 @@ impl GpuModel {
     /// Copies `gpt` (a Llama, pre-norm model) to `device` and compiles the kernels.
     ///
     /// # Errors
-    /// `Error::Config` if `gpt` is not a pre-norm Llama or its parameters do not have the
+    /// `Error::Config` if `gpt` is not a dense pre-norm Llama or its parameters do not have the
     /// expected shapes; the errors of [`Ops::new`] and of uploads.
     pub fn new(device: &Device, gpt: &Gpt<f32>) -> Result<Self> {
         let config = gpt.config().clone();
         if config.arch != Architecture::Llama || config.norm != NormPosition::Pre {
             return Err(Error::Config("the GPU model supports the pre-norm Llama architecture only (--arch llama)".into()));
+        }
+        if config.moe.is_some() {
+            return Err(Error::Config("a mixture of experts trains on the CPU only for now (rustgpt train; the GPU follows in stage A3.2)".into()));
         }
         let (v, d, f, l) = (config.vocab_size, config.n_embd, config.ffn_hidden(), config.n_layer);
         let mut expected = vec![vec![v, d]];

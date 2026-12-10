@@ -10,7 +10,8 @@ use rust_gpt::cli::{parse, run, Command};
 use rust_gpt::dataset::TokenDataset;
 use rust_gpt::model::{Gpt, GptConfig};
 use rust_gpt::tokenizer::{AnyTokenizer, CharTokenizer};
-use rust_gpt::trainer::{train, train_resumable, StepLog, TrainConfig, TrainState};
+use rust_gpt::trainer::{train, train_resumable, OptimizerKind, StepLog, TrainConfig, TrainState};
+use rust_grad::optim::OptimizerState;
 use rust_gpt::Error;
 use rust_math::{Float, RngState};
 
@@ -90,6 +91,9 @@ fn resumed_runs_are_bit_identical() {
     check_exact::<f32>("f32", &config());
     check_exact::<f64>("f64", &TrainConfig { grad_clip: None, ..config() });
     check_exact::<f32>("accum", &TrainConfig { batch_size: 2, grad_accum: 3, ..config() });
+    let muon = OptimizerKind::Muon { momentum: 0.9 };
+    check_exact::<f32>("muon", &TrainConfig { optimizer: muon, ..config() });
+    check_exact::<f64>("muon64", &TrainConfig { optimizer: muon, grad_clip: None, ..config() });
 }
 
 /// FNV-1a, written independently of the crate's.
@@ -98,32 +102,86 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 #[test]
-fn version_1_states_load_without_accumulation() {
+fn older_versions_load_with_defaults() {
     let dir = temp_dir("v1");
     interrupted::<f32>(&dir, &config());
     let path = dir.join("train_state.bin");
-    let v2 = std::fs::read(&path).unwrap();
-    assert_eq!(&v2[4..8], &2u32.to_le_bytes());
+    let v3 = std::fs::read(&path).unwrap();
+    assert_eq!(&v3[4..8], &3u32.to_le_bytes());
     // skip magic, version, dtype and three length-prefixed blobs, then 6 sizes: the 7th u64
-    // is the accumulation that version 1 lacks
+    // is the accumulation that version 1 lacks; after it come the seed and four f64, then
+    // the optimiser byte and the Muon momentum that versions 1 and 2 lack
     let mut at = 9;
     for _ in 0..3 {
-        at += 8 + u64::from_le_bytes(v2[at..at + 8].try_into().unwrap()) as usize;
+        at += 8 + u64::from_le_bytes(v3[at..at + 8].try_into().unwrap()) as usize;
     }
     at += 6 * 8;
-    assert_eq!(&v2[at..at + 8], &1u64.to_le_bytes());
-    let mut v1 = [&v2[..at], &v2[at + 8..v2.len() - 8]].concat();
-    v1[4..8].copy_from_slice(&1u32.to_le_bytes());
-    let sum = fnv(&v1);
-    v1.extend_from_slice(&sum.to_le_bytes());
-    std::fs::write(&path, &v1).unwrap();
-    let run = load_training::<f32>(&dir).unwrap();
-    assert_eq!((run.config, run.state.step), (config(), 5));
+    assert_eq!(&v3[at..at + 8], &1u64.to_le_bytes());
+    let opt = at + 6 * 8;
+    assert_eq!(&v3[opt..opt + 9], &[0; 9], "AdamW, momentum 0");
+    let with_sum = |version: u32, mut body: Vec<u8>| {
+        body[4..8].copy_from_slice(&version.to_le_bytes());
+        let sum = fnv(&body);
+        body.extend_from_slice(&sum.to_le_bytes());
+        body
+    };
+    let v2 = with_sum(2, [&v3[..opt], &v3[opt + 9..v3.len() - 8]].concat());
+    let v1 = with_sum(1, [&v3[..at], &v3[at + 8..opt], &v3[opt + 9..v3.len() - 8]].concat());
+    for old in [v2, v1] {
+        std::fs::write(&path, &old).unwrap();
+        let run = load_training::<f32>(&dir).unwrap();
+        assert_eq!((run.config, run.state.step), (config(), 5));
+        assert!(matches!(run.state.optimizer, OptimizerState::AdamW(_)));
+    }
     // a version from the future is refused
-    let mut v3 = v2.clone();
-    v3[4..8].copy_from_slice(&3u32.to_le_bytes());
-    std::fs::write(&path, &v3).unwrap();
+    let mut v4 = v3.clone();
+    v4[4..8].copy_from_slice(&4u32.to_le_bytes());
+    std::fs::write(&path, &v4).unwrap();
     assert!(matches!(load_training::<f32>(&dir), Err(Error::Format(_))));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn muon_states_are_validated() {
+    let dir = temp_dir("muon");
+    let c = TrainConfig { optimizer: OptimizerKind::Muon { momentum: 0.95 }, ..config() };
+    interrupted::<f32>(&dir, &c);
+    let run = load_training::<f32>(&dir).unwrap();
+    assert_eq!(run.config, c);
+    let OptimizerState::Muon(state) = &run.state.optimizer else { panic!("a Muon state") };
+    // the block matrices have momentum buffers, everything else AdamW moments
+    let buffers = state.momentum.iter().filter(|b| b.is_some()).count();
+    assert_eq!(buffers, 2 * 6, "q, k, v, proj, fc, fc_proj per layer");
+    assert!(state.momentum.iter().zip(&state.moments).all(|(b, m)| b.is_some() != m.is_some()));
+    // an AdamW run cannot continue from it, nor a Muon run from an AdamW state
+    let (tr, _) = sets();
+    let adamw = train_resumable(&run.gpt, &tr, None, &config(), Some(run.state.clone()), |_| {}, |_| Ok(()));
+    assert!(matches!(adamw, Err(Error::Config(_))));
+    interrupted::<f32>(&dir, &config());
+    let plain = load_training::<f32>(&dir).unwrap();
+    assert!(matches!(train_resumable(&plain.gpt, &tr, None, &c, Some(plain.state), |_| {}, |_| Ok(())), Err(Error::Config(_))));
+    // a bad optimiser byte or momentum is a format or configuration error
+    save_training(&dir, &run.gpt, &tokenizer(), &c, print(), &run.state).unwrap();
+    let path = dir.join("train_state.bin");
+    let good = std::fs::read(&path).unwrap();
+    let mut at = 9;
+    for _ in 0..3 {
+        at += 8 + u64::from_le_bytes(good[at..at + 8].try_into().unwrap()) as usize;
+    }
+    let opt = at + 12 * 8;
+    assert_eq!(good[opt], 1);
+    let resealed = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut body = good[..good.len() - 8].to_vec();
+        edit(&mut body);
+        let sum = fnv(&body);
+        body.extend_from_slice(&sum.to_le_bytes());
+        std::fs::write(&path, &body).unwrap();
+        load_training::<f32>(&dir)
+    };
+    assert!(matches!(resealed(&|b| b[opt] = 7), Err(Error::Format(_))));
+    assert!(matches!(resealed(&|b| b[opt + 1..opt + 9].copy_from_slice(&1.5f64.to_le_bytes())), Err(Error::Config(_))));
+    // AdamW runs never hold Muon buffers
+    assert!(matches!(resealed(&|b| b[opt] = 0), Err(Error::Format(_))));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -143,7 +201,8 @@ fn train_state_is_validated() {
     let stuck = TrainState { rng: RngState { words: [0; 4], spare_normal: None }, ..run.state.clone() };
     assert!(matches!(go(stuck), Err(Error::Math(_))));
     let mut opt = run.state.clone();
-    opt.optimizer.moments.pop();
+    let OptimizerState::AdamW(adamw) = &mut opt.optimizer else { panic!("an AdamW state") };
+    adamw.moments.pop();
     assert!(matches!(go(opt), Err(Error::Math(_))));
     assert_eq!(weights_to_bytes(&run.gpt), before);
     assert!(matches!(TrainConfig { save_interval: Some(0), ..c }.validate(), Err(Error::Config(_))));

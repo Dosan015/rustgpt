@@ -21,36 +21,40 @@
 //! atomic rename publishes a consistent state). [`save`] removes it: the run is complete.
 //!
 //! ```text
-//! magic "RGTS" | version u32 = 2 | dtype u8
+//! magic "RGTS" | version u32 = 3 | dtype u8
 //! config.json, vocab.json, weights.bin   (u64 length + bytes, each)
 //! TrainConfig | data length, fingerprint u64 | step u64 | batch RNG
-//! dropout RNG count u32, RNGs | AdamW steps u32
-//! per parameter: present u8 | m elements | v elements
+//! dropout RNG count u32, RNGs | optimiser steps u32
+//! per parameter: kind u8 | buffers
 //! FNV-1a u64 checksum of everything above
 //! ```
 //!
 //! `TrainConfig` is steps, batch size, warm-up, evaluation interval and batches, save
 //! interval (0 = none), then in version 2 the gradient accumulation, then the seed (u64 each)
-//! and the learning rates, weight decay and clipping (f64 bits). Version 1 files (before
-//! gradient accumulation) load with `grad_accum = 1`.
+//! and the learning rates, weight decay and clipping (f64 bits), then in version 3 the
+//! optimiser (u8: 0 = AdamW, 1 = Muon) and the Muon momentum (f64 bits, 0 for AdamW).
+//! A parameter's kind is 0 (no state yet), 1 (AdamW: m elements, v elements) or, in
+//! version 3 Muon runs, 2 (the Muon momentum buffer's elements).
+//! Version 1 files (before gradient accumulation) load with `grad_accum = 1`, versions 1
+//! and 2 with AdamW.
 
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
 use rust_grad::nn::Module;
-use rust_grad::optim::AdamWState;
+use rust_grad::optim::{AdamWState, MuonState, OptimizerState};
 use rust_math::{DType, Float, RngState, Tensor};
 
 use crate::model::{Gpt, GptConfig};
 use crate::tokenizer::AnyTokenizer;
-use crate::trainer::{TrainConfig, TrainState};
+use crate::trainer::{OptimizerKind, TrainConfig, TrainState};
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 4] = b"RGPT";
 const VERSION: u32 = 1;
 const STATE_MAGIC: &[u8; 4] = b"RGTS";
-const STATE_VERSION: u32 = 2;
+const STATE_VERSION: u32 = 3;
 const STATE_FILE: &str = "train_state.bin";
 
 /// Serialises all parameters of `gpt` into the `weights.bin` format.
@@ -96,6 +100,10 @@ impl<'a> Reader<'a> {
         let (head, rest) = self.bytes.split_at(n);
         self.bytes = rest;
         Ok(head)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
     }
 
     fn u32(&mut self) -> Result<u32> {
@@ -333,6 +341,12 @@ pub fn save_training<T: Float>(
     for x in [config.learning_rate, config.min_learning_rate, config.weight_decay, config.grad_clip.unwrap_or(0.0)] {
         put_u64(&mut out, x.to_bits());
     }
+    let (kind, momentum) = match config.optimizer {
+        OptimizerKind::AdamW => (0, 0.0),
+        OptimizerKind::Muon { momentum } => (1, momentum),
+    };
+    out.push(kind);
+    put_u64(&mut out, f64::to_bits(momentum));
     put_u64(&mut out, data.len);
     put_u64(&mut out, data.hash);
     put_u64(&mut out, state.step as u64);
@@ -341,12 +355,26 @@ pub fn save_training<T: Float>(
     for s in &state.dropout {
         put_rng(&mut out, s);
     }
-    out.extend_from_slice(&(state.optimizer.steps as u32).to_le_bytes());
-    for moments in &state.optimizer.moments {
+    out.extend_from_slice(&(state.optimizer.steps() as u32).to_le_bytes());
+    let put_moments = |out: &mut Vec<u8>, moments: &Option<(Tensor<T>, Tensor<T>)>| {
         out.push(u8::from(moments.is_some()));
         if let Some((m, v)) = moments {
-            put_elements(&mut out, m);
-            put_elements(&mut out, v);
+            put_elements(out, m);
+            put_elements(out, v);
+        }
+    };
+    match &state.optimizer {
+        OptimizerState::AdamW(s) => s.moments.iter().for_each(|m| put_moments(&mut out, m)),
+        OptimizerState::Muon(s) => {
+            for (buffer, moments) in s.momentum.iter().zip(&s.moments) {
+                match buffer {
+                    Some(b) => {
+                        out.push(2);
+                        put_elements(&mut out, b);
+                    }
+                    None => put_moments(&mut out, moments),
+                }
+            }
         }
     }
     let sum = fnv1a(FNV_OFFSET, &out);
@@ -390,7 +418,7 @@ pub fn load_training<T: Float>(dir: impl AsRef<Path>) -> Result<TrainingRun<T>> 
     let (steps, batch_size, warmup_steps, eval_interval, eval_batches) = (size()?, size()?, size()?, size()?, size()?);
     let save_interval = Some(size()?).filter(|&n| n > 0);
     let grad_accum = if version >= 2 { size()? } else { 1 };
-    let config = TrainConfig {
+    let mut config = TrainConfig {
         steps,
         batch_size,
         grad_accum,
@@ -403,29 +431,48 @@ pub fn load_training<T: Float>(dir: impl AsRef<Path>) -> Result<TrainingRun<T>> 
         min_learning_rate: r.f64()?,
         weight_decay: r.f64()?,
         grad_clip: Some(r.f64()?).filter(|&c| c != 0.0),
+        optimizer: OptimizerKind::AdamW,
     };
+    if version >= 3 {
+        let (kind, momentum) = (r.u8()?, r.f64()?);
+        config.optimizer = match kind {
+            0 => OptimizerKind::AdamW,
+            1 => OptimizerKind::Muon { momentum },
+            k => return Err(Error::Format(format!("unknown optimiser {k} in train_state.bin"))),
+        };
+    }
     config.validate()?;
     let data = DataFingerprint { len: r.u64()?, hash: r.u64()? };
     let step = r.u64()? as usize;
     let rng = r.rng()?;
     let dropout = (0..r.u32()?).map(|_| r.rng()).collect::<Result<Vec<_>>>()?;
     let opt_steps = r.u32()? as i32;
-    let mut moments = Vec::new();
+    let muon = matches!(config.optimizer, OptimizerKind::Muon { .. });
+    let (mut momentum, mut moments) = (Vec::new(), Vec::new());
     for p in gpt.parameters() {
-        if !r.flag()? {
-            moments.push(None);
-            continue;
-        }
         let dims = p.shape().dims();
         let n = dims.iter().product();
-        let m = Tensor::new(dims.clone(), r.elements(n, f64_file)?)?;
-        let v = Tensor::new(dims, r.elements(n, f64_file)?)?;
-        moments.push(Some((m, v)));
+        let (buffer, pair) = match r.u8()? {
+            0 => (None, None),
+            1 => {
+                let m = Tensor::new(dims.clone(), r.elements(n, f64_file)?)?;
+                let v = Tensor::new(dims, r.elements(n, f64_file)?)?;
+                (None, Some((m, v)))
+            }
+            2 if muon => (Some(Tensor::new(dims, r.elements(n, f64_file)?)?), None),
+            k => return Err(Error::Format(format!("bad optimiser state kind {k} in train_state.bin"))),
+        };
+        momentum.push(buffer);
+        moments.push(pair);
     }
     if !r.bytes.is_empty() {
         return Err(Error::Format(format!("{} unexpected trailing bytes", r.bytes.len())));
     }
-    let optimizer = AdamWState { steps: opt_steps, moments };
+    let optimizer = if muon {
+        OptimizerState::Muon(MuonState { steps: opt_steps, momentum, moments })
+    } else {
+        OptimizerState::AdamW(AdamWState { steps: opt_steps, moments })
+    };
     Ok(TrainingRun { gpt, tokenizer, config, data, state: TrainState { step, rng, optimizer, dropout } })
 }
 

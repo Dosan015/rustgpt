@@ -11,7 +11,7 @@ use rust_gpt::cli::{Command, ResumeArgs, TrainArgs};
 use rust_gpt::dataset::{load_corpus, TokenDataset};
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
 use rust_gpt::tokenizer::{AnyTokenizer, Tokenizer};
-use rust_gpt::trainer::{TrainConfig, TrainState};
+use rust_gpt::trainer::{OptimizerKind, TrainConfig, TrainState};
 use rust_grad::nn::Module;
 
 use crate::train::train_data_parallel;
@@ -106,6 +106,9 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
     match &command {
         Command::Train(a) if a.model.arch != Architecture::Llama || a.model.norm != NormPosition::Pre => {
             return Err(config("the GPU trains the pre-norm Llama architecture only: add --arch llama".into()));
+        }
+        Command::Train(a) if a.model.moe.is_some() => {
+            return Err(config("a mixture of experts trains on the CPU only for now (rustgpt train; stage A3.2 brings it to the GPU)".into()));
         }
         Command::Train(a) if !a.train.grad_accum.is_multiple_of(devices.len()) => {
             return Err(config(format!(
@@ -226,9 +229,13 @@ impl TrainJob {
         let first = &model.replicas()[0];
         writeln!(
             out,
-            "products: {}, attention: {}{}",
+            "products: {}, attention: {}, optimizer: {}{}",
             if first.bf16() { "bf16 tensor cores" } else { "f32" },
             if first.uses_flash() { "fused" } else { "unfused" },
+            match self.config.optimizer {
+                OptimizerKind::AdamW => "AdamW".to_string(),
+                OptimizerKind::Muon { momentum } => format!("Muon (momentum {momentum}, f32 Newton–Schulz)"),
+            },
             match (devices.len() > 1, model.bf16_gradients()) {
                 (false, _) => "",
                 (true, true) => ", gradients between GPUs: bf16",

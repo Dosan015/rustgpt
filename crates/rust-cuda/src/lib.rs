@@ -74,6 +74,7 @@ mod device;
 #[allow(unsafe_code)]
 mod driver;
 mod error;
+pub mod fp8;
 mod kernel;
 mod model;
 mod ops;
@@ -90,4 +91,5 @@ pub use error::{Error, Result};
 pub use kernel::{Kernel, KernelArg, LaunchConfig, Module};
 pub use model::GpuModel;
 pub use parallel::{DataParallel, MicroBatch};
-pub use ops::{Activation, AdamWStep, Epilogue, Gemm, Input, Ops, Output, RmsBackward, RopeTables, Tokens, FLASH_HEAD_DIM};
+pub use fp8::Fp8Format;
+pub use ops::{Activation, AdamWStep, Epilogue, Fp8Operand, Gemm, Input, Ops, Output, RmsBackward, RopeTables, Tokens, FLASH_HEAD_DIM, FP8_SCALE_LEN};

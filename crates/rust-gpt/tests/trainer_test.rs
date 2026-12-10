@@ -1,6 +1,7 @@
 use rust_gpt::dataset::TokenDataset;
-use rust_gpt::model::{Gpt, GptConfig};
-use rust_gpt::trainer::{evaluate, train, TrainConfig};
+use rust_gpt::model::{Architecture, Gpt, GptConfig};
+use rust_gpt::trainer::{evaluate, orthogonal_parameters, train, OptimizerKind, TrainConfig};
+use rust_grad::nn::Module;
 use rust_gpt::Error;
 use rust_math::Rng;
 
@@ -33,6 +34,8 @@ fn config_validation() {
         TrainConfig { min_learning_rate: 1.0, learning_rate: 0.1, ..ok.clone() },
         TrainConfig { weight_decay: f64::NAN, ..ok.clone() },
         TrainConfig { grad_clip: Some(0.0), ..ok.clone() },
+        TrainConfig { optimizer: OptimizerKind::Muon { momentum: 1.0 }, ..ok.clone() },
+        TrainConfig { optimizer: OptimizerKind::Muon { momentum: f64::NAN }, ..ok.clone() },
     ] {
         assert!(matches!(bad.validate(), Err(Error::Config(_))), "{bad:?}");
     }
@@ -112,4 +115,48 @@ fn gradient_accumulation_matches_one_large_batch() {
     // and it is not a no-op: a single batch of 2 trains differently
     let (_, w_small) = run(&TrainConfig { batch_size: 2, ..config });
     assert!(w_small.iter().zip(&w_big).any(|(a, b)| (a - b).abs() > 1e-6));
+}
+
+#[test]
+fn muon_orthogonalises_the_block_matrices() {
+    for (arch, embeddings) in [(Architecture::Gpt2, 2), (Architecture::Llama, 1)] {
+        let config = GptConfig { arch, ..GptConfig::tiny(7, 8) };
+        let gpt = Gpt::<f32>::new(config.clone()).unwrap();
+        let shapes: Vec<Vec<usize>> = gpt.parameters().iter().map(|p| p.shape().dims()).collect();
+        let mask = orthogonal_parameters(&config, &shapes);
+        // embeddings and lm_head (the last matrix) stay with AdamW
+        assert!(mask[..embeddings].iter().all(|&m| !m), "{arch:?}");
+        let last = shapes.iter().rposition(|s| s.len() == 2).unwrap();
+        assert!(!mask[last]);
+        assert_eq!(shapes[last], [32, 7], "lm_head");
+        let picked: Vec<&Vec<usize>> = shapes.iter().zip(&mask).filter(|(_, m)| **m).map(|(s, _)| s).collect();
+        // per layer: q, k, v, the attention projection and two (GPT-2) or three (SwiGLU) MLP matrices
+        let per_layer = if arch == Architecture::Gpt2 { 6 } else { 7 };
+        assert_eq!(picked.len(), 2 * per_layer, "{arch:?}");
+        assert!(picked.iter().all(|s| s.len() == 2));
+    }
+}
+
+#[test]
+fn muon_training_reduces_loss() {
+    let data = TokenDataset::new((0..400).map(|i| i % 7).collect());
+    let (tr, val) = data.split(0.8).unwrap();
+    for arch in [Architecture::Gpt2, Architecture::Llama] {
+        let gpt = Gpt::<f32>::new(GptConfig { arch, ..GptConfig::tiny(7, 8) }).unwrap();
+        let config = TrainConfig {
+            steps: 60,
+            batch_size: 8,
+            learning_rate: 1e-2,
+            min_learning_rate: 1e-3,
+            warmup_steps: 5,
+            eval_interval: 60,
+            eval_batches: 2,
+            optimizer: OptimizerKind::Muon { momentum: 0.95 },
+            ..TrainConfig::default()
+        };
+        let logs = train(&gpt, &tr, Some(&val), &config, |_| {}).unwrap();
+        let (first, last) = (logs[0].train_loss, logs[59].train_loss);
+        assert!(last < first / 4.0, "{arch:?}: loss {first} → {last}");
+        assert!(logs[59].val_loss.unwrap() < 0.5, "{arch:?}");
+    }
 }

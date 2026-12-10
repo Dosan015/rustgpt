@@ -1,0 +1,337 @@
+//! Mixture of experts (stage A3.1, SPEC §5e): the layer against an independent dense
+//! reference, the model's causality and parameter gradients, the decoder and KV cache,
+//! configuration files, checkpoints, the command line and training.
+
+use rust_grad::nn::Module;
+use rust_grad::Var;
+use rust_gpt::checkpoint::{load, load_weights_from_bytes, save, weights_to_bytes};
+use rust_gpt::cli::{parse, Command};
+use rust_gpt::dataset::TokenDataset;
+use rust_gpt::inference::Decoder;
+use rust_gpt::model::{Architecture, Gpt, GptConfig, KvCache, MoeConfig, NormPosition};
+use rust_gpt::tokenizer::{AnyTokenizer, CharTokenizer};
+use rust_gpt::trainer::{orthogonal_parameters, train, train_resumable, OptimizerKind, TrainConfig, TrainState};
+use rust_gpt::transformer::{top_k, MixtureOfExperts};
+use rust_gpt::Error;
+use rust_math::{Rng, Tensor};
+
+fn moe(experts: usize, top_k: usize, hidden: usize, aux_weight: f64) -> MoeConfig {
+    MoeConfig { experts, top_k, hidden, aux_weight }
+}
+
+/// A small Llama with 4 experts, 2 per token.
+fn config() -> GptConfig {
+    GptConfig {
+        vocab_size: 9,
+        block_size: 8,
+        n_layer: 2,
+        n_head: 2,
+        n_embd: 8,
+        dropout: 0.0,
+        norm: NormPosition::Pre,
+        arch: Architecture::Llama,
+        seed: 5,
+        moe: Some(moe(4, 2, 12, 0.01)),
+    }
+}
+
+#[test]
+fn configuration_is_validated_and_stored() {
+    assert!(config().validate().is_ok());
+    let bad = [
+        GptConfig { arch: Architecture::Gpt2, ..config() },
+        GptConfig { moe: Some(moe(1, 1, 12, 0.01)), ..config() },
+        GptConfig { moe: Some(moe(4, 0, 12, 0.01)), ..config() },
+        GptConfig { moe: Some(moe(4, 5, 12, 0.01)), ..config() },
+        GptConfig { moe: Some(moe(4, 2, 0, 0.01)), ..config() },
+        GptConfig { moe: Some(moe(4, 2, 12, -1.0)), ..config() },
+        GptConfig { moe: Some(moe(4, 2, 12, f64::NAN)), ..config() },
+    ];
+    for c in bad {
+        assert!(matches!(c.validate(), Err(Error::Config(_))), "{:?}", c.moe);
+        assert!(Gpt::<f32>::new(c).is_err());
+    }
+    // config.json round trip; dense files have no "moe" and read as dense
+    let c = config();
+    let json = c.to_json().unwrap();
+    assert!(json.contains("\"moe\""));
+    assert_eq!(GptConfig::from_json(&json).unwrap(), c);
+    let dense = GptConfig { moe: None, ..config() };
+    let text = dense.to_json().unwrap();
+    assert!(!text.contains("moe"));
+    assert_eq!(GptConfig::from_json(&text).unwrap(), dense);
+    let broken = json.replace("\"top_k\":2", "\"top_k\":\"two\"");
+    assert!(matches!(GptConfig::from_json(&broken), Err(Error::Format(_))));
+    // the default width gives a token the dense MLP's compute
+    let m = MoeConfig::for_model(&GptConfig { moe: None, ..config() }, 8, 2);
+    assert_eq!((m.experts, m.top_k, m.hidden, m.aux_weight), (8, 2, 32, 0.01)); // ffn 32 / 2 = 16 → 32
+}
+
+#[test]
+fn top_k_is_largest_first_with_low_index_ties() {
+    assert_eq!(top_k(&[0.1, 0.4, 0.2, 0.3], 2), [1, 3]);
+    assert_eq!(top_k(&[0.25f32, 0.25, 0.25, 0.25], 3), [0, 1, 2]);
+    assert_eq!(top_k(&[0.5, 0.2, 0.5], 1), [0]);
+}
+
+/// The layer on rows `x` computed densely in f64 from its parameters (router, then gate, up,
+/// proj per expert): every expert on every row, weighted by renormalised top-k
+/// probabilities, and the load-balancing loss.
+fn dense_reference(layer: &MixtureOfExperts<f64>, x: &[f64], d: usize, m: MoeConfig) -> (Vec<f64>, f64) {
+    let p = layer.parameters();
+    let val = |i: usize| p[i].value().as_slice().to_vec();
+    let router = val(0);
+    let n = x.len() / d;
+    let matvec = |w: &[f64], row: &[f64], cols: usize| -> Vec<f64> {
+        (0..cols).map(|j| row.iter().enumerate().map(|(i, &v)| v * w[i * cols + j]).sum()).collect()
+    };
+    let (mut out, mut share, mut mean) = (vec![0.0; n * d], vec![0.0; m.experts], vec![0.0; m.experts]);
+    for r in 0..n {
+        let row = &x[r * d..(r + 1) * d];
+        let logits = matvec(&router, row, m.experts);
+        let max = logits.iter().cloned().fold(f64::MIN, f64::max);
+        let z: f64 = logits.iter().map(|l| (l - max).exp()).sum();
+        let probs: Vec<f64> = logits.iter().map(|l| (l - max).exp() / z).collect();
+        let chosen = top_k(&probs, m.top_k);
+        let denom: f64 = chosen.iter().map(|&e| probs[e]).sum();
+        for (e, &pe) in probs.iter().enumerate() {
+            mean[e] += pe / n as f64;
+        }
+        for &e in &chosen {
+            share[e] += 1.0 / (n * m.top_k) as f64;
+            let (gate, up, proj) = (val(1 + 3 * e), val(2 + 3 * e), val(3 + 3 * e));
+            let g = matvec(&gate, row, m.hidden);
+            let u = matvec(&up, row, m.hidden);
+            let h: Vec<f64> = g.iter().zip(&u).map(|(&g, &u)| g / (1.0 + (-g).exp()) * u).collect();
+            let y = matvec(&proj, &h, d);
+            for (o, yv) in out[r * d..(r + 1) * d].iter_mut().zip(y) {
+                *o += probs[e] / denom * yv;
+            }
+        }
+    }
+    let aux = m.aux_weight * m.experts as f64 * share.iter().zip(&mean).map(|(f, p)| f * p).sum::<f64>();
+    (out, aux)
+}
+
+#[test]
+fn layer_matches_a_dense_reference() {
+    for (experts, k) in [(4, 2), (4, 1), (3, 3), (6, 2)] {
+        let m = moe(experts, k, 10, 0.05);
+        let c = GptConfig { moe: Some(m), ..config() };
+        let layer = MixtureOfExperts::<f64>::new(&c, &mut Rng::new(experts as u64)).unwrap();
+        let mut rng = Rng::new(9);
+        let x: Vec<f64> = (0..3 * 5 * 8).map(|_| rng.uniform(-2.0, 2.0).unwrap()).collect();
+        let xv = Var::param(Tensor::new([3, 5, 8], x.clone()).unwrap());
+        let y = layer.forward(&xv).unwrap();
+        assert_eq!(y.shape().dims(), [3, 5, 8]);
+        let (want, aux) = dense_reference(&layer, &x, 8, m);
+        for (a, b) in y.value().iter().zip(&want) {
+            assert!((a - b).abs() < 1e-12, "{experts}/{k}: {a} vs {b}");
+        }
+        assert_eq!(layer.load().iter().sum::<usize>(), 15 * k);
+        let got = layer.take_aux().expect("training mode records the loss").item().unwrap();
+        assert!((got - aux).abs() < 1e-12, "aux {got} vs {aux}");
+        assert!(layer.take_aux().is_none(), "taken");
+        // evaluation mode records nothing
+        layer.set_training(false);
+        layer.forward(&xv).unwrap();
+        assert!(layer.take_aux().is_none());
+    }
+    // a wrong width is an error
+    let layer = MixtureOfExperts::<f64>::new(&config(), &mut Rng::new(1)).unwrap();
+    assert!(layer.forward(&Var::constant(Tensor::zeros([2, 7]).unwrap())).is_err());
+    assert!(MixtureOfExperts::<f64>::new(&GptConfig { moe: None, ..config() }, &mut Rng::new(1)).is_err());
+}
+
+#[test]
+fn parameters_count_and_muon_takes_the_expert_matrices() {
+    let c = config();
+    let gpt = Gpt::<f32>::new(c.clone()).unwrap();
+    let (d, v, e, h) = (8, 9, 4, 12);
+    // per layer: 2 norms, q k v o, router, e × (gate, up, proj)
+    let per_layer = 2 * d + 4 * d * d + d * e + e * 3 * d * h;
+    let total: usize = gpt.parameters().iter().map(|p| p.value().len()).sum();
+    assert_eq!(total, v * d + 2 * per_layer + d + d * v);
+    let shapes: Vec<Vec<usize>> = gpt.parameters().iter().map(|p| p.shape().dims()).collect();
+    let picked = orthogonal_parameters(&c, &shapes).iter().filter(|&&m| m).count();
+    assert_eq!(picked, 2 * (4 + 1 + 3 * e));
+}
+
+#[test]
+fn moe_models_are_causal_and_batches_independent() {
+    let gpt = Gpt::<f64>::new(config()).unwrap();
+    let x = gpt.forward(&[1, 2, 3, 4, 5], 1).unwrap().value().clone();
+    let y = gpt.forward(&[1, 2, 3, 6, 0], 1).unwrap().value().clone();
+    for pos in 0..5 {
+        let same = x.as_slice()[pos * 9..(pos + 1) * 9].iter().zip(&y.as_slice()[pos * 9..(pos + 1) * 9]).all(|(a, b)| (a - b).abs() < 1e-12);
+        assert_eq!(same, pos < 3, "position {pos}");
+    }
+    let both = gpt.forward(&[1, 2, 3, 4, 5, 1, 2, 3, 6, 0], 2).unwrap().value().clone();
+    for (a, b) in both.as_slice().iter().zip(x.as_slice().iter().chain(y.as_slice())) {
+        assert!((a - b).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn parameter_gradients_include_the_balancing_loss() {
+    let gpt = Gpt::<f64>::new(GptConfig { moe: Some(moe(4, 2, 12, 0.5)), ..config() }).unwrap();
+    let (ids, targets) = ([1, 2, 3, 4, 5, 6], [2, 3, 4, 5, 6, 0]);
+    let total = |gpt: &Gpt<f64>| {
+        let loss = gpt.loss(&ids, &targets, 2).unwrap();
+        loss.add(&gpt.aux_loss().unwrap().expect("aux loss")).unwrap()
+    };
+    total(&gpt).backward().unwrap();
+    let eps = 1e-6;
+    let mut worst = 0.0f64;
+    for p in gpt.parameters() {
+        let grad = p.grad().expect("every parameter gets a gradient");
+        let base = p.value().clone();
+        let n = base.len();
+        for j in [0, n / 3, n / 2, n - 1] {
+            let at = |delta: f64| {
+                let mut data = base.as_slice().to_vec();
+                data[j] += delta;
+                p.set_value(Tensor::new(base.shape().clone(), data).unwrap()).unwrap();
+                total(&gpt).item().unwrap()
+            };
+            let numeric = (at(eps) - at(-eps)) / (2.0 * eps);
+            let analytic = grad.as_slice()[j];
+            worst = worst.max((analytic - numeric).abs() / 1f64.max(analytic.abs()).max(numeric.abs()));
+        }
+        p.set_value(base).unwrap();
+    }
+    assert!(worst < 1e-5, "worst gradient error {worst}");
+    // evaluation mode: no balancing loss
+    gpt.set_training(false);
+    gpt.loss(&ids, &targets, 2).unwrap();
+    assert!(gpt.aux_loss().unwrap().is_none());
+}
+
+#[test]
+fn decoder_and_kv_cache_match_the_full_forward() {
+    for m in [moe(4, 2, 12, 0.01), moe(3, 1, 8, 0.0), moe(5, 5, 4, 0.01)] {
+        let gpt = Gpt::<f64>::new(GptConfig { moe: Some(m), ..config() }).unwrap();
+        let ids = [3, 1, 4, 1, 5, 0, 2, 6];
+        let full = gpt.forward(&ids, 1).unwrap().value().clone();
+        let mut dec = Decoder::new(&gpt);
+        for (pos, &id) in ids.iter().enumerate() {
+            let logits = dec.feed(id).unwrap().to_vec();
+            for (a, b) in logits.iter().zip(&full.as_slice()[pos * 9..(pos + 1) * 9]) {
+                assert!((a - b).abs() < 1e-12, "{m:?} pos {pos}: {a} vs {b}");
+            }
+        }
+        let mut cache = KvCache::new(gpt.config());
+        let mut start = 0;
+        for len in [3, 4, 1] {
+            let out = gpt.forward_cached(&ids[start..start + len], 1, &mut cache).unwrap();
+            for (a, b) in out.value().iter().zip(&full.as_slice()[start * 9..(start + len) * 9]) {
+                assert!((a - b).abs() < 1e-10);
+            }
+            start += len;
+        }
+    }
+    let gpt = Gpt::<f32>::new(GptConfig { n_embd: 32, ..config() }).unwrap();
+    let full = gpt.forward(&[1, 2, 3, 4, 5], 1).unwrap().value().clone();
+    let last = Decoder::new(&gpt).feed_all(&[1, 2, 3, 4, 5]).unwrap().to_vec();
+    for (a, b) in last.iter().zip(&full.as_slice()[4 * 9..]) {
+        assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+    }
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("rustgpt-moe-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+#[test]
+fn checkpoints_keep_the_experts() {
+    let gpt = Gpt::<f32>::new(config()).unwrap();
+    let tokenizer = AnyTokenizer::Char(CharTokenizer::from_text("abcdefghi"));
+    let dir = temp_dir("ckpt");
+    save(&dir, &gpt, &tokenizer).unwrap();
+    let (back, _) = load::<f32>(&dir).unwrap();
+    assert_eq!(back.config(), gpt.config());
+    assert_eq!(weights_to_bytes(&back), weights_to_bytes(&gpt));
+    // a dense model cannot take the experts' weights
+    let dense = Gpt::<f32>::new(GptConfig { moe: None, ..config() }).unwrap();
+    assert!(load_weights_from_bytes(&dense, &weights_to_bytes(&gpt)).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn args(s: &str) -> Vec<String> {
+    s.split_whitespace().map(String::from).collect()
+}
+
+#[test]
+fn command_line_options() {
+    let Command::Train(t) = parse(&args("train --data d.txt --arch llama --embd 64 --experts 8")).unwrap() else { panic!() };
+    let m = t.model.moe.expect("experts");
+    // dense width 8·64/3 → 192 (×32); 2 per token: 96
+    assert_eq!((m.experts, m.top_k, m.hidden, m.aux_weight), (8, 2, 96, 0.01));
+    let Command::Train(t) = parse(&args("train --data d.txt --arch llama --experts 4 --expert-top-k 1 --expert-hidden 64 --aux-loss 0")).unwrap() else { panic!() };
+    assert_eq!(t.model.moe, Some(moe(4, 1, 64, 0.0)));
+    let Command::Train(t) = parse(&args("train --data d.txt --arch llama --experts 0")).unwrap() else { panic!() };
+    assert_eq!(t.model.moe, None);
+    for bad in [
+        "train --data d.txt --experts 4",
+        "train --data d.txt --arch llama --expert-top-k 2",
+        "train --data d.txt --arch llama --aux-loss 0.1",
+        "train --data d.txt --arch llama --experts 4 --expert-top-k 5",
+        "train --data d.txt --arch llama --experts 1",
+        "train --data d.txt --arch llama --experts 4 --aux-loss -1",
+        "train --resume m --data d.txt --experts 4",
+    ] {
+        assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
+    }
+}
+
+fn cyclic() -> (TokenDataset, TokenDataset) {
+    TokenDataset::new((0..400).map(|i| i % 7).collect()).split(0.8).unwrap()
+}
+
+#[test]
+fn moe_training_learns_and_resumes_exactly() {
+    let (tr, val) = cyclic();
+    let c = GptConfig { vocab_size: 7, n_embd: 32, dropout: 0.1, moe: Some(moe(4, 2, 32, 0.01)), ..config() };
+    for optimizer in [OptimizerKind::AdamW, OptimizerKind::Muon { momentum: 0.95 }] {
+        let gpt = Gpt::<f32>::new(c.clone()).unwrap();
+        let tc = TrainConfig {
+            steps: 60,
+            batch_size: 8,
+            learning_rate: 1e-2,
+            min_learning_rate: 1e-3,
+            warmup_steps: 5,
+            eval_interval: 60,
+            eval_batches: 2,
+            optimizer,
+            ..TrainConfig::default()
+        };
+        let logs = train(&gpt, &tr, Some(&val), &tc, |_| {}).unwrap();
+        let (first, last) = (logs[0].train_loss, logs[59].train_loss);
+        assert!(last < first / 4.0, "{optimizer:?}: loss {first} → {last}");
+        assert!(logs[59].val_loss.unwrap() < 0.5, "{optimizer:?}");
+        let load = match gpt.blocks()[0].mlp() {
+            rust_gpt::transformer::Mlp::Moe(m) => m.load(),
+            rust_gpt::transformer::Mlp::Dense(_) => panic!("experts"),
+        };
+        assert!(load.iter().sum::<usize>() > 0);
+    }
+    // resume: stop after 3 of 7 steps, continue from the saved weights and state
+    let tc = TrainConfig { steps: 7, batch_size: 4, warmup_steps: 2, eval_interval: 3, eval_batches: 2, save_interval: Some(3), ..TrainConfig::default() };
+    let full_model = Gpt::<f32>::new(c.clone()).unwrap();
+    let full = train(&full_model, &tr, Some(&val), &tc, |_| {}).unwrap();
+    let first = Gpt::<f32>::new(c.clone()).unwrap();
+    let mut saved: Option<(Vec<u8>, TrainState<f32>)> = None;
+    let r = train_resumable(&first, &tr, Some(&val), &tc, None, |_| {}, |s| {
+        saved = Some((weights_to_bytes(&first), s.clone()));
+        Err(Error::Io("stop".into()))
+    });
+    assert_eq!(r, Err(Error::Io("stop".into())));
+    let (weights, state) = saved.unwrap();
+    let resumed = Gpt::<f32>::new(c).unwrap();
+    load_weights_from_bytes(&resumed, &weights).unwrap();
+    let rest = train_resumable(&resumed, &tr, Some(&val), &tc, Some(state), |_| {}, |_| Ok(())).unwrap();
+    assert_eq!(rest[..], full[3..]);
+    assert_eq!(weights_to_bytes(&resumed), weights_to_bytes(&full_model));
+}

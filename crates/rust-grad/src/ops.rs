@@ -632,6 +632,23 @@ impl<T: Float> Var<T> {
         }))
     }
 
+    /// The transpose of [`Var::index_select`]: for `self` of shape `[n, …rest]`, returns
+    /// `[rows, …rest]` with entry `indices[k]` holding the sum of the entries `k` sent there
+    /// (in order of `k`, starting from zero), and zero for rows nobody is sent to. A
+    /// mixture-of-experts layer adds its experts' outputs back into the token rows with it.
+    /// The gradient of entry `k` is the gradient of row `indices[k]`.
+    ///
+    /// # Errors
+    /// * [`MathError::DimensionMismatch`](rust_math::MathError::DimensionMismatch) if `self` is a scalar
+    ///   (`expected: 1`) or `indices.len() != n` (`expected: n`).
+    /// * [`MathError::InvalidArgument`](rust_math::MathError::InvalidArgument) if `rows` is 0.
+    /// * [`MathError::OutOfBounds`](rust_math::MathError::OutOfBounds) if an index is `>= rows`.
+    pub fn scatter_rows(&self, indices: &[usize], rows: usize) -> Result<Var<T>> {
+        let value = scatter_rows(&self.value(), indices, rows)?;
+        let indices = indices.to_vec();
+        Ok(Var::from_op(value, vec![self.clone()], move |g, _, _| Ok(vec![index_select(g, &indices)?])))
+    }
+
     /// For a `[n, c]` matrix, picks `self[r, indices[r]]` for every row, giving `[n]`.
     /// Cross-entropy uses it to read the log-probability of each target class.
     ///
@@ -761,6 +778,31 @@ fn index_select<T: Float>(x: &Tensor<T>, indices: &[usize]) -> Result<Tensor<T>>
     }
     dims[0] = indices.len();
     Tensor::new(dims, data)
+}
+
+fn scatter_rows<T: Float>(x: &Tensor<T>, indices: &[usize], rows: usize) -> Result<Tensor<T>> {
+    if x.rank() == 0 {
+        return Err(MathError::DimensionMismatch { expected: 1, found: 0 });
+    }
+    let mut dims = x.layout().dims().to_vec();
+    if indices.len() != dims[0] {
+        return Err(MathError::DimensionMismatch { expected: dims[0], found: indices.len() });
+    }
+    if rows == 0 {
+        return Err(MathError::InvalidArgument { reason: "scatter_rows needs at least one output row".into() });
+    }
+    let row = x.len() / dims[0];
+    dims[0] = rows;
+    let mut out = vec![T::ZERO; rows * row];
+    for (k, &i) in indices.iter().enumerate() {
+        if i >= rows {
+            return Err(MathError::OutOfBounds { index: vec![i], shape: Shape::from(dims.clone()) });
+        }
+        for (o, &v) in out[i * row..(i + 1) * row].iter_mut().zip(&x.as_slice()[k * row..(k + 1) * row]) {
+            *o = *o + v;
+        }
+    }
+    Tensor::new(dims, out)
 }
 
 fn pick<T: Float>(x: &Tensor<T>, indices: &[usize]) -> Result<Tensor<T>> {

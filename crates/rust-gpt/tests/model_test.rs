@@ -7,7 +7,7 @@ use rust_gpt::Error;
 use rust_math::{MathError, Rng, Shape, Tensor};
 
 fn small(norm: NormPosition) -> GptConfig {
-    GptConfig { vocab_size: 7, block_size: 6, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, arch: Architecture::Gpt2, seed: 1 }
+    GptConfig { vocab_size: 7, block_size: 6, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, arch: Architecture::Gpt2, seed: 1, moe: None }
 }
 
 fn llama() -> GptConfig {

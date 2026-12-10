@@ -15,6 +15,7 @@ use crate::buffer::DeviceBuffer;
 use crate::device::Device;
 use crate::driver::Bf16;
 use crate::error::{Error, Result};
+use crate::fp8::Fp8Format;
 use crate::kernel::{Kernel, KernelArg, LaunchConfig};
 use std::cell::RefCell;
 
@@ -23,6 +24,14 @@ const COMMON_SRC: &str = include_str!("kernels/common.cu");
 const GEMM_SRC: &str = include_str!("kernels/gemm.cu");
 const GEMM_BF16_SRC: &str = include_str!("kernels/gemm_bf16.cu");
 const GEMM_BF16_CP_SRC: &str = include_str!("kernels/gemm_bf16_cp.cu");
+/// FP8 GEMM and conversion (compute capability 8.9+; uses the bf16 sources' helpers).
+const GEMM_FP8_SRC: &str = include_str!("kernels/gemm_fp8.cu");
+/// K step of the FP8 GEMM (split-K chunks are multiples of it).
+const BK_FP8: usize = 64;
+/// Blocks of `fp8_amax` (each writes one partial maximum).
+const FP8_AMAX_BLOCKS: usize = 256;
+/// Length of an FP8 scale buffer: `[q, 1 / q, amax]` (see [`Ops::fp8_scale`]).
+pub const FP8_SCALE_LEN: usize = 3;
 const ATTENTION_SRC: &str = include_str!("kernels/attention.cu");
 /// Head size of the fused attention kernels.
 pub const FLASH_HEAD_DIM: usize = 64;
@@ -248,6 +257,19 @@ impl<'a> From<&'a DeviceBuffer<Bf16>> for Input<'a> {
     fn from(b: &'a DeviceBuffer<Bf16>) -> Self {
         Input::Bf16(b)
     }
+}
+
+/// An operand of [`Ops::gemm_fp8`]: FP8 codes in `format`, stored K-major (A as `m × k`,
+/// B as `n × k`), and optionally the scale buffer it was converted with (see
+/// [`Ops::fp8_scale`]): the product is multiplied by its dequantisation factor `1 / q`.
+#[derive(Clone, Copy)]
+pub struct Fp8Operand<'a> {
+    /// The codes.
+    pub data: &'a DeviceBuffer<u8>,
+    /// Their format.
+    pub format: Fp8Format,
+    /// `[q, 1 / q, amax]` from [`Ops::fp8_scale`], or `None` for codes stored unscaled.
+    pub scale: Option<&'a DeviceBuffer<f32>>,
 }
 
 /// The RMSNorm whose output gradient [`Ops::gemm_bf16_rms_backward`] computes: its input
@@ -487,6 +509,16 @@ struct Bf16Kernels {
     cp: [Kernel; 4],
     to_bf16: Kernel,
     to_bf16_block: Kernel,
+    /// `None` below compute capability 8.9.
+    fp8: Option<Fp8Kernels>,
+}
+
+struct Fp8Kernels {
+    /// e4m3·e4m3, e4m3·e5m2, e5m2·e4m3, e5m2·e5m2 (A format, B format).
+    gemm: [Kernel; 4],
+    amax: Kernel,
+    scale: Kernel,
+    cast: Kernel,
 }
 
 struct Compiled {
@@ -569,8 +601,21 @@ impl Ops {
     pub fn new(device: &Device) -> Result<Self> {
         let gemm = device.compile(&format!("{COMMON_SRC}\n{GEMM_SRC}"), "gemm.cu", &[])?;
         let gemm_bf16 = if device.info().compute_capability.0 >= 8 {
-            let m = device.compile(&format!("{COMMON_SRC}\n{GEMM_BF16_SRC}\n{GEMM_BF16_CP_SRC}"), "gemm_bf16.cu", &[])?;
+            let fp8 = device.info().compute_capability >= (8, 9);
+            let src = format!("{COMMON_SRC}\n{GEMM_BF16_SRC}\n{GEMM_BF16_CP_SRC}\n{}", if fp8 { GEMM_FP8_SRC } else { "" });
+            let m = device.compile(&src, "gemm_bf16.cu", &[])?;
+            let fp8 = if fp8 {
+                Some(Fp8Kernels {
+                    gemm: [m.kernel("gemm_fp8_e4e4")?, m.kernel("gemm_fp8_e4e5")?, m.kernel("gemm_fp8_e5e4")?, m.kernel("gemm_fp8_e5e5")?],
+                    amax: m.kernel("fp8_amax")?,
+                    scale: m.kernel("fp8_scale")?,
+                    cast: m.kernel("fp8_cast")?,
+                })
+            } else {
+                None
+            };
             Some(Bf16Kernels {
+                fp8,
                 staged: [m.kernel("gemm_bf16_nn")?, m.kernel("gemm_bf16_nt")?, m.kernel("gemm_bf16_tn")?, m.kernel("gemm_bf16_tt")?],
                 cp: [m.kernel("gemm_bf16_cp_nn")?, m.kernel("gemm_bf16_cp_nt")?, m.kernel("gemm_bf16_cp_tn")?, m.kernel("gemm_bf16_cp_tt")?],
                 to_bf16: m.kernel("to_bf16_kernel")?,
@@ -964,6 +1009,134 @@ impl Ops {
             return Err(Error::Config("a buffer belongs to another device".into()));
         }
         k.to_bf16.launch(self.elementwise(x.len()), &[x.arg(), y.arg(), KernelArg::I64(x.len() as i64)])
+    }
+
+    // ------------------------------------------------------------------ FP8
+
+    /// Whether this device has the FP8 kernels (compute capability 8.9 or newer).
+    pub fn has_fp8(&self) -> bool {
+        self.fp8().is_ok()
+    }
+
+    fn fp8(&self) -> Result<&Fp8Kernels> {
+        self.k.gemm_bf16.as_ref().and_then(|k| k.fp8.as_ref()).ok_or_else(|| Error::Config("FP8 needs compute capability 8.9 or newer".into()))
+    }
+
+    /// Writes `[q, 1 / q, amax]` for converting `x` to `format` into `scale`: `amax` is the
+    /// largest magnitude of `x` (NaN ignored), `q` is `format.scale_for(amax)` (a power of
+    /// two). Nothing is copied to the host.
+    ///
+    /// # Errors
+    /// `Error::Config` below compute capability 8.9, if `x` is empty, `scale` does not hold
+    /// [`FP8_SCALE_LEN`] floats, or a buffer is on another device; `Error::Driver` if a launch
+    /// fails.
+    pub fn fp8_scale<E: Activation>(&self, x: &DeviceBuffer<E>, format: Fp8Format, scale: &mut DeviceBuffer<f32>) -> Result<()> {
+        let k = self.fp8()?;
+        same_len("fp8_scale", FP8_SCALE_LEN, scale.len())?;
+        if x.is_empty() {
+            return Err(Error::Config("fp8_scale: empty tensor".into()));
+        }
+        if !(x.is_on(&self.device) && scale.is_on(&self.device)) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        let partial = self.scratch(FP8_AMAX_BLOCKS)?;
+        let partial = partial.as_ref().expect("allocated");
+        let blocks = x.len().div_ceil(THREADS as usize).min(FP8_AMAX_BLOCKS);
+        let config = LaunchConfig { grid: [blocks as u32, 1, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
+        k.amax.launch(config, &[x.arg(), KernelArg::I32(i32::from(E::IS_BF16)), KernelArg::I64(x.len() as i64), partial.arg()])?;
+        let one = LaunchConfig { grid: [1, 1, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
+        k.scale.launch(one, &[partial.arg(), KernelArg::I32(blocks as i32), format.max().into(), scale.arg()])
+    }
+
+    /// Converts the matrix `x` (rows of `cols`) to `format` with the scale `q = scale[0]`:
+    /// `y = encode(x · q)` (as [`Fp8Format::encode`]), row-major, or transposed (`cols ×
+    /// rows`) when `transpose`, which gives the K-major copy that [`Ops::gemm_fp8`] needs of
+    /// an operand stored the other way.
+    ///
+    /// # Errors
+    /// `Error::Config` below compute capability 8.9, if `x` is not rows of `cols`, `y` has
+    /// another length, `scale` does not hold [`FP8_SCALE_LEN`] floats, a dimension exceeds
+    /// the grid, or a buffer is on another device; `Error::Driver` if the launch fails.
+    pub fn fp8_cast<E: Activation>(&self, x: &DeviceBuffer<E>, cols: usize, scale: &DeviceBuffer<f32>, format: Fp8Format, y: &mut DeviceBuffer<u8>, transpose: bool) -> Result<()> {
+        let k = self.fp8()?;
+        let rows = rows_of("fp8_cast", x.len(), cols)?;
+        same_len("fp8_cast", x.len(), y.len())?;
+        same_len("fp8_cast scale", FP8_SCALE_LEN, scale.len())?;
+        if !(x.is_on(&self.device) && y.is_on(&self.device) && scale.is_on(&self.device)) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        let (gx, gy) = (cols.div_ceil(32), rows.div_ceil(32));
+        if gy > 65_535 || rows > i32::MAX as usize || cols > i32::MAX as usize {
+            return Err(Error::Config(format!("fp8_cast: {rows} × {cols} is too large")));
+        }
+        let config = LaunchConfig { grid: [u32_of("column tiles", gx)?, gy as u32, 1], block: [32, 8, 1], shared_bytes: 0 };
+        let args = [x.arg(), KernelArg::I32(i32::from(E::IS_BF16)), KernelArg::I32(rows as i32), KernelArg::I32(cols as i32), scale.arg(), y.arg(), KernelArg::I32(fp8_index(format)), KernelArg::I32(i32::from(transpose))];
+        k.cast.launch(config, &args)
+    }
+
+    /// An FP8 product on the tensor cores (compute capability 8.9 or newer):
+    /// `C = alpha · sa · sb · A · Bᵀ + beta · C` for `g` with `trans_b` and without `trans_a`
+    /// (A stored `m × k`, B stored `n × k`; its `bf16` flag is ignored), where `sa`, `sb` are
+    /// the operands' dequantisation factors `1 / q` (1 without a scale). Sums are f32 in a
+    /// fixed order; C is `f32` or bf16 (bf16 only written, `beta` 0). `k`, the leading
+    /// dimensions, offsets and (batched) strides of A and B must be multiples of 16.
+    ///
+    /// # Errors
+    /// As [`Ops::gemm`]; also `Error::Config` below compute capability 8.9, for a transposed
+    /// A or an untransposed B, a dimension not a multiple of 16 as above, a bf16 C with
+    /// `beta ≠ 0`, or a scale buffer that does not hold [`FP8_SCALE_LEN`] floats.
+    pub fn gemm_fp8(&self, g: &Gemm, a: Fp8Operand<'_>, b: Fp8Operand<'_>, c: Output<'_>) -> Result<()> {
+        let k = self.fp8()?;
+        let g = &Gemm { bf16: true, ..*g };
+        if g.trans_a || !g.trans_b {
+            return Err(Error::Config("gemm_fp8: A must be stored m × k and B n × k (trans_b, not trans_a)".into()));
+        }
+        g.check(a.data.len(), b.data.len(), c.len())?;
+        let strides = if g.batch > 1 { [g.stride_a, g.stride_b] } else { [0, 0] };
+        if ![g.k, g.lda, g.ldb, strides[0], strides[1], g.offset_a, g.offset_b].iter().all(|v| v.is_multiple_of(16)) {
+            return Err(Error::Config(format!("gemm_fp8 {g:?}: k, leading dimensions, strides and offsets of A and B must be multiples of 16")));
+        }
+        if c.is_bf16() && g.beta != 0.0 {
+            return Err(Error::Config("gemm_fp8: a bf16 C cannot be accumulated (beta must be 0)".into()));
+        }
+        let mut args_dq = [KernelArg::Ptr(0), KernelArg::Ptr(0)];
+        for (slot, op) in args_dq.iter_mut().zip([&a, &b]) {
+            if !op.data.is_on(&self.device) {
+                return Err(Error::Config("a buffer belongs to another device".into()));
+            }
+            if let Some(s) = op.scale {
+                same_len("gemm_fp8 scale", FP8_SCALE_LEN, s.len())?;
+                self.on_device(&[s])?;
+                *slot = at(s.arg(), 1, 4);
+            }
+        }
+        if !c.is_on(&self.device) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        let kernel = &k.gemm[fp8_index(a.format) as usize * 2 + fp8_index(b.format) as usize];
+        let c_size = if c.is_bf16() { 2 } else { 4 };
+        let splits = if c.is_bf16() { 1 } else { self.gemm_splits(g) };
+        let chunk = g.k.div_ceil(splits).next_multiple_of(BK_FP8);
+        let splits = g.k.div_ceil(chunk);
+        let grid_xy = [u32_of("n tiles", g.n.div_ceil(TILE))?, u32_of("m tiles", g.m.div_ceil(TILE))?];
+        let i = |v: usize| KernelArg::I32(v as i32);
+        let l = |v: usize| KernelArg::I64(v as i64);
+        let (pa, pb) = (at(a.data.arg(), g.offset_a, 1), at(b.data.arg(), g.offset_b, 1));
+        if splits == 1 {
+            let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch", g.batch)?], block: [THREADS, 1, 1], shared_bytes: 0 };
+            let args = [i(g.m), i(g.n), i(g.k), pa, i(g.lda), pb, i(g.ldb), at(c.arg(), g.offset_c, c_size), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), args_dq[0], args_dq[1], g.beta.into(), i(1), i(g.k), KernelArg::I32(i32::from(c.is_bf16()))];
+            return kernel.launch(config, &args);
+        }
+        // K slices (scaled, alpha 1) into the scratch buffer, then alpha and beta in the sum
+        let mn = g.m * g.n;
+        let scratch = self.scratch(g.batch * splits * mn)?;
+        let p = scratch.as_ref().expect("allocated");
+        let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch × splits", g.batch * splits)?], block: [THREADS, 1, 1], shared_bytes: 0 };
+        let args = [i(g.m), i(g.n), i(g.k), pa, i(g.lda), pb, i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), args_dq[0], args_dq[1], 0.0f32.into(), i(splits), i(chunk), KernelArg::I32(0)];
+        kernel.launch(config, &args)?;
+        let null = KernelArg::Ptr(0);
+        let plain = [KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0), KernelArg::I32(0)];
+        self.reduce_splits(g, p, splits, at(c.arg(), g.offset_c, 4), &plain)
     }
 
     // ------------------------------------------------------------------ element-wise
@@ -1693,5 +1866,13 @@ impl Ops {
 impl std::fmt::Debug for Ops {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ops").field("device", &self.device.info().name).finish()
+    }
+}
+
+/// The kernels' index of an FP8 format (0 = e4m3, 1 = e5m2).
+fn fp8_index(format: Fp8Format) -> i32 {
+    match format {
+        Fp8Format::E4M3 => 0,
+        Fp8Format::E5M2 => 1,
     }
 }

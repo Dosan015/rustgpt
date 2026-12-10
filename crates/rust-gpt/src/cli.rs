@@ -13,10 +13,10 @@ use rust_math::Rng;
 use crate::checkpoint::DataFingerprint;
 use crate::dataset::{load_corpus, TokenDataset};
 use crate::inference::{generate_naive, generate_with};
-use crate::model::{Architecture, Gpt, GptConfig, NormPosition};
+use crate::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
 use crate::sampling::Sampler;
 use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, CharTokenizer, Tokenizer, Utf8Stream};
-use crate::trainer::{train_resumable, TrainConfig, TrainState};
+use crate::trainer::{train_resumable, OptimizerKind, TrainConfig, TrainState};
 use crate::{checkpoint, token_cache, Error, Result};
 
 /// Help text.
@@ -38,10 +38,14 @@ DATA:      --data FILE (.txt | .jsonl | .csv)   --key NAME (jsonl field / csv co
 TOKENIZER: --tokenizer char|bpe|byte-bpe (default char)  --vocab-size N (bpe: 256, byte-bpe: 512)
 MODEL:     --block N (64) --layers N (2) --heads N (4) --embd N (64) --dropout F (0.1) --norm pre|post
            --arch gpt2|llama (gpt2; llama: RoPE, RMSNorm, SwiGLU, no biases, pre-norm only)
+           --experts N (llama: a mixture of N experts in every block) --expert-top-k K (2)
+           --expert-hidden N (dense width / K, the dense MLP's compute) --aux-loss F (0.01)
 TRAINING:  --steps N (1000) --batch N (16) --lr F (3e-3) --min-lr F (3e-4) --warmup N (100)
            --weight-decay F (0.01) --clip F (1.0, 0 = off) --eval-interval N (100) --log N (50)
            --grad-accum N (1): sum the gradients of N batches per step (batch N × --batch
            sequences, memory of one batch)
+           --optimizer adamw|muon (adamw; muon: Muon for the block matrices, AdamW for the rest,
+           one --lr) --muon-momentum F (0.95)
            --seed N (42) --out DIR (model) --save-interval N (500, 0 = only at the end)
 GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
 EVAL:      --belebele FILE (Belebele kaz_Cyrl jsonl; also nats/char on its passages)
@@ -172,6 +176,8 @@ pub struct Invocation {
 }
 
 /// A parsed command.
+// parsed once per run: the size of `Train` (model and training configuration) does not matter
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// `rustgpt train`
@@ -190,7 +196,7 @@ pub enum Command {
     Help,
 }
 
-const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed"];
+const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed", "experts", "expert-top-k", "expert-hidden", "aux-loss"];
 const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size"];
 
 struct Flags {
@@ -259,7 +265,7 @@ impl Flags {
                 Error::Config(format!("{}: --arch must be gpt2 or llama, got {name:?}", self.command))
             })?,
         };
-        let config = GptConfig {
+        let mut config = GptConfig {
             vocab_size: 1, // replaced once the tokenizer exists
             block_size: self.get("block", 64)?,
             n_layer: self.get("layers", 2)?,
@@ -269,7 +275,24 @@ impl Flags {
             norm,
             arch,
             seed: self.get("seed", 42)?,
+            moe: None,
         };
+        match self.opt::<usize>("experts")? {
+            None | Some(0) => {
+                if let Some(k) = ["expert-top-k", "expert-hidden", "aux-loss"].iter().find(|k| self.values.contains_key(**k)) {
+                    return Err(Error::Config(format!("{}: --{k} needs --experts N", self.command)));
+                }
+            }
+            Some(experts) => {
+                let top_k = self.get("expert-top-k", 2)?;
+                let default = MoeConfig::for_model(&config, experts, top_k);
+                config.moe = Some(MoeConfig {
+                    hidden: self.get("expert-hidden", default.hidden)?,
+                    aux_weight: self.get("aux-loss", default.aux_weight)?,
+                    ..default
+                });
+            }
+        }
         config.validate()?;
         Ok(config)
     }
@@ -323,7 +346,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
         "train" => {
             let train_flags: &[&str] = &[
                 "steps", "batch", "lr", "min-lr", "warmup", "weight-decay", "clip", "eval-interval", "log", "out",
-                "save-interval", "resume", "grad-accum", "cache",
+                "save-interval", "resume", "grad-accum", "cache", "optimizer", "muon-momentum",
             ];
             let f = Flags::parse("train", rest, &[MODEL_FLAGS, DATA_FLAGS, train_flags])?;
             if let Some(dir) = f.values.get("resume") {
@@ -343,6 +366,14 @@ pub fn parse(args: &[String]) -> Result<Command> {
             }
             let clip: f64 = f.get("clip", 1.0)?;
             let defaults = TrainConfig::default();
+            let optimizer = match f.get("optimizer", "adamw".to_string())?.as_str() {
+                "adamw" if f.values.contains_key("muon-momentum") => {
+                    return Err(Error::Config("train: --muon-momentum needs --optimizer muon".into()));
+                }
+                "adamw" => OptimizerKind::AdamW,
+                "muon" => OptimizerKind::Muon { momentum: f.get("muon-momentum", 0.95)? },
+                other => return Err(Error::Config(format!("train: --optimizer must be adamw or muon, got {other}"))),
+            };
             let train = TrainConfig {
                 steps: f.get("steps", defaults.steps)?,
                 batch_size: f.get("batch", defaults.batch_size)?,
@@ -351,6 +382,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 min_learning_rate: f.get("min-lr", defaults.min_learning_rate)?,
                 warmup_steps: f.get("warmup", defaults.warmup_steps)?,
                 weight_decay: f.get("weight-decay", defaults.weight_decay)?,
+                optimizer,
                 grad_clip: (clip > 0.0).then_some(clip),
                 eval_interval: f.get("eval-interval", defaults.eval_interval)?,
                 eval_batches: defaults.eval_batches,
@@ -541,6 +573,9 @@ struct TrainJob {
 
 impl TrainJob {
     fn run(&self, resume: Option<TrainState<f32>>, out: &mut dyn Write) -> Result<()> {
+        if let OptimizerKind::Muon { momentum } = self.config.optimizer {
+            writeln!(out, "optimizer: Muon (momentum {momentum}) for the block matrices, AdamW for the rest")?;
+        }
         let (train_set, val_set) = self.data.split(0.9)?;
         let fingerprint = DataFingerprint::new(self.data.tokens());
         let start = Instant::now();

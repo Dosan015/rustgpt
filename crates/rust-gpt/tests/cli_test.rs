@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use rust_gpt::cli::{parse, parse_invocation, run, run_invocation, Command, TokenizerKind, TokenizerSource, USAGE};
 use rust_gpt::model::{Architecture, NormPosition};
+use rust_gpt::trainer::OptimizerKind;
 use rust_gpt::Error;
 
 fn args(s: &str) -> Vec<String> {
@@ -39,6 +40,13 @@ fn parse_commands() {
     assert_eq!((t.model.arch, b.model.arch), (Architecture::Gpt2, Architecture::Gpt2), "default: gpt2");
     let Command::Train(l) = parse(&args("train --data c.txt --arch llama --embd 16 --heads 2")).unwrap() else { panic!() };
     assert_eq!(l.model.arch, Architecture::Llama);
+    assert_eq!(t.train.optimizer, OptimizerKind::AdamW, "default: AdamW");
+    let Command::Train(m) = parse(&args("train --data c.txt --optimizer muon")).unwrap() else { panic!() };
+    assert_eq!(m.train.optimizer, OptimizerKind::Muon { momentum: 0.95 });
+    let Command::Train(m) = parse(&args("train --data c.txt --optimizer muon --muon-momentum 0.9")).unwrap() else { panic!() };
+    assert_eq!(m.train.optimizer, OptimizerKind::Muon { momentum: 0.9 });
+    let Command::Train(m) = parse(&args("train --data c.txt --optimizer adamw")).unwrap() else { panic!() };
+    assert_eq!(m.train.optimizer, OptimizerKind::AdamW);
     let Command::Benchmark(lb) = parse(&args("benchmark --arch llama")).unwrap() else { panic!() };
     assert_eq!(lb.model.arch, Architecture::Llama);
 
@@ -80,6 +88,12 @@ fn parse_errors() {
         "train --data a.txt --steps 0",
         "train --data a.txt --grad-accum 0",
         "train --data a.txt --grad-accum x",
+        "train --data a.txt --optimizer sgd",
+        "train --data a.txt --muon-momentum 0.9",
+        "train --data a.txt --optimizer adamw --muon-momentum 0.9",
+        "train --data a.txt --optimizer muon --muon-momentum 1",
+        "train --data a.txt --optimizer muon --muon-momentum -0.1",
+        "train --resume m --data a.txt --optimizer muon",
         "generate --model m",
         "generate --prompt x",
         "generate --model m --prompt x --top-p 2",

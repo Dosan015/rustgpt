@@ -103,6 +103,29 @@ impl<T: Float> Gpt<T> {
         Ok(cross_entropy(&flat, targets)?)
     }
 
+    /// The sum of the load-balancing losses that the mixture-of-experts layers recorded in
+    /// the last training-mode forward pass ([`crate::transformer::MixtureOfExperts`]), taken
+    /// out of the layers; `None` for dense models, in evaluation mode or with weight 0. The
+    /// trainer adds it to the loss it differentiates, not to the loss it reports.
+    ///
+    /// # Errors
+    /// [`Error::Math`] if adding fails (never for losses of one model).
+    pub fn aux_loss(&self) -> Result<Option<Var<T>>> {
+        let mut total: Option<Var<T>> = None;
+        for aux in self.blocks.iter().filter_map(Block::take_aux) {
+            total = Some(match total {
+                None => aux,
+                Some(t) => t.add(&aux)?,
+            });
+        }
+        Ok(total)
+    }
+
+    /// The blocks (e.g. to read a mixture of experts' load).
+    pub fn blocks(&self) -> &[Block<T>] {
+        &self.blocks
+    }
+
     /// Adds the embeddings of positions `offset..offset + T` to `tokens: [B, T, D]` (GPT-2;
     /// Llama returns `tokens` unchanged).
     fn add_positions(&self, tokens: Var<T>, offset: usize) -> Result<Var<T>> {

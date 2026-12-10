@@ -1,14 +1,35 @@
 //! Optimisers: update parameters from their accumulated gradients.
 
 mod adamw;
+mod muon;
 mod sgd;
 
 pub use adamw::{AdamW, AdamWState, Moments};
+pub use muon::{muon_scale, newton_schulz, Muon, MuonState, NS_COEFFICIENTS, NS_EPS, NS_STEPS};
 pub use sgd::Sgd;
 
 use rust_math::{Float, MathError, Result};
 
 use crate::var::Var;
+
+/// The saved state of an [`AdamW`] or a [`Muon`] optimiser.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OptimizerState<T: Float> {
+    /// [`AdamW::state`].
+    AdamW(AdamWState<T>),
+    /// [`Muon::state`].
+    Muon(MuonState<T>),
+}
+
+impl<T: Float> OptimizerState<T> {
+    /// Number of steps taken.
+    pub fn steps(&self) -> i32 {
+        match self {
+            Self::AdamW(s) => s.steps,
+            Self::Muon(s) => s.steps,
+        }
+    }
+}
 
 /// Common optimiser interface.
 pub trait Optimizer<T: Float> {

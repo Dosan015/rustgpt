@@ -19,7 +19,7 @@ fn main() -> Result<()> {
     let b = args.get(1).copied().unwrap_or(16);
     let per_gpu = args.get(2).copied().unwrap_or(1);
     let t = 512;
-    let config = GptConfig { vocab_size: 8192, block_size: t, n_layer: 12, n_head: 8, n_embd: 512, dropout: 0.1, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 1 };
+    let config = GptConfig { vocab_size: 8192, block_size: t, n_layer: 12, n_head: 8, n_embd: 512, dropout: 0.1, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 1, moe: None };
     let gpt = Gpt::<f32>::new(config).expect("model");
     let devices = (0..gpus).map(Device::new).collect::<Result<Vec<_>>>()?;
     let mut dp = DataParallel::new(&devices, &gpt)?;

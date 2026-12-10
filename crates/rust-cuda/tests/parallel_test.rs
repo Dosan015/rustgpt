@@ -11,7 +11,7 @@ use rust_gpt::checkpoint;
 use rust_gpt::cli::Command;
 use rust_gpt::dataset::{Batch, TokenDataset};
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
-use rust_gpt::trainer::{StepLog, TrainConfig, TrainState};
+use rust_gpt::trainer::{OptimizerKind, StepLog, TrainConfig, TrainState};
 use rust_grad::nn::Module;
 use rust_math::Rng;
 
@@ -31,7 +31,7 @@ fn devices() -> Option<(Device, Device)> {
 }
 
 fn model_config(dropout: f64) -> GptConfig {
-    GptConfig { vocab_size: 24, block_size: 16, n_layer: 2, n_head: 2, n_embd: 32, dropout, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 3 }
+    GptConfig { vocab_size: 24, block_size: 16, n_layer: 2, n_head: 2, n_embd: 32, dropout, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 3, moe: None }
 }
 
 fn train_config(steps: usize, grad_accum: usize) -> TrainConfig {
@@ -48,6 +48,7 @@ fn train_config(steps: usize, grad_accum: usize) -> TrainConfig {
         eval_batches: 2,
         seed: 11,
         save_interval: None,
+        optimizer: OptimizerKind::AdamW,
     }
 }
 
@@ -248,9 +249,18 @@ fn run(devices: &[Device], config: &TrainConfig, resume: Option<Saved>) -> (Vec<
 
 #[test]
 fn data_parallel_training_resumes_bit_for_bit() {
+    resumes_bit_for_bit(OptimizerKind::AdamW);
+}
+
+#[test]
+fn data_parallel_muon_resumes_bit_for_bit() {
+    resumes_bit_for_bit(OptimizerKind::Muon { momentum: 0.95 });
+}
+
+fn resumes_bit_for_bit(optimizer: OptimizerKind) {
     let Some((d0, d1)) = devices() else { return };
     let devices = [d0, d1];
-    let config = TrainConfig { save_interval: Some(3), ..train_config(7, 4) };
+    let config = TrainConfig { save_interval: Some(3), optimizer, ..train_config(7, 4) };
     let (full_logs, full_weights, state) = run(&devices, &config, None);
     assert_eq!(full_weights[0], full_weights[1]);
     let (at3, state) = state.expect("saved at step 3");

@@ -3,6 +3,22 @@
 RustGPT-тың тензор деңгейіндегі autograd жүйесі (reverse-mode). Ол `rust-math` үстіне құрылған.
 **Тек Rust Standard Library** қолданылады.
 
+## v0.14.0 — `Var::scatter_rows`
+
+- `scatter_rows(indices, rows)`: `index_select`-тің транспонирленгені. `[n, …]` → `[rows, …]`, `k`-жол `indices[k]`-жолға қосылады (k ретімен, нөлден бастап). Градиенті — `index_select`. Mixture-of-experts қабаты эксперттердің шығысын токендердің жолдарына осымен қайтарады. gradcheck пен `<scatter(x), y> = <x, select(y)>` тексерілді.
+
+
+
+```rust
+let orthogonal = vec![true, false]; // W — матрица, b — bias
+let mut opt = Muon::new(vec![w, b], orthogonal, 6e-4)?.with_weight_decay(0.1)?;
+```
+
+- `optim::Muon`: матрицалық параметрлерге Muon, қалғандарына AdamW. Muon жаңартуы: `M ← μ·M + G`, `U = G + μ·M` (Nesterov), `W ← W·(1 − lr·wd) − lr·0.2·√max(r, c)·NS₅(U)`. `0.2·√max(r, c)` (Moonshot AI) жаңартудың RMS-ін AdamW-дікіне теңестіреді, сондықтан lr мен wd ортақ. Әдепкі мәндер: μ 0.95, Nesterov, 5 итерация; AdamW бөлігі `AdamW` әдепкілерімен.
+- `optim::newton_schulz(g, steps)`: квинтикалық Newton–Schulz (3.4445, −4.7750, 2.0315). Норма `f64`-те есептеледі. Тік матрицада `XᵀX` арқылы итерацияланады, яғни транспонирлеу керек емес.
+- `Muon::state`/`load_state` (`MuonState`), `OptimizerState` (`AdamW | Muon`; оқыту күйі үшін). AdamW жаңартуы `adam_update` функциясына бөлінді, биттері өзгерген жоқ.
+- Тексеру: NS және екі қадам тәуелсіз numpy f64 эталонымен 1e-12 дәлдікпен сәйкес; orthogonal параметр болмаса, Muon AdamW-мен бит-бітімен бірдей; resume бит-бітімен.
+
 ## v0.12.0 — Llama қабаттары
 
 - `Var::rms_norm` (`nn::RmsNorm`, `functional::rms_norm`): `x / √(mean(x²) + eps) · weight`, бір fused оп, статистика `f64`-те.

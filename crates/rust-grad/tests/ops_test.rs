@@ -286,6 +286,41 @@ fn index_select_errors() {
 }
 
 #[test]
+fn scatter_rows_values_and_gradient() -> Result<(), MathError> {
+    // rows 0 and 2 go to row 1, row 1 to row 3; rows 0 and 2 of the result stay zero
+    let x = Tensor::new([3, 2], vec![1.0f64, 2.0, 10.0, 20.0, 100.0, 200.0])?;
+    let v = Var::param(x.clone());
+    let out = v.scatter_rows(&[1, 3, 1], 4)?;
+    assert_eq!(out.shape(), Shape::Matrix(4, 2));
+    assert_eq!(out.value().as_slice(), &[0.0, 0.0, 101.0, 202.0, 0.0, 0.0, 10.0, 20.0]);
+    let w = Tensor::new([4, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?;
+    out.mul(&Var::constant(w))?.sum()?.backward()?;
+    // each row receives the weights of the row it was sent to
+    assert_eq!(v.grad().unwrap().as_slice(), &[3.0, 4.0, 7.0, 8.0, 3.0, 4.0]);
+    check(|v| v[0].scatter_rows(&[2, 0, 2, 1], 3)?.mul(&v[1]), &[randn(&[4, 2], 53), randn(&[3, 2], 54)]);
+    // it is the transpose of index_select: <scatter(x), y> = <x, select(y)>
+    let (a, b) = (randn(&[5, 3], 55), randn(&[4, 3], 56));
+    let idx = [3, 0, 3, 2, 1];
+    let lhs = Var::constant(a.clone()).scatter_rows(&idx, 4)?.mul(&Var::constant(b.clone()))?.sum()?.item()?;
+    let rhs = Var::constant(b).index_select(&idx)?.mul(&Var::constant(a))?.sum()?.item()?;
+    assert!((lhs - rhs).abs() < 1e-12);
+    // rank 3: whole blocks
+    let r3 = Var::param(randn(&[2, 2, 2], 57));
+    assert_eq!(r3.scatter_rows(&[1, 1], 3)?.shape(), Shape::Tensor(vec![3, 2, 2]));
+    Ok(())
+}
+
+#[test]
+fn scatter_rows_errors() {
+    let t = Var::param(randn(&[3, 2], 58));
+    assert_eq!(t.scatter_rows(&[0, 4, 1], 4).unwrap_err(), MathError::OutOfBounds { index: vec![4], shape: Shape::Matrix(4, 2) });
+    assert_eq!(t.scatter_rows(&[0, 1], 4).unwrap_err(), MathError::DimensionMismatch { expected: 3, found: 2 });
+    assert!(matches!(t.scatter_rows(&[0, 0, 0], 0), Err(MathError::InvalidArgument { .. })));
+    let s = Var::param(Tensor::new(Shape::Scalar, vec![1.0f64]).unwrap());
+    assert_eq!(s.scatter_rows(&[0], 1).unwrap_err(), MathError::DimensionMismatch { expected: 1, found: 0 });
+}
+
+#[test]
 fn pick_values_and_gradient() -> Result<(), MathError> {
     let x = Tensor::new([2, 3], vec![1.0f64, 2.0, 3.0, 4.0, 5.0, 6.0])?;
     let v = Var::param(x.clone());

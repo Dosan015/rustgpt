@@ -67,6 +67,35 @@ pub struct GptConfig {
     pub arch: Architecture,
     /// Seed for weight initialisation and dropout masks.
     pub seed: u64,
+    /// A mixture of experts in place of every block's MLP ([`Architecture::Llama`] only);
+    /// `None` is the dense model.
+    pub moe: Option<MoeConfig>,
+}
+
+/// A mixture-of-experts MLP (stage A3, SPEC §5e): a router `D → experts` picks `top_k`
+/// SwiGLU experts of width `hidden` per token, weighted by their renormalised softmax
+/// probabilities.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoeConfig {
+    /// Number of experts (at least 2).
+    pub experts: usize,
+    /// Experts per token, in `1..=experts`.
+    pub top_k: usize,
+    /// Hidden width of each expert.
+    pub hidden: usize,
+    /// Weight of the load-balancing loss `experts · Σₑ fₑ·Pₑ` (Switch Transformer) added to
+    /// the training loss; 0 turns it off.
+    pub aux_weight: f64,
+}
+
+impl MoeConfig {
+    /// `experts` experts, `top_k` per token, of the width that gives a token the MLP compute
+    /// of the dense model (`ffn_hidden / top_k`, rounded up to a multiple of 32), with the
+    /// usual load-balancing weight 0.01.
+    pub fn for_model(config: &GptConfig, experts: usize, top_k: usize) -> Self {
+        let hidden = config.ffn_hidden().div_ceil(top_k.max(1)).next_multiple_of(32);
+        Self { experts, top_k, hidden, aux_weight: 0.01 }
+    }
 }
 
 impl GptConfig {
@@ -82,6 +111,7 @@ impl GptConfig {
             norm: NormPosition::Pre,
             arch: Architecture::Gpt2,
             seed: 42,
+            moe: None,
         }
     }
 
@@ -110,8 +140,9 @@ impl GptConfig {
     ///
     /// # Errors
     /// [`Error::Config`] if a size is 0, `n_head` does not divide `n_embd`,
-    /// `dropout` is outside `[0, 1)`, or a Llama model is post-norm or has an odd head
-    /// width (RoPE rotates pairs).
+    /// `dropout` is outside `[0, 1)`, a Llama model is post-norm or has an odd head
+    /// width (RoPE rotates pairs), or a mixture of experts is not Llama, has fewer than two
+    /// experts, a `top_k` outside `1..=experts`, a zero width or an invalid loss weight.
     pub fn validate(&self) -> Result<()> {
         let sizes = [
             ("vocab_size", self.vocab_size),
@@ -140,6 +171,17 @@ impl GptConfig {
                 return Err(Error::Config(format!("llama needs an even head width, got {}", self.head_dim())));
             }
         }
+        if let Some(m) = self.moe {
+            if self.arch != Architecture::Llama {
+                return Err(Error::Config("a mixture of experts needs the llama architecture".into()));
+            }
+            if m.experts < 2 || !(1..=m.experts).contains(&m.top_k) || m.hidden == 0 {
+                return Err(Error::Config(format!("a mixture of experts needs ≥ 2 experts, 1 ≤ top_k ≤ experts and a width > 0, got {m:?}")));
+            }
+            if !(m.aux_weight.is_finite() && m.aux_weight >= 0.0) {
+                return Err(Error::Config(format!("the load-balancing weight must be finite and >= 0, got {}", m.aux_weight)));
+            }
+        }
         Ok(())
     }
 }
@@ -158,7 +200,7 @@ impl GptConfig {
             NormPosition::Pre => "pre",
             NormPosition::Post => "post",
         };
-        Ok(Json::Object(vec![
+        let mut fields = vec![
             ("vocab_size".into(), n(self.vocab_size)),
             ("block_size".into(), n(self.block_size)),
             ("n_layer".into(), n(self.n_layer)),
@@ -168,12 +210,24 @@ impl GptConfig {
             ("norm".into(), Json::String(norm.into())),
             ("arch".into(), Json::String(self.arch.name().into())),
             ("seed".into(), Json::Number(self.seed as f64)),
-        ])
-        .to_string())
+        ];
+        // dense models keep the file they had before v0.11.0
+        if let Some(m) = self.moe {
+            fields.push((
+                "moe".into(),
+                Json::Object(vec![
+                    ("experts".into(), n(m.experts)),
+                    ("top_k".into(), n(m.top_k)),
+                    ("hidden".into(), n(m.hidden)),
+                    ("aux_weight".into(), Json::Number(m.aux_weight)),
+                ]),
+            ));
+        }
+        Ok(Json::Object(fields).to_string())
     }
 
     /// Parses and validates the `config.json` format. A file without `"arch"` (written
-    /// before v0.7.0) is GPT-2.
+    /// before v0.7.0) is GPT-2; one without `"moe"` is dense.
     ///
     /// # Errors
     /// [`Error::Format`] for invalid JSON or a missing/mistyped field;
@@ -201,6 +255,14 @@ impl GptConfig {
                 })?,
             },
             seed: int("seed")? as u64,
+            moe: match v.get("moe") {
+                None => None,
+                Some(m) => {
+                    let int = |k: &str| m.get(k).and_then(Json::as_usize).ok_or_else(|| bad(format!("\"moe\".{k:?} must be a non-negative integer")));
+                    let aux = m.get("aux_weight").and_then(Json::as_f64).ok_or_else(|| bad("\"moe\".\"aux_weight\" must be a number".into()))?;
+                    Some(MoeConfig { experts: int("experts")?, top_k: int("top_k")?, hidden: int("hidden")?, aux_weight: aux })
+                }
+            },
         };
         config.validate()?;
         Ok(config)

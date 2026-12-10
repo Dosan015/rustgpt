@@ -2,10 +2,58 @@ use rust_grad::nn::{Dropout, Module};
 use rust_grad::Var;
 use rust_math::{Float, Rng};
 
-use super::{FeedForward, Norm};
+use super::{FeedForward, MixtureOfExperts, Norm};
 use crate::attention::{CausalSelfAttention, LayerCache};
 use crate::model::{GptConfig, NormPosition};
 use crate::Result;
+
+/// A block's MLP: dense, or a mixture of experts ([`GptConfig::moe`]).
+#[derive(Debug)]
+pub enum Mlp<T: Float> {
+    /// [`FeedForward`].
+    Dense(FeedForward<T>),
+    /// [`MixtureOfExperts`].
+    Moe(MixtureOfExperts<T>),
+}
+
+impl<T: Float> Mlp<T> {
+    fn forward(&self, x: &Var<T>) -> Result<Var<T>> {
+        match self {
+            Mlp::Dense(f) => f.forward(x),
+            Mlp::Moe(m) => m.forward(x),
+        }
+    }
+
+    fn set_training(&self, training: bool) {
+        match self {
+            Mlp::Dense(f) => f.set_training(training),
+            Mlp::Moe(m) => m.set_training(training),
+        }
+    }
+
+    fn is_training(&self) -> bool {
+        match self {
+            Mlp::Dense(f) => f.is_training(),
+            Mlp::Moe(m) => m.is_training(),
+        }
+    }
+
+    fn dropout(&self) -> &Dropout<T> {
+        match self {
+            Mlp::Dense(f) => f.dropout(),
+            Mlp::Moe(m) => m.dropout(),
+        }
+    }
+}
+
+impl<T: Float> Module<T> for Mlp<T> {
+    fn parameters(&self) -> Vec<Var<T>> {
+        match self {
+            Mlp::Dense(f) => f.parameters(),
+            Mlp::Moe(m) => m.parameters(),
+        }
+    }
+}
 
 /// One transformer block: attention and MLP, each wrapped in a residual connection
 /// and a norm ([`Norm`]: LayerNorm or RMSNorm) placed according to [`NormPosition`].
@@ -19,7 +67,7 @@ pub struct Block<T: Float> {
     ln1: Norm<T>,
     attn: CausalSelfAttention<T>,
     ln2: Norm<T>,
-    mlp: FeedForward<T>,
+    mlp: Mlp<T>,
     norm: NormPosition,
 }
 
@@ -34,7 +82,10 @@ impl<T: Float> Block<T> {
             ln1: Norm::new(config)?,
             attn: CausalSelfAttention::new(config, rng)?,
             ln2: Norm::new(config)?,
-            mlp: FeedForward::new(config, rng)?,
+            mlp: match config.moe {
+                None => Mlp::Dense(FeedForward::new(config, rng)?),
+                Some(_) => Mlp::Moe(MixtureOfExperts::new(config, rng)?),
+            },
             norm: config.norm,
         })
     }
@@ -97,8 +148,21 @@ impl<T: Float> Block<T> {
         [attn, resid, self.mlp.dropout()]
     }
 
+    /// The load-balancing loss of the last training-mode forward pass (mixture of experts).
+    pub(crate) fn take_aux(&self) -> Option<Var<T>> {
+        match &self.mlp {
+            Mlp::Dense(_) => None,
+            Mlp::Moe(m) => m.take_aux(),
+        }
+    }
+
+    /// The block's MLP.
+    pub fn mlp(&self) -> &Mlp<T> {
+        &self.mlp
+    }
+
     /// `(ln1, attention, ln2, mlp, norm position)`.
-    pub(crate) fn parts(&self) -> (&Norm<T>, &CausalSelfAttention<T>, &Norm<T>, &FeedForward<T>, NormPosition) {
+    pub(crate) fn parts(&self) -> (&Norm<T>, &CausalSelfAttention<T>, &Norm<T>, &Mlp<T>, NormPosition) {
         (&self.ln1, &self.attn, &self.ln2, &self.mlp, self.norm)
     }
 }

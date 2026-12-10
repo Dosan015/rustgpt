@@ -18,6 +18,19 @@ RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен**
 - Жаңа машинада бәрін бір командамен тексеруге болады: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
 - Генерация үшін керек `rustgpt` бинарына CUDA мүлдем қажет емес.
 
+## v0.11.0 — FP8 GEMM ядролары (SPEC §5e, A2.1)
+
+- `Ops::gemm_fp8(&g, a, b, c)`: `C = alpha·sa·sb·A·Bᵀ + beta·C` FP8 тензорлық ядроларда (compute capability 8.9+: L40S, RTX 40xx, H100). Операндтар K-major (`Fp8Operand`: кодтар, `Fp8Format::{E4M3, E5M2}`, масштаб буфері). Жинақ f32-де, ретті бекітілген. C f32 немесе bf16 болады, split-K мен batch қолдау бар.
+- `Ops::fp8_scale` (тензордың `amax`-ы → 2-нің дәрежесі `q`, бәрі құрылғыда), `Ops::fp8_cast` (f32/bf16 → FP8, қаласа транспонирлеп). `fp8::Fp8Format` — хосттағы эталон (`cvt.rn.satfinite`).
+- `examples/fp8_bench.rs`: sozkz50 мен 8B қабатының пішіндерінде bf16 мен FP8-ті салыстырады, түрлендіру құнын да өлшейді.
+- Телефонда тек компиляция (`scripts/nvrtc_check.py`, NVRTC GPU-сыз жұмыс істейді) мен хосттағы форматтар тексерілді. GPU тесттері серверде **әлі іске қосылмаған**. Модельге қосу (A2.2) бенчмарктың нәтижесіне байланысты.
+
+
+
+- `rustgpt-gpu train ... --optimizer muon [--muon-momentum 0.95]` (`train::GpuMuon`): `rust_grad::optim::Muon` GPU-да. Newton–Schulz f32 GEMM-дермен (`Ops::gemm`, alpha/beta), momentum мен жаңарту бар ядролармен (`scale`, `add_assign`, `axpy`) есептеледі, жаңа CUDA ядросы жоқ. Әр матрицаның Frobenius нормасы үшін бір синхрондау бар. Жұмыс буферлері әр матрица пішініне біреуден, бәрі оқыту басталмай тұрып бөлінеді.
+- Нәтиже CPU-мен тек дөңгелектеу дәлдігімен сәйкес келеді, бір құрылғыда бит-бітімен қайталанады. GPU-лар Newton–Schulz-ды әрқайсысы өзі қайталап есептейді.
+- **Серверде әлі тексерілмеген** (бұл жерде CUDA жоқ): `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`. Тәжірибе жоспары: SPEC §5e.
+
 ## v0.9.0 — бір qkv GEMM, bf16 g/u, bf16 градиент алмасу
 
 - q, k, v бір көбейтіндімен есептеледі: салмақтардың bf16 көшірмесінде `wq|wk|wv` бір `[d, 3d]` матрица (`Ops::to_bf16_block`), RoPE тек алғашқы 2d бағанға (`Epilogue::Rope { columns }`). Біріктірілген attention оларды сол буферден оқиды: `Ops::flash_attention_packed`, `flash_attention_backward_packed`. `Gemm::offsets` буфер ішіндегі операндтарды береді.

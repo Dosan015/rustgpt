@@ -1,12 +1,93 @@
 //! The training loop (stage 16).
 
 use rust_grad::nn::Module;
-use rust_grad::optim::{clip_grad_norm, AdamW, AdamWState, Optimizer};
+use rust_grad::optim::{clip_grad_norm, AdamW, Muon, Optimizer, OptimizerState};
 use rust_math::{Float, Rng, RngState, Tensor};
 
 use crate::dataset::TokenDataset;
-use crate::model::Gpt;
+use crate::model::{Architecture, Gpt, GptConfig};
 use crate::{Error, Result};
+
+/// The optimiser of a training run.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum OptimizerKind {
+    /// AdamW for every parameter.
+    #[default]
+    AdamW,
+    /// [`Muon`] (Nesterov, five Newton–Schulz steps) with this momentum for the matrices
+    /// chosen by [`orthogonal_parameters`], AdamW for the rest; both with the run's learning
+    /// rate and weight decay (Muon's update is scaled to AdamW's RMS).
+    Muon {
+        /// Momentum `μ` in `[0, 1)` (0.95 is usual).
+        momentum: f64,
+    },
+}
+
+impl OptimizerKind {
+    /// The name used on the command line (`adamw`, `muon`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AdamW => "adamw",
+            Self::Muon { .. } => "muon",
+        }
+    }
+}
+
+/// Which parameters of a model with `config`, given their shapes in `Gpt::parameters()`
+/// order, [`OptimizerKind::Muon`] orthogonalises: the matrices of the transformer blocks.
+/// The embedding tables (the token table, and GPT-2's position table) and `lm_head` (the
+/// last matrix) stay with AdamW, as do vectors (norms, biases).
+pub fn orthogonal_parameters(config: &GptConfig, shapes: &[Vec<usize>]) -> Vec<bool> {
+    let embeddings = match config.arch {
+        Architecture::Gpt2 => 2,
+        Architecture::Llama => 1,
+    };
+    let last_matrix = shapes.iter().rposition(|s| s.len() == 2);
+    shapes.iter().enumerate().map(|(i, s)| s.len() == 2 && i >= embeddings && Some(i) != last_matrix).collect()
+}
+
+/// The CPU optimiser of [`train_resumable`].
+enum AnyOptimizer<T: Float> {
+    AdamW(AdamW<T>),
+    Muon(Muon<T>),
+}
+
+impl<T: Float> AnyOptimizer<T> {
+    fn new(gpt: &Gpt<T>, config: &TrainConfig) -> Result<Self> {
+        let params = gpt.parameters();
+        let (lr, wd) = (T::from_f64(config.learning_rate), T::from_f64(config.weight_decay));
+        Ok(match config.optimizer {
+            OptimizerKind::AdamW => Self::AdamW(AdamW::new(params, lr)?.with_weight_decay(wd)?),
+            OptimizerKind::Muon { momentum } => {
+                let shapes: Vec<Vec<usize>> = params.iter().map(|p| p.shape().dims()).collect();
+                let orthogonal = orthogonal_parameters(gpt.config(), &shapes);
+                Self::Muon(Muon::new(params, orthogonal, lr)?.with_weight_decay(wd)?.with_momentum(T::from_f64(momentum))?)
+            }
+        })
+    }
+
+    fn optimizer(&mut self) -> &mut dyn Optimizer<T> {
+        match self {
+            Self::AdamW(o) => o,
+            Self::Muon(o) => o,
+        }
+    }
+
+    fn state(&self) -> OptimizerState<T> {
+        match self {
+            Self::AdamW(o) => OptimizerState::AdamW(o.state()),
+            Self::Muon(o) => OptimizerState::Muon(o.state()),
+        }
+    }
+
+    fn load_state(&mut self, state: OptimizerState<T>) -> Result<()> {
+        match (self, state) {
+            (Self::AdamW(o), OptimizerState::AdamW(s)) => Ok(o.load_state(s)?),
+            (Self::Muon(o), OptimizerState::Muon(s)) => Ok(o.load_state(s)?),
+            _ => Err(Error::Config("the saved optimiser state belongs to another optimiser".into())),
+        }
+    }
+}
 
 /// Training hyper-parameters.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,8 +106,10 @@ pub struct TrainConfig {
     pub min_learning_rate: f64,
     /// Steps of linear warm-up from 0 to `learning_rate`.
     pub warmup_steps: usize,
-    /// AdamW decoupled weight decay.
+    /// Decoupled weight decay (of every parameter).
     pub weight_decay: f64,
+    /// AdamW, or Muon for the hidden matrices.
+    pub optimizer: OptimizerKind,
     /// Clip the global gradient norm to this value.
     pub grad_clip: Option<f64>,
     /// Evaluate on the validation set every this many steps (and after the last step).
@@ -49,6 +132,7 @@ impl Default for TrainConfig {
             min_learning_rate: 3e-4,
             warmup_steps: 100,
             weight_decay: 0.01,
+            optimizer: OptimizerKind::AdamW,
             grad_clip: Some(1.0),
             eval_interval: 100,
             eval_batches: 8,
@@ -62,7 +146,8 @@ impl TrainConfig {
     /// Checks the hyper-parameters.
     ///
     /// # Errors
-    /// [`Error::Config`] for zero sizes, or negative/non-finite rates.
+    /// [`Error::Config`] for zero sizes, negative/non-finite rates, or a Muon momentum
+    /// outside `[0, 1)`.
     pub fn validate(&self) -> Result<()> {
         if [self.steps, self.batch_size, self.grad_accum, self.eval_interval, self.eval_batches].contains(&0) {
             return Err(Error::Config("steps, batch_size, grad_accum, eval_interval and eval_batches must be > 0".into()));
@@ -76,6 +161,11 @@ impl TrainConfig {
         }
         if self.grad_clip.is_some_and(|c| !(c.is_finite() && c > 0.0)) {
             return Err(Error::Config("grad_clip must be > 0".into()));
+        }
+        if let OptimizerKind::Muon { momentum } = self.optimizer {
+            if !(0.0..1.0).contains(&momentum) {
+                return Err(Error::Config(format!("the Muon momentum must be in [0, 1), got {momentum}")));
+            }
         }
         Ok(())
     }
@@ -101,8 +191,8 @@ pub struct TrainState<T: Float> {
     pub step: usize,
     /// Generator for batch sampling.
     pub rng: RngState,
-    /// Optimiser step count and moments.
-    pub optimizer: AdamWState<T>,
+    /// Optimiser step count and buffers (of [`TrainConfig::optimizer`]'s kind).
+    pub optimizer: OptimizerState<T>,
     /// Generators of the model's dropout layers.
     pub dropout: Vec<RngState>,
 }
@@ -142,7 +232,7 @@ pub fn evaluate<T: Float>(gpt: &Gpt<T>, data: &TokenDataset, batch_size: usize, 
     result
 }
 
-/// Trains `gpt` with AdamW on random batches of `train`, calling `on_step` after every
+/// Trains `gpt` with [`TrainConfig::optimizer`] on random batches of `train`, calling `on_step` after every
 /// step. Returns all step logs.
 ///
 /// # Errors
@@ -178,8 +268,7 @@ pub fn train_resumable<T: Float>(
 ) -> Result<Vec<StepLog>> {
     config.validate()?;
     let params = gpt.parameters();
-    let mut opt = AdamW::new(params.clone(), T::from_f64(config.learning_rate))?
-        .with_weight_decay(T::from_f64(config.weight_decay))?;
+    let mut any = AnyOptimizer::new(gpt, config)?;
     let mut rng = Rng::new(config.seed);
     let mut first = 0;
     if let Some(state) = resume {
@@ -192,7 +281,7 @@ pub fn train_resumable<T: Float>(
         }
         first = state.step;
         rng = Rng::from_state(state.rng)?;
-        opt.load_state(state.optimizer)?;
+        any.load_state(state.optimizer)?;
         for (d, s) in dropouts.into_iter().zip(state.dropout) {
             d.set_rng_state(s)?;
         }
@@ -202,15 +291,20 @@ pub fn train_resumable<T: Float>(
     gpt.set_training(true);
     for step in first..config.steps {
         let lr = config.learning_rate_at(step);
-        opt.set_learning_rate(T::from_f64(lr))?;
+        any.optimizer().set_learning_rate(T::from_f64(lr))?;
         let mut train_loss = 0.0;
         for _ in 0..config.grad_accum {
             let batch = train.random_batch(config.batch_size, block, &mut rng)?;
             let loss = gpt.loss(&batch.inputs, &batch.targets, batch.batch_size)?;
+            // a mixture of experts' load-balancing loss is trained, not reported
+            let total = match gpt.aux_loss()? {
+                Some(aux) => loss.add(&aux)?,
+                None => loss.clone(),
+            };
             if config.grad_accum == 1 {
-                loss.backward()?;
+                total.backward()?;
             } else {
-                loss.backward_with(Tensor::filled(loss.shape(), T::from_f64(1.0 / config.grad_accum as f64))?)?;
+                total.backward_with(Tensor::filled(total.shape(), T::from_f64(1.0 / config.grad_accum as f64))?)?;
             }
             train_loss += loss.item()?.to_f64();
             // `loss` and its graph are dropped here, before the next batch is built
@@ -220,6 +314,7 @@ pub fn train_resumable<T: Float>(
             Some(c) => clip_grad_norm(&params, T::from_f64(c))?.to_f64(),
             None => global_norm(&params),
         };
+        let opt = any.optimizer();
         opt.step()?;
         opt.zero_grad();
         let last = step + 1 == config.steps;
@@ -236,7 +331,7 @@ pub fn train_resumable<T: Float>(
             on_save(&TrainState {
                 step: step + 1,
                 rng: rng.state(),
-                optimizer: opt.state(),
+                optimizer: any.state(),
                 dropout: gpt.dropouts().into_iter().map(|d| d.rng_state()).collect(),
             })?;
         }

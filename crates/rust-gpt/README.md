@@ -2,6 +2,28 @@
 
 GPT нөлден жазылған. Ол `rust-math` пен `rust-grad` үстіне құрылған және **тек Rust Standard Library** қолданады.
 
+## v0.11.0 — Mixture of Experts (CPU, SPEC §5e A3.1)
+
+```sh
+rustgpt train --data data/small.txt --arch llama --embd 128 --layers 4 --heads 4 \
+    --experts 8 [--expert-top-k 2] [--expert-hidden H] [--aux-loss 0.01]
+```
+
+- `GptConfig::moe` (`MoeConfig`), `transformer::{MixtureOfExperts, Mlp, top_k}`: роутер → softmax → top-k → қайта нормаланған салмақтар → SwiGLU эксперттер. Әр эксперт тек өзіне келген токендерде есептейді (`Var::scatter_rows`). Switch жүктеме теңгерімі тек training режимінде жазылады; `Gpt::aux_loss`-ты тренер дифференциалдайды, бірақ журналға жазбайды.
+- `--expert-hidden`-нің әдепкі мәні `ffn_hidden / top_k`: токенге dense MLP-мен бірдей есептеу, MLP параметрлері `experts / top_k` есе көп.
+- Decoder пен KV cache MoE-ні қолдайды. config.json-да `"moe"` болмаса, модель dense (бұрынғы файлдар мен dense модельдер өзгерген жоқ).
+- `rustgpt-gpu` MoE-ні әлі оқытпайды (A3.2).
+
+
+
+```sh
+rustgpt train --data data/kazakh_full.txt --arch llama ... --optimizer muon [--muon-momentum 0.95]
+```
+
+- `TrainConfig::optimizer` (`OptimizerKind::AdamW | Muon { momentum }`). Muon блоктардың матрицаларына қолданылады (`trainer::orthogonal_parameters`: q, k, v, o, MLP). Embedding, `lm_head`, нормалар мен bias-тар AdamW-да қалады. lr, wd және кесте ортақ.
+- `train_state.bin` v3: оптимизатор, momentum, әр параметрдің күйі (0 жоқ, 1 AdamW m/v, 2 Muon momentum). v1 және v2 файлдары AdamW болып жүктеледі. Muon-мен resume f32-де де, f64-те де бит-бітімен бірдей.
+- `TrainState::optimizer` енді `rust_grad::optim::OptimizerState`. Басқа оптимизатордың күйінен жалғастыру `Error::Config` қайтарады.
+
 ## v0.9.0 — бағалау (`rustgpt eval`)
 
 ```sh

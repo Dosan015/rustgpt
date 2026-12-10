@@ -128,22 +128,10 @@ impl<T: Float> AdamW<T> {
 impl<T: Float> Optimizer<T> for AdamW<T> {
     fn step(&mut self) -> Result<()> {
         self.t += 1;
-        let (b1, b2, one) = (self.beta1, self.beta2, T::ONE);
-        let c1 = one - b1.powf(T::from_f64(self.t as f64));
-        let c2 = one - b2.powf(T::from_f64(self.t as f64));
+        let h = AdamHyper::at_step(self.lr, (self.beta1, self.beta2), self.eps, self.weight_decay, self.t);
         for (p, state) in self.params.iter().zip(&mut self.moments) {
             let Some(g) = p.grad() else { continue };
-            let (m, v) = match state.take() {
-                Some((m, v)) => (m, v),
-                None => (Tensor::zeros(g.shape().clone())?, Tensor::zeros(g.shape().clone())?),
-            };
-            let m = m.zip_with(&g, |m, g| b1 * m + (one - b1) * g)?;
-            let v = v.zip_with(&g, |v, g| b2 * v + (one - b2) * g * g)?;
-            let step = m.zip_with(&v, |m, v| (m / c1) / ((v / c2).sqrt() + self.eps))?;
-            let value = p.value().clone();
-            let decayed = value.scale(one - self.lr * self.weight_decay);
-            p.set_value(decayed.sub(&step.scale(self.lr))?)?;
-            *state = Some((m, v));
+            adam_update(p, &g, state, &h)?;
         }
         Ok(())
     }
@@ -161,4 +149,42 @@ impl<T: Float> Optimizer<T> for AdamW<T> {
         self.lr = lr;
         Ok(())
     }
+}
+
+/// Hyper-parameters of one AdamW update, with the bias corrections `c1 = 1 − β₁ᵗ`,
+/// `c2 = 1 − β₂ᵗ` of its step (shared by [`AdamW`] and [`super::Muon`]).
+pub(crate) struct AdamHyper<T> {
+    pub lr: T,
+    pub beta1: T,
+    pub beta2: T,
+    pub eps: T,
+    pub weight_decay: T,
+    pub c1: T,
+    pub c2: T,
+}
+
+impl<T: Float> AdamHyper<T> {
+    /// The hyper-parameters of step `t` (from 1).
+    pub fn at_step(lr: T, (beta1, beta2): (T, T), eps: T, weight_decay: T, t: i32) -> Self {
+        let c1 = T::ONE - beta1.powf(T::from_f64(t as f64));
+        let c2 = T::ONE - beta2.powf(T::from_f64(t as f64));
+        Self { lr, beta1, beta2, eps, weight_decay, c1, c2 }
+    }
+}
+
+/// One AdamW update of `p` with gradient `g`; `state` holds the moments (zero if `None`).
+pub(crate) fn adam_update<T: Float>(p: &Var<T>, g: &Tensor<T>, state: &mut Option<Moments<T>>, h: &AdamHyper<T>) -> Result<()> {
+    let (b1, b2, one) = (h.beta1, h.beta2, T::ONE);
+    let (m, v) = match state.take() {
+        Some((m, v)) => (m, v),
+        None => (Tensor::zeros(g.shape().clone())?, Tensor::zeros(g.shape().clone())?),
+    };
+    let m = m.zip_with(g, |m, g| b1 * m + (one - b1) * g)?;
+    let v = v.zip_with(g, |v, g| b2 * v + (one - b2) * g * g)?;
+    let step = m.zip_with(&v, |m, v| (m / h.c1) / ((v / h.c2).sqrt() + h.eps))?;
+    let value = p.value().clone();
+    let decayed = value.scale(one - h.lr * h.weight_decay);
+    p.set_value(decayed.sub(&step.scale(h.lr))?)?;
+    *state = Some((m, v));
+    Ok(())
 }

@@ -181,6 +181,24 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-cuda` v0.9.0 (G7 continued): one packed q/k/v GEMM (`Epilogue::Rope { columns }`, `Gemm::offsets`, `to_bf16_block`) read in place by
   `Ops::flash_attention[_backward]_packed`; SwiGLU inputs g/u in bf16 (`Input`); `DataParallel::set_bf16_gradients` / `--grad-exchange bf16`
   (opt-in, +1–3%). L8: 1 GPU 267K/294K, 2 GPUs 472K/553K tokens/s; sozkz50 297K/538K, 4.9 GB (torch.compile 327K/556K, 4.6 GB).
+- `rust-grad` v0.13.0 / `rust-gpt` v0.10.0 / `rust-cuda` v0.10.0 (A1, SPEC §5e, 2026-12-10): Muon (`optim::Muon`, `newton_schulz`,
+  `OptimizerState`; Moonshot's 0.2·√max(r, c) scale, so lr/wd are shared with AdamW), `TrainConfig::optimizer`, `--optimizer muon
+  [--muon-momentum F]`, `train_state.bin` v3, `train::GpuMuon` (f32 GEMMs and existing ops, no new kernel). Muon takes the block
+  matrices (`trainer::orthogonal_parameters`); embeddings, `lm_head`, norms stay AdamW. CPU checked against numpy f64 (scratchpad
+  `muon/ref.py`); **GPU tests not yet run** (no CUDA here). Next: the sozkz50 A/B on a rented GPU server (plan in SPEC §5e), then A2 FP8.
+  `GpuMuon` must stay equal to `rust_grad::optim::Muon` to rounding (`gpu_muon_follows_the_cpu_trainer`).
+- `rust-cuda` v0.11.0 (A2.1, SPEC §5e): `fp8::Fp8Format` (host reference, `cvt.rn.satfinite`; checked against the exact-rational
+  `tests/fixtures/gen_fp8_fixtures.py`), `Ops::{fp8_scale, fp8_cast, gemm_fp8}` (`kernels/gemm_fp8.cu`: the bf16 cp.async A·Bᵀ tile on bytes,
+  `mma m16n8k32` e4m3/e5m2; both operands K-major), `examples/fp8_bench.rs`. Not in the model yet: A2.2 (`--precision fp8`) only if
+  the bench shows ≥ 1.3× over bf16 on the L40S. **GPU tests not yet run.**
+- `rust-grad` v0.14.0 (`Var::scatter_rows`) / `rust-gpt` v0.11.0 (A3.1, SPEC §5e): mixture of experts on the CPU (`GptConfig::moe`,
+  `MoeConfig`, `transformer::{MixtureOfExperts, Mlp, top_k}`, `Gpt::aux_loss`, decoder + KV cache, `--experts N --expert-top-k K
+  --expert-hidden H --aux-loss F`; Llama only). Routing: softmax → top-k (ties: lower index) → weights p/Σp; experts run only on their
+  tokens and their outputs are added in ascending expert order (the decoder repeats that order). The balancing loss is trained but not
+  reported. Config without `"moe"` is dense and unchanged. `tests/moe_test.rs` checks the layer against a dense f64 reference; keep it.
+  `rust-cuda` v0.11.1 refuses MoE models (A3.2 is the GPU version).
+- Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
+  (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

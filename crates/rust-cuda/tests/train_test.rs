@@ -4,13 +4,14 @@
 
 use std::path::PathBuf;
 
-use rust_cuda::train::{dropout_count, train_resumable, GpuAdamW};
+use rust_cuda::train::{dropout_count, train_resumable, GpuAdamW, GpuMuon};
 use rust_cuda::{cli, Device, Error, GpuModel};
 use rust_gpt::checkpoint;
 use rust_gpt::cli::Command;
 use rust_gpt::dataset::TokenDataset;
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
-use rust_gpt::trainer::{self, StepLog, TrainConfig, TrainState};
+use rust_gpt::trainer::{self, OptimizerKind, StepLog, TrainConfig, TrainState};
+use rust_grad::optim::OptimizerState;
 use rust_grad::nn::Module;
 use rust_math::Rng;
 
@@ -26,7 +27,7 @@ fn device() -> Option<Device> {
 }
 
 fn model_config(dropout: f64) -> GptConfig {
-    GptConfig { vocab_size: 24, block_size: 16, n_layer: 2, n_head: 2, n_embd: 32, dropout, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 3 }
+    GptConfig { vocab_size: 24, block_size: 16, n_layer: 2, n_head: 2, n_embd: 32, dropout, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 3, moe: None }
 }
 
 fn train_config(steps: usize, clip: Option<f64>) -> TrainConfig {
@@ -43,8 +44,11 @@ fn train_config(steps: usize, clip: Option<f64>) -> TrainConfig {
         eval_batches: 2,
         seed: 11,
         save_interval: None,
+        optimizer: OptimizerKind::AdamW,
     }
 }
+
+const MUON: OptimizerKind = OptimizerKind::Muon { momentum: 0.95 };
 
 /// A learnable sequence: mostly `t + 1 mod 24`, with random jumps.
 fn data() -> (TokenDataset, TokenDataset) {
@@ -67,16 +71,14 @@ fn cpu_weights(gpt: &Gpt<f32>) -> Vec<Vec<f32>> {
     gpt.parameters().iter().map(|p| p.value().as_slice().to_vec()).collect()
 }
 
-#[test]
-fn gpu_training_follows_the_cpu_trainer() {
-    let Some(dev) = device() else { return };
+/// Trains the same model with `config` on the CPU and the GPU (f32, no dropout) and checks
+/// that the logs and weights agree to `tolerance`.
+fn follows_the_cpu_trainer(dev: &Device, config: &TrainConfig, tolerance: f32) {
     let (train, val) = data();
-    // without dropout the two runs differ only by rounding; clipping is active (max 0.5)
-    let config = train_config(6, Some(0.5));
     let cpu = Gpt::<f32>::new(model_config(0.0)).unwrap();
-    let mut gpu = GpuModel::new(&dev, &cpu).unwrap();
-    let cpu_logs = trainer::train(&cpu, &train, Some(&val), &config, |_| {}).unwrap();
-    let gpu_logs = train_resumable(&mut gpu, &train, Some(&val), &config, None, |_| {}, |_, _| Ok(())).unwrap();
+    let mut gpu = GpuModel::new(dev, &cpu).unwrap();
+    let cpu_logs = trainer::train(&cpu, &train, Some(&val), config, |_| {}).unwrap();
+    let gpu_logs = train_resumable(&mut gpu, &train, Some(&val), config, None, |_| {}, |_, _| Ok(())).unwrap();
     assert_eq!(cpu_logs.len(), gpu_logs.len());
     for (c, g) in cpu_logs.iter().zip(&gpu_logs) {
         assert_eq!((c.step, c.learning_rate), (g.step, g.learning_rate));
@@ -94,8 +96,22 @@ fn gpu_training_follows_the_cpu_trainer() {
             worst = worst.max((a - b).abs());
         }
     }
-    // six AdamW steps move a weight by at most ~6 · lr; rounding must stay far below
-    assert!(worst < 1e-4, "largest weight difference {worst}");
+    assert!(worst < tolerance, "largest weight difference {worst}");
+}
+
+#[test]
+fn gpu_training_follows_the_cpu_trainer() {
+    let Some(dev) = device() else { return };
+    // without dropout the two runs differ only by rounding; clipping is active (max 0.5).
+    // Six AdamW steps move a weight by at most ~6 · lr; rounding must stay far below
+    follows_the_cpu_trainer(&dev, &train_config(6, Some(0.5)), 1e-4);
+}
+
+#[test]
+fn gpu_muon_follows_the_cpu_trainer() {
+    let Some(dev) = device() else { return };
+    // Newton–Schulz runs as f32 GEMMs on both sides, in different orders
+    follows_the_cpu_trainer(&dev, &TrainConfig { optimizer: MUON, ..train_config(6, Some(0.5)) }, 2e-4);
 }
 
 #[test]
@@ -142,7 +158,7 @@ fn resumed_gpu_training_is_bit_identical() {
     let (at3, state) = state.expect("saved at step 3");
     assert_eq!(state.step, 3);
     assert_eq!(state.dropout.len(), dropout_count(&model_config(0.1)));
-    assert_eq!(state.optimizer.steps, 3);
+    assert_eq!(state.optimizer.steps(), 3);
     // the same run again is bit-identical (deterministic kernels, dropout included)
     let (again_logs, again_weights, _) = run(&dev, &config, None);
     assert_eq!(full_logs, again_logs);
@@ -150,6 +166,57 @@ fn resumed_gpu_training_is_bit_identical() {
     let (rest_logs, rest_weights, _) = run(&dev, &config, Some((at3, state)));
     assert_eq!(rest_logs[..], full_logs[3..]);
     assert_eq!(rest_weights, full_weights);
+}
+
+#[test]
+fn resumed_gpu_muon_training_is_bit_identical() {
+    let Some(dev) = device() else { return };
+    let config = TrainConfig { save_interval: Some(3), optimizer: MUON, ..train_config(7, Some(0.5)) };
+    let (full_logs, full_weights, state) = run(&dev, &config, None);
+    let (at3, state) = state.expect("saved at step 3");
+    assert!(matches!(&state.optimizer, OptimizerState::Muon(s) if s.steps == 3));
+    let (again_logs, again_weights, _) = run(&dev, &config, None);
+    assert_eq!((full_logs.clone(), full_weights.clone()), (again_logs, again_weights));
+    let (rest_logs, rest_weights, _) = run(&dev, &config, Some((at3.clone(), state.clone())));
+    assert_eq!(rest_logs[..], full_logs[3..]);
+    assert_eq!(rest_weights, full_weights);
+    // an AdamW run cannot take a Muon state
+    let adamw = TrainConfig { save_interval: Some(3), ..train_config(7, Some(0.5)) };
+    let (train, val) = data();
+    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(model_config(0.1)).unwrap()).unwrap();
+    let r = train_resumable(&mut gpu, &train, Some(&val), &adamw, Some(state), |_| {}, |_, _| Ok(()));
+    assert!(matches!(r, Err(Error::Config(_))));
+}
+
+#[test]
+fn gpu_muon_learns_and_its_state_round_trips() {
+    let Some(dev) = device() else { return };
+    let (train, val) = data();
+    let config = TrainConfig { steps: 60, eval_interval: 60, optimizer: MUON, ..train_config(60, Some(1.0)) };
+    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(model_config(0.1)).unwrap()).unwrap();
+    let logs = train_resumable(&mut gpu, &train, Some(&val), &config, None, |_| {}, |_, _| Ok(())).unwrap();
+    let val = logs.last().unwrap().val_loss.unwrap();
+    assert!(logs[0].train_loss > 2.8 && val < 1.5, "first {} final val {val}", logs[0].train_loss);
+
+    let b = train.random_batch(4, 16, &mut Rng::new(1)).unwrap();
+    gpu.forward_backward(&b.inputs, &b.targets, 4, 1.0, 0).unwrap();
+    let mut opt = GpuMuon::new(&gpu, 0.9).unwrap();
+    // 2 layers × 7 matrices (q, k, v, o, gate, up, down)
+    assert_eq!(opt.orthogonal().iter().filter(|&&m| m).count(), 14);
+    opt.step(&mut gpu, 1e-3, 0.01).unwrap();
+    let state = opt.state(&gpu).unwrap();
+    assert_eq!(state.steps, 1);
+    assert!(state.momentum.iter().zip(&state.moments).all(|(b, m)| b.is_some() != m.is_some()));
+    let back = GpuMuon::from_state(&gpu, 0.9, &state).unwrap();
+    assert_eq!(back.state(&gpu).unwrap(), state);
+    let mut short = state.clone();
+    short.momentum.pop();
+    assert!(matches!(GpuMuon::from_state(&gpu, 0.9, &short), Err(Error::Config(_))));
+    let mut swapped = state.clone();
+    let i = swapped.momentum.iter().position(Option::is_some).unwrap();
+    swapped.moments[i] = swapped.moments.iter().flatten().next().cloned();
+    assert!(matches!(GpuMuon::from_state(&gpu, 0.9, &swapped), Err(Error::Config(_))));
+    assert!(matches!(GpuMuon::new(&gpu, 1.0), Err(Error::Config(_))));
 }
 
 #[test]
@@ -178,7 +245,7 @@ fn optimizer_state_round_trips_and_rejects_misfits() {
     // a complete or misfitting training state
     let config = train_config(3, None);
     let (train, val) = data();
-    let done = TrainState { step: 3, rng: Rng::new(0).state(), optimizer: opt.state(&gpu).unwrap(), dropout: vec![Rng::new(0).state(); 5] };
+    let done = TrainState { step: 3, rng: Rng::new(0).state(), optimizer: OptimizerState::AdamW(opt.state(&gpu).unwrap()), dropout: vec![Rng::new(0).state(); 5] };
     let r = train_resumable(&mut gpu, &train, Some(&val), &config, Some(done.clone()), |_| {}, |_, _| Ok(()));
     assert!(matches!(r, Err(Error::Config(_))));
     let misfit = TrainState { step: 1, dropout: vec![Rng::new(0).state(); 4], ..done };
@@ -192,6 +259,8 @@ fn args(s: &str) -> Vec<String> {
 
 #[test]
 fn parses_the_command_line() {
+    // a mixture of experts trains on the CPU only (stage A3.2 brings it to the GPU)
+    assert!(matches!(cli::parse(&args("train --data d.txt --arch llama --experts 4")), Err(Error::Gpt(rust_gpt::Error::Config(_)))));
     let inv = cli::parse(&args("train --data d.txt --arch llama --steps 5 --device 1 --precision f32")).unwrap();
     assert_eq!((inv.devices, inv.bf16), (vec![1], Some(false)));
     assert_eq!(cli::parse(&args("train --precision bf16 --data d.txt --arch llama")).unwrap().bf16, Some(true));
@@ -314,7 +383,7 @@ fn dummy_state(gpt: &Gpt<f32>) -> TrainState<f32> {
     TrainState {
         step: 0,
         rng: Rng::new(0).state(),
-        optimizer: rust_grad::optim::AdamWState { steps: 0, moments: vec![None; gpt.parameters().len()] },
+        optimizer: OptimizerState::AdamW(rust_grad::optim::AdamWState { steps: 0, moments: vec![None; gpt.parameters().len()] }),
         dropout: vec![Rng::new(0).state(); dropout_count(gpt.config())],
     }
 }

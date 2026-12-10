@@ -172,3 +172,189 @@ fn adamw_state_roundtrip_continues_exactly() -> Result<(), MathError> {
     assert_eq!(resumed.state(), before, "errors change nothing");
     Ok(())
 }
+
+// ---------------------------------------------------------------- Muon
+// Expected values: numpy f64, an independent implementation that transposes tall matrices
+// (scratchpad muon/ref.py).
+
+const WIDE: [f64; 15] = [0.5, -1.0, 2.0, 0.25, -0.75, 1.5, 0.3, -0.2, 1.0, 0.6, -0.4, 0.9, 0.1, -1.2, 0.8];
+const WIDE_NS: [f64; 15] = [
+    0.3112600453366603, -0.32666774383538855, 0.9038110145944378, 0.0635015598211422, -0.19846300653199828,
+    0.6213296159613595, 0.19779244353850545, 0.10333483322834158, 0.24669805774204057, 0.3315536633292513,
+    0.04670371759659797, 0.5404565202534448, 0.2599580447475567, -0.6032557491399397, 0.5534582051906966,
+];
+const TALL_NS: [f64; 15] = [
+    0.31126005024016334, 0.6213296154232011, 0.04670371818407715, -0.3266677485281434, 0.1977924433052632,
+    0.5404565248533907, 0.9038110226352083, 0.103334836644982, 0.2599580426774588, 0.06350156370888524,
+    0.24669805571451264, -0.6032557518403445, -0.1984630095886571, 0.3315536631926381, 0.5534582096839213,
+];
+
+fn assert_close(got: &[f64], want: &[f64], tol: f64) {
+    assert_eq!(got.len(), want.len());
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!((g - w).abs() < tol, "element {i}: {g} vs {w}");
+    }
+}
+
+#[test]
+fn newton_schulz_matches_numpy() -> Result<(), MathError> {
+    use rust_grad::optim::{newton_schulz, NS_STEPS};
+    let wide = Tensor::new([3, 5], WIDE.to_vec())?;
+    assert_close(newton_schulz(&wide, NS_STEPS)?.as_slice(), &WIDE_NS, 1e-12);
+    // the transposed matrix, scaled by 0.7, in the tall branch
+    let tall = wide.transpose(0, 1)?.scale(0.7);
+    let tall = Tensor::new([5, 3], tall.iter().copied().collect())?;
+    assert_close(newton_schulz(&tall, NS_STEPS)?.as_slice(), &TALL_NS, 1e-12);
+    // f32 follows f64 to rounding
+    let wide32 = Tensor::new([3, 5], WIDE.iter().map(|&x| x as f32).collect())?;
+    let got: Vec<f64> = newton_schulz(&wide32, NS_STEPS)?.iter().map(|&x| f64::from(x)).collect();
+    assert_close(&got, &WIDE_NS, 1e-5);
+    assert_eq!(
+        newton_schulz(&Tensor::new([3], vec![1.0, 2.0, 3.0])?, 5),
+        Err(MathError::DimensionMismatch { expected: 2, found: 1 })
+    );
+    Ok(())
+}
+
+#[test]
+fn muon_scale_matches_adamw_rms() {
+    use rust_grad::optim::muon_scale;
+    assert!((muon_scale(2, 3) - 0.2 * 3f64.sqrt()).abs() < 1e-15);
+    assert_eq!(muon_scale(400, 100), 4.0);
+}
+
+fn muon_problem() -> (Var<f64>, Var<f64>) {
+    let w = Var::param(Tensor::new([2, 3], vec![1.0, -2.0, 0.5, 0.3, 0.8, -1.1]).unwrap());
+    let b = param(&[0.4, -0.2, 3.0]);
+    (w, b)
+}
+
+fn muon_loss(w: &Var<f64>, b: &Var<f64>) {
+    w.mul(w).unwrap().sum().unwrap().add(&b.mul(b).unwrap().sum().unwrap()).unwrap().scale(0.5).backward().unwrap();
+}
+
+#[test]
+fn muon_two_steps_match_numpy() -> Result<(), MathError> {
+    use rust_grad::optim::Muon;
+    let (w, b) = muon_problem();
+    let mut opt = Muon::new(vec![w.clone(), b.clone()], vec![true, false], 0.1)?;
+    for _ in 0..2 {
+        muon_loss(&w, &b);
+        opt.step()?;
+        opt.zero_grad();
+    }
+    assert_eq!(opt.steps(), 2);
+    assert_close(
+        w.value().as_slice(),
+        &[0.9640466583660692, -1.9541339651638372, 0.5052739081399087, 0.2623036517463295, 0.7862785660958753, -1.0392819862594553],
+        1e-12,
+    );
+    assert_close(b.value().as_slice(), &[0.20105527933461975, -0.006511555080965861, 2.7942092935285587], 1e-12);
+    let state = opt.state();
+    let momentum = state.momentum[0].as_ref().expect("Muon buffer");
+    assert_close(
+        momentum.as_slice(),
+        &[1.9319937040883395, -3.8771287425577454, 0.9777301863129791, 0.5660178867203534, 1.5531854791911641, -2.114510032203994],
+        1e-12,
+    );
+    assert!(state.momentum[1].is_none() && state.moments[0].is_none() && state.moments[1].is_some());
+    Ok(())
+}
+
+#[test]
+fn muon_without_orthogonal_parameters_is_adamw() -> Result<(), MathError> {
+    use rust_grad::optim::Muon;
+    let (w1, b1) = muon_problem();
+    let (w2, b2) = muon_problem();
+    let mut muon = Muon::new(vec![w1.clone(), b1.clone()], vec![false, false], 0.05)?.with_weight_decay(0.1)?;
+    let mut adam = AdamW::new(vec![w2.clone(), b2.clone()], 0.05)?.with_weight_decay(0.1)?;
+    for _ in 0..3 {
+        muon_loss(&w1, &b1);
+        muon_loss(&w2, &b2);
+        muon.step()?;
+        adam.step()?;
+        muon.zero_grad();
+        adam.zero_grad();
+    }
+    assert_eq!(*w1.value(), *w2.value());
+    assert_eq!(*b1.value(), *b2.value());
+    Ok(())
+}
+
+#[test]
+fn muon_resumes_exactly() -> Result<(), MathError> {
+    use rust_grad::optim::{Muon, MuonState};
+    let (w, b) = muon_problem();
+    let mut opt = Muon::new(vec![w.clone(), b.clone()], vec![true, false], 0.1)?.with_momentum(0.9)?;
+    let run = |opt: &mut Muon<f64>, w: &Var<f64>, b: &Var<f64>, n: usize| {
+        for _ in 0..n {
+            muon_loss(w, b);
+            opt.step().unwrap();
+            opt.zero_grad();
+        }
+    };
+    run(&mut opt, &w, &b, 2);
+    let state = opt.state();
+    let (w2, b2) = (Var::param(w.value().clone()), Var::param(b.value().clone()));
+    let mut resumed = Muon::new(vec![w2.clone(), b2.clone()], vec![true, false], 0.1)?.with_momentum(0.9)?;
+    resumed.load_state(state.clone())?;
+    run(&mut opt, &w, &b, 3);
+    run(&mut resumed, &w2, &b2, 3);
+    assert_eq!(*w.value(), *w2.value());
+    assert_eq!(*b.value(), *b2.value());
+    assert_eq!(opt.state(), resumed.state());
+
+    // invalid states change nothing
+    assert!(matches!(resumed.load_state(MuonState { steps: -1, ..state.clone() }), Err(MathError::InvalidArgument { .. })));
+    assert_eq!(
+        resumed.load_state(MuonState { momentum: vec![None], ..state.clone() }),
+        Err(MathError::DimensionMismatch { expected: 2, found: 1 })
+    );
+    let swapped = MuonState { momentum: vec![None, state.momentum[0].clone()], ..state.clone() };
+    assert!(matches!(resumed.load_state(swapped), Err(MathError::InvalidArgument { .. })));
+    let wrong = MuonState { momentum: vec![Some(Tensor::zeros([3, 2])?), None], ..state.clone() };
+    assert!(matches!(resumed.load_state(wrong), Err(MathError::ShapeMismatch { .. })));
+    assert_eq!(resumed.steps(), 5);
+    Ok(())
+}
+
+#[test]
+fn muon_validates_its_arguments() {
+    use rust_grad::optim::Muon;
+    let (w, b) = muon_problem();
+    let params = vec![w.clone(), b.clone()];
+    assert!(matches!(Muon::new(params.clone(), vec![true, true], 0.1), Err(MathError::InvalidArgument { .. })));
+    assert_eq!(Muon::new(params.clone(), vec![true], 0.1).err(), Some(MathError::DimensionMismatch { expected: 2, found: 1 }));
+    assert!(matches!(Muon::new(params.clone(), vec![true, false], -0.1), Err(MathError::InvalidArgument { .. })));
+    let ok = || Muon::new(params.clone(), vec![true, false], 0.1).unwrap();
+    assert!(matches!(ok().with_momentum(1.0), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(ok().with_ns_steps(0), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(ok().with_betas(0.9, 1.5), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(ok().with_eps(f64::NAN), Err(MathError::InvalidArgument { .. })));
+    assert!(matches!(ok().with_weight_decay(-1.0), Err(MathError::InvalidArgument { .. })));
+    let mut opt = ok();
+    assert!(matches!(opt.set_learning_rate(f64::INFINITY), Err(MathError::InvalidArgument { .. })));
+    assert_eq!(opt.learning_rate(), 0.1);
+    assert_eq!(opt.orthogonal(), &[true, false]);
+}
+
+#[test]
+fn muon_minimises_a_matrix_quadratic() -> Result<(), MathError> {
+    use rust_grad::optim::Muon;
+    // loss = ‖W − T‖² / 2 for a 4 × 6 target; plain momentum, no decay
+    let target = Tensor::new([4, 6], (0..24).map(|i| ((i * 7 % 11) as f64 - 5.0) / 5.0).collect())?;
+    let w = Var::param(Tensor::zeros([4, 6])?);
+    let t = Var::constant(target.clone());
+    let mut opt = Muon::new(vec![w.clone()], vec![true], 0.1)?.with_weight_decay(0.0)?.with_nesterov(false);
+    let loss = |w: &Var<f64>| w.sub(&t).unwrap().mul(&w.sub(&t).unwrap()).unwrap().sum().unwrap().scale(0.5);
+    let start = loss(&w).item()?;
+    for step in 0..300 {
+        opt.set_learning_rate(0.1 * (1.0 - step as f64 / 300.0))?;
+        loss(&w).backward()?;
+        opt.step()?;
+        opt.zero_grad();
+    }
+    let end = loss(&w).item()?;
+    assert!(end < 1e-2 * start, "loss {start} -> {end}");
+    Ok(())
+}

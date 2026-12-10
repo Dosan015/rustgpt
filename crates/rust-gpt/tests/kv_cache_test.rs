@@ -13,7 +13,7 @@ fn config(norm: NormPosition) -> GptConfig {
 }
 
 fn config_for(norm: NormPosition, arch: Architecture) -> GptConfig {
-    GptConfig { vocab_size: 9, block_size: 8, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, arch, seed: 3 }
+    GptConfig { vocab_size: 9, block_size: 8, n_layer: 2, n_head: 2, n_embd: 8, dropout: 0.0, norm, arch, seed: 3, moe: None }
 }
 
 fn close(a: &[f64], b: &[f64]) -> bool {

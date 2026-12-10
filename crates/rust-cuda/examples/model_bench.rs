@@ -17,7 +17,7 @@ fn main() -> Result<()> {
     let layers = args.get(1).copied().unwrap_or(12);
     let d = args.get(2).copied().unwrap_or(512);
     let t = 512;
-    let config = GptConfig { vocab_size: 8192, block_size: t, n_layer: layers, n_head: d / 64, n_embd: d, dropout: 0.1, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 1 };
+    let config = GptConfig { vocab_size: 8192, block_size: t, n_layer: layers, n_head: d / 64, n_embd: d, dropout: 0.1, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 1, moe: None };
     let gpt = Gpt::<f32>::new(config).expect("model");
     let params: usize = gpt.parameters().iter().map(|p| p.value().len()).sum();
     let dev = Device::new(0)?;

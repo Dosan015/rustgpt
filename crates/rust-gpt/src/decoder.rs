@@ -6,7 +6,7 @@ use rust_grad::nn::{LayerNorm, Linear, Rope};
 use rust_math::{blas, Float, MathError, Shape};
 
 use crate::model::{Gpt, NormPosition};
-use crate::transformer::Norm;
+use crate::transformer::{top_k, Mlp, Norm};
 use crate::{Error, Result};
 
 /// Runs a [`Gpt`] one token at a time without building autograd graphs or allocating:
@@ -34,6 +34,9 @@ pub struct Decoder<'a, T: Float> {
     y: Vec<T>,
     hidden: Vec<T>,
     gate: Vec<T>,
+    /// Mixture of experts: router probabilities and one expert's output.
+    probs: Vec<T>,
+    expert_out: Vec<T>,
     scores: Vec<T>,
     logits: Vec<T>,
 }
@@ -56,8 +59,10 @@ impl<'a, T: Float> Decoder<'a, T> {
             v: vec![T::ZERO; d],
             att: vec![T::ZERO; d],
             y: vec![T::ZERO; d],
-            hidden: vec![T::ZERO; c.ffn_hidden()],
-            gate: vec![T::ZERO; c.ffn_hidden()],
+            hidden: vec![T::ZERO; c.moe.map_or(c.ffn_hidden(), |m| m.hidden)],
+            gate: vec![T::ZERO; c.moe.map_or(c.ffn_hidden(), |m| m.hidden)],
+            probs: vec![T::ZERO; c.moe.map_or(0, |m| m.experts)],
+            expert_out: vec![T::ZERO; d],
             scores: vec![T::ZERO; c.block_size],
             logits: vec![T::ZERO; c.vocab_size],
         }
@@ -129,7 +134,6 @@ impl<'a, T: Float> Decoder<'a, T> {
         for (layer, block) in parts.blocks.iter().enumerate() {
             let (ln1, attn, ln2, mlp, position) = block.parts();
             let ([wq, wk, wv, wo], n_head, rope) = attn.parts();
-            let (gate, fc, proj) = mlp.parts();
             let mut attention = |input: &[T], out: &mut [T]| -> Result<()> {
                 linear(input, wq, &mut self.q)?;
                 linear(input, wk, &mut self.k)?;
@@ -158,14 +162,16 @@ impl<'a, T: Float> Decoder<'a, T> {
                     attention(&self.normed, &mut self.y)?;
                     add_into(&mut self.x, &self.y);
                     norm(&self.x, ln2, &mut self.normed)?;
-                    feed_forward(&self.normed, gate, fc, proj, &mut self.gate, &mut self.hidden, &mut self.y)?;
+                    let mut b = MlpBuffers { gated: &mut self.gate, hidden: &mut self.hidden, probs: &mut self.probs, expert_out: &mut self.expert_out };
+                    mlp_forward(&self.normed, mlp, &mut b, &mut self.y)?;
                     add_into(&mut self.x, &self.y);
                 }
                 NormPosition::Post => {
                     attention(&self.x, &mut self.y)?;
                     add_into(&mut self.x, &self.y);
                     norm(&self.x, ln1, &mut self.normed)?;
-                    feed_forward(&self.normed, gate, fc, proj, &mut self.gate, &mut self.hidden, &mut self.y)?;
+                    let mut b = MlpBuffers { gated: &mut self.gate, hidden: &mut self.hidden, probs: &mut self.probs, expert_out: &mut self.expert_out };
+                    mlp_forward(&self.normed, mlp, &mut b, &mut self.y)?;
                     add_into(&mut self.normed, &self.y);
                     norm(&self.normed, ln2, &mut self.x)?;
                 }
@@ -230,6 +236,48 @@ fn rotate<T: Float>(x: &mut [T], rope: &Rope<T>, pos: usize) -> Result<()> {
     let half = rope.head_dim() / 2;
     let (cos, sin) = (rope.cos().as_slice(), rope.sin().as_slice());
     Ok(rope_slice(x, &cos[pos * half..(pos + 1) * half], &sin[pos * half..(pos + 1) * half])?)
+}
+
+/// Work buffers of [`mlp_forward`].
+struct MlpBuffers<'a, T> {
+    gated: &'a mut [T],
+    hidden: &'a mut [T],
+    probs: &'a mut [T],
+    expert_out: &'a mut [T],
+}
+
+/// A block's MLP for one row. A mixture of experts as `MixtureOfExperts::forward`: softmax of
+/// the router (as the fused op), the `top_k` experts, weights `p / Σ p` (sum in `f64`), and
+/// the weighted outputs added in ascending expert order.
+fn mlp_forward<T: Float>(x: &[T], mlp: &Mlp<T>, b: &mut MlpBuffers<'_, T>, out: &mut [T]) -> Result<()> {
+    let moe = match mlp {
+        Mlp::Dense(f) => {
+            let (gate, fc, proj) = f.parts();
+            let h = fc.weight().value().shape().dims()[1];
+            return feed_forward(x, gate, fc, proj, &mut b.gated[..h], &mut b.hidden[..h], out);
+        }
+        Mlp::Moe(m) => m,
+    };
+    let (router, experts, config) = moe.parts();
+    linear(x, router, b.probs)?;
+    let max = b.probs.iter().fold(T::NEG_INFINITY, |m, &v| if v > m { v } else { m });
+    b.probs.iter_mut().for_each(|p| *p = *p - max);
+    exp_slice(b.probs);
+    let inv = T::from_f64(1.0 / b.probs.iter().map(|p| p.to_f64()).sum::<f64>());
+    b.probs.iter_mut().for_each(|p| *p = *p * inv);
+    let mut chosen = top_k(b.probs, config.top_k);
+    let denom = T::from_f64(chosen.iter().map(|&e| b.probs[e].to_f64()).sum::<f64>());
+    chosen.sort_unstable();
+    let h = config.hidden;
+    for (i, &e) in chosen.iter().enumerate() {
+        let ex = &experts[e];
+        let w = b.probs[e] / denom;
+        feed_forward(x, Some(&ex.gate), &ex.up, &ex.proj, &mut b.gated[..h], &mut b.hidden[..h], b.expert_out)?;
+        for (o, &y) in out.iter_mut().zip(&*b.expert_out) {
+            *o = if i == 0 { y * w } else { *o + y * w };
+        }
+    }
+    Ok(())
 }
 
 /// GPT-2: `proj(gelu(fc(x)))`; Llama: `proj(silu(gate(x)) ⊙ up(x))`.

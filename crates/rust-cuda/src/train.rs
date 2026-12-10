@@ -8,15 +8,18 @@
 //!
 //! [`train_data_parallel`] (stage G6) runs the same loop on several GPUs: the
 //! `grad_accum` micro-batches of a step are shared by the replicas of a [`DataParallel`].
+//!
+//! The optimiser is `TrainConfig::optimizer`: [`GpuAdamW`], or [`GpuMuon`] (Muon for the
+//! block matrices, `rust_grad::optim::Muon` with f32 GEMMs, equal to rounding).
 
 use rust_gpt::dataset::TokenDataset;
 use rust_gpt::model::GptConfig;
-use rust_gpt::trainer::{StepLog, TrainConfig, TrainState};
-use rust_grad::optim::AdamWState;
+use rust_gpt::trainer::{orthogonal_parameters, OptimizerKind, StepLog, TrainConfig, TrainState};
+use rust_grad::optim::{muon_scale, AdamWState, MuonState, OptimizerState, NS_COEFFICIENTS, NS_EPS, NS_STEPS};
 use rust_math::{MathError, Rng, RngState, Tensor};
 
 use crate::parallel::{self, AllReduce};
-use crate::{AdamWStep, DataParallel, DeviceBuffer, Error, GpuModel, MicroBatch, Result};
+use crate::{AdamWStep, DataParallel, DeviceBuffer, Error, Gemm, GpuModel, MicroBatch, Ops, Result};
 
 /// Seeds the dropout-mask generator of a fresh run from the model seed.
 const DROPOUT_STREAM: u64 = 0x6a09_e667_f3bc_c908;
@@ -109,6 +112,232 @@ impl GpuAdamW {
     }
 }
 
+/// Work buffers of the Newton–Schulz iteration for one matrix shape `rows × cols`.
+struct NsScratch {
+    rows: usize,
+    cols: usize,
+    /// The iterate and the next one (`rows × cols`).
+    x: DeviceBuffer<f32>,
+    y: DeviceBuffer<f32>,
+    /// `X·Xᵀ` (or `Xᵀ·X` for a tall matrix) and `b·A + c·A²`, both `s × s` with
+    /// `s = min(rows, cols)`.
+    gram: DeviceBuffer<f32>,
+    poly: DeviceBuffer<f32>,
+}
+
+impl NsScratch {
+    /// Runs `steps` iterations on `self.x` (already normalised), as
+    /// `rust_grad::optim::newton_schulz`: `A = X·Xᵀ`, `X ← a·X + (b·A + c·A²)·X` for a wide
+    /// matrix, `A = Xᵀ·X`, `X ← a·X + X·(b·A + c·A²)` for a tall one. The result is in `self.x`.
+    fn iterate(&mut self, ops: &Ops, steps: usize) -> Result<()> {
+        let (r, c) = (self.rows, self.cols);
+        let tall = r > c;
+        let s = r.min(c);
+        let (a, b, cc) = NS_COEFFICIENTS;
+        let (a, b, cc) = (a as f32, b as f32, cc as f32);
+        for _ in 0..steps {
+            let gram = if tall { Gemm::new(c, c, r).trans_a() } else { Gemm::new(r, r, c).trans_b() };
+            ops.gemm(&gram, &self.x, &self.x, &mut self.gram)?;
+            ops.gemm(&Gemm::new(s, s, s).scale(cc, 0.0), &self.gram, &self.gram, &mut self.poly)?;
+            ops.axpy(&mut self.poly, b, &self.gram)?;
+            // y = poly·x + a·x (or x·poly + a·x), then swap
+            self.y.copy_from(&self.x)?;
+            if tall {
+                ops.gemm(&Gemm::new(r, c, c).scale(1.0, a), &self.x, &self.poly, &mut self.y)?;
+            } else {
+                ops.gemm(&Gemm::new(r, c, r).scale(1.0, a), &self.poly, &self.x, &mut self.y)?;
+            }
+            std::mem::swap(&mut self.x, &mut self.y);
+        }
+        Ok(())
+    }
+}
+
+/// Muon on the device, as `rust_grad::optim::Muon` in `f32` (Nesterov, [`NS_STEPS`]
+/// Newton–Schulz iterations as f32 GEMMs, AdamW with β = 0.9, 0.999, ε = 1e-8 for the
+/// parameters that [`orthogonal_parameters`] leaves out). Equal to the CPU to rounding; a
+/// run on one device is deterministic. All buffers are allocated up front (one set of
+/// Newton–Schulz buffers per matrix shape).
+pub struct GpuMuon {
+    orthogonal: Vec<bool>,
+    momentum: f32,
+    /// Momentum buffers of the Muon parameters.
+    buffers: Vec<Option<DeviceBuffer<f32>>>,
+    /// AdamW moments of the other parameters.
+    moments: Vec<Option<(DeviceBuffer<f32>, DeviceBuffer<f32>)>>,
+    scratch: Vec<NsScratch>,
+    /// Index into `scratch` of each Muon parameter.
+    scratch_of: Vec<usize>,
+    steps: i32,
+}
+
+impl GpuMuon {
+    /// Zero buffers for `model` with momentum `μ` in `[0, 1)`.
+    ///
+    /// # Errors
+    /// `Error::Config` for a momentum outside `[0, 1)`; `Error::Driver` if an allocation fails.
+    pub fn new(model: &GpuModel, momentum: f64) -> Result<Self> {
+        if !(0.0..1.0).contains(&momentum) {
+            return Err(Error::Config(format!("the Muon momentum must be in [0, 1), got {momentum}")));
+        }
+        let dev = model.ops().device();
+        let shapes = model.parameter_shapes();
+        let orthogonal = orthogonal_parameters(model.config(), shapes);
+        let (mut buffers, mut moments) = (Vec::new(), Vec::new());
+        let (mut scratch, mut scratch_of): (Vec<NsScratch>, Vec<usize>) = (Vec::new(), Vec::new());
+        for (shape, &muon) in shapes.iter().zip(&orthogonal) {
+            let n = shape.iter().product();
+            if muon {
+                let (rows, cols) = (shape[0], shape[1]);
+                let at = match scratch.iter().position(|s| (s.rows, s.cols) == (rows, cols)) {
+                    Some(at) => at,
+                    None => {
+                        let s = rows.min(cols);
+                        scratch.push(NsScratch { rows, cols, x: dev.alloc(n)?, y: dev.alloc(n)?, gram: dev.alloc(s * s)?, poly: dev.alloc(s * s)? });
+                        scratch.len() - 1
+                    }
+                };
+                buffers.push(Some(dev.alloc(n)?));
+                moments.push(None);
+                scratch_of.push(at);
+            } else {
+                buffers.push(None);
+                moments.push(Some((dev.alloc(n)?, dev.alloc(n)?)));
+                scratch_of.push(usize::MAX);
+            }
+        }
+        Ok(Self { orthogonal, momentum: momentum as f32, buffers, moments, scratch, scratch_of, steps: 0 })
+    }
+
+    /// Restores a CPU optimiser state (`None` buffers start at zero, as on the CPU).
+    ///
+    /// # Errors
+    /// `Error::Config` for a bad momentum, a negative step count, or buffers that do not fit
+    /// the model's parameters (also a buffer of the other optimiser); `Error::Driver` if a
+    /// copy fails.
+    pub fn from_state(model: &GpuModel, momentum: f64, state: &MuonState<f32>) -> Result<Self> {
+        let shapes = model.parameter_shapes();
+        if state.steps < 0 || state.momentum.len() != shapes.len() || state.moments.len() != shapes.len() {
+            return Err(Error::Config("the optimiser state does not fit the model".into()));
+        }
+        let mut opt = Self::new(model, momentum)?;
+        for (i, shape) in shapes.iter().enumerate() {
+            let fits = |t: &rust_math::Tensor<f32>| t.shape().dims() == *shape;
+            match (&mut opt.buffers[i], &state.momentum[i], &mut opt.moments[i], &state.moments[i]) {
+                (_, None, _, None) => {}
+                (Some(buf), Some(b), _, None) if fits(b) => buf.copy_from_host(b.as_slice())?,
+                (_, None, Some((m, v)), Some((sm, sv))) if fits(sm) && fits(sv) => {
+                    m.copy_from_host(sm.as_slice())?;
+                    v.copy_from_host(sv.as_slice())?;
+                }
+                _ => return Err(Error::Config(format!("optimiser state {i} does not fit its parameter"))),
+            }
+        }
+        opt.steps = state.steps;
+        Ok(opt)
+    }
+
+    /// Which parameters take the Muon update.
+    pub fn orthogonal(&self) -> &[bool] {
+        &self.orthogonal
+    }
+
+    /// Steps taken so far.
+    pub fn steps(&self) -> i32 {
+        self.steps
+    }
+
+    /// Downloads the step count and buffers in `rust_grad`'s layout.
+    ///
+    /// # Errors
+    /// `Error::Driver` if a copy fails.
+    pub fn state(&self, model: &GpuModel) -> Result<MuonState<f32>> {
+        let shapes = model.parameter_shapes();
+        let tensor = |shape: &Vec<usize>, b: &DeviceBuffer<f32>| Tensor::new(shape.clone(), b.download()?).map_err(math);
+        let momentum = shapes.iter().zip(&self.buffers).map(|(s, b)| b.as_ref().map(|b| tensor(s, b)).transpose()).collect::<Result<Vec<_>>>()?;
+        let moments = shapes
+            .iter()
+            .zip(&self.moments)
+            .map(|(s, mv)| mv.as_ref().map(|(m, v)| Ok((tensor(s, m)?, tensor(s, v)?))).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        Ok(MuonState { steps: self.steps, momentum, moments })
+    }
+
+    /// One update of every parameter of `model` from its accumulated gradient. Waits for
+    /// the device once per Muon matrix (its Frobenius norm).
+    ///
+    /// # Errors
+    /// `Error::Config` if `model` is not the one this optimiser was made for;
+    /// `Error::Driver` if a launch fails.
+    pub fn step(&mut self, model: &mut GpuModel, lr: f32, weight_decay: f32) -> Result<()> {
+        if model.parameter_shapes().len() != self.orthogonal.len() {
+            return Err(Error::Config("the optimiser belongs to another model".into()));
+        }
+        let adam = AdamWStep::new(lr, weight_decay, self.steps + 1);
+        let shapes = model.parameter_shapes().to_vec();
+        let (ops, params, grads) = model.parameters_and_gradients();
+        let mu = self.momentum;
+        for (i, (p, g)) in params.iter_mut().zip(grads).enumerate() {
+            if let Some((m, v)) = &mut self.moments[i] {
+                ops.adamw(p, g, m, v, adam)?;
+                continue;
+            }
+            let buf = self.buffers[i].as_mut().expect("a Muon parameter has a buffer");
+            let s = &mut self.scratch[self.scratch_of[i]];
+            // M ← μ·M + G (M starts at zero), U = G + μ·M
+            ops.scale(buf, mu)?;
+            ops.add_assign(buf, g)?;
+            s.x.copy_from(g)?;
+            ops.axpy(&mut s.x, mu, buf)?;
+            let norm = ops.sum_squares(&[&s.x])?.sqrt();
+            ops.scale(&mut s.x, (1.0 / (norm + NS_EPS)) as f32)?;
+            s.iterate(ops, NS_STEPS)?;
+            let rate = lr * muon_scale(shapes[i][0], shapes[i][1]) as f32;
+            ops.scale(p, 1.0 - lr * weight_decay)?;
+            ops.axpy(p, -rate, &s.x)?;
+        }
+        self.steps += 1;
+        Ok(())
+    }
+}
+
+/// The optimiser of one replica.
+enum GpuOptimizer {
+    AdamW(GpuAdamW),
+    Muon(GpuMuon),
+}
+
+impl GpuOptimizer {
+    fn new(model: &GpuModel, kind: OptimizerKind) -> Result<Self> {
+        Ok(match kind {
+            OptimizerKind::AdamW => Self::AdamW(GpuAdamW::new(model)?),
+            OptimizerKind::Muon { momentum } => Self::Muon(GpuMuon::new(model, momentum)?),
+        })
+    }
+
+    fn from_state(model: &GpuModel, kind: OptimizerKind, state: &OptimizerState<f32>) -> Result<Self> {
+        match (kind, state) {
+            (OptimizerKind::AdamW, OptimizerState::AdamW(s)) => Ok(Self::AdamW(GpuAdamW::from_state(model, s)?)),
+            (OptimizerKind::Muon { momentum }, OptimizerState::Muon(s)) => Ok(Self::Muon(GpuMuon::from_state(model, momentum, s)?)),
+            _ => Err(Error::Config("the saved optimiser state belongs to another optimiser".into())),
+        }
+    }
+
+    fn state(&self, model: &GpuModel) -> Result<OptimizerState<f32>> {
+        Ok(match self {
+            Self::AdamW(o) => OptimizerState::AdamW(o.state(model)?),
+            Self::Muon(o) => OptimizerState::Muon(o.state(model)?),
+        })
+    }
+
+    fn step(&mut self, model: &mut GpuModel, lr: f32, weight_decay: f32) -> Result<()> {
+        match self {
+            Self::AdamW(o) => o.step(model, lr, weight_decay),
+            Self::Muon(o) => o.step(model, lr, weight_decay),
+        }
+    }
+}
+
 /// Number of dropout generators in a `TrainState` of `config`'s model (`Gpt::dropouts`:
 /// the embedding's, then attention, residual and MLP per layer).
 pub fn dropout_count(config: &GptConfig) -> usize {
@@ -148,7 +377,8 @@ pub fn evaluate(model: &mut GpuModel, data: &TokenDataset, batch_size: usize, ba
     result
 }
 
-/// Trains `model` as `rust_gpt::trainer::train_resumable` trains a `Gpt`: AdamW on random
+/// Trains `model` as `rust_gpt::trainer::train_resumable` trains a `Gpt`: AdamW or Muon
+/// (`config.optimizer`) on random
 /// batches of `train`, warm-up and cosine schedule, gradient accumulation and clipping,
 /// validation every `eval_interval` steps. Every `config.save_interval` steps (except
 /// after the last) `on_save` receives the model and the current [`TrainState`]; passing
@@ -219,7 +449,7 @@ fn train_replicas(
     let mut masks = Rng::new(replicas[0].config().seed ^ DROPOUT_STREAM);
     let mut first = 0;
     let mut opts = match resume {
-        None => replicas.iter().map(GpuAdamW::new).collect::<Result<Vec<_>>>()?,
+        None => replicas.iter().map(|r| GpuOptimizer::new(r, config.optimizer)).collect::<Result<Vec<_>>>()?,
         Some(state) => {
             if state.step >= config.steps {
                 return Err(Error::Config(format!("training is already complete ({} of {} steps)", state.step, config.steps)));
@@ -230,7 +460,7 @@ fn train_replicas(
             first = state.step;
             rng = Rng::from_state(state.rng).map_err(math)?;
             masks = Rng::from_state(state.dropout[0]).map_err(math)?;
-            replicas.iter().map(|r| GpuAdamW::from_state(r, &state.optimizer)).collect::<Result<Vec<_>>>()?
+            replicas.iter().map(|r| GpuOptimizer::from_state(r, config.optimizer, &state.optimizer)).collect::<Result<Vec<_>>>()?
         }
     };
     let block = replicas[0].config().block_size;

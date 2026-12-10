@@ -19,7 +19,7 @@ fn device() -> Option<Device> {
 }
 
 fn config(vocab: usize, block: usize, layers: usize, heads: usize, embd: usize, dropout: f64) -> GptConfig {
-    GptConfig { vocab_size: vocab, block_size: block, n_layer: layers, n_head: heads, n_embd: embd, dropout, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 7 }
+    GptConfig { vocab_size: vocab, block_size: block, n_layer: layers, n_head: heads, n_embd: embd, dropout, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 7, moe: None }
 }
 
 fn batch(n: usize, vocab: usize, seed: u64) -> (Vec<usize>, Vec<usize>) {
