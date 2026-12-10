@@ -761,3 +761,131 @@ fn flash_attention_rejects_bad_arguments() {
     assert!(bad(ops.flash_attention(&x, &x, &x, &mut o2, &mut lse, [1, 2, 1], 1.0, 1.0, 0))); // p
     assert!(bad(ops.flash_attention(&x, &x, &x, &mut o2, &mut lse, [0, 2, 1], 1.0, 0.0, 0)));
 }
+
+// ------------------------------------------------------------------ mixture of experts
+
+/// Routing, dispatch and combination (stage A3.2) against host references: the CPU's
+/// `top_k` and softmax, `rust-grad` for the router's backward pass.
+#[test]
+fn moe_ops_match_the_cpu() {
+    let Some(ops) = ops() else { return };
+    for (n, e, k, d) in [(37, 4, 2, 24), (300, 8, 2, 70), (5, 3, 1, 8), (64, 5, 5, 16)] {
+        let logits = rand(n * e, 1 + n as u64);
+        let mut probs = up(&ops, &logits);
+        let mut routing = ops.moe_routing(n, e, k).unwrap();
+        assert_eq!(routing.counts(), vec![0; e]);
+        ops.moe_route(&mut probs, &mut routing).unwrap();
+        let p = probs.download().unwrap();
+        // softmax and top-k as the CPU layer computes them
+        let lv = var(&[n, e], &logits);
+        let pv = lv.softmax(1).unwrap();
+        assert!(rel_err(&p, pv.value().as_slice()) < 1e-6);
+        let (chosen, weights) = (routing.chosen().unwrap(), routing.weights().unwrap());
+        let mut counts = vec![0; e];
+        let mut want_w = Vec::new();
+        for r in 0..n {
+            let row = &p[r * e..][..e];
+            let top = rust_gpt::transformer::top_k(row, k);
+            assert_eq!(chosen[r * k..][..k].iter().map(|&c| c as usize).collect::<Vec<_>>(), top, "token {r}");
+            let s: f64 = top.iter().map(|&x| row[x] as f64).sum();
+            want_w.extend(top.iter().map(|&x| row[x] as f64 / s));
+            top.iter().for_each(|&x| counts[x] += 1);
+        }
+        assert!(rel_err(&weights, &want_w) < 1e-6);
+        assert_eq!(routing.counts(), counts);
+        let blocks = routing.blocks();
+        assert_eq!(blocks.last().map(|b| b.0 + b.1), Some(n * k));
+        // the grouped rows: by expert, tokens ascending
+        let mut grouped = Vec::new(); // (token, slot)
+        for x in 0..e {
+            grouped.extend(chosen.iter().enumerate().filter(|(_, c)| **c as usize == x).map(|(s, _)| (s / k, s)));
+        }
+        let x = rand(n * d, 7);
+        let mut xg = ops.device().alloc::<f32>(n * k * d).unwrap();
+        ops.moe_gather(&up(&ops, &x), d, &routing, &mut xg).unwrap();
+        let want: Vec<f32> = grouped.iter().flat_map(|&(r, _)| x[r * d..][..d].to_vec()).collect();
+        assert_eq!(xg.download().unwrap(), want);
+        // combine: Σ w·yg in ascending expert order
+        let yg = rand(n * k * d, 8);
+        let mut out = ops.device().alloc::<f32>(n * d).unwrap();
+        ops.moe_combine(&up(&ops, &yg), d, &routing, &mut out).unwrap();
+        let mut want = vec![0.0f64; n * d];
+        for (pos, &(r, s)) in grouped.iter().enumerate() {
+            for c in 0..d {
+                want[r * d + c] += weights[s] as f64 * yg[pos * d + c] as f64;
+            }
+        }
+        assert!(rel_err(&out.download().unwrap(), &want) < 1e-6);
+        // combine backward
+        let dout = rand(n * d, 9);
+        let (mut dyg, mut dw) = (ops.device().alloc::<f32>(n * k * d).unwrap(), ops.device().alloc::<f32>(n * k).unwrap());
+        ops.moe_combine_backward(&up(&ops, &dout), &up(&ops, &yg), d, &routing, &mut dyg, &mut dw).unwrap();
+        let mut want_dyg = vec![0.0f64; n * k * d];
+        let mut want_dw = vec![0.0f64; n * k];
+        for (pos, &(r, s)) in grouped.iter().enumerate() {
+            for c in 0..d {
+                want_dyg[pos * d + c] = weights[s] as f64 * dout[r * d + c] as f64;
+                want_dw[s] += dout[r * d + c] as f64 * yg[pos * d + c] as f64;
+            }
+        }
+        assert!(rel_err(&dyg.download().unwrap(), &want_dyg) < 1e-6);
+        assert!(rel_err(&dw.download().unwrap(), &want_dw) < 1e-5);
+        // scatter (the backward pass of gather), written and accumulated
+        let dxg = rand(n * k * d, 10);
+        let base = rand(n * d, 11);
+        let mut dx = up(&ops, &base);
+        ops.moe_scatter(&up(&ops, &dxg), d, &routing, &mut dx, true).unwrap();
+        let mut want: Vec<f64> = f64s(&base);
+        for (pos, &(r, _)) in grouped.iter().enumerate() {
+            for c in 0..d {
+                want[r * d + c] += dxg[pos * d + c] as f64;
+            }
+        }
+        assert!(rel_err(&dx.download().unwrap(), &want) < 1e-6);
+        ops.moe_scatter(&up(&ops, &dxg), d, &routing, &mut dx, false).unwrap();
+        let plain: Vec<f64> = want.iter().zip(&base).map(|(w, &b)| w - b as f64).collect();
+        assert!(rel_err(&dx.download().unwrap(), &plain) < 1e-6);
+        // router backward: d/dlogits of Σ w·dw + Σ p·aux, through rust-grad
+        let dw_up = rand(n * k, 12);
+        let aux = rand(e, 13);
+        let mut dlogits = ops.device().alloc::<f32>(n * e).unwrap();
+        ops.moe_router_backward(&probs, &routing, &up(&ops, &dw_up), &up(&ops, &aux), &mut dlogits).unwrap();
+        let flat: Vec<usize> = chosen.iter().enumerate().map(|(s, &c)| (s / k) * e + c as usize).collect();
+        let sel = pv.reshape([n * e, 1]).unwrap().index_select(&flat).unwrap().reshape([n, k]).unwrap();
+        let w = sel.div(&sel.sum_axis(1, true).unwrap()).unwrap();
+        let c = |shape: &[usize], v: &[f32]| Var::constant(Tensor::new(shape.to_vec(), f64s(v)).unwrap());
+        let loss = w.mul(&c(&[n, k], &dw_up)).unwrap().sum().unwrap().add(&pv.mul(&c(&[e], &aux)).unwrap().sum().unwrap()).unwrap();
+        loss.backward().unwrap();
+        let err = rel_err(&dlogits.download().unwrap(), &grad(&lv));
+        assert!(err < 1e-5, "router backward {n}×{e} top-{k}: {err:e}");
+    }
+}
+
+#[test]
+fn moe_ops_reject_bad_arguments() {
+    let Some(ops) = ops() else { return };
+    for (n, e, k) in [(0, 4, 2), (4, 0, 1), (4, 4, 0), (4, 2, 3)] {
+        assert!(matches!(ops.moe_routing(n, e, k), Err(Error::Config(_))), "{n} {e} {k}");
+    }
+    let (n, e, k, d) = (6, 3, 2, 4);
+    let mut routing = ops.moe_routing(n, e, k).unwrap();
+    let x = up(&ops, &rand(n * d, 1));
+    let mut xg = ops.device().alloc::<f32>(n * k * d).unwrap();
+    // not routed yet
+    assert!(matches!(ops.moe_gather(&x, d, &routing, &mut xg), Err(Error::Config(_))));
+    let mut wrong = up(&ops, &rand(n * e + 1, 2));
+    assert!(matches!(ops.moe_route(&mut wrong, &mut routing), Err(Error::Config(_))));
+    ops.moe_route(&mut up(&ops, &rand(n * e, 3)), &mut routing).unwrap();
+    let mut short = ops.device().alloc::<f32>(n * k * d - 1).unwrap();
+    assert!(matches!(ops.moe_gather(&x, d, &routing, &mut short), Err(Error::Config(_))));
+    assert!(matches!(ops.moe_gather(&x, d + 1, &routing, &mut xg), Err(Error::Config(_))));
+    let mut out = ops.device().alloc::<f32>(n * d).unwrap();
+    assert!(matches!(ops.moe_combine(&short, d, &routing, &mut out), Err(Error::Config(_))));
+    assert!(matches!(ops.moe_scatter(&short, d, &routing, &mut out, false), Err(Error::Config(_))));
+    let mut dw = ops.device().alloc::<f32>(n * k).unwrap();
+    assert!(matches!(ops.moe_combine_backward(&x, &short, d, &routing, &mut xg, &mut dw), Err(Error::Config(_))));
+    let probs = up(&ops, &rand(n * e, 4));
+    let mut dl = ops.device().alloc::<f32>(n * e).unwrap();
+    assert!(matches!(ops.moe_router_backward(&probs, &routing, &dw, &x, &mut dl), Err(Error::Config(_))), "aux of the wrong length");
+    assert!(format!("{routing:?}").contains("experts: 3"));
+}

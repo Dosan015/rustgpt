@@ -92,4 +92,4 @@ pub use kernel::{Kernel, KernelArg, LaunchConfig, Module};
 pub use model::GpuModel;
 pub use parallel::{DataParallel, MicroBatch};
 pub use fp8::Fp8Format;
-pub use ops::{Activation, AdamWStep, Epilogue, Fp8Operand, Gemm, Input, Ops, Output, RmsBackward, RopeTables, Tokens, FLASH_HEAD_DIM, FP8_SCALE_LEN};
+pub use ops::{Activation, AdamWStep, Epilogue, Fp8Operand, Gemm, Input, MoeRouting, Ops, Output, RmsBackward, RopeTables, Tokens, FLASH_HEAD_DIM, FP8_SCALE_LEN};

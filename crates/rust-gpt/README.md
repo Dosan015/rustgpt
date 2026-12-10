@@ -12,7 +12,7 @@ rustgpt train --data data/small.txt --arch llama --embd 128 --layers 4 --heads 4
 - `GptConfig::moe` (`MoeConfig`), `transformer::{MixtureOfExperts, Mlp, top_k}`: роутер → softmax → top-k → қайта нормаланған салмақтар → SwiGLU эксперттер. Әр эксперт тек өзіне келген токендерде есептейді (`Var::scatter_rows`). Switch жүктеме теңгерімі тек training режимінде жазылады; `Gpt::aux_loss`-ты тренер дифференциалдайды, бірақ журналға жазбайды.
 - `--expert-hidden`-нің әдепкі мәні `ffn_hidden / top_k`: токенге dense MLP-мен бірдей есептеу, MLP параметрлері `experts / top_k` есе көп.
 - Decoder пен KV cache MoE-ні қолдайды. config.json-да `"moe"` болмаса, модель dense (бұрынғы файлдар мен dense модельдер өзгерген жоқ).
-- `rustgpt-gpu` MoE-ні әлі оқытпайды (A3.2).
+- `rustgpt-gpu` (rust-cuda v0.12.0, A3.2) MoE-ні де оқытады.
 
 
 

@@ -107,9 +107,6 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
         Command::Train(a) if a.model.arch != Architecture::Llama || a.model.norm != NormPosition::Pre => {
             return Err(config("the GPU trains the pre-norm Llama architecture only: add --arch llama".into()));
         }
-        Command::Train(a) if a.model.moe.is_some() => {
-            return Err(config("a mixture of experts trains on the CPU only for now (rustgpt train; stage A3.2 brings it to the GPU)".into()));
-        }
         Command::Train(a) if !a.train.grad_accum.is_multiple_of(devices.len()) => {
             return Err(config(format!(
                 "--grad-accum {} cannot be shared by {} GPUs: give a multiple of {}",

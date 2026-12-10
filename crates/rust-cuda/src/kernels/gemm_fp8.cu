@@ -13,7 +13,19 @@
 // 3-stage pipeline and the same ldmatrix reads. For 8-bit types the fragments of
 // mma.sync m16n8k32 hold four consecutive k per register exactly where m16n8k16 holds two
 // bf16, so one K step of 64 elements is two mma k-steps of 32. Sums are f32 in a fixed order
-// (deterministic). K, lda, ldb, offsets and batch strides of A and B must be multiples of 16
+// (deterministic).
+//
+// Precision (measured on an L40S, sm_89, 2026-12-10): one FP8 mma aligns all its terms, the
+// accumulator input C included, to the largest one's exponent and keeps 13 fraction bits
+// (truncated: 1 + 2⁻¹³ survives, 1 + 2⁻¹⁴ gives 1). Chaining the accumulator through the mma
+// would therefore drop every product below 2⁻¹³ of the running sum, a bias that grows with K.
+// So each K tile of 64 runs as two chained mma that start from zero, and their result is added
+// to the f32 accumulator with an ordinary add ("promotion", as DeepSeek-V3 does on Hopper; one
+// add per mma cost 30% of the speed, one per tile ≈ 3%). The error of a tile is then below
+// 2⁻¹³ · (32·M₁ + 33·max(S₁, M₂)), with M₁, M₂ the largest |product| of its two halves and S₁
+// the first half's Σ|product|, plus f32 rounding.
+//
+// K, lda, ldb, offsets and batch strides of A and B must be multiples of 16
 // (16-byte chunks; ops.rs checks it).
 //
 // Formats per operand: 0 = e4m3, 1 = e5m2. Conversion is cvt.rn.satfinite (round to nearest
@@ -26,12 +38,21 @@ typedef unsigned char u8;
 template <int FA, int FB>
 __device__ __forceinline__ void mma_fp8(float* c, const u32* a, u32 b0, u32 b1);
 
+// c += a·b (chained) and d = a·b (from zero)
+template <int FA, int FB>
+__device__ __forceinline__ void mma_fp8_zero(float* d, const u32* a, u32 b0, u32 b1);
 #define MMA_FP8(fa, fb, ta, tb)                                                                                                \
     template <>                                                                                                                \
     __device__ __forceinline__ void mma_fp8<fa, fb>(float* c, const u32* a, u32 b0, u32 b1) {                                  \
-        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32." ta "." tb ".f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};" \
-                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])                                                          \
-                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));                                           \
+        asm("mma.sync.aligned.m16n8k32.row.col.f32." ta "." tb ".f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"            \
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])                                                                   \
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));                                                    \
+    }                                                                                                                          \
+    template <>                                                                                                                \
+    __device__ __forceinline__ void mma_fp8_zero<fa, fb>(float* d, const u32* a, u32 b0, u32 b1) {                             \
+        asm("mma.sync.aligned.m16n8k32.row.col.f32." ta "." tb ".f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"        \
+            : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])                                                                   \
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(0.0f));                                        \
     }
 MMA_FP8(0, 0, "e4m3", "e4m3")
 MMA_FP8(0, 1, "e4m3", "e5m2")
@@ -94,27 +115,37 @@ __device__ __forceinline__ void gemm_fp8_tile(int M, int N, int K, const u8* __r
         cp_commit();
         const int stage = kt % CP_STAGES;
         const u32 abase = sbase + 2 * (stage * 2 * CP_TILE), bbase = abase + 2 * CP_TILE;
+        u32 af[2][4][4], bf[2][4][2];  // both k-steps of 32 of the tile
 #pragma unroll
-        for (int ks = 0; ks < FP8_TBK; ks += 32) {
-            u32 af[4][4], bf[4][2];
+        for (int kk = 0; kk < 2; kk++) {
+            const int ks = 32 * kk;
 #pragma unroll
             for (int mi = 0; mi < 4; mi++) {
                 // matrices: 0 rows 0-7 k 0-15, 1 rows 8-15 k 0-15, 2 rows 0-7 k 16-31, 3 rows 8-15 k 16-31
                 int m = wm * 64 + mi * 16 + (q & 1) * 8;
                 int k = ks + (q >> 1) * 16;
-                ldsm_x4(abase + 2 * kmaj(m + r, k >> 4), af[mi][0], af[mi][1], af[mi][2], af[mi][3]);
+                ldsm_x4(abase + 2 * kmaj(m + r, k >> 4), af[kk][mi][0], af[kk][mi][1], af[kk][mi][2], af[kk][mi][3]);
             }
 #pragma unroll
             for (int nj = 0; nj < 2; nj++) {
                 // matrices: 0 n 0-7 k 0-15, 1 n 0-7 k 16-31, 2 n 8-15 k 0-15, 3 n 8-15 k 16-31
                 int n = wn * 32 + nj * 16 + (q >> 1) * 8;
                 int k = ks + (q & 1) * 16;
-                ldsm_x4(bbase + 2 * kmaj(n + r, k >> 4), bf[2 * nj][0], bf[2 * nj][1], bf[2 * nj + 1][0], bf[2 * nj + 1][1]);
+                ldsm_x4(bbase + 2 * kmaj(n + r, k >> 4), bf[kk][2 * nj][0], bf[kk][2 * nj][1], bf[kk][2 * nj + 1][0], bf[kk][2 * nj + 1][1]);
             }
+        }
 #pragma unroll
-            for (int mi = 0; mi < 4; mi++)
+        for (int mi = 0; mi < 4; mi++) {
+            // the tile's 64 products of each output in two chained mma from zero, then promoted
+            float d[4][4];
 #pragma unroll
-                for (int ni = 0; ni < 4; ni++) mma_fp8<FA, FB>(acc[mi][ni], af[mi], bf[ni][0], bf[ni][1]);
+            for (int ni = 0; ni < 4; ni++) mma_fp8_zero<FA, FB>(d[ni], af[0][mi], bf[0][ni][0], bf[0][ni][1]);
+#pragma unroll
+            for (int ni = 0; ni < 4; ni++) mma_fp8<FA, FB>(d[ni], af[1][mi], bf[1][ni][0], bf[1][ni][1]);
+#pragma unroll
+            for (int ni = 0; ni < 4; ni++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) acc[mi][ni][e] = __fadd_rn(acc[mi][ni][e], d[ni][e]);  // promotion (see the top)
         }
     }
     cp_wait<0>();

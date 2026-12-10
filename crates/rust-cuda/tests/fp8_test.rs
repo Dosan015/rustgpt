@@ -164,29 +164,39 @@ fn scale_and_cast_match_the_host() {
     assert_eq!(scale.download().unwrap(), [1.0, 1.0, 0.0]);
 }
 
-/// `alpha · sa · sb · A·Bᵀ (+ beta · C)` in f64 from the codes, and `Σ |a·b|` per output.
+/// `alpha · sa · sb · A·Bᵀ (+ beta · C)` in f64 from the codes, and the error bound of every
+/// output: the FP8 mma keeps 13 fraction bits of its largest term (the accumulator input
+/// included) and truncates the rest, and the kernel promotes to f32 once per K tile of 64
+/// (two chained mma), so a tile is off by less than `2⁻¹³ · (32·M₁ + 33·max(S₁, M₂))` (M: the
+/// largest |product| of each half, S₁: the first half's Σ|product|; see gemm_fp8.cu). The
+/// bound here is twice that, plus `1e-6 · Σ|a·b|` for the f32 adds; a layout error is off by
+/// O(Σ|a·b|). It is a worst case: the promotion itself is checked on positive products.
 #[allow(clippy::too_many_arguments)]
 fn reference(a: &[u8], fa: Fp8Format, sa: f32, b: &[u8], fb: Fp8Format, sb: f32, [m, n, k]: [usize; 3], alpha: f32) -> (Vec<f64>, Vec<f64>) {
-    let (mut out, mut mag) = (vec![0.0; m * n], vec![0.0; m * n]);
+    let (mut out, mut bound) = (vec![0.0; m * n], vec![0.0; m * n]);
     for i in 0..m {
         for j in 0..n {
-            for p in 0..k {
-                let v = f64::from(fa.decode(a[i * k + p])) * f64::from(fb.decode(b[j * k + p]));
-                out[i * n + j] += v;
-                mag[i * n + j] += v.abs();
+            let products: Vec<f64> = (0..k).map(|p| f64::from(fa.decode(a[i * k + p])) * f64::from(fb.decode(b[j * k + p]))).collect();
+            let (mut sum, mut magnitude, mut mma) = (0.0, 0.0, 0.0);
+            for tile in products.chunks(64) {
+                let (first, second) = tile.split_at(tile.len().min(32));
+                let max = |h: &[f64]| h.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+                let s1: f64 = first.iter().map(|v| v.abs()).sum();
+                mma += 32.0 * max(first) + 33.0 * s1.max(max(second));
+                sum += tile.iter().sum::<f64>();
+                magnitude += tile.iter().map(|v| v.abs()).sum::<f64>();
             }
-            let s = f64::from(alpha) * f64::from(sa) * f64::from(sb);
-            out[i * n + j] *= s;
-            mag[i * n + j] *= s.abs();
+            let s = (f64::from(alpha) * f64::from(sa) * f64::from(sb)).abs();
+            out[i * n + j] = sum * f64::from(alpha) * f64::from(sa) * f64::from(sb);
+            bound[i * n + j] = s * (2.0 * mma * (-13.0f64).exp2() + 1e-6 * magnitude);
         }
     }
-    (out, mag)
+    (out, bound)
 }
 
-fn check_close(got: &[f32], want: &[f64], mag: &[f64], what: &str) {
-    for (i, ((&g, &w), &s)) in got.iter().zip(want).zip(mag).enumerate() {
-        // f32 sums of exact products: a layout error would be off by O(Σ|a·b|)
-        assert!((f64::from(g) - w).abs() <= 1e-4 * s + 1e-30, "{what}: output {i}: {g} vs {w} (Σ|ab| {s})");
+fn check_close(got: &[f32], want: &[f64], bound: &[f64], what: &str) {
+    for (i, ((&g, &w), &b)) in got.iter().zip(want).zip(bound).enumerate() {
+        assert!((f64::from(g) - w).abs() <= b + 1e-30, "{what}: output {i}: {g} vs {w} (bound {b:e})");
     }
 }
 
@@ -196,11 +206,15 @@ fn gemm_fp8_matches_the_decoded_product() {
     let dev = ops.device();
     let formats = [Fp8Format::E4M3, Fp8Format::E5M2];
     // tile-sized, ragged m/n, a long K (split-K on a few tiles), a K that is not a multiple of 64
-    for (m, n, k) in [(128, 128, 64), (200, 136, 272), (64, 48, 4096), (130, 260, 80)] {
+    // the last: positive products over a long K, which needs the promotion to f32
+    for (m, n, k, positive) in [(128, 128, 64, false), (200, 136, 272, false), (64, 48, 4096, false), (130, 260, 80, false), (64, 64, 8192, true)] {
         for fa in formats {
             for fb in formats {
-                let x = rand(m * k, (m + k) as u64, 2.0);
-                let w = rand(n * k, (n * 3 + k) as u64, 0.05);
+                let mut x = rand(m * k, (m + k) as u64, 2.0);
+                let mut w = rand(n * k, (n * 3 + k) as u64, 0.05);
+                if positive {
+                    x.iter_mut().chain(w.iter_mut()).for_each(|v| *v = v.abs());
+                }
                 let (a, sa) = quantize(&ops, &x, k, fa, false);
                 let (b, sb) = quantize(&ops, &w, k, fb, false);
                 let (ah, bh) = (a.download().unwrap(), b.download().unwrap());
@@ -212,6 +226,12 @@ fn gemm_fp8_matches_the_decoded_product() {
                 let got = c.download().unwrap();
                 let (want, mag) = reference(&ah, fa, sah, &bh, fb, sbh, [m, n, k], 0.5);
                 check_close(&got, &want, &mag, &format!("{m}×{n}×{k} {fa:?}·{fb:?}"));
+                if positive {
+                    // the truncation is a bias: chained through 128 tiles it reached 2.2e-3
+                    // (measured, L40S); promoted once per tile it stays near 2e-4
+                    let rel = got.iter().zip(&want).map(|(&g, &w)| (f64::from(g) - w).abs() / w).fold(0.0, f64::max);
+                    assert!(rel <= (-11.0f64).exp2(), "{fa:?}·{fb:?}: relative error {rel:e} over K = {k}");
+                }
                 // deterministic
                 let mut again = dev.alloc::<f32>(m * n).unwrap();
                 ops.gemm_fp8(&g, op(&a, fa, &sa), op(&b, fb, &sb), Output::F32(&mut again)).unwrap();
@@ -240,7 +260,7 @@ fn gemm_fp8_outputs_bf16_accumulates_and_batches() {
     for z in 0..batch {
         let (want, mag) = reference(&a[z * m * k..][..m * k], fmt, 1.0, &b[z * n * k..][..n * k], fmt, 1.0, [m, n, k], 1e-4);
         let want: Vec<f64> = want.iter().zip(&c0[z * m * n..]).map(|(w, &c)| w + 0.5 * f64::from(c)).collect();
-        let mag: Vec<f64> = mag.iter().map(|s| s + 1e-6).collect();
+        let mag: Vec<f64> = mag.iter().map(|s| s + 1e-6).collect(); // the f32 C term
         check_close(&got[z * m * n..][..m * n], &want, &mag, &format!("batch {z}"));
     }
     // bf16 C: the f32 result rounded once

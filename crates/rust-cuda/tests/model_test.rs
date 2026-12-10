@@ -3,7 +3,7 @@
 //! `RUST_CUDA_REQUIRED=1`.
 
 use rust_cuda::{Device, Error, GpuModel};
-use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
+use rust_gpt::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
 use rust_grad::nn::Module;
 use rust_math::{Rng, Tensor};
 
@@ -222,6 +222,90 @@ fn dropout_gradient_matches_finite_differences() {
     };
     let numeric = (loss_at(1.0) - loss_at(-1.0)) / (2.0 * eps);
     assert!((numeric - norm).abs() < 0.01 * norm, "directional derivative {numeric} vs |g| = {norm}");
+}
+
+fn moe_config(embd: usize, experts: usize, top_k: usize, hidden: usize, aux_weight: f64, dropout: f64) -> GptConfig {
+    GptConfig { moe: Some(MoeConfig { experts, top_k, hidden, aux_weight }), ..config(50, 16, 2, 2, embd, dropout) }
+}
+
+/// A mixture of experts (stage A3.2) against the CPU f64 model: logits, the reported loss
+/// (without the load-balancing loss) and every gradient of loss + load-balancing loss. An
+/// expert that got no token has no CPU gradient and a zero GPU gradient.
+#[test]
+fn mixture_of_experts_matches_the_cpu_model() {
+    let Some(dev) = device() else { return };
+    // top-2 of 4 (default width rule), top-1 of 3, top-3 of 5 with a strong balancing loss
+    for (cfg, b, t) in [
+        (moe_config(32, 4, 2, 48, 0.01, 0.0), 3, 11),
+        (moe_config(32, 3, 1, 32, 0.01, 0.0), 2, 16),
+        (moe_config(64, 5, 3, 40, 0.5, 0.0), 2, 13),
+    ] {
+        let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
+        let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
+        assert_eq!(gpu.parameter_shapes().len(), gpt.parameters().len());
+        let reference = cpu64(&gpt);
+        let (ids, targets) = batch(b * t, cfg.vocab_size, 3);
+        let logits = gpu.logits(&ids, b).unwrap();
+        let err = rel_err(&logits, reference.forward(&ids, b).unwrap().value().as_slice());
+        assert!(err < 1e-5, "{cfg:?}: logits: {err:e}");
+        reference.aux_loss().unwrap(); // the CPU forward pass above recorded one
+
+        let loss = gpu.forward_backward(&ids, &targets, b, 1.0, 0).unwrap();
+        let cpu_loss = reference.loss(&ids, &targets, b).unwrap();
+        let total = cpu_loss.add(&reference.aux_loss().unwrap().expect("training mode records it")).unwrap();
+        total.backward().unwrap();
+        let cpu_loss = cpu_loss.value().as_slice()[0];
+        assert!((loss - cpu_loss).abs() < 1e-5 * cpu_loss, "loss {loss} vs {cpu_loss}");
+        for (i, (g, p)) in gpu.gradients().iter().zip(reference.parameters()).enumerate() {
+            let g = g.download().unwrap();
+            match p.grad() {
+                Some(want) => {
+                    let err = rel_err(&g, want.as_slice());
+                    assert!(err < 2e-4, "{cfg:?}: gradient of parameter {i}: {err:e}");
+                }
+                None => assert!(g.iter().all(|&v| v == 0.0), "{cfg:?}: parameter {i} has no CPU gradient"),
+            }
+        }
+        // repeats bit for bit
+        let first: Vec<Vec<f32>> = gpu.gradients().iter().map(|g| g.download().unwrap()).collect();
+        gpu.zero_grad().unwrap();
+        assert_eq!(gpu.forward_backward(&ids, &targets, b, 1.0, 0).unwrap().to_bits(), loss.to_bits());
+        let second: Vec<Vec<f32>> = gpu.gradients().iter().map(|g| g.download().unwrap()).collect();
+        assert_eq!(first, second);
+        // evaluation mode: no balancing loss, the same loss
+        gpu.set_training(false);
+        reference.set_training(false);
+        let eval = gpu.loss(&ids, &targets, b).unwrap();
+        let cpu_eval = reference.loss(&ids, &targets, b).unwrap().value().as_slice()[0];
+        assert!((eval - cpu_eval).abs() < 1e-5 * cpu_eval, "eval loss {eval} vs {cpu_eval}");
+        assert!(reference.aux_loss().unwrap().is_none());
+    }
+}
+
+/// With dropout (and no balancing loss, which the reported loss leaves out), a mixture of
+/// experts' gradient matches central finite differences along the gradient direction.
+#[test]
+fn mixture_of_experts_dropout_gradient_matches_finite_differences() {
+    let Some(dev) = device() else { return };
+    let gpt = Gpt::<f32>::new(moe_config(32, 4, 2, 32, 0.0, 0.25)).unwrap();
+    let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
+    let (ids, targets) = batch(32, 50, 13);
+    let seed = 99;
+    gpu.forward_backward(&ids, &targets, 2, 1.0, seed).unwrap();
+    let grads: Vec<Vec<f32>> = gpu.gradients().iter().map(|g| g.download().unwrap()).collect();
+    let params: Vec<Vec<f32>> = gpu.parameters().iter().map(|p| p.download().unwrap()).collect();
+    let norm = grads.iter().flatten().map(|&g| g as f64 * g as f64).sum::<f64>().sqrt();
+    let eps = 1e-3; // small enough to keep the routing
+    let mut loss_at = |sign: f64| {
+        for (i, (p, g)) in params.iter().zip(&grads).enumerate() {
+            let moved: Vec<f32> = p.iter().zip(g).map(|(&p, &g)| (p as f64 + sign * eps * g as f64 / norm) as f32).collect();
+            gpu.set_parameter(i, &moved).unwrap();
+        }
+        gpu.zero_grad().unwrap();
+        gpu.forward_backward(&ids, &targets, 2, 1.0, seed).unwrap()
+    };
+    let numeric = (loss_at(1.0) - loss_at(-1.0)) / (2.0 * eps);
+    assert!((numeric - norm).abs() < 0.02 * norm, "directional derivative {numeric} vs |g| = {norm}");
 }
 
 #[test]

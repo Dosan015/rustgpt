@@ -9,7 +9,7 @@ use rust_cuda::{cli, Device, Error, GpuModel};
 use rust_gpt::checkpoint;
 use rust_gpt::cli::Command;
 use rust_gpt::dataset::TokenDataset;
-use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
+use rust_gpt::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
 use rust_gpt::trainer::{self, OptimizerKind, StepLog, TrainConfig, TrainState};
 use rust_grad::optim::OptimizerState;
 use rust_grad::nn::Module;
@@ -74,8 +74,12 @@ fn cpu_weights(gpt: &Gpt<f32>) -> Vec<Vec<f32>> {
 /// Trains the same model with `config` on the CPU and the GPU (f32, no dropout) and checks
 /// that the logs and weights agree to `tolerance`.
 fn follows_the_cpu_trainer(dev: &Device, config: &TrainConfig, tolerance: f32) {
+    follows_the_cpu_trainer_with(dev, model_config(0.0), config, tolerance);
+}
+
+fn follows_the_cpu_trainer_with(dev: &Device, model: GptConfig, config: &TrainConfig, tolerance: f32) {
     let (train, val) = data();
-    let cpu = Gpt::<f32>::new(model_config(0.0)).unwrap();
+    let cpu = Gpt::<f32>::new(model).unwrap();
     let mut gpu = GpuModel::new(dev, &cpu).unwrap();
     let cpu_logs = trainer::train(&cpu, &train, Some(&val), config, |_| {}).unwrap();
     let gpu_logs = train_resumable(&mut gpu, &train, Some(&val), config, None, |_| {}, |_, _| Ok(())).unwrap();
@@ -126,13 +130,47 @@ fn gpu_training_learns() {
     assert!(logs[0].train_loss > 2.8 && val < 1.5, "first {} final val {val}", logs[0].train_loss);
 }
 
+fn moe_config(dropout: f64) -> GptConfig {
+    GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 32, aux_weight: 0.01 }), ..model_config(dropout) }
+}
+
+/// A mixture of experts (stage A3.2) trains on the GPU as on the CPU, with AdamW and Muon
+/// (every expert gets tokens in every micro-batch here: the CPU skips the update of an expert
+/// without tokens, the GPU applies a zero gradient).
+#[test]
+fn gpu_moe_training_follows_the_cpu_trainer() {
+    let Some(dev) = device() else { return };
+    follows_the_cpu_trainer_with(&dev, moe_config(0.0), &train_config(6, Some(0.5)), 1e-4);
+    follows_the_cpu_trainer_with(&dev, moe_config(0.0), &TrainConfig { optimizer: MUON, ..train_config(6, Some(0.5)) }, 2e-4);
+}
+
+#[test]
+fn gpu_moe_training_learns_and_resumes_bit_for_bit() {
+    let Some(dev) = device() else { return };
+    let (train, val) = data();
+    let config = TrainConfig { steps: 60, eval_interval: 60, ..train_config(60, Some(1.0)) };
+    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(moe_config(0.1)).unwrap()).unwrap();
+    let logs = train_resumable(&mut gpu, &train, Some(&val), &config, None, |_| {}, |_, _| Ok(())).unwrap();
+    let final_val = logs.last().unwrap().val_loss.unwrap();
+    assert!(logs[0].train_loss > 2.8 && final_val < 1.5, "first {} final val {final_val}", logs[0].train_loss);
+    let config = TrainConfig { save_interval: Some(3), ..train_config(7, Some(0.5)) };
+    let (full_logs, full_weights, state) = run_with(&dev, moe_config(0.1), &config, None);
+    let (rest_logs, rest_weights, _) = run_with(&dev, moe_config(0.1), &config, Some(state.expect("saved at step 3")));
+    assert_eq!(full_logs[3..], rest_logs[..]);
+    assert_eq!(full_weights, rest_weights);
+}
+
 type Saved = (Vec<Vec<f32>>, TrainState<f32>);
 
 /// Runs `config` (from `resume`, if given) and returns the logs, the final weights, and
 /// the weights and state saved after step 3.
 fn run(dev: &Device, config: &TrainConfig, resume: Option<Saved>) -> (Vec<StepLog>, Vec<Vec<f32>>, Option<Saved>) {
+    run_with(dev, model_config(0.1), config, resume)
+}
+
+fn run_with(dev: &Device, model: GptConfig, config: &TrainConfig, resume: Option<Saved>) -> (Vec<StepLog>, Vec<Vec<f32>>, Option<Saved>) {
     let (train, val) = data();
-    let mut gpu = GpuModel::new(dev, &Gpt::<f32>::new(model_config(0.1)).unwrap()).unwrap();
+    let mut gpu = GpuModel::new(dev, &Gpt::<f32>::new(model).unwrap()).unwrap();
     let state = resume.map(|(w, s)| {
         for (i, w) in w.iter().enumerate() {
             gpu.set_parameter(i, w).unwrap();
@@ -259,8 +297,9 @@ fn args(s: &str) -> Vec<String> {
 
 #[test]
 fn parses_the_command_line() {
-    // a mixture of experts trains on the CPU only (stage A3.2 brings it to the GPU)
-    assert!(matches!(cli::parse(&args("train --data d.txt --arch llama --experts 4")), Err(Error::Gpt(rust_gpt::Error::Config(_)))));
+    // a mixture of experts trains on the GPU too (stage A3.2)
+    let Command::Train(t) = cli::parse(&args("train --data d.txt --arch llama --experts 4")).unwrap().command else { panic!() };
+    assert_eq!(t.model.moe.map(|m| m.experts), Some(4));
     let inv = cli::parse(&args("train --data d.txt --arch llama --steps 5 --device 1 --precision f32")).unwrap();
     assert_eq!((inv.devices, inv.bf16), (vec![1], Some(false)));
     assert_eq!(cli::parse(&args("train --precision bf16 --data d.txt --arch llama")).unwrap().bf16, Some(true));

@@ -185,18 +185,22 @@ v0.1.0 deliberately had no arithmetic.
   `OptimizerState`; Moonshot's 0.2·√max(r, c) scale, so lr/wd are shared with AdamW), `TrainConfig::optimizer`, `--optimizer muon
   [--muon-momentum F]`, `train_state.bin` v3, `train::GpuMuon` (f32 GEMMs and existing ops, no new kernel). Muon takes the block
   matrices (`trainer::orthogonal_parameters`); embeddings, `lm_head`, norms stay AdamW. CPU checked against numpy f64 (scratchpad
-  `muon/ref.py`); **GPU tests not yet run** (no CUDA here). Next: the sozkz50 A/B on a rented GPU server (plan in SPEC §5e), then A2 FP8.
+  `muon/ref.py`); GPU tests pass (2026-12-10, see v0.12.0). Next: the sozkz50 A/B on a rented GPU server (plan in SPEC §5e), then A2 FP8.
   `GpuMuon` must stay equal to `rust_grad::optim::Muon` to rounding (`gpu_muon_follows_the_cpu_trainer`).
 - `rust-cuda` v0.11.0 (A2.1, SPEC §5e): `fp8::Fp8Format` (host reference, `cvt.rn.satfinite`; checked against the exact-rational
   `tests/fixtures/gen_fp8_fixtures.py`), `Ops::{fp8_scale, fp8_cast, gemm_fp8}` (`kernels/gemm_fp8.cu`: the bf16 cp.async A·Bᵀ tile on bytes,
   `mma m16n8k32` e4m3/e5m2; both operands K-major), `examples/fp8_bench.rs`. Not in the model yet: A2.2 (`--precision fp8`) only if
-  the bench shows ≥ 1.3× over bf16 on the L40S. **GPU tests not yet run.**
+  the bench shows ≥ 1.3× over bf16 on the L40S (it does: see v0.12.0).
 - `rust-grad` v0.14.0 (`Var::scatter_rows`) / `rust-gpt` v0.11.0 (A3.1, SPEC §5e): mixture of experts on the CPU (`GptConfig::moe`,
   `MoeConfig`, `transformer::{MixtureOfExperts, Mlp, top_k}`, `Gpt::aux_loss`, decoder + KV cache, `--experts N --expert-top-k K
   --expert-hidden H --aux-loss F`; Llama only). Routing: softmax → top-k (ties: lower index) → weights p/Σp; experts run only on their
   tokens and their outputs are added in ascending expert order (the decoder repeats that order). The balancing loss is trained but not
   reported. Config without `"moe"` is dense and unchanged. `tests/moe_test.rs` checks the layer against a dense f64 reference; keep it.
-  `rust-cuda` v0.11.1 refuses MoE models (A3.2 is the GPU version).
+- `rust-cuda` v0.12.0 (A3.2 / A2.1 checked, 2026-12-10, 1 × L40S): MoE on the GPU (`Ops::moe_*`, `MoeRouting`, `kernels/moe.cu`;
+  f32-activation path only, `uses_bf16_activations()` is false for MoE), checked against the CPU f64 model and the CPU trainer.
+  FP8: one sm_89 FP8 `mma` keeps only 13 fraction bits of its largest term (C included, truncated), so `gemm_fp8` promotes to f32
+  once per K tile of 64 (two chained mma from zero, then `__fadd_rn`); per-mma promotion cost 30%. FP8 1.5–1.85× bf16 (sozkz),
+  1.7–2.95× (8B). Muon GPU tests pass; the 2-GPU tests skip on a 1-GPU machine.
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
@@ -235,7 +239,7 @@ The user works on two machines.
 - **Fedora, via `claude rc`.** The host target is `x86_64-unknown-linux-gnu`, so
   `.cargo/config.toml` has no effect there. Do not delete it. Rust ≥ 1.87 is needed
   (edition 2024, `is_multiple_of`; declared as `rust-version` in the workspace). If `cargo llvm-cov` is installed, use it to check SPEC's 100 % coverage goal.
-- **Brev GPU machine (rented, since 2026-12-09).** First an A10G 24 GB (sm_86, 4 CPUs, 16 GB RAM); since G6
+- **Brev GPU machine (rented, since 2026-12-09; on 2026-12-10 a 1 × L40S, 8 CPUs, CUDA 12.6 NVRTC preinstalled).** First an A10G 24 GB (sm_86, 4 CPUs, 16 GB RAM); since G6
   **2 × NVIDIA L40S 48 GB** (sm_89, PCIe host bridge, no P2P), 24 CPUs, 141 GB RAM, driver 595, Ubuntu 22.04, Rust 1.100.
   NVRTC is not preinstalled: `sudo apt install cuda-nvrtc-13-2` (also `cuda-nsight-systems-13-2` for `nsys`). For GPU training
   (SPEC §5d). The machine can be replaced: check `nvidia-smi`, `data/` and `models/` (empty on the L40S machine) first. On the A10G `data/` was

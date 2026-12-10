@@ -18,6 +18,11 @@ RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен**
 - Жаңа машинада бәрін бір командамен тексеруге болады: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
 - Генерация үшін керек `rustgpt` бинарына CUDA мүлдем қажет емес.
 
+## v0.12.0 — FP8 promotion, GPU-дағы MoE (SPEC §5e, A2.1, A3.2)
+
+- **FP8 дәлдігі (L40S-те өлшенді):** бір FP8 `mma` барлық қосылғышын (кіріс жинағыш C-ны да) ең үлкенінің экспонентасына теңестіріп, 13 бөлшек битін ғана қалдырады (кеседі). Сондықтан `gemm_fp8` әр 64 элементтік K тайлын нөлден басталатын екі `mma`-мен есептеп, нәтижесін f32 жинағышқа кәдімгі қосумен қосады (promotion). Оң көбейтінділерде K = 8192: салыстырмалы қате 2.2e-3 → 2.1e-4. Жылдамдыққа әсері ≈ 3% (әр `mma` сайын қосқанда 30%).
+- `Ops::{moe_routing, moe_route, moe_gather, moe_combine, moe_combine_backward, moe_router_backward, moe_scatter}`, `MoeRouting` (`kernels/moe.cu`, `atomicAdd` жоқ). `GpuModel` пен `rustgpt-gpu train --experts N` MoE-ні оқытады (тек f32-активация жолы; bf16 өнімдері staged GEMM арқылы). CPU f64 моделімен (логиттер, loss, aux loss-пен бірге әр градиент), ақырлы айырмамен және CPU тренерімен (AdamW, Muon) салыстырылып тексерілді; resume бит-бітімен.
+
 ## v0.11.0 — FP8 GEMM ядролары (SPEC §5e, A2.1)
 
 - `Ops::gemm_fp8(&g, a, b, c)`: `C = alpha·sa·sb·A·Bᵀ + beta·C` FP8 тензорлық ядроларда (compute capability 8.9+: L40S, RTX 40xx, H100). Операндтар K-major (`Fp8Operand`: кодтар, `Fp8Format::{E4M3, E5M2}`, масштаб буфері). Жинақ f32-де, ретті бекітілген. C f32 немесе bf16 болады, split-K мен batch қолдау бар.
