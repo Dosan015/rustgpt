@@ -86,6 +86,11 @@ pub struct MoeConfig {
     /// Weight of the load-balancing loss `experts · Σₑ fₑ·Pₑ` (Switch Transformer) added to
     /// the training loss; 0 turns it off.
     pub aux_weight: f64,
+    /// Rate γ of the auxiliary-loss-free balancing (DeepSeek-V3): every expert has a bias
+    /// added to its router probability for the top-k choice only (the weights stay
+    /// `p / Σ p`); after each optimiser step it moves by γ towards balance,
+    /// `b_e += γ · sign(mean load − load_e)`. 0 turns it off (the biases stay 0).
+    pub bias_rate: f64,
 }
 
 impl MoeConfig {
@@ -94,7 +99,7 @@ impl MoeConfig {
     /// usual load-balancing weight 0.01.
     pub fn for_model(config: &GptConfig, experts: usize, top_k: usize) -> Self {
         let hidden = config.ffn_hidden().div_ceil(top_k.max(1)).next_multiple_of(32);
-        Self { experts, top_k, hidden, aux_weight: 0.01 }
+        Self { experts, top_k, hidden, aux_weight: 0.01, bias_rate: 0.0 }
     }
 }
 
@@ -181,6 +186,9 @@ impl GptConfig {
             if !(m.aux_weight.is_finite() && m.aux_weight >= 0.0) {
                 return Err(Error::Config(format!("the load-balancing weight must be finite and >= 0, got {}", m.aux_weight)));
             }
+            if !(m.bias_rate.is_finite() && m.bias_rate >= 0.0) {
+                return Err(Error::Config(format!("the expert bias rate must be finite and >= 0, got {}", m.bias_rate)));
+            }
         }
         Ok(())
     }
@@ -213,21 +221,24 @@ impl GptConfig {
         ];
         // dense models keep the file they had before v0.11.0
         if let Some(m) = self.moe {
-            fields.push((
-                "moe".into(),
-                Json::Object(vec![
-                    ("experts".into(), n(m.experts)),
-                    ("top_k".into(), n(m.top_k)),
-                    ("hidden".into(), n(m.hidden)),
-                    ("aux_weight".into(), Json::Number(m.aux_weight)),
-                ]),
-            ));
+            let mut moe = vec![
+                ("experts".into(), n(m.experts)),
+                ("top_k".into(), n(m.top_k)),
+                ("hidden".into(), n(m.hidden)),
+                ("aux_weight".into(), Json::Number(m.aux_weight)),
+            ];
+            // (files without biases stay as v0.11.0 wrote them)
+            if m.bias_rate != 0.0 {
+                moe.push(("bias_rate".into(), Json::Number(m.bias_rate)));
+            }
+            fields.push(("moe".into(), Json::Object(moe)));
         }
         Ok(Json::Object(fields).to_string())
     }
 
     /// Parses and validates the `config.json` format. A file without `"arch"` (written
-    /// before v0.7.0) is GPT-2; one without `"moe"` is dense.
+    /// before v0.7.0) is GPT-2; one without `"moe"` is dense; a `"moe"` without
+    /// `"bias_rate"` has rate 0.
     ///
     /// # Errors
     /// [`Error::Format`] for invalid JSON or a missing/mistyped field;
@@ -260,7 +271,11 @@ impl GptConfig {
                 Some(m) => {
                     let int = |k: &str| m.get(k).and_then(Json::as_usize).ok_or_else(|| bad(format!("\"moe\".{k:?} must be a non-negative integer")));
                     let aux = m.get("aux_weight").and_then(Json::as_f64).ok_or_else(|| bad("\"moe\".\"aux_weight\" must be a number".into()))?;
-                    Some(MoeConfig { experts: int("experts")?, top_k: int("top_k")?, hidden: int("hidden")?, aux_weight: aux })
+                    let bias_rate = match m.get("bias_rate") {
+                        None => 0.0,
+                        Some(r) => r.as_f64().ok_or_else(|| bad("\"moe\".\"bias_rate\" must be a number".into()))?,
+                    };
+                    Some(MoeConfig { experts: int("experts")?, top_k: int("top_k")?, hidden: int("hidden")?, aux_weight: aux, bias_rate })
                 }
             },
         };

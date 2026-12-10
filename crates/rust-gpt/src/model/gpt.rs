@@ -5,7 +5,7 @@ use rust_math::{Float, Rng};
 
 use super::{Architecture, GptConfig, NormPosition, INIT_STD};
 use crate::attention::LayerCache;
-use crate::transformer::{Block, Norm};
+use crate::transformer::{update_bias, Block, MixtureOfExperts, Mlp, Norm};
 use crate::{Error, Result};
 
 /// A decoder-only transformer language model.
@@ -124,6 +124,59 @@ impl<T: Float> Gpt<T> {
     /// The blocks (e.g. to read a mixture of experts' load).
     pub fn blocks(&self) -> &[Block<T>] {
         &self.blocks
+    }
+
+    /// The mixture-of-experts layers in block order (none in a dense model).
+    pub fn moe_layers(&self) -> Vec<&MixtureOfExperts<T>> {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b.mlp() {
+                Mlp::Moe(m) => Some(m),
+                Mlp::Dense(_) => None,
+            })
+            .collect()
+    }
+
+    /// The end of a training step for the mixture-of-experts layers: takes every layer's load
+    /// of the step's training-mode passes and, with [`super::MoeConfig::bias_rate`] > 0, moves
+    /// its routing biases towards balance ([`update_bias`]). Returns the loads (one per MoE
+    /// layer; empty for a dense model).
+    pub fn balance_experts(&self) -> Vec<Vec<usize>> {
+        let rate = self.config.moe.map_or(0.0, |m| m.bias_rate);
+        self.moe_layers()
+            .into_iter()
+            .map(|m| {
+                let load = m.take_step_load();
+                if rate > 0.0 {
+                    let mut bias = m.bias();
+                    update_bias(&mut bias, &load, rate);
+                    m.set_bias(&bias).expect("one finite bias per expert");
+                }
+                load
+            })
+            .collect()
+    }
+
+    /// The routing biases of every mixture-of-experts layer (see [`Gpt::balance_experts`]).
+    pub fn expert_biases(&self) -> Vec<Vec<f32>> {
+        self.moe_layers().iter().map(|m| m.bias()).collect()
+    }
+
+    /// Sets the routing biases of every mixture-of-experts layer.
+    ///
+    /// # Errors
+    /// [`Error::Config`] unless there is one list of finite biases per layer and expert;
+    /// nothing is changed then.
+    pub fn set_expert_biases(&self, biases: &[Vec<f32>]) -> Result<()> {
+        let layers = self.moe_layers();
+        let experts = self.config.moe.map_or(0, |m| m.experts);
+        if biases.len() != layers.len() || !biases.iter().all(|b| b.len() == experts && b.iter().all(|v| v.is_finite())) {
+            return Err(Error::Config(format!("{} layers of {experts} finite routing biases expected", layers.len())));
+        }
+        for (m, b) in layers.into_iter().zip(biases) {
+            m.set_bias(b)?;
+        }
+        Ok(())
     }
 
     /// Adds the embeddings of positions `offset..offset + T` to `tokens: [B, T, D]` (GPT-2;

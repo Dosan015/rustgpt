@@ -2,6 +2,15 @@
 
 GPT нөлден жазылған. Ол `rust-math` пен `rust-grad` үстіне құрылған және **тек Rust Standard Library** қолданады.
 
+## v0.12.0 — эксперт жүктемесі және aux-loss-сыз теңгеру (SPEC §5e A3.5)
+
+```sh
+rustgpt train ... --experts 8 --aux-loss 0 --expert-bias-rate 0.001
+```
+
+- Оқыту журналы `experts max/mean` көрсетеді: ең көп жүктелген эксперттің үлесі × эксперт саны, барлық қабаттың ең үлкені (1 — тең бөлінген). Ол `StepLog::expert_imbalance`-тан алынады.
+- `--expert-bias-rate γ` (DeepSeek-V3): әр эксперттің ығысуы тек top-k таңдауына қосылады, әр қадамнан кейін тепе-теңдікке қарай γ-ға жылжиды. Ығысулар `weights.bin` v2-де сақталады (тек MoE модельдері үшін; dense модельдер мен v1 файлдары өзгермейді).
+
 ## v0.11.0 — Mixture of Experts (CPU, SPEC §5e A3.1)
 
 ```sh

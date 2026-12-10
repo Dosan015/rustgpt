@@ -522,6 +522,10 @@ struct Bf16Kernels {
     staged: [Kernel; 4],
     /// bf16 operands copied with cp.async.
     cp: [Kernel; 4],
+    /// The grouped products of a mixture of experts: by rows (`nn`, `nt`) and by K (`tn`).
+    rows: [Kernel; 2],
+    kgroup: Kernel,
+    set_pointers: Kernel,
     to_bf16: Kernel,
     to_bf16_block: Kernel,
 }
@@ -583,6 +587,13 @@ struct MoeKernels {
     combine_backward: Kernel,
     router_backward: Kernel,
     scatter: Kernel,
+    plan: Kernel,
+    aux: Kernel,
+    add_load: Kernel,
+    router_logits: Kernel,
+    router_weight_partial: Kernel,
+    router_weight_sum: Kernel,
+    scatter_router: Kernel,
 }
 
 /// The routing of `n` tokens to `top_k` of `experts` experts on the device, filled by
@@ -600,8 +611,11 @@ pub struct MoeRouting {
     sorted: DeviceBuffer<u32>,
     pos: DeviceBuffer<u32>,
     counts_dev: DeviceBuffer<i32>,
-    offsets_dev: DeviceBuffer<i32>,
-    counts: Vec<usize>,
+    /// The `experts + 1` block offsets (the last is `tokens · top_k`), then `tile_capacity`
+    /// row tiles `(expert, first row, end row)` of at most [`TILE`] rows inside one expert's
+    /// block (unused ones empty): the tables of the grouped products, made on the device.
+    table_dev: DeviceBuffer<i32>,
+    tile_capacity: usize,
     routed: bool,
 }
 
@@ -622,23 +636,33 @@ impl MoeRouting {
     }
 
     /// Routing slots per expert of the last [`Ops::moe_route`] (they sum to
-    /// `tokens · top_k`); zeros before the first.
-    pub fn counts(&self) -> &[usize] {
-        &self.counts
+    /// `tokens · top_k`); zeros before the first. Copied from the device, so this waits for it.
+    ///
+    /// # Errors
+    /// `Error::Driver` if the copy fails.
+    pub fn counts(&self) -> Result<Vec<usize>> {
+        if !self.routed {
+            return Ok(vec![0; self.experts]);
+        }
+        Ok(self.counts_dev.download()?.iter().map(|&c| c.max(0) as usize).collect())
     }
 
     /// `(first row, rows)` of every expert's block in the grouped `[tokens · top_k, d]`
-    /// layout of [`Ops::moe_gather`].
-    pub fn blocks(&self) -> Vec<(usize, usize)> {
+    /// layout of [`Ops::moe_gather`] (from [`MoeRouting::counts`], so this waits too).
+    ///
+    /// # Errors
+    /// `Error::Driver` if the copy fails.
+    pub fn blocks(&self) -> Result<Vec<(usize, usize)>> {
         let mut at = 0;
-        self.counts
+        Ok(self
+            .counts()?
             .iter()
             .map(|&c| {
                 let b = (at, c);
                 at += c;
                 b
             })
-            .collect()
+            .collect())
     }
 
     /// The experts of every slot (`[tokens · top_k]`; for tests).
@@ -660,7 +684,7 @@ impl MoeRouting {
 
 impl std::fmt::Debug for MoeRouting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MoeRouting").field("tokens", &self.n).field("experts", &self.experts).field("top_k", &self.top_k).field("counts", &self.counts).finish()
+        f.debug_struct("MoeRouting").field("tokens", &self.n).field("experts", &self.experts).field("top_k", &self.top_k).field("routed", &self.routed).finish()
     }
 }
 
@@ -673,6 +697,8 @@ pub struct Ops {
     fp8: OnceCell<Fp8Kernels>,
     scratch: RefCell<Option<DeviceBuffer<f32>>>,
     scratch64: RefCell<Option<DeviceBuffer<f64>>>,
+    /// Device pointers of the buffers of one grouped product (written by a kernel).
+    pointers: RefCell<Option<DeviceBuffer<u64>>>,
 }
 
 /// A buffer argument `offset` elements of `size` bytes into the buffer (in bounds: checked
@@ -713,6 +739,9 @@ impl Ops {
             Some(Bf16Kernels {
                 staged: [m.kernel("gemm_bf16_nn")?, m.kernel("gemm_bf16_nt")?, m.kernel("gemm_bf16_tn")?, m.kernel("gemm_bf16_tt")?],
                 cp: [m.kernel("gemm_bf16_cp_nn")?, m.kernel("gemm_bf16_cp_nt")?, m.kernel("gemm_bf16_cp_tn")?, m.kernel("gemm_bf16_cp_tt")?],
+                rows: [m.kernel("gemm_bf16_rows_nn")?, m.kernel("gemm_bf16_rows_nt")?],
+                kgroup: m.kernel("gemm_bf16_kgroup_tn")?,
+                set_pointers: m.kernel("set_pointers")?,
                 to_bf16: m.kernel("to_bf16_kernel")?,
                 to_bf16_block: m.kernel("to_bf16_block")?,
             })
@@ -771,9 +800,16 @@ impl Ops {
                 combine_backward: o("moe_combine_backward")?,
                 router_backward: o("moe_router_backward")?,
                 scatter: o("moe_scatter")?,
+                plan: o("moe_plan")?,
+                aux: o("moe_aux")?,
+                add_load: o("moe_add_load")?,
+                router_logits: o("moe_router_logits")?,
+                router_weight_partial: o("moe_router_weight_partial")?,
+                router_weight_sum: o("moe_router_weight_sum")?,
+                scatter_router: o("moe_scatter_router")?,
             },
         };
-        Ok(Self { device: device.clone(), k, fp8: OnceCell::new(), scratch: RefCell::new(None), scratch64: RefCell::new(None) })
+        Ok(Self { device: device.clone(), k, fp8: OnceCell::new(), scratch: RefCell::new(None), scratch64: RefCell::new(None), pointers: RefCell::new(None) })
     }
 
     /// Compiles the FP8 kernels (only on first use: they take NVRTC about 20 s).
@@ -988,23 +1024,35 @@ impl Ops {
             }
         };
         let mn = g.m * g.n;
-        if g.batch != 1 || g.beta != 0.0 || g.ldc != g.n || g.offset_c != 0 {
-            return Err(Error::Config("a fused GEMM epilogue needs one product, beta 0 and a contiguous C at offset 0".into()));
+        if g.batch != 1 || g.beta != 0.0 || g.ldc != g.n {
+            return Err(Error::Config("a fused GEMM epilogue needs one product, beta 0 and contiguous rows of C".into()));
         }
-        same_len("GEMM epilogue output", mn, c_len)?;
+        // SwiGLU (and its backward pass) work element by element: C may be a block of rows
+        // of a larger matrix (`offset_c`), whose matrices of the same shape are read and
+        // written at the same offset. RoPE and the residual depend on the row and the index.
+        let swiglu = matches!(ep, Epilogue::SwiGlu { .. } | Epilogue::SwiGluBackward { .. });
+        if g.offset_c != 0 && !swiglu {
+            return Err(Error::Config("only the SwiGLU epilogues take a C at an offset".into()));
+        }
+        let len = if swiglu { c_len } else { mn };
+        same_len("GEMM epilogue output", len, c_len)?;
         for x in &extra {
-            same_len("GEMM epilogue matrix", mn, x.len())?;
+            same_len("GEMM epilogue matrix", len, x.len())?;
             if !x.is_on(&self.device) {
                 return Err(Error::Config("a buffer belongs to another device".into()));
             }
         }
         if let Some(o) = out {
-            same_len("GEMM epilogue matrix", mn, o.len())?;
+            same_len("GEMM epilogue matrix", len, o.len())?;
             if !o.is_on(&self.device) {
                 return Err(Error::Config("a buffer belongs to another device".into()));
             }
         }
-        Ok(e)
+        let input = if e.inputs_bf16 { 2 } else { 4 };
+        let output = if e.e2_bf16 { 2 } else { 4 };
+        // (unused matrices stay null)
+        let shift = |arg: KernelArg, size: usize| if matches!(arg, KernelArg::Ptr(0)) { arg } else { at(arg, g.offset_c, size) };
+        Ok(EpiArgs { e0: shift(e.e0, input), e1: shift(e.e1, input), e2: shift(e.e2, output), ..e })
     }
 
     /// A product of bf16 matrices on the tensor cores (compute capability 8.0 or newer):
@@ -1054,6 +1102,107 @@ impl Ops {
         let scratch = self.gemm_bf16_slices(g, a, b, kernel, splits)?;
         let p = scratch.as_ref().expect("allocated");
         self.reduce_splits(g, p, splits, at(c.arg(), g.offset_c, 4), &epi[1..])
+    }
+
+    /// Every expert's block of rows times its own matrix, in one launch (a mixture of experts,
+    /// after [`Ops::moe_route`]): for expert `e` with rows `o..o + c` ([`MoeRouting::blocks`]),
+    /// `C[o..o + c] = alpha · A[o..o + c] · op(B_e) + beta · C[o..o + c]`, where `B_e` starts at
+    /// `offset_b + e · stride_b` of `b` (`g`'s batch stride of B). `g` describes all rows:
+    /// `m = tokens · top_k`, `n`, `k`, A not transposed, one product. Every tile lies inside
+    /// one expert's rows and adds its products in the order of [`Ops::gemm_bf16`] without
+    /// split-K, so the result has the bits of per-expert products that are not split. The
+    /// epilogue is `Plain`, `SwiGlu` or `SwiGluBackward` (its matrices are `[m, n]` like C).
+    ///
+    /// # Errors
+    /// As [`Ops::gemm_bf16`]; also `Error::Config` if `routing` has not been routed, `m` is
+    /// not its slot count, A is transposed, `g` has a batch, the last expert's B does not fit
+    /// in `b`, `stride_b` is not a multiple of 8, or the epilogue is RoPE or a residual.
+    pub fn gemm_bf16_experts(&self, g: &Gemm, routing: &MoeRouting, a: &DeviceBuffer<Bf16>, b: &DeviceBuffer<Bf16>, c: Output<'_>, ep: Epilogue<'_>) -> Result<()> {
+        self.check_routed("gemm_bf16_experts", routing)?;
+        let g = &Gemm { bf16: true, ..*g };
+        let experts = routing.experts;
+        if g.m != routing.n * routing.top_k || g.trans_a || g.batch != 1 || !g.stride_b.is_multiple_of(8) {
+            return Err(Error::Config(format!("gemm_bf16_experts {g:?}: needs m = {} slots, A not transposed, one product and a B stride that is a multiple of 8", routing.n * routing.top_k)));
+        }
+        if matches!(ep, Epilogue::Rope { .. } | Epilogue::Residual { .. }) {
+            return Err(Error::Config("gemm_bf16_experts: only the plain and SwiGLU epilogues".into()));
+        }
+        self.check_bf16_operands(g, a, b, c.len())?;
+        let last = (experts - 1).checked_mul(g.stride_b).and_then(|s| s.checked_add(g.offset_b));
+        let Some(last) = last else {
+            return Err(Error::Config(format!("gemm_bf16_experts {g:?}: B stride too large")));
+        };
+        self.check_bf16_operands(&Gemm { offset_b: last, ..*g }, a, b, c.len())?;
+        if !c.is_on(&self.device) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        if c.is_bf16() && g.beta != 0.0 {
+            return Err(Error::Config("gemm_bf16_experts: a bf16 C cannot be accumulated (beta must be 0)".into()));
+        }
+        let e = self.epilogue_args(g, c.len(), &ep)?;
+        let k = self.k.gemm_bf16.as_ref().expect("checked by check_bf16_operands");
+        let c_size = if c.is_bf16() { 2 } else { 4 };
+        let flags = KernelArg::I32(i32::from(c.is_bf16()) | (i32::from(e.e2_bf16) << 1) | (i32::from(e.inputs_bf16) << 2));
+        let i = |v: usize| KernelArg::I32(v as i32);
+        let l = |v: usize| KernelArg::I64(v as i64);
+        let config = LaunchConfig { grid: [u32_of("n tiles", g.n.div_ceil(TILE))?, u32_of("row tiles", routing.tile_capacity)?, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
+        let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 2), i(g.lda), at(b.arg(), g.offset_b, 2), i(g.ldb), at(c.arg(), g.offset_c, c_size), i(g.ldc), l(0), l(g.stride_b), l(0), g.alpha.into(), g.beta.into(), i(1), i(g.k)];
+        let epi = [flags, KernelArg::I32(e.kind), e.e0, e.e1, e.e2, e.p.into(), (1.0 / (1.0 - e.p)).into(), e.seed.into(), i(0), i(0), i(0)];
+        let tiles = at(routing.table_dev.arg(), experts + 1, 4);
+        k.rows[usize::from(g.trans_b)].launch(config, &[&args[..], &epi, &[tiles, KernelArg::Ptr(0)]].concat())
+    }
+
+    /// Every expert's weight gradient in one launch (a mixture of experts, after
+    /// [`Ops::moe_route`]): for expert `e` with rows `o..o + c` ([`MoeRouting::blocks`]),
+    /// `C_e = alpha · A[o..o + c]ᵀ · B[o..o + c] + beta · C_e`, where `C_e` is `c[e]` (at
+    /// `g`'s offset of C). `g`: `m × n` of one `C_e`, `k = tokens · top_k`, A transposed
+    /// (stored `[k, m]`), B not (`[k, n]`), one product. An expert without rows gets
+    /// `beta · C_e`. The sums run over the expert's rows in the order of [`Ops::gemm_bf16`]
+    /// without split-K, so they have the bits of per-expert products that are not split. The
+    /// buffers' addresses reach the kernel through a small table written by a kernel, so
+    /// nothing waits for the device.
+    ///
+    /// # Errors
+    /// As [`Ops::gemm_bf16`]; also `Error::Config` if `routing` has not been routed, `k` is
+    /// not its slot count, A is not transposed or B is, `g` has a batch, `c` does not hold one
+    /// buffer per expert, or a C matrix does not fit in its buffer.
+    pub fn gemm_bf16_expert_grads(&self, g: &Gemm, routing: &MoeRouting, a: &DeviceBuffer<Bf16>, b: &DeviceBuffer<Bf16>, c: &mut [&mut DeviceBuffer<f32>]) -> Result<()> {
+        self.check_routed("gemm_bf16_expert_grads", routing)?;
+        let experts = routing.experts;
+        if g.k != routing.n * routing.top_k || !g.trans_a || g.trans_b || g.batch != 1 || c.len() != experts {
+            return Err(Error::Config(format!("gemm_bf16_expert_grads {g:?}: needs k = {} slots, A transposed, B not, one product and {experts} C buffers (got {})", routing.n * routing.top_k, c.len())));
+        }
+        let g = &Gemm { bf16: true, ..*g };
+        for ce in c.iter() {
+            self.check_bf16_operands(g, a, b, ce.len())?;
+            if !ce.is_on(&self.device) {
+                return Err(Error::Config("a buffer belongs to another device".into()));
+            }
+        }
+        let k = self.k.gemm_bf16.as_ref().expect("checked by check_bf16_operands");
+        let mut table = self.pointers.borrow_mut();
+        if table.as_ref().is_none_or(|t| t.len() < experts) {
+            *table = None;
+            *table = Some(self.device.alloc(experts)?);
+        }
+        let table = table.as_ref().expect("allocated");
+        let i = |v: usize| KernelArg::I32(v as i32);
+        for (start, group) in (0..).step_by(8).zip(c.chunks(8)) {
+            let mut ptrs = [KernelArg::U64(0); 8];
+            for (p, ce) in ptrs.iter_mut().zip(group) {
+                if let KernelArg::Ptr(addr) = at(ce.arg(), g.offset_c, 4) {
+                    *p = KernelArg::U64(addr);
+                }
+            }
+            let one = LaunchConfig { grid: [1, 1, 1], block: [32, 1, 1], shared_bytes: 0 };
+            k.set_pointers.launch(one, &[&[table.arg(), i(start), i(group.len())][..], &ptrs].concat())?;
+        }
+        let l = |v: usize| KernelArg::I64(v as i64);
+        let config = LaunchConfig { grid: [u32_of("n tiles", g.n.div_ceil(TILE))?, u32_of("m tiles", g.m.div_ceil(TILE))?, u32_of("experts", experts)?], block: [THREADS, 1, 1], shared_bytes: 0 };
+        let null = KernelArg::Ptr(0);
+        let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 2), i(g.lda), at(b.arg(), g.offset_b, 2), i(g.ldb), null, i(g.ldc), l(0), l(0), l(0), g.alpha.into(), g.beta.into(), i(1), i(g.k)];
+        let plain = [i(0), i(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), i(0), i(0), i(0)];
+        k.kgroup.launch(config, &[&args[..], &plain, &[routing.table_dev.arg(), table.arg()]].concat())
     }
 
     /// Checks a bf16 product's shape, operands and alignment (`c_len`: C's length) and that
@@ -1700,6 +1849,20 @@ impl Ops {
         self.k.column_sum_tree.launch(config, &[partial.arg(), dw.arg(), (blocks as u32).into(), d32.into()])
     }
 
+    /// The RMSNorm backward pass `rms` of the gradient `dy` and the optional dropout of the
+    /// new `dx`, as [`Ops::gemm_bf16_rms_backward`] does after its product (one pass where
+    /// rows of `d` allow it).
+    ///
+    /// # Errors
+    /// As [`Ops::rms_norm_backward`]; also `Error::Config` if `dy` is not as long as `rms.x`,
+    /// or the dropout's probability or output is wrong. Nothing runs when a check fails.
+    pub fn rms_backward(&self, dy: &DeviceBuffer<f32>, rms: RmsBackward<'_>) -> Result<()> {
+        let g = Gemm::new(rms.x.len() / rms.w.len().max(1), rms.w.len(), 1);
+        let rows = self.check_rms_product(&g, dy, &rms)?;
+        self.on_device(&[dy])?;
+        self.rms_backward_after(rows, dy, rms)
+    }
+
     /// `dy = alpha · op(A) · op(B) + beta · dy` (a bf16 product as [`Ops::gemm_bf16`], one
     /// matrix of `rows × d`), followed by the RMSNorm backward pass `rms` of that gradient
     /// ([`Ops::rms_norm_backward`], or [`Ops::rms_norm_backward_add`] with `rms.add`), and
@@ -2129,45 +2292,83 @@ impl Ops {
             sorted: dev.alloc(nk)?,
             pos: dev.alloc(nk)?,
             counts_dev: dev.alloc(experts)?,
-            offsets_dev: dev.alloc(experts)?,
-            counts: vec![0; experts],
+            // Σ ⌈c_e / TILE⌉ ≤ ⌈Σ c_e / TILE⌉ + experts
+            table_dev: dev.alloc(experts + 1 + 3 * (nk.div_ceil(TILE) + experts))?,
+            tile_capacity: nk.div_ceil(TILE) + experts,
             routed: false,
         })
     }
 
     /// Routes the tokens: `probs` (the router logits `[n, experts]`) becomes their softmax in
     /// place; each token's `top_k` largest probabilities (ties: the lower expert) give its
-    /// experts and weights `p / Σ p`; the slots are counted per expert (copied to the host,
-    /// so this waits for the device) and sorted by (expert, token).
+    /// experts and weights `p / Σ p`; the slots are counted per expert and sorted by (expert,
+    /// token), and the tables of the grouped products are made, all on the device (nothing
+    /// waits for it).
     ///
     /// # Errors
     /// `Error::Config` if `probs` is not `[n, experts]` of `routing` or on another device;
     /// `Error::Driver` if a launch or copy fails.
     pub fn moe_route(&self, probs: &mut DeviceBuffer<f32>, routing: &mut MoeRouting) -> Result<()> {
+        self.moe_route_biased(probs, None, routing)
+    }
+
+    /// [`Ops::moe_route`] choosing each token's experts by `p_e + bias_e` (`f32`, as
+    /// `rust_gpt::transformer::top_k_biased` on an `f32` model); the weights stay `p / Σ p`.
+    /// `None` is [`Ops::moe_route`].
+    ///
+    /// # Errors
+    /// As [`Ops::moe_route`]; also `Error::Config` if `bias` does not hold one value per expert
+    /// or is on another device.
+    pub fn moe_route_biased(&self, probs: &mut DeviceBuffer<f32>, bias: Option<&DeviceBuffer<f32>>, routing: &mut MoeRouting) -> Result<()> {
         let MoeRouting { n, experts, top_k, .. } = *routing;
         same_len("moe_route", n * experts, probs.len())?;
         self.on_device(&[&*probs])?;
+        if let Some(b) = bias {
+            same_len("moe_route bias", experts, b.len())?;
+            self.on_device(&[b])?;
+        }
+        let bias = bias.map_or(KernelArg::Ptr(0), DeviceBuffer::arg);
         let i = |v: usize| KernelArg::I32(v as i32);
         routing.routed = false;
         let per_token = LaunchConfig { grid: [u32_of("token blocks", n.div_ceil(THREADS as usize))?, 1, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
-        self.k.moe.route.launch(per_token, &[probs.arg(), i(n), i(experts), i(top_k), routing.chosen.arg(), routing.weights.arg()])?;
+        self.k.moe.route.launch(per_token, &[probs.arg(), i(n), i(experts), i(top_k), routing.chosen.arg(), routing.weights.arg(), bias])?;
         let per_expert = LaunchConfig { grid: [u32_of("experts", experts)?, 1, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
         self.k.moe.count.launch(per_expert, &[routing.chosen.arg(), i(n * top_k), routing.counts_dev.arg()])?;
-        let counts = routing.counts_dev.download()?;
-        let mut offsets = Vec::with_capacity(experts);
-        let mut at = 0i32;
-        for &c in &counts {
-            offsets.push(at);
-            at += c;
-        }
-        if at as usize != n * top_k || counts.iter().any(|&c| c < 0) {
-            return Err(Error::Config(format!("MoE routing counted {at} slots for {}", n * top_k)));
-        }
-        routing.offsets_dev.copy_from_host(&offsets)?;
-        routing.counts = counts.iter().map(|&c| c as usize).collect();
-        self.k.moe.order.launch(per_expert, &[routing.chosen.arg(), i(n * top_k), routing.offsets_dev.arg(), routing.sorted.arg(), routing.pos.arg()])?;
+        let one = LaunchConfig { grid: [1, 1, 1], block: [1, 1, 1], shared_bytes: 0 };
+        self.k.moe.plan.launch(one, &[routing.counts_dev.arg(), i(experts), i(TILE), i(routing.tile_capacity), routing.table_dev.arg()])?;
+        self.k.moe.order.launch(per_expert, &[routing.chosen.arg(), i(n * top_k), routing.table_dev.arg(), routing.sorted.arg(), routing.pos.arg()])?;
         routing.routed = true;
         Ok(())
+    }
+
+    /// The load-balancing loss's gradient for every router probability of expert `e`:
+    /// `aux[e] = coef · counts[e] / (tokens · top_k)` (computed in `f64`, rounded once), on the
+    /// device from the counts of the last [`Ops::moe_route`].
+    ///
+    /// # Errors
+    /// `Error::Config` if `routing` has not been routed, `aux` does not hold one value per
+    /// expert or is on another device; `Error::Driver` if the launch fails.
+    pub fn moe_aux(&self, routing: &MoeRouting, coef: f64, aux: &mut DeviceBuffer<f32>) -> Result<()> {
+        self.check_routed("moe_aux", routing)?;
+        same_len("moe_aux", routing.experts, aux.len())?;
+        self.on_device(&[&*aux])?;
+        let config = LaunchConfig { grid: [u32_of("expert blocks", routing.experts.div_ceil(THREADS as usize))?, 1, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
+        let slots = (routing.n * routing.top_k) as f64;
+        self.k.moe.aux.launch(config, &[routing.counts_dev.arg(), KernelArg::I32(routing.experts as i32), coef.into(), slots.into(), aux.arg()])
+    }
+
+    /// `load[e] += counts[e]` (the routing slots of the last [`Ops::moe_route`]): a training
+    /// step's load, on the device.
+    ///
+    /// # Errors
+    /// `Error::Config` if `routing` has not been routed or `load` does not hold one count per
+    /// expert or is on another device; `Error::Driver` if the launch fails.
+    pub fn moe_add_load(&self, routing: &MoeRouting, load: &mut DeviceBuffer<i32>) -> Result<()> {
+        self.check_routed("moe_add_load", routing)?;
+        same_len("moe_add_load", routing.experts, load.len())?;
+        self.on_device(&[&*load])?;
+        let config = LaunchConfig { grid: [u32_of("expert blocks", routing.experts.div_ceil(THREADS as usize))?, 1, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
+        self.k.moe.add_load.launch(config, &[routing.counts_dev.arg(), KernelArg::I32(routing.experts as i32), load.arg()])
     }
 
     fn check_routed(&self, what: &str, routing: &MoeRouting) -> Result<()> {
@@ -2181,18 +2382,19 @@ impl Ops {
     }
 
     /// `xg[p] = x[token of slot p]`: the experts' input rows `[n·top_k, d]`, grouped by expert
-    /// (rows `offsets[e]..offsets[e] + counts[e]` for expert `e`, see [`MoeRouting::blocks`]).
+    /// (rows `offsets[e]..offsets[e] + counts[e]` for expert `e`, see [`MoeRouting::blocks`]),
+    /// in f32 or bf16 (copied as they are).
     ///
     /// # Errors
     /// `Error::Config` if the routing is not computed, `x` is not `[n, d]`, `xg` not
     /// `[n·top_k, d]`, or a buffer is on another device; `Error::Driver` if the launch fails.
-    pub fn moe_gather(&self, x: &DeviceBuffer<f32>, d: usize, routing: &MoeRouting, xg: &mut DeviceBuffer<f32>) -> Result<()> {
+    pub fn moe_gather<E: Activation>(&self, x: &DeviceBuffer<E>, d: usize, routing: &MoeRouting, xg: &mut DeviceBuffer<E>) -> Result<()> {
         self.check_routed("moe_gather", routing)?;
         let nk = routing.n * routing.top_k;
         same_len("moe_gather input", routing.n * d, x.len())?;
         same_len("moe_gather output", nk * d, xg.len())?;
         self.on_device(&[x, &*xg])?;
-        let args = [x.arg(), routing.sorted.arg(), KernelArg::U64(nk as u64), KernelArg::I32(routing.top_k as i32), KernelArg::I32(d as i32), xg.arg()];
+        let args = [x.arg(), routing.sorted.arg(), KernelArg::U64(nk as u64), KernelArg::I32(routing.top_k as i32), KernelArg::I32(d as i32), xg.arg(), KernelArg::I32(i32::from(E::IS_BF16))];
         self.k.moe.gather.launch(self.elementwise(nk * d), &args)
     }
 
@@ -2213,11 +2415,12 @@ impl Ops {
 
     /// The backward pass of [`Ops::moe_combine`] for the output gradient `dout` (`[n, d]`):
     /// `dyg[p] = w·dout[token]` (`[n·top_k, d]`) and the weights' gradients
-    /// `dw[slot] = dout[token]·yg[p]` (`[n·top_k]`).
+    /// `dw[slot] = dout[token]·yg[p]` (`[n·top_k]`). `dout` and `dyg` may be bf16 (`dyg`
+    /// rounded once from the f32 product).
     ///
     /// # Errors
     /// As [`Ops::moe_gather`], for every buffer's length.
-    pub fn moe_combine_backward(&self, dout: &DeviceBuffer<f32>, yg: &DeviceBuffer<f32>, d: usize, routing: &MoeRouting, dyg: &mut DeviceBuffer<f32>, dw: &mut DeviceBuffer<f32>) -> Result<()> {
+    pub fn moe_combine_backward<A: Activation, B: Activation>(&self, dout: &DeviceBuffer<A>, yg: &DeviceBuffer<f32>, d: usize, routing: &MoeRouting, dyg: &mut DeviceBuffer<B>, dw: &mut DeviceBuffer<f32>) -> Result<()> {
         self.check_routed("moe_combine_backward", routing)?;
         let (n, nk) = (routing.n, routing.n * routing.top_k);
         same_len("moe_combine_backward dout", n * d, dout.len())?;
@@ -2225,9 +2428,13 @@ impl Ops {
             same_len(&format!("moe_combine_backward {what}"), nk * d, len)?;
         }
         same_len("moe_combine_backward dw", nk, dw.len())?;
-        self.on_device(&[dout, yg, &*dyg, &*dw])?;
+        if !(dout.is_on(&self.device) && dyg.is_on(&self.device)) {
+            return Err(Error::Config("a buffer belongs to another device".into()));
+        }
+        self.on_device(&[yg, &*dw])?;
         let config = LaunchConfig { grid: [u32_of("slots", nk)?, 1, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
-        let args = [dout.arg(), yg.arg(), routing.weights.arg(), routing.sorted.arg(), KernelArg::I32(routing.top_k as i32), KernelArg::I32(d as i32), dyg.arg(), dw.arg()];
+        let flags = i32::from(A::IS_BF16) | (i32::from(B::IS_BF16) << 1);
+        let args = [dout.arg(), yg.arg(), routing.weights.arg(), routing.sorted.arg(), KernelArg::I32(routing.top_k as i32), KernelArg::I32(d as i32), dyg.arg(), dw.arg(), KernelArg::I32(flags)];
         self.k.moe.combine_backward.launch(config, &args)
     }
 
@@ -2264,6 +2471,65 @@ impl Ops {
         self.on_device(&[dxg, &*dx])?;
         let args = [dxg.arg(), routing.chosen.arg(), routing.pos.arg(), KernelArg::U64(n as u64), KernelArg::I32(routing.top_k as i32), KernelArg::I32(d as i32), dx.arg(), KernelArg::I32(i32::from(accumulate))];
         self.k.moe.scatter.launch(self.elementwise(n * d), &args)
+    }
+
+    /// The router's logits `[n, experts] = x · router` (`x`: `[n, d]`, `router`: `[d, experts]`),
+    /// one warp per token: as [`Ops::gemm`], without its 128-column tiles (a router has few
+    /// columns). Deterministic; the sums are in another order than [`Ops::gemm`]'s.
+    ///
+    /// # Errors
+    /// `Error::Config` if the lengths are not `[n, d]`, `[d, experts]`, `[n, experts]` or a
+    /// buffer is on another device; `Error::Driver` if the launch fails.
+    pub fn moe_router_logits(&self, x: &DeviceBuffer<f32>, router: &DeviceBuffer<f32>, d: usize, logits: &mut DeviceBuffer<f32>) -> Result<()> {
+        let n = rows_of("moe_router_logits input", x.len(), d)?;
+        let experts = rows_of("moe_router_logits router", router.len(), d)?;
+        same_len("moe_router_logits output", n * experts, logits.len())?;
+        self.on_device(&[x, router, &*logits])?;
+        let i = |v: usize| KernelArg::I32(v as i32);
+        let warps_per_block = THREADS as usize / 32;
+        let config = LaunchConfig { grid: [u32_of("token blocks", n.div_ceil(warps_per_block))?, 1, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
+        self.k.moe.router_logits.launch(config, &[x.arg(), router.arg(), i(n), i(d), i(experts), logits.arg()])
+    }
+
+    /// The router's weight gradient: `grad += xᵀ · dlogits` (`x`: `[n, d]`, `dlogits`:
+    /// `[n, experts]`, `grad`: `[d, experts]`), summed over fixed chunks of 64 rows and then
+    /// over the chunks in order (deterministic).
+    ///
+    /// # Errors
+    /// `Error::Config` if the lengths do not match or a buffer is on another device;
+    /// `Error::Driver` if a launch fails.
+    pub fn moe_router_weight_grad(&self, x: &DeviceBuffer<f32>, dlogits: &DeviceBuffer<f32>, d: usize, grad: &mut DeviceBuffer<f32>) -> Result<()> {
+        const ROWS: usize = 64;
+        let n = rows_of("moe_router_weight_grad input", x.len(), d)?;
+        let experts = rows_of("moe_router_weight_grad gradient", grad.len(), d)?;
+        same_len("moe_router_weight_grad dlogits", n * experts, dlogits.len())?;
+        self.on_device(&[x, dlogits, &*grad])?;
+        let chunks = n.div_ceil(ROWS);
+        let scratch = self.scratch(chunks * d * experts)?;
+        let partial = scratch.as_ref().expect("allocated");
+        let i = |v: usize| KernelArg::I32(v as i32);
+        let config = LaunchConfig { grid: [u32_of("column blocks", d.div_ceil(THREADS as usize))?, u32_of("row chunks", chunks)?, 1], block: [THREADS, 1, 1], shared_bytes: 0 };
+        self.k.moe.router_weight_partial.launch(config, &[x.arg(), dlogits.arg(), i(n), i(d), i(experts), i(ROWS), partial.arg()])?;
+        self.k.moe.router_weight_sum.launch(self.elementwise(d * experts), &[partial.arg(), i(chunks), i(d * experts), grad.arg()])
+    }
+
+    /// [`Ops::moe_scatter`] (not accumulating) plus the router's input gradient:
+    /// `dx = dlogits · routerᵀ + Σ_j dxg[slot j]` (`dlogits`: `[n, experts]`, `router`:
+    /// `[d, experts]`), in one pass.
+    ///
+    /// # Errors
+    /// As [`Ops::moe_scatter`]; also `Error::Config` if `dlogits` or `router` do not match.
+    pub fn moe_scatter_router(&self, dxg: &DeviceBuffer<f32>, d: usize, routing: &MoeRouting, dlogits: &DeviceBuffer<f32>, router: &DeviceBuffer<f32>, dx: &mut DeviceBuffer<f32>) -> Result<()> {
+        self.check_routed("moe_scatter_router", routing)?;
+        let (n, experts) = (routing.n, routing.experts);
+        same_len("moe_scatter_router input", n * routing.top_k * d, dxg.len())?;
+        same_len("moe_scatter_router dlogits", n * experts, dlogits.len())?;
+        same_len("moe_scatter_router router", d * experts, router.len())?;
+        same_len("moe_scatter_router output", n * d, dx.len())?;
+        self.on_device(&[dxg, dlogits, router, &*dx])?;
+        let i = |v: usize| KernelArg::I32(v as i32);
+        let args = [dxg.arg(), routing.chosen.arg(), routing.pos.arg(), KernelArg::U64(n as u64), i(routing.top_k), i(d), dlogits.arg(), router.arg(), i(experts), dx.arg()];
+        self.k.moe.scatter_router.launch(self.elementwise(n * d), &args)
     }
 }
 

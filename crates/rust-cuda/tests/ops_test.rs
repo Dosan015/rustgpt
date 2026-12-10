@@ -1,7 +1,7 @@
 //! Training kernels against the CPU reference (`rust-grad` in f64, or bit for bit in f32).
 //! Without CUDA every test prints "skipped" and passes, unless `RUST_CUDA_REQUIRED=1`.
 
-use rust_cuda::{AdamWStep, Device, DeviceBuffer, Epilogue, Gemm, Ops};
+use rust_cuda::{AdamWStep, Bf16, Device, DeviceBuffer, Epilogue, Gemm, Ops};
 use rust_cuda::Error;
 use rust_grad::nn::{causal_mask, Rope};
 use rust_grad::optim::{AdamW, Optimizer};
@@ -766,6 +766,66 @@ fn flash_attention_rejects_bad_arguments() {
 
 /// Routing, dispatch and combination (stage A3.2) against host references: the CPU's
 /// `top_k` and softmax, `rust-grad` for the router's backward pass.
+/// The router's own kernels (the bf16 path): logits, weight gradient, the scatter fused with
+/// the input gradient, and the load-balancing factors, against f64 references; more than 16
+/// experts and widths that are not multiples of 32 included.
+#[test]
+fn moe_router_kernels_match_the_reference() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    for (n, e, k, d) in [(300, 8, 2, 64), (77, 20, 3, 40), (5, 3, 1, 8)] {
+        let x = rand(n * d, 1 + n as u64);
+        let r = rand(d * e, 2);
+        let mut logits = dev.alloc::<f32>(n * e).unwrap();
+        ops.moe_router_logits(&up(&ops, &x), &up(&ops, &r), d, &mut logits).unwrap();
+        let mut want = vec![0.0f64; n * e];
+        for t in 0..n {
+            for j in 0..e {
+                want[t * e + j] = (0..d).map(|c| x[t * d + c] as f64 * r[c * e + j] as f64).sum();
+            }
+        }
+        assert!(rel_err(&logits.download().unwrap(), &want) < 1e-6, "logits {n} {e} {d}");
+        // gradient of the weights, accumulated
+        let dl = rand(n * e, 3);
+        let g0 = rand(d * e, 4);
+        let mut grad = up(&ops, &g0);
+        ops.moe_router_weight_grad(&up(&ops, &x), &up(&ops, &dl), d, &mut grad).unwrap();
+        let mut want = f64s(&g0);
+        for c in 0..d {
+            for j in 0..e {
+                want[c * e + j] += (0..n).map(|t| x[t * d + c] as f64 * dl[t * e + j] as f64).sum::<f64>();
+            }
+        }
+        assert!(rel_err(&grad.download().unwrap(), &want) < 1e-6, "weight gradient {n} {e} {d}");
+        // scatter + input gradient = moe_scatter on top of dl · Rᵀ
+        let mut probs = up(&ops, &rand(n * e, 5));
+        let mut routing = ops.moe_routing(n, e, k).unwrap();
+        ops.moe_route(&mut probs, &mut routing).unwrap();
+        let dxg = rand(n * k * d, 6);
+        let mut dx = dev.alloc::<f32>(n * d).unwrap();
+        ops.moe_scatter_router(&up(&ops, &dxg), d, &routing, &up(&ops, &dl), &up(&ops, &r), &mut dx).unwrap();
+        let mut scattered = dev.alloc::<f32>(n * d).unwrap();
+        ops.moe_scatter(&up(&ops, &dxg), d, &routing, &mut scattered, false).unwrap();
+        let scattered = scattered.download().unwrap();
+        let want: Vec<f64> = (0..n * d).map(|i| (0..e).map(|j| dl[i / d * e + j] as f64 * r[i % d * e + j] as f64).sum::<f64>() + scattered[i] as f64).collect();
+        assert!(rel_err(&dx.download().unwrap(), &want) < 1e-6, "scatter {n} {e} {d}");
+        // load-balancing factors: the host formula's bits
+        let mut aux = dev.alloc::<f32>(e).unwrap();
+        ops.moe_aux(&routing, 0.37, &mut aux).unwrap();
+        let want: Vec<f32> = routing.counts().unwrap().iter().map(|&c| (0.37 * c as f64 / (n * k) as f64) as f32).collect();
+        assert_eq!(aux.download().unwrap(), want);
+        // mismatched shapes
+        let mut wrong = dev.alloc::<f32>(n * e + 1).unwrap();
+        assert!(matches!(ops.moe_router_logits(&up(&ops, &x), &up(&ops, &r), d, &mut wrong), Err(Error::Config(_))));
+        assert!(matches!(ops.moe_router_weight_grad(&up(&ops, &x), &wrong, d, &mut grad), Err(Error::Config(_))));
+        assert!(matches!(ops.moe_scatter_router(&up(&ops, &dxg), d, &routing, &wrong, &up(&ops, &r), &mut dx), Err(Error::Config(_))));
+        assert!(matches!(ops.moe_aux(&routing, 1.0, &mut wrong), Err(Error::Config(_))));
+    }
+    let routing = ops.moe_routing(4, 2, 1).unwrap();
+    let mut aux = dev.alloc::<f32>(2).unwrap();
+    assert!(matches!(ops.moe_aux(&routing, 1.0, &mut aux), Err(Error::Config(_))), "not routed");
+}
+
 #[test]
 fn moe_ops_match_the_cpu() {
     let Some(ops) = ops() else { return };
@@ -773,7 +833,7 @@ fn moe_ops_match_the_cpu() {
         let logits = rand(n * e, 1 + n as u64);
         let mut probs = up(&ops, &logits);
         let mut routing = ops.moe_routing(n, e, k).unwrap();
-        assert_eq!(routing.counts(), vec![0; e]);
+        assert_eq!(routing.counts().unwrap(), vec![0; e]);
         ops.moe_route(&mut probs, &mut routing).unwrap();
         let p = probs.download().unwrap();
         // softmax and top-k as the CPU layer computes them
@@ -792,8 +852,8 @@ fn moe_ops_match_the_cpu() {
             top.iter().for_each(|&x| counts[x] += 1);
         }
         assert!(rel_err(&weights, &want_w) < 1e-6);
-        assert_eq!(routing.counts(), counts);
-        let blocks = routing.blocks();
+        assert_eq!(routing.counts().unwrap(), counts);
+        let blocks = routing.blocks().unwrap();
         assert_eq!(blocks.last().map(|b| b.0 + b.1), Some(n * k));
         // the grouped rows: by expert, tokens ascending
         let mut grouped = Vec::new(); // (token, slot)
@@ -830,6 +890,18 @@ fn moe_ops_match_the_cpu() {
         }
         assert!(rel_err(&dyg.download().unwrap(), &want_dyg) < 1e-6);
         assert!(rel_err(&dw.download().unwrap(), &want_dw) < 1e-5);
+        // bf16 (the fast path): gather copies bf16 rows; the backward pass of combine on a bf16
+        // gradient gives the f32 run's dw on the same values, and its dyg rounded once
+        let to16 = |v: &[f32]| v.iter().map(|&x| Bf16::from_f32(x)).collect::<Vec<_>>();
+        let mut xg16 = ops.device().alloc::<Bf16>(n * k * d).unwrap();
+        ops.moe_gather(&ops.device().upload(&to16(&x)).unwrap(), d, &routing, &mut xg16).unwrap();
+        assert_eq!(xg16.download().unwrap(), to16(&xg.download().unwrap()));
+        let dout_r: Vec<f32> = dout.iter().map(|&v| Bf16::from_f32(v).to_f32()).collect();
+        ops.moe_combine_backward(&up(&ops, &dout_r), &up(&ops, &yg), d, &routing, &mut dyg, &mut dw).unwrap();
+        let (mut dyg16, mut dw16) = (ops.device().alloc::<Bf16>(n * k * d).unwrap(), ops.device().alloc::<f32>(n * k).unwrap());
+        ops.moe_combine_backward(&ops.device().upload(&to16(&dout)).unwrap(), &up(&ops, &yg), d, &routing, &mut dyg16, &mut dw16).unwrap();
+        assert_eq!(dyg16.download().unwrap(), to16(&dyg.download().unwrap()));
+        assert_eq!(dw16.download().unwrap(), dw.download().unwrap());
         // scatter (the backward pass of gather), written and accumulated
         let dxg = rand(n * k * d, 10);
         let base = rand(n * d, 11);
@@ -888,4 +960,52 @@ fn moe_ops_reject_bad_arguments() {
     let mut dl = ops.device().alloc::<f32>(n * e).unwrap();
     assert!(matches!(ops.moe_router_backward(&probs, &routing, &dw, &x, &mut dl), Err(Error::Config(_))), "aux of the wrong length");
     assert!(format!("{routing:?}").contains("experts: 3"));
+    // routing biases: one per expert
+    let mut probs = up(&ops, &rand(n * e, 3));
+    assert!(matches!(ops.moe_route_biased(&mut probs, Some(&up(&ops, &[0.0; 4])), &mut routing), Err(Error::Config(_))));
+    let mut load = ops.device().alloc::<i32>(e + 1).unwrap();
+    assert!(matches!(ops.moe_add_load(&routing, &mut load), Err(Error::Config(_))));
+}
+
+/// Routing with biases (the loss-free balancing): the experts are chosen by p + b as the CPU
+/// layer chooses them, the weights stay p / Σ p; the step's load adds up the counts.
+#[test]
+fn biased_routing_matches_the_cpu() {
+    let Some(ops) = ops() else { return };
+    for (n, e, k) in [(200, 8, 2), (37, 4, 1), (64, 5, 3)] {
+        let logits = rand(n * e, 21 + n as u64);
+        let bias: Vec<f32> = rand(e, 22).iter().map(|v| v * 0.3).collect();
+        let mut probs = up(&ops, &logits);
+        let mut routing = ops.moe_routing(n, e, k).unwrap();
+        ops.moe_route_biased(&mut probs, Some(&up(&ops, &bias)), &mut routing).unwrap();
+        let p = probs.download().unwrap();
+        let (chosen, weights) = (routing.chosen().unwrap(), routing.weights().unwrap());
+        let mut unbiased = up(&ops, &logits);
+        let mut plain = ops.moe_routing(n, e, k).unwrap();
+        ops.moe_route(&mut unbiased, &mut plain).unwrap();
+        assert_ne!(plain.chosen().unwrap(), chosen, "the biases change some choices");
+        let mut counts = vec![0usize; e];
+        for r in 0..n {
+            let row = &p[r * e..][..e];
+            let top = rust_gpt::transformer::top_k_biased(row, &bias, k);
+            assert_eq!(chosen[r * k..][..k].iter().map(|&c| c as usize).collect::<Vec<_>>(), top, "token {r}");
+            let s: f32 = top.iter().map(|&x| row[x]).sum();
+            for (j, &x) in top.iter().enumerate() {
+                assert!((weights[r * k + j] - row[x] / s).abs() < 1e-6);
+                counts[x] += 1;
+            }
+        }
+        assert_eq!(routing.counts().unwrap(), counts);
+        // zero biases route as no biases
+        let mut zero = ops.moe_routing(n, e, k).unwrap();
+        ops.moe_route_biased(&mut up(&ops, &logits), Some(&up(&ops, &vec![0.0; e])), &mut zero).unwrap();
+        assert_eq!(zero.chosen().unwrap(), plain.chosen().unwrap());
+        assert_eq!(zero.weights().unwrap(), plain.weights().unwrap());
+        // the step's load
+        let mut load = ops.device().alloc::<i32>(e).unwrap();
+        ops.moe_add_load(&routing, &mut load).unwrap();
+        ops.moe_add_load(&plain, &mut load).unwrap();
+        let want: Vec<i32> = counts.iter().zip(plain.counts().unwrap()).map(|(a, b)| (a + b) as i32).collect();
+        assert_eq!(load.download().unwrap(), want);
+    }
 }

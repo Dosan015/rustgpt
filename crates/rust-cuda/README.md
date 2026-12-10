@@ -18,6 +18,22 @@ RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен**
 - Жаңа машинада бәрін бір командамен тексеруге болады: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
 - Генерация үшін керек `rustgpt` бинарына CUDA мүлдем қажет емес.
 
+## v0.16.0 — маршрут ығысулары (SPEC §5e, A3.5)
+
+- `Ops::moe_route_biased`, `Ops::moe_add_load`, `GpuModel::{expert_biases, set_expert_biases, take_expert_loads}`. `rustgpt-gpu train --expert-bias-rate γ` CPU тренерімен бірдей ығысуға келеді. Журналда `experts max/mean` шығады.
+
+## v0.15.0 — топтық эксперт GEMM-і (SPEC §5e, A3.4)
+
+- `Ops::gemm_bf16_experts` (бір көбейтіндінің барлық эксперттері бір іске қосылымда, SwiGLU epilogue-ларымен) және `Ops::gemm_bf16_expert_grads` (барлық эксперттің dW-сы бір іске қосылымда, әр эксперттің өз градиентіне тікелей). Нәтиже бөлінбеген жеке эксперт көбейтінділерімен бит-бітімен бірдей.
+- Роутердің өз ядролары: `moe_router_logits`, `moe_router_weight_grad`, `moe_scatter_router`. `moe_route` кестелерді GPU-да жасайды да, хостты күттірмейді; жаңа `Ops::moe_aux`. `MoeRouting::counts()`/`blocks()` енді `Result` береді.
+- L8, 8 эксперт, top-2: 42.2 → 31.7 мс (1.33×).
+
+## v0.14.0 — MoE bf16 жолында (SPEC §5e, A3.3)
+
+- MoE модельдері енді bf16-активация жолымен жүреді. Эксперттер bf16 cp.async GEMM-де, роутер f32-де. SwiGLU epilogue-лары `offset_c`-ты қабылдайды, ал `moe_gather` пен `moe_combine_backward` bf16-ны қолдайды. Жаңа `Ops::rms_backward`.
+- L8, 8 эксперт, top-2: 58.9 → 42.2 мс (1.39×), жады 6.6 → 5.2 ГБ. Келесі қадам — топтық эксперт GEMM-і (кішкентай эксперт GEMM-дері GPU-ны толтырмайды).
+- `model_bench … bf16 moe|moe-f32`.
+
 ## v0.13.0 — FP8 моделде (SPEC §5e, A2.2)
 
 - `GpuModel::set_fp8`, `rustgpt-gpu train --precision fp8` (compute capability 8.9+): блоктардың forward және dx көбейтінділері FP8 e4m3-те. Активациялар мен градиенттер 1×64 топтық масштабпен (`Ops::fp8_quantize_groups`, `Fp8Scale::Groups`, `GroupScales`), салмақтар тензорлық масштабпен. dW, attention, lm_head bf16 күйінде қалады.

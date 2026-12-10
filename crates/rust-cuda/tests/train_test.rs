@@ -85,7 +85,7 @@ fn follows_the_cpu_trainer_with(dev: &Device, model: GptConfig, config: &TrainCo
     let gpu_logs = train_resumable(&mut gpu, &train, Some(&val), config, None, |_| {}, |_, _| Ok(())).unwrap();
     assert_eq!(cpu_logs.len(), gpu_logs.len());
     for (c, g) in cpu_logs.iter().zip(&gpu_logs) {
-        assert_eq!((c.step, c.learning_rate), (g.step, g.learning_rate));
+        assert_eq!((c.step, c.learning_rate, c.expert_imbalance), (g.step, g.learning_rate, g.expert_imbalance));
         assert!((c.train_loss - g.train_loss).abs() < 1e-4, "{c:?} vs {g:?}");
         assert!((c.grad_norm - g.grad_norm).abs() < 1e-4 * c.grad_norm.max(1.0), "{c:?} vs {g:?}");
         assert_eq!(c.val_loss.is_some(), g.val_loss.is_some());
@@ -101,6 +101,7 @@ fn follows_the_cpu_trainer_with(dev: &Device, model: GptConfig, config: &TrainCo
         }
     }
     assert!(worst < tolerance, "largest weight difference {worst}");
+    assert_eq!(cpu.expert_biases(), gpu.expert_biases());
 }
 
 #[test]
@@ -131,7 +132,12 @@ fn gpu_training_learns() {
 }
 
 fn moe_config(dropout: f64) -> GptConfig {
-    GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 32, aux_weight: 0.01 }), ..model_config(dropout) }
+    GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 32, aux_weight: 0.01, bias_rate: 0.0 }), ..model_config(dropout) }
+}
+
+/// The loss-free balancing (A3.5) instead of the balancing loss.
+fn biased_moe_config(dropout: f64) -> GptConfig {
+    GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 32, aux_weight: 0.0, bias_rate: 0.02 }), ..model_config(dropout) }
 }
 
 /// A mixture of experts (stage A3.2) trains on the GPU as on the CPU, with AdamW and Muon
@@ -142,6 +148,46 @@ fn gpu_moe_training_follows_the_cpu_trainer() {
     let Some(dev) = device() else { return };
     follows_the_cpu_trainer_with(&dev, moe_config(0.0), &train_config(6, Some(0.5)), 1e-4);
     follows_the_cpu_trainer_with(&dev, moe_config(0.0), &TrainConfig { optimizer: MUON, ..train_config(6, Some(0.5)) }, 2e-4);
+    // the routing biases move as on the CPU (the same loads, so the same biases)
+    follows_the_cpu_trainer_with(&dev, biased_moe_config(0.0), &train_config(6, Some(0.5)), 1e-4);
+}
+
+/// Weights, routing biases and training state saved mid-run.
+type SavedWithBiases = (Vec<Vec<f32>>, Vec<Vec<f32>>, TrainState<f32>);
+
+/// With the loss-free balancing the biases move every step and a resumed run (weights,
+/// biases and state saved at step 3) continues bit for bit.
+#[test]
+fn gpu_moe_bias_training_resumes_bit_for_bit() {
+    let Some(dev) = device() else { return };
+    let (train, val) = data();
+    let config = TrainConfig { save_interval: Some(3), ..train_config(7, Some(0.5)) };
+    let run = |resume: Option<SavedWithBiases>| {
+        let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(biased_moe_config(0.1)).unwrap()).unwrap();
+        let state = resume.map(|(w, b, s)| {
+            for (i, w) in w.iter().enumerate() {
+                gpu.set_parameter(i, w).unwrap();
+            }
+            gpu.set_expert_biases(&b).unwrap();
+            s
+        });
+        let mut saved = None;
+        let logs = train_resumable(&mut gpu, &train, Some(&val), &config, state, |_| {}, |m, s| {
+            if s.step == 3 {
+                saved = Some((weights(m), m.expert_biases().to_vec(), s.clone()));
+            }
+            Ok(())
+        })
+        .unwrap();
+        (logs, weights(&gpu), gpu.expert_biases().to_vec(), saved)
+    };
+    let (full_logs, full_weights, full_biases, saved) = run(None);
+    assert!(full_logs.iter().all(|l| l.expert_imbalance.is_some()));
+    assert!(full_biases.iter().flatten().any(|&b| b != 0.0), "the biases moved");
+    let (rest_logs, rest_weights, rest_biases, _) = run(Some(saved.expect("saved at step 3")));
+    assert_eq!(full_logs[3..], rest_logs[..]);
+    assert_eq!(full_weights, rest_weights);
+    assert_eq!(full_biases, rest_biases);
 }
 
 #[test]

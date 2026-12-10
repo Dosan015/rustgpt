@@ -6,6 +6,7 @@ use rust_math::{Float, Rng, RngState, Tensor};
 
 use crate::dataset::TokenDataset;
 use crate::model::{Architecture, Gpt, GptConfig};
+use crate::transformer::imbalance;
 use crate::{Error, Result};
 
 /// The optimiser of a training run.
@@ -210,6 +211,9 @@ pub struct StepLog {
     pub learning_rate: f64,
     /// Global gradient norm before clipping.
     pub grad_norm: f64,
+    /// A mixture of experts' load of this step: the largest [`imbalance`] over its layers
+    /// (1 = every expert got the same number of routing slots); `None` for a dense model.
+    pub expert_imbalance: Option<f64>,
 }
 
 /// Mean loss over `batches` random batches in evaluation mode (no dropout, no gradients
@@ -317,6 +321,7 @@ pub fn train_resumable<T: Float>(
         let opt = any.optimizer();
         opt.step()?;
         opt.zero_grad();
+        let expert_imbalance = max_imbalance(&gpt.balance_experts());
         let last = step + 1 == config.steps;
         let val_loss = match val {
             Some(v) if (step + 1) % config.eval_interval == 0 || last => {
@@ -324,7 +329,7 @@ pub fn train_resumable<T: Float>(
             }
             _ => None,
         };
-        let log = StepLog { step, train_loss, val_loss, learning_rate: lr, grad_norm };
+        let log = StepLog { step, train_loss, val_loss, learning_rate: lr, grad_norm, expert_imbalance };
         on_step(&log);
         logs.push(log);
         if !last && config.save_interval.is_some_and(|n| (step + 1) % n == 0) {
@@ -337,6 +342,11 @@ pub fn train_resumable<T: Float>(
         }
     }
     Ok(logs)
+}
+
+/// The largest [`imbalance`] of the layers' loads (`None` without layers).
+pub fn max_imbalance(loads: &[Vec<usize>]) -> Option<f64> {
+    loads.iter().map(|l| imbalance(l)).reduce(f64::max)
 }
 
 /// Global L2 norm of all gradients (without clipping).

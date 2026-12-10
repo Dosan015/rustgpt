@@ -7,5 +7,5 @@ mod norm;
 
 pub use block::{Block, Mlp};
 pub use feedforward::FeedForward;
-pub use moe::{top_k, MixtureOfExperts};
+pub use moe::{imbalance, top_k, top_k_biased, update_bias, MixtureOfExperts};
 pub use norm::Norm;

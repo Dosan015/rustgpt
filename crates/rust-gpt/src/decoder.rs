@@ -6,7 +6,7 @@ use rust_grad::nn::{LayerNorm, Linear, Rope};
 use rust_math::{blas, Float, MathError, Shape};
 
 use crate::model::{Gpt, NormPosition};
-use crate::transformer::{top_k, Mlp, Norm};
+use crate::transformer::{top_k_biased, Mlp, Norm};
 use crate::{Error, Result};
 
 /// Runs a [`Gpt`] one token at a time without building autograd graphs or allocating:
@@ -247,7 +247,7 @@ struct MlpBuffers<'a, T> {
 }
 
 /// A block's MLP for one row. A mixture of experts as `MixtureOfExperts::forward`: softmax of
-/// the router (as the fused op), the `top_k` experts, weights `p / Σ p` (sum in `f64`), and
+/// the router (as the fused op), the `top_k` experts (by `p + bias`), weights `p / Σ p` (sum in `f64`), and
 /// the weighted outputs added in ascending expert order.
 fn mlp_forward<T: Float>(x: &[T], mlp: &Mlp<T>, b: &mut MlpBuffers<'_, T>, out: &mut [T]) -> Result<()> {
     let moe = match mlp {
@@ -265,7 +265,7 @@ fn mlp_forward<T: Float>(x: &[T], mlp: &Mlp<T>, b: &mut MlpBuffers<'_, T>, out: 
     exp_slice(b.probs);
     let inv = T::from_f64(1.0 / b.probs.iter().map(|p| p.to_f64()).sum::<f64>());
     b.probs.iter_mut().for_each(|p| *p = *p * inv);
-    let mut chosen = top_k(b.probs, config.top_k);
+    let mut chosen = moe.with_bias(|bias| top_k_biased(b.probs, bias, config.top_k));
     let denom = T::from_f64(chosen.iter().map(|&e| b.probs[e].to_f64()).sum::<f64>());
     chosen.sort_unstable();
     let h = config.hidden;

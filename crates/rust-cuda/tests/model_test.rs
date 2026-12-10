@@ -295,7 +295,7 @@ fn dropout_gradient_matches_finite_differences() {
 }
 
 fn moe_config(embd: usize, experts: usize, top_k: usize, hidden: usize, aux_weight: f64, dropout: f64) -> GptConfig {
-    GptConfig { moe: Some(MoeConfig { experts, top_k, hidden, aux_weight }), ..config(50, 16, 2, 2, embd, dropout) }
+    GptConfig { moe: Some(MoeConfig { experts, top_k, hidden, aux_weight, bias_rate: 0.0 }), ..config(50, 16, 2, 2, embd, dropout) }
 }
 
 /// A mixture of experts (stage A3.2) against the CPU f64 model: logits, the reported loss
@@ -349,6 +349,117 @@ fn mixture_of_experts_matches_the_cpu_model() {
         let cpu_eval = reference.loss(&ids, &targets, b).unwrap().value().as_slice()[0];
         assert!((eval - cpu_eval).abs() < 1e-5 * cpu_eval, "eval loss {eval} vs {cpu_eval}");
         assert!(reference.aux_loss().unwrap().is_none());
+    }
+}
+
+/// Routing biases (the loss-free balancing, A3.5) on the f32 path: logits as the CPU f64
+/// model's; the training-mode load adds up per step exactly as the CPU f32 model's (f64
+/// rounding moves a few near-tied tokens of the second layer); biases go back to the CPU.
+#[test]
+fn routing_biases_follow_the_cpu_model() {
+    let Some(dev) = device() else { return };
+    let cfg = GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 48, aux_weight: 0.0, bias_rate: 0.01 }), ..config(50, 16, 2, 2, 32, 0.0) };
+    let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
+    // routers scaled up: well separated probabilities, so f32 and f64 choose alike (at
+    // initialisation p ≈ 1/4 for every expert and rounding moves near-tied tokens)
+    for p in gpt.parameters().iter().filter(|p| p.value().shape().dims() == [32, 4]) {
+        let scaled = Tensor::new(p.value().shape().clone(), p.value().as_slice().iter().map(|x| x * 30.0).collect()).unwrap();
+        p.set_value(scaled).unwrap();
+    }
+    let biases = vec![vec![0.1f32, -0.05, 0.0, 0.2], vec![-0.1, 0.0, 0.15, 0.05]];
+    gpt.set_expert_biases(&biases).unwrap();
+    let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
+    assert_eq!(gpu.expert_biases(), &biases[..]);
+    let reference = cpu64(&gpt);
+    reference.set_expert_biases(&biases).unwrap();
+    let (ids, targets) = batch(3 * 11, cfg.vocab_size, 3);
+    let logits = gpu.logits(&ids, 3).unwrap();
+    let err = rel_err(&logits, reference.forward(&ids, 3).unwrap().value().as_slice());
+    assert!(err < 1e-5, "logits: {err:e}");
+    // the load of two training passes (and none of an evaluation pass)
+    gpu.take_expert_loads().unwrap();
+    gpt.balance_experts();
+    gpt.set_expert_biases(&biases).unwrap();
+    gpu.set_training(true);
+    gpt.set_training(true);
+    for _ in 0..2 {
+        gpu.forward_backward(&ids, &targets, 3, 1.0, 0).unwrap();
+        gpt.loss(&ids, &targets, 3).unwrap();
+    }
+    gpu.set_training(false);
+    gpu.loss(&ids, &targets, 3).unwrap();
+    let loads = gpu.take_expert_loads().unwrap();
+    assert_eq!(loads, gpt.balance_experts());
+    assert!(loads.iter().all(|l| l.iter().sum::<usize>() == 2 * 33 * 2));
+    assert_eq!(gpu.take_expert_loads().unwrap(), vec![vec![0; 4]; 2]);
+    // biases go to the CPU model
+    let moved = vec![vec![0.5f32, 0.0, 0.0, -0.5], vec![0.0; 4]];
+    gpu.set_expert_biases(&moved).unwrap();
+    gpu.copy_to(&gpt).unwrap();
+    assert_eq!(gpt.expert_biases(), moved);
+    assert!(matches!(gpu.set_expert_biases(&moved[..1]), Err(Error::Config(_))));
+    assert!(matches!(gpu.set_expert_biases(&[vec![f32::NAN; 4], vec![0.0; 4]]), Err(Error::Config(_))));
+    assert_eq!(gpu.expert_biases(), &moved[..], "unchanged after errors");
+}
+
+/// A mixture of experts on the bf16 path (stage A3.3: head size 64, bf16 experts, f32
+/// router) against the CPU f64 model within bf16 rounding; with dropout, repeated runs bit
+/// for bit. FP8 stays off for a mixture of experts.
+///
+/// Routing is discrete: bf16 rounding (≈ 1e-3) moves a token whose top-k probabilities are
+/// that close to another expert, which changes its output entirely (measured: top-2 of 4,
+/// logits 4.3e-2 off). Logits and gradients are therefore compared where every token uses
+/// every expert (`top_k = experts`: continuous, through the router's weights and the
+/// balancing loss); top-k selection itself is the f32 path's kernels, checked there. With
+/// `top_k < experts` only the mean loss is compared.
+#[test]
+fn mixture_of_experts_on_the_bf16_path_matches_the_cpu_model() {
+    let Some(dev) = device() else { return };
+    if dev.info().compute_capability.0 < 8 {
+        return;
+    }
+    // all of 4, all of 3 (a router width that is not a multiple of 8) with α 0.5, top-2 of 5
+    for (experts, top_k, hidden, aux) in [(4, 4, 96, 0.01), (3, 3, 64, 0.5), (5, 2, 64, 0.01)] {
+        let exact = top_k == experts;
+        let cfg = GptConfig { moe: Some(MoeConfig { experts, top_k, hidden, aux_weight: aux, bias_rate: 0.0 }), ..config(104, 80, 2, 2, 128, 0.0) };
+        let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
+        let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
+        gpu.set_bf16(true).unwrap();
+        assert!(gpu.uses_bf16_activations());
+        if dev.info().compute_capability >= (8, 9) {
+            gpu.set_fp8(true).unwrap();
+            assert!(!gpu.uses_fp8());
+        }
+        let reference = cpu64(&gpt);
+        let (b, t) = (2, 80);
+        let (ids, targets) = batch(b * t, cfg.vocab_size, 3);
+        let err = rel_err(&gpu.logits(&ids, b).unwrap(), reference.forward(&ids, b).unwrap().value().as_slice());
+        eprintln!("{experts}/{top_k}: logits {err:e}");
+        assert!(err < 1e-2 || !exact, "{cfg:?}: logits: {err:e}");
+        reference.aux_loss().unwrap();
+        let loss = gpu.forward_backward(&ids, &targets, b, 1.0, 0).unwrap();
+        let cpu_loss = reference.loss(&ids, &targets, b).unwrap();
+        let total = cpu_loss.add(&reference.aux_loss().unwrap().expect("training mode records it")).unwrap();
+        total.backward().unwrap();
+        let cpu_loss = cpu_loss.value().as_slice()[0];
+        eprintln!("{experts}/{top_k}: loss {loss} vs {cpu_loss}");
+        assert!((loss - cpu_loss).abs() < 1e-3 * cpu_loss, "loss {loss} vs {cpu_loss}");
+        for (i, (g, p)) in gpu.gradients().iter().zip(reference.parameters()).enumerate().filter(|_| exact) {
+            let g = g.download().unwrap();
+            let err = rel_err(&g, p.grad().expect("every expert has tokens").as_slice());
+            eprintln!("{experts}/{top_k}: gradient {i} {:?}: {err:e}", p.value().shape().dims());
+            assert!(err < 3e-2, "{cfg:?}: gradient of parameter {i}: {err:e}");
+        }
+        // with dropout: repeats bit for bit
+        let gpt = Gpt::<f32>::new(GptConfig { dropout: 0.3, ..cfg }).unwrap();
+        let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
+        gpu.set_bf16(true).unwrap();
+        let first_loss = gpu.forward_backward(&ids, &targets, b, 1.0, 5).unwrap();
+        let first: Vec<Vec<f32>> = gpu.gradients().iter().map(|g| g.download().unwrap()).collect();
+        gpu.zero_grad().unwrap();
+        assert_eq!(gpu.forward_backward(&ids, &targets, b, 1.0, 5).unwrap().to_bits(), first_loss.to_bits());
+        let second: Vec<Vec<f32>> = gpu.gradients().iter().map(|g| g.download().unwrap()).collect();
+        assert_eq!(first, second);
     }
 }
 

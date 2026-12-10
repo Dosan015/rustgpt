@@ -14,6 +14,10 @@
 //! magic "RGPT" | version u32 = 1 | dtype u8 (0 = f32, 1 = f64) | count u32
 //! per tensor:  rank u32 | dims u64 × rank | elements (f32 or f64) × Π dims
 //! ```
+//!
+//! A mixture-of-experts model is written as version 2: the same, then its routing biases
+//! (not parameters, see `MoeConfig::bias_rate`): `layers u32 | experts u32 | f32 × layers ·
+//! experts`. Version 1 files of such a model load with zero biases; dense models stay version 1.
 
 //!
 //! While a run is in progress, [`save_training`] adds `train_state.bin`, which holds
@@ -53,6 +57,8 @@ use crate::{Error, Result};
 
 const MAGIC: &[u8; 4] = b"RGPT";
 const VERSION: u32 = 1;
+/// `weights.bin` of a mixture of experts: version 1 plus the routing biases.
+const VERSION_BIASES: u32 = 2;
 const STATE_MAGIC: &[u8; 4] = b"RGTS";
 const STATE_VERSION: u32 = 3;
 const STATE_FILE: &str = "train_state.bin";
@@ -60,9 +66,10 @@ const STATE_FILE: &str = "train_state.bin";
 /// Serialises all parameters of `gpt` into the `weights.bin` format.
 pub fn weights_to_bytes<T: Float>(gpt: &Gpt<T>) -> Vec<u8> {
     let params = gpt.parameters();
+    let biases = gpt.expert_biases();
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&(if biases.is_empty() { VERSION } else { VERSION_BIASES }).to_le_bytes());
     let f64_file = T::DTYPE == DType::F64;
     out.push(u8::from(f64_file));
     out.extend_from_slice(&(params.len() as u32).to_le_bytes());
@@ -74,6 +81,13 @@ pub fn weights_to_bytes<T: Float>(gpt: &Gpt<T>) -> Vec<u8> {
             out.extend_from_slice(&(d as u64).to_le_bytes());
         }
         put_elements(&mut out, &value);
+    }
+    if !biases.is_empty() {
+        out.extend_from_slice(&(biases.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(biases[0].len() as u32).to_le_bytes());
+        for b in biases.iter().flatten() {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
     }
     out
 }
@@ -170,7 +184,7 @@ pub fn load_weights_from_bytes<T: Float>(gpt: &Gpt<T>, bytes: &[u8]) -> Result<(
         return Err(Error::Format("not a weights.bin file (bad magic)".into()));
     }
     let version = r.u32()?;
-    if version != VERSION {
+    if version != VERSION && version != VERSION_BIASES {
         return Err(Error::Format(format!("unsupported weights.bin version {version}")));
     }
     let f64_file = match r.take(1)?[0] {
@@ -195,13 +209,28 @@ pub fn load_weights_from_bytes<T: Float>(gpt: &Gpt<T>, bytes: &[u8]) -> Result<(
         let data = r.elements(n, f64_file)?;
         tensors.push(Tensor::new(dims, data)?);
     }
+    let layers = gpt.moe_layers().len();
+    let experts = gpt.config().moe.map_or(0, |m| m.experts);
+    let biases = if version == VERSION_BIASES {
+        let (l, e) = (r.u32()? as usize, r.u32()? as usize);
+        if (l, e) != (layers, experts) {
+            return Err(Error::Format(format!("file has routing biases for {l} layers of {e} experts, the model has {layers} of {experts}")));
+        }
+        let values = r.elements::<f32>(l * e, false)?;
+        if !values.iter().all(|v| v.is_finite()) {
+            return Err(Error::Format("a routing bias is not finite".into()));
+        }
+        values.chunks_exact(e.max(1)).map(<[f32]>::to_vec).collect()
+    } else {
+        vec![vec![0.0f32; experts]; layers]
+    };
     if !r.bytes.is_empty() {
         return Err(Error::Format(format!("{} unexpected trailing bytes", r.bytes.len())));
     }
     for (p, t) in params.iter().zip(tensors) {
         p.set_value(t)?;
     }
-    Ok(())
+    gpt.set_expert_biases(&biases)
 }
 
 /// Writes `config.json`, `vocab.json` and `weights.bin` into `dir` (created if needed),

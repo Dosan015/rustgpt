@@ -14,7 +14,8 @@
 
 use rust_gpt::dataset::TokenDataset;
 use rust_gpt::model::GptConfig;
-use rust_gpt::trainer::{orthogonal_parameters, OptimizerKind, StepLog, TrainConfig, TrainState};
+use rust_gpt::trainer::{max_imbalance, orthogonal_parameters, OptimizerKind, StepLog, TrainConfig, TrainState};
+use rust_gpt::transformer::update_bias;
 use rust_grad::optim::{muon_scale, AdamWState, MuonState, OptimizerState, NS_COEFFICIENTS, NS_EPS, NS_STEPS};
 use rust_math::{MathError, Rng, RngState, Tensor};
 
@@ -500,6 +501,23 @@ fn train_replicas(
             opt.step(r, lr as f32, config.weight_decay as f32)?;
             r.zero_grad()?;
         }
+        // a mixture of experts: the step's load over all replicas, and (as the CPU trainer,
+        // Gpt::balance_experts) the same bias update on every replica
+        let mut loads = replicas[0].take_expert_loads()?;
+        for r in replicas.iter_mut().skip(1) {
+            for (sum, l) in loads.iter_mut().zip(r.take_expert_loads()?) {
+                sum.iter_mut().zip(l).for_each(|(a, b)| *a += b);
+            }
+        }
+        let rate = replicas[0].config().moe.map_or(0.0, |m| m.bias_rate);
+        if rate > 0.0 {
+            let mut biases = replicas[0].expert_biases().to_vec();
+            for (b, l) in biases.iter_mut().zip(&loads) {
+                update_bias(b, l, rate);
+            }
+            replicas.iter_mut().try_for_each(|r| r.set_expert_biases(&biases))?;
+        }
+        let expert_imbalance = max_imbalance(&loads);
         let last = step + 1 == config.steps;
         let val_loss = match val {
             Some(v) if (step + 1) % config.eval_interval == 0 || last => {
@@ -507,7 +525,7 @@ fn train_replicas(
             }
             _ => None,
         };
-        let log = StepLog { step, train_loss, val_loss, learning_rate: lr, grad_norm };
+        let log = StepLog { step, train_loss, val_loss, learning_rate: lr, grad_norm, expert_imbalance };
         on_step(&log);
         logs.push(log);
         if !last && config.save_interval.is_some_and(|n| (step + 1) % n == 0) {

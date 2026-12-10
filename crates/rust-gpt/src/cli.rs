@@ -40,6 +40,8 @@ MODEL:     --block N (64) --layers N (2) --heads N (4) --embd N (64) --dropout F
            --arch gpt2|llama (gpt2; llama: RoPE, RMSNorm, SwiGLU, no biases, pre-norm only)
            --experts N (llama: a mixture of N experts in every block) --expert-top-k K (2)
            --expert-hidden N (dense width / K, the dense MLP's compute) --aux-loss F (0.01)
+           --expert-bias-rate F (0 = off; DeepSeek-V3's loss-free balancing, e.g. 0.001 with
+           --aux-loss 0: a per-expert routing bias moved by F towards balance after every step)
 TRAINING:  --steps N (1000) --batch N (16) --lr F (3e-3) --min-lr F (3e-4) --warmup N (100)
            --weight-decay F (0.01) --clip F (1.0, 0 = off) --eval-interval N (100) --log N (50)
            --grad-accum N (1): sum the gradients of N batches per step (batch N × --batch
@@ -196,7 +198,7 @@ pub enum Command {
     Help,
 }
 
-const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed", "experts", "expert-top-k", "expert-hidden", "aux-loss"];
+const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed", "experts", "expert-top-k", "expert-hidden", "aux-loss", "expert-bias-rate"];
 const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size"];
 
 struct Flags {
@@ -279,7 +281,7 @@ impl Flags {
         };
         match self.opt::<usize>("experts")? {
             None | Some(0) => {
-                if let Some(k) = ["expert-top-k", "expert-hidden", "aux-loss"].iter().find(|k| self.values.contains_key(**k)) {
+                if let Some(k) = ["expert-top-k", "expert-hidden", "aux-loss", "expert-bias-rate"].iter().find(|k| self.values.contains_key(**k)) {
                     return Err(Error::Config(format!("{}: --{k} needs --experts N", self.command)));
                 }
             }
@@ -289,6 +291,7 @@ impl Flags {
                 config.moe = Some(MoeConfig {
                     hidden: self.get("expert-hidden", default.hidden)?,
                     aux_weight: self.get("aux-loss", default.aux_weight)?,
+                    bias_rate: self.get("expert-bias-rate", default.bias_rate)?,
                     ..default
                 });
             }
@@ -586,9 +589,10 @@ impl TrainJob {
         let logs = train_resumable(&self.gpt, &train_set, Some(&val_set), &self.config, resume, |log| {
             if log.step % self.log_interval == 0 || log.val_loss.is_some() {
                 let val = log.val_loss.map_or(String::new(), |v| format!("  val {v:.4}"));
+                let moe = log.expert_imbalance.map_or(String::new(), |m| format!("  experts max/mean {m:.2}"));
                 if let Err(e) = writeln!(
                     out,
-                    "step {:>5}  loss {:.4}{val}  lr {:.2e}  |g| {:.3}",
+                    "step {:>5}  loss {:.4}{val}  lr {:.2e}  |g| {:.3}{moe}",
                     log.step, log.train_loss, log.learning_rate, log.grad_norm
                 ) {
                     write_err.get_or_insert(e);

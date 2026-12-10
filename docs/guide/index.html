@@ -187,6 +187,7 @@ footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border
     <li><a href="#phone">Телефонда кішкентай модель</a></li>
     <li><a href="#recipe">Рецепт: қазақ Уикипедиясы</a></li>
     <li><a href="#gpu">GPU-да оқыту</a></li>
+    <li><a href="#moe">Эксперттер қоспасы (MoE)</a></li>
     <li><a href="#experiments">Эксперимент жүргізу тәртібі</a></li>
     <li><a href="#trouble">Ақаулар және шешімдер</a></li>
     <li><a href="#glossary">Сөздік</a></li>
@@ -763,8 +764,74 @@ bf16-да тек матрицаларды көбейту жүреді: көбе�
 </section>
 
 <!-- 14 -->
+<section id="moe">
+<h2><span class="num">14</span>Эксперттер қоспасы (MoE)</h2>
+<p class="lead">MoE-де әр блоктың MLP-і бір үлкен желі емес, бірнеше кіші «эксперт» болады. Роутер әр токенге солардың тек екеуін таңдайды. Сондықтан параметр көп болады, ал бір токенге кететін есептеу dense модельдікімен бірдей қалады. Қазақ Уикипедиясында (SozKZ-50M пішіні) MoE сол уақытта dense-тен жақсы оқыды. Ең жақсы нәтижені DeepSeek-V3-тің aux-loss-сыз теңгеруі берді.</p>
+<h3>Қалай қосылады</h3>
+<div class="code"><pre>./target/release/rustgpt-gpu train … --arch llama \
+  --experts 8 --expert-top-k 2 --aux-loss 0 --expert-bias-rate 0.001   <span class="c"># ұсынылатын теңгеру</span></pre></div>
+<ul>
+  <li><code>--experts N</code>: әр блоктағы эксперт саны (тек <code>--arch llama</code>). <code>rustgpt</code> (CPU) мен <code>rustgpt-gpu</code> бірдей файл жазады.</li>
+  <li><code>--expert-top-k K</code> (2): бір токенге неше эксперт жұмыс істейді.</li>
+  <li><code>--expert-hidden H</code>: эксперттің ені. Әдепкісі dense MLP енінің K-дан бір бөлігі. Сонда бір токенге dense-пен бірдей есептеу келеді, ал MLP параметрлері N/K есе көп.</li>
+  <li><code>--aux-loss F</code> (0.01): Switch Transformer-дің теңгеру loss-ы. Ол градиент арқылы роутерді тең бөлуге итереді. Бірақ негізгі мақсатқа (келесі токенді болжауға) кедергі келтіреді.</li>
+  <li><code>--expert-bias-rate F</code> (0 = өшірулі): DeepSeek-V3-тің тәсілі. Әр экспертке тек таңдауға әсер ететін ығысу (bias) қосылады. Әр қадамнан кейін жүктемесі орташадан көп эксперттің ығысуы F-ке азаяды, аз эксперттікі F-ке көбейеді. Эксперттердің салмақтары мен loss өзгермейді. <code>--aux-loss 0</code>-мен бірге қолданыңыз.</li>
+</ul>
+<h3>Журналдағы <code>experts max/mean</code></h3>
+<p>Әр қабатта ең көп токен алған эксперттің жүктемесі орташа жүктемеге бөлінеді, сосын қабаттардың ең үлкен мәні алынады. 1.00 болса, жүктеме тең бөлінген. Ең үлкен мүмкін мәні N/K: 8 эксперт, top-2 болса 4.00. Бұл бір қабатта барлық токен бір екі экспертке ғана баратынын білдіреді, ал қалған алтауы оқымайды. 1.1–1.3 — жақсы деңгей.</p>
+<h3>A/B тәжірибесі (1 × L40S, 2026-12-10)</h3>
+<p>Бәрі бірдей: корпус <code>data/kazakh_full.txt</code> (212 млн таңба → 49.6 млн токен, BPE 16 384), 8 қабат, D=576, 9 head, T=1024, dropout 0.1, қадамда 16 × 2 тізбек (32 768 токен), lr 6e-4 → 6e-5, warmup 200, wd 0.1, clip 1.0, seed 1, bf16. Dense MLP ені 1536. MoE-де 8 эксперт, top-2, әрқайсысының ені 768, сондықтан бір токенге dense-пен бірдей есептеу келеді. Скрипт пен журналдар <code>models/ab/</code>-да (<code>ab.sh</code>, <code>ab_*.log</code>).</p>
+<div class="code"><pre>BASE="--data data/kazakh_full.txt --arch llama --tokenizer bpe --vocab-size 16384 --layers 8 --embd 576 \
+  --heads 9 --block 1024 --dropout 0.1 --batch 16 --grad-accum 2 --steps 4000 --lr 6e-4 --min-lr 6e-5 \
+  --warmup 200 --weight-decay 0.1 --clip 1.0 --eval-interval 250 --save-interval 0 --seed 1"
+rustgpt-gpu train $BASE --out models/ab/dense
+rustgpt-gpu train $BASE --out models/ab/moe-aux  --experts 8 --aux-loss 0.01
+rustgpt-gpu train $BASE --out models/ab/moe-bias --experts 8 --aux-loss 0 --expert-bias-rate 0.001
+rustgpt-gpu train $BASE --out models/ab/moe-none --experts 8 --aux-loss 0
+rustgpt-gpu train ${BASE/4000/4850} --out models/ab/dense-4850   <span class="c"># MoE-мен бірдей уақыт</span></pre></div>
+<p><strong>Толық val</strong> деп val бөлігінің (корпустың соңғы 10%-ы) барлық 4 843 қабаттаспайтын терезесін айтамыз, яғни 4.96 млн токен. Ол eval режимінде, bf16-да өлшенді. Журналдағы val тек 8 кездейсоқ батчтан алынады, сондықтан ±0.04 шамасында шулы. Модельдерді толық val бойынша салыстырыңыз.</p>
+<div class="table-wrap"><table>
+<tr><th>Нұсқа</th><th class="num">Параметр</th><th class="num">Қадам</th><th class="num">Оқыту уақыты</th><th class="num">Токен/с</th><th class="num">max/mean (2000+ қадам)</th><th class="num">Толық val</th><th class="num">nat/таңба</th></tr>
+<tr><td>dense</td><td class="num">50.7 млн</td><td class="num">4000</td><td class="num">448 с</td><td class="num">293 000</td><td class="num">—</td><td class="num">3.691</td><td class="num">0.846</td></tr>
+<tr><td>dense, бірдей уақыт</td><td class="num">50.7 млн</td><td class="num">4850</td><td class="num">540 с</td><td class="num">293 000</td><td class="num">—</td><td class="num">3.632</td><td class="num">0.833</td></tr>
+<tr><td>MoE + aux-loss 0.01</td><td class="num">114.5 млн</td><td class="num">4000</td><td class="num">542 с</td><td class="num">244 000</td><td class="num">1.21</td><td class="num">3.616</td><td class="num">0.829</td></tr>
+<tr><td><strong>MoE + ығысу 0.001</strong></td><td class="num">114.5 млн</td><td class="num">4000</td><td class="num">542 с</td><td class="num">245 000</td><td class="num">1.20</td><td class="num"><strong>3.599</strong></td><td class="num"><strong>0.825</strong></td></tr>
+<tr><td>MoE теңгерімсіз</td><td class="num">114.5 млн</td><td class="num">4000</td><td class="num">562 с</td><td class="num">236 000</td><td class="num">3.81</td><td class="num">3.622</td><td class="num">0.830</td></tr>
+</table></div>
+<p>Журналдағы val (8 батч), қадам бойынша:</p>
+<div class="table-wrap"><table>
+<tr><th>Нұсқа</th><th class="num">500</th><th class="num">1000</th><th class="num">2000</th><th class="num">3000</th><th class="num">4000</th><th class="num">4850</th></tr>
+<tr><td>dense</td><td class="num">5.137</td><td class="num">4.418</td><td class="num">3.957</td><td class="num">3.700</td><td class="num">3.713</td><td class="num">—</td></tr>
+<tr><td>dense, 4850 қадам</td><td class="num">5.141</td><td class="num">4.417</td><td class="num">3.967</td><td class="num">3.707</td><td class="num">3.696</td><td class="num">3.657</td></tr>
+<tr><td>MoE + aux-loss</td><td class="num">5.092</td><td class="num">4.379</td><td class="num">3.881</td><td class="num">3.625</td><td class="num">3.643</td><td class="num">—</td></tr>
+<tr><td>MoE + ығысу</td><td class="num">5.075</td><td class="num">4.377</td><td class="num">3.873</td><td class="num">3.612</td><td class="num">3.629</td><td class="num">—</td></tr>
+<tr><td>MoE теңгерімсіз</td><td class="num">5.084</td><td class="num">4.356</td><td class="num">3.888</td><td class="num">3.630</td><td class="num">3.649</td><td class="num">—</td></tr>
+</table></div>
+<p>Жүктеме (<code>experts max/mean</code>), қадам бойынша:</p>
+<div class="table-wrap"><table>
+<tr><th>Нұсқа</th><th class="num">0</th><th class="num">50</th><th class="num">100</th><th class="num">200</th><th class="num">500</th><th class="num">1000</th><th class="num">2000</th><th class="num">3000</th><th class="num">4000</th></tr>
+<tr><td>MoE + aux-loss</td><td class="num">1.96</td><td class="num">1.78</td><td class="num">2.74</td><td class="num">1.48</td><td class="num">1.35</td><td class="num">1.21</td><td class="num">1.14</td><td class="num">1.19</td><td class="num">1.20</td></tr>
+<tr><td>MoE + ығысу</td><td class="num">1.96</td><td class="num">4.00</td><td class="num">3.99</td><td class="num">2.96</td><td class="num">1.28</td><td class="num">1.19</td><td class="num">1.13</td><td class="num">1.17</td><td class="num">1.24</td></tr>
+<tr><td>MoE теңгерімсіз</td><td class="num">1.96</td><td class="num">4.00</td><td class="num">3.95</td><td class="num">3.98</td><td class="num">3.86</td><td class="num">3.86</td><td class="num">3.91</td><td class="num">3.81</td><td class="num">3.77</td></tr>
+</table></div>
+<h3>Қорытынды</h3>
+<ul>
+  <li><strong>Қадам саны бірдей болса</strong>, MoE dense-тен жақсы: толық val-да ығысумен −0.092, aux-loss-пен −0.076, теңгерімсіз −0.069.</li>
+  <li><strong>Уақыт бірдей болса</strong> (бұл әділірек салыстыру, себебі MoE-ге ≈ 20% көп уақыт керек: 293K орнына 245K токен/с), айырма кішірейеді: ығысумен −0.033 (nat/таңба 0.833 → 0.825), aux-loss-пен −0.017, теңгерімсіз −0.010.</li>
+  <li><strong>Ығысу aux-loss-тан жақсы</strong> (−0.016). Жүктемені екеуі бірдей теңестіреді (≈ 1.2), бірақ ығысу loss-қа кедергі келтірмейді. Жылдамдығы мен жады aux-loss-пен бірдей.</li>
+  <li><strong>Теңгерімсіз MoE бұзылады:</strong> 50-қадамда кемінде бір қабат барлық токенді екі экспертке жібереді (4.00), сосын тоқтағанға дейін осы күйінде қалады (≈ 3.8). Бос тұрған эксперттер оқымайды, сондықтан пайдасы тек сол уақыттағы dense-тен −0.010 ғана. Оған қоса, жүктемесі көп эксперт GEMM-ді баяулатады (236K, басқаларында 245K).</li>
+  <li><strong>Ығысу әуелі бұзылуды өткізіп жібереді</strong> (50–100-қадамда 4.00), бірақ 500-қадамға қарай оны түзетеді (1.28). Себебі 0.001 жылдамдықпен ығысуға жиналу үшін бірнеше жүз қадам керек. Соңында бір қабаттағы ығысулардың айырмасы 0.003–0.08 болды, ал роутердің ықтималдықтары ≈ 0.125. Ығысулардың бәрі бірге оңға жылжиды (+0.06…+0.2): эксперттердің көпшілігі орташадан аз жүктелгендіктен, «қосу» қадамдары жиірек болады. Ортақ жылжу таңдауды өзгертпейді.</li>
+  <li><strong>Жад:</strong> MoE-нің параметрлері мен AdamW күйі 2.26× көп (114.5 млн), ал активациялары dense-пен шамалас. Бұл тәжірибеде GPU жады өлшенген жоқ. <code>model_bench</code>-те L8 MoE 5.1 ГБ алған.</li>
+</ul>
+<div class="note warn"><strong>Сенімділігі</strong>
+Әр нұсқа бір seed-пен, 4000 қадам (131 млн токен ≈ 2.6 эпоха) оқытылды. Толық val барлық модельде бірдей токендерде өлшенгендіктен, модельдер арасындағы айырмаға өлшеу шуы аз әсер етеді. Ал seed-тің әсері өлшенген жоқ. Бұрын осы пішінде бірдей рецепт әртүрлі нұсқаларда ≈ 0.008 айырма берген. Демек ығысудың dense-тен ұтысы (−0.033) сенімді. Ал ығысу мен aux-loss арасындағы айырма (−0.016) мен теңгерімсіз MoE-нің ұтысы (−0.010) әлі шу шегінде болуы мүмкін: оларды бекіту үшін 2–3 seed керек. Ұзақ оқытуда MoE-нің пайдасы өсе ме, азая ма — тексерілген жоқ.</div>
+<div class="note tip"><strong>Ұсыныс</strong>
+MoE үшін <code>--experts 8 --expert-top-k 2 --aux-loss 0 --expert-bias-rate 0.001</code> қолданыңыз. Журналда <code>experts max/mean</code> 500-қадамнан кейін 1.1–1.3 болуы керек. Ол 2-ден жоғары тұрып қалса, теңгеру жұмыс істемей тұр: <code>--expert-bias-rate</code>-ті көбейтіңіз.</div>
+</section>
+
+<!-- 15 -->
 <section id="experiments">
-<h2><span class="num">14</span>Эксперимент жүргізу тәртібі</h2>
+<h2><span class="num">15</span>Эксперимент жүргізу тәртібі</h2>
 <ol class="steps">
   <li><strong>Тізбекті тексеріңіз.</strong> Кішкентай модельді 200 қадам оқытыңыз. Loss ln(V)-дан басталып, төмендеуі керек.</li>
   <li><strong>Overfit тесті.</strong> Шағын мәтінге (мысалы, 10 КБ) модельді әдейі жаттатыңыз. Train loss 1-ден төмен түспесе, кодта немесе параметрлерде қате бар.</li>
@@ -777,9 +844,9 @@ bf16-да тек матрицаларды көбейту жүреді: көбе�
 Телефонда жылдамдықты әртүрлі уақыттағы жүгірістер арасында салыстыруға болмайды: қызу мен своп нәтижені өзгертеді. А мен Б нұсқаларын кезекпен (А, Б, А, Б) жүргізіп, ең жақсы нәтижені алыңыз.</div>
 </section>
 
-<!-- 15 -->
+<!-- 16 -->
 <section id="trouble">
-<h2><span class="num">15</span>Ақаулар және шешімдер</h2>
+<h2><span class="num">16</span>Ақаулар және шешімдер</h2>
 <details><summary><code>holds an unfinished run</code></summary>
 <p><code>--out</code> қалтасында аяқталмаған оқыту бар (<code>train_state.bin</code>). Оны ұмытып, үстінен жазып жібермеу үшін бағдарлама тоқтайды. Не <code>--resume ҚАЛТА</code> арқылы жалғастырыңыз, не басқа <code>--out</code> таңдаңыз.</p></details>
 <details><summary>Корпус fingerprint-і сәйкес емес</summary>
@@ -807,9 +874,9 @@ bf16-да тек матрицаларды көбейту жүреді: көбе�
 <p>Модель тым шағын (D=64, B=4). Көбейтінділер кішкентай, сондықтан ағындарды үйлестіру уақыты пайдадан асып кетеді. <code>benchmark</code> арқылы 1 мен 4 ағынды кезектестіріп өлшеңіз.</p></details>
 </section>
 
-<!-- 16 -->
+<!-- 17 -->
 <section id="glossary">
-<h2><span class="num">16</span>Сөздік</h2>
+<h2><span class="num">17</span>Сөздік</h2>
 <div class="table-wrap"><table>
 <tr><th>Термин</th><th>Түсініктеме</th></tr>
 <tr><td>Токен</td><td>Модельдің мәтін бірлігі: таңба, сөз бөлігі немесе байт тіркесі.</td></tr>
@@ -825,6 +892,8 @@ bf16-да тек матрицаларды көбейту жүреді: көбе�
 <tr><td>Perplexity</td><td>e<sup>loss</sup>: модельдің әр қадамдағы «таңдау нұсқаларының» тиімді саны.</td></tr>
 <tr><td>bf16</td><td>16 биттік сан: f32-нің экспонентасы бар, бірақ мантиссасы 8 бит қана. GPU-ның тензорлық ядролары bf16 матрицаларын f32-ден бірнеше есе жылдам көбейтеді.</td></tr>
 <tr><td>Біріктірілген (fused) attention</td><td>Attention-ды бір ядрода есептеу. [T,T] ықтималдықтар матрицасы жадқа жазылмайды, сондықтан жад та, уақыт та үнемделеді.</td></tr>
+<tr><td>MoE (эксперттер қоспасы)</td><td>Блоктың MLP-і бірнеше эксперттен тұрады, әр токенге солардың тек бір бөлігі (top-k) жұмыс істейді: параметр көп, есептеу аз.</td></tr>
+<tr><td>Роутер</td><td>Әр токенге қай эксперттер жұмыс істейтінін таңдайтын шағын матрица (softmax → top-k).</td></tr>
 <tr><td>KV cache</td><td>Генерация кезінде алдыңғы токендердің key/value мәндерін сақтап, қайта есептемеу.</td></tr>
 </table></div>
 </section>

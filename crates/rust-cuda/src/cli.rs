@@ -279,9 +279,10 @@ impl TrainJob {
                 let rate = steps as f64 * tokens_per_step / now.duration_since(last_log.0).as_secs_f64();
                 last_log = (now, log.step + 1);
                 let val = log.val_loss.map_or(String::new(), |v| format!("  val {v:.4}"));
+                let moe = log.expert_imbalance.map_or(String::new(), |m| format!("  experts max/mean {m:.2}"));
                 if let Err(e) = writeln!(
                     out,
-                    "step {:>5}  loss {:.4}{val}  lr {:.2e}  |g| {:.3}  {rate:.0} tok/s",
+                    "step {:>5}  loss {:.4}{val}  lr {:.2e}  |g| {:.3}{moe}  {rate:.0} tok/s",
                     log.step, log.train_loss, log.learning_rate, log.grad_norm
                 ) {
                     write_err.get_or_insert(e);

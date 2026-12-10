@@ -2,23 +2,32 @@
 //! T = 512, vocabulary 8192 ≈ 46M parameters) on the GPU.
 //!
 //! ```sh
-//! cargo run -p rust-cuda --release --example model_bench -- [BATCH] [LAYERS] [EMBD] [bf16|fp8]
+//! cargo run -p rust-cuda --release --example model_bench -- [BATCH] [LAYERS] [EMBD] [bf16|fp8] [moe|moe-f32]
 //! ```
+//!
+//! `moe`: 8 experts, top-2, each `ffn_hidden / 2` wide (rounded up to 32), on the bf16 path
+//! with `bf16`; `moe-f32`: the same 4 columns narrower, which keeps it on the f32-activation
+//! path (an expert width that is not a multiple of 8).
 
 use rust_cuda::{Device, GpuModel, Result};
-use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
+use rust_gpt::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
 use rust_grad::nn::Module;
 use std::time::Instant;
 
 fn main() -> Result<()> {
     let fp8 = std::env::args().any(|a| a == "fp8");
     let bf16 = fp8 || std::env::args().any(|a| a == "bf16");
-    let args: Vec<usize> = std::env::args().skip(1).filter(|a| a != "bf16" && a != "fp8").map(|a| a.parse().expect("a number")).collect();
+    let moe = std::env::args().find(|a| a.starts_with("moe"));
+    let args: Vec<usize> = std::env::args().skip(1).filter(|a| a != "bf16" && a != "fp8" && !a.starts_with("moe")).map(|a| a.parse().expect("a number")).collect();
     let b = args.first().copied().unwrap_or(16);
     let layers = args.get(1).copied().unwrap_or(12);
     let d = args.get(2).copied().unwrap_or(512);
     let t = 512;
-    let config = GptConfig { vocab_size: 8192, block_size: t, n_layer: layers, n_head: d / 64, n_embd: d, dropout: 0.1, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 1, moe: None };
+    let mut config = GptConfig { vocab_size: 8192, block_size: t, n_layer: layers, n_head: d / 64, n_embd: d, dropout: 0.1, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 1, moe: None };
+    if let Some(kind) = &moe {
+        let hidden = config.ffn_hidden().div_ceil(2).next_multiple_of(32) - if kind == "moe-f32" { 4 } else { 0 };
+        config.moe = Some(MoeConfig { experts: 8, top_k: 2, hidden, aux_weight: 0.01, bias_rate: 0.0 });
+    }
     let gpt = Gpt::<f32>::new(config).expect("model");
     let params: usize = gpt.parameters().iter().map(|p| p.value().len()).sum();
     let dev = Device::new(0)?;
@@ -38,6 +47,9 @@ fn main() -> Result<()> {
     gpu.ops().device().synchronize()?;
     let secs = start.elapsed().as_secs_f64() / steps as f64;
     println!("{} layers, D {d}, {:.1}M parameters, batch {b} × {t} = {} tokens, products {}", layers, params as f64 / 1e6, b * t, if gpu.uses_fp8() { "fp8" } else if bf16 { "bf16" } else { "f32" });
+    if let Some(m) = gpt.config().moe {
+        println!("mixture of experts: top-{} of {}, width {}, bf16 activations: {}", m.top_k, m.experts, m.hidden, gpu.uses_bf16_activations());
+    }
     println!("forward + backward {:.1} ms → {:.0} tokens/s (loss {loss:.3}), GPU memory used {:.1} GB", secs * 1e3, (b * t) as f64 / secs, (total - free) as f64 / 1e9);
     Ok(())
 }

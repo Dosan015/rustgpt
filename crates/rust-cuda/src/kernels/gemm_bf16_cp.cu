@@ -16,6 +16,15 @@
 //   k-major tile  [128 rows][32 k]  (A, Bᵀ):  chunk c of row r at c ^ ((r >> 1) & 3)
 //   mn-major tile [32 k][128 cols] (Aᵀ, B):   chunk c of row r at c ^ (r & 7)
 //
+// Grouped products for a mixture of experts (GROUPED, with the table `groups`; one split):
+//   1, rows: block y computes the tile of rows groups[3y + 1] .. groups[3y + 2] (exclusive) of A
+//      and C with expert groups[3y]'s matrix B + groups[3y] · sb; rows are global (A, C and the
+//      epilogue matrices are not offset), so a tile never crosses into another expert's rows.
+//   2, K: batch z sums over the rows groups[z] .. groups[z + 1] of A and B (K-major as stored,
+//      sa = sb = 0) into C + z · sc, or into cptrs[z] when cptrs is not null (each expert's own
+//      gradient buffer; sc = 0): every expert's weight gradient in one launch.
+// Each tile adds its K products in the order of the ungrouped kernel on the same rows.
+//
 // C (and the epilogue's e2) may be bf16: flags bit 0 (C) and bit 1 (e2), then the pointers
 // are u16*; bit 2: the SwiGLU inputs e0/e1 are bf16. Epilogue kinds as in common.cu; a bf16
 // C needs beta 0 and one split.
@@ -189,25 +198,36 @@ __device__ __forceinline__ void cp_epilogue(const float (&acc)[4][4][4], float s
     }
 }
 
-template <bool TA, bool TB>
+template <bool TA, bool TB, int GROUPED>
 __device__ __forceinline__ void gemm_cp_tile(int M, int N, int K, const u16* __restrict__ A, int lda, const u16* __restrict__ B,
                                              int ldb, void* C, int ldc, long long sa, long long sb, long long sc, float alpha,
                                              float beta, int splits, int kchunk, int flags, int ep, const float* __restrict__ e0,
                                              const float* __restrict__ e1, void* e2, float p, float keep_scale, u64 seed, int rope_t,
-                                             int rope_half, int rope_cols) {
+                                             int rope_half, int rope_cols, const int* __restrict__ groups) {
     __shared__ __align__(128) u16 smem[CP_STAGES * 2 * CP_TILE];  // 48 KiB
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp >> 2, wn = warp & 3;
     const int z = blockIdx.z;
     const int batch = z / splits, split = z % splits;
-    const int m0 = blockIdx.y * TBM, n0 = blockIdx.x * TBN;
-    const int kbegin = split * kchunk;
-    const int kend = min(K, kbegin + kchunk);
+    int m0 = blockIdx.y * TBM;
+    const int n0 = blockIdx.x * TBN;
+    int kbegin = split * kchunk;
+    int kend = min(K, kbegin + kchunk);
     const bool cbf = flags & 1, ebf = flags & 2, ibf = flags & 4;
+    if (GROUPED == 1) {
+        const int* tile = groups + 3 * blockIdx.y;
+        if (tile[2] <= tile[1]) return;  // an unused tile (the grid has room for the most tiles)
+        B += tile[0] * sb;
+        m0 = tile[1];
+        M = tile[2];
+    } else if (GROUPED == 2) {
+        kbegin = groups[z];
+        kend = groups[z + 1];
+    }
     A += batch * sa;
-    B += batch * sb;
-    const long long cbase = (long long)z * sc;
+    if (GROUPED != 1) B += batch * sb;
+    const long long cbase = GROUPED == 1 ? 0 : (long long)z * sc;
 
     float acc[4][4][4];
 #pragma unroll
@@ -295,8 +315,20 @@ __device__ __forceinline__ void gemm_cp_tile(int M, int N, int K, const u16* __r
         name(int M, int N, int K, const u16* A, int lda, const u16* B, int ldb, void* C, int ldc, long long sa, long long sb,     \
              long long sc, float alpha, float beta, int splits, int kchunk, int flags, int ep, const float* e0, const float* e1, \
              void* e2, float p, float keep_scale, u64 seed, int rope_t, int rope_half, int rope_cols) {                          \
-        gemm_cp_tile<ta, tb>(M, N, K, A, lda, B, ldb, C, ldc, sa, sb, sc, alpha, beta, splits, kchunk, flags, ep, e0, e1, e2, p, \
-                             keep_scale, seed, rope_t, rope_half, rope_cols);                                                    \
+        gemm_cp_tile<ta, tb, 0>(M, N, K, A, lda, B, ldb, C, ldc, sa, sb, sc, alpha, beta, splits, kchunk, flags, ep, e0, e1, e2, p, \
+                                keep_scale, seed, rope_t, rope_half, rope_cols, nullptr);                                         \
+    }
+
+// The grouped products: the arguments of GEMM_CP_ENTRY, then the group table.
+#define GEMM_CP_GROUPED(name, ta, tb, grouped)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                                         \
+        name(int M, int N, int K, const u16* A, int lda, const u16* B, int ldb, void* C, int ldc, long long sa, long long sb,     \
+             long long sc, float alpha, float beta, int splits, int kchunk, int flags, int ep, const float* e0, const float* e1, \
+             void* e2, float p, float keep_scale, u64 seed, int rope_t, int rope_half, int rope_cols, const int* groups,         \
+             void* const* cptrs) {                                                                                               \
+        if (cptrs) C = cptrs[blockIdx.z];                                                                                        \
+        gemm_cp_tile<ta, tb, grouped>(M, N, K, A, lda, B, ldb, C, ldc, sa, sb, sc, alpha, beta, splits, kchunk, flags, ep, e0, e1, \
+                                      e2, p, keep_scale, seed, rope_t, rope_half, rope_cols, groups);                             \
     }
 
 #ifndef HELPERS_ONLY
@@ -304,6 +336,17 @@ GEMM_CP_ENTRY(gemm_bf16_cp_nn, false, false)
 GEMM_CP_ENTRY(gemm_bf16_cp_nt, false, true)
 GEMM_CP_ENTRY(gemm_bf16_cp_tn, true, false)
 GEMM_CP_ENTRY(gemm_bf16_cp_tt, true, true)
+GEMM_CP_GROUPED(gemm_bf16_rows_nn, false, false, 1)
+GEMM_CP_GROUPED(gemm_bf16_rows_nt, false, true, 1)
+GEMM_CP_GROUPED(gemm_bf16_kgroup_tn, true, false, 2)
+
+// table[start + i] = p_i for i < count (≤ 8): device pointers written in stream order, without
+// a host copy (which would wait for the device).
+extern "C" __global__ void set_pointers(u64* table, int start, int count, u64 p0, u64 p1, u64 p2, u64 p3, u64 p4, u64 p5, u64 p6, u64 p7) {
+    const u64 p[8] = {p0, p1, p2, p3, p4, p5, p6, p7};
+    int i = threadIdx.x;
+    if (i < count) table[start + i] = p[i];
+}
 
 // y = bf16(x), n elements (round to nearest even, as the staged kernels).
 extern "C" __global__ void to_bf16_kernel(const float* __restrict__ x, u16* __restrict__ y, long long n) {

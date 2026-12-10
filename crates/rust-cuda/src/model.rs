@@ -128,6 +128,8 @@ struct MoeActs {
     yg: Buf,
     /// Gradient of the load-balancing loss for every router probability of expert `e`.
     aux: Buf,
+    /// `(first row, rows)` of every expert's block (from the forward pass's routing).
+    blocks: Vec<(usize, usize)>,
 }
 
 /// Backward scratch of the mixture-of-experts blocks.
@@ -204,9 +206,37 @@ struct FastLayer {
     xm: Buf,
     rstd2: Buf,
     xn2: B16,
+    /// `[rows, width]` of the MLP: one row per token, or per routing slot of a mixture of
+    /// experts (grouped by expert, as `FastMoe::xg`).
     g: B16,
     u: B16,
     h: B16,
+    moe: Option<FastMoe>,
+}
+
+/// What a mixture-of-experts block keeps on the bf16 path. The router runs in f32 on an f32
+/// copy of the normalised input (its product is tiny, and its width need not be a multiple
+/// of 8); the experts' products are bf16.
+struct FastMoe {
+    /// The normalised input in f32 (the router's input).
+    xn2: Buf,
+    /// The router's probabilities `[n, experts]`.
+    probs: Buf,
+    routing: MoeRouting,
+    /// The experts' inputs `[n·top_k, d]`, grouped by expert.
+    xg: B16,
+    /// The experts' outputs, likewise.
+    yg: Buf,
+    /// Gradient of the load-balancing loss for every router probability of expert `e`.
+    aux: Buf,
+}
+
+/// Backward scratch of the mixture-of-experts blocks on the bf16 path.
+struct FastMoeScratch {
+    dyg: B16,
+    dxg: Buf,
+    dw: Buf,
+    dlogits: Buf,
 }
 
 /// Activations and scratch of the bf16 path for one `(batch, t)` shape.
@@ -232,6 +262,7 @@ struct FastActs {
     du: B16,
     /// With FP8 products.
     fp8: Option<Fp8Acts>,
+    moe: Option<FastMoeScratch>,
 }
 
 /// A Llama `Gpt` (pre-norm, RoPE, RMSNorm, SwiGLU, no biases) on the GPU.
@@ -241,6 +272,13 @@ pub struct GpuModel {
     ffn: usize,
     /// The mixture of experts in place of every MLP (`config.moe`).
     moe: Option<MoeConfig>,
+    /// Every MoE layer's routing biases (`rust_gpt::transformer::top_k_biased`), on the device
+    /// and on the host.
+    expert_biases: Vec<Buf>,
+    expert_biases_host: Vec<Vec<f32>>,
+    /// Every MoE layer's routing slots per expert of the training-mode forward passes since
+    /// the last [`GpuModel::take_expert_loads`].
+    expert_loads: Vec<DeviceBuffer<i32>>,
     shapes: Vec<Vec<usize>>,
     params: Vec<Buf>,
     grads: Vec<Buf>,
@@ -334,7 +372,10 @@ impl GpuModel {
         let hd = config.head_dim();
         let rope = Rope::<f32>::new(hd, config.block_size, ROPE_THETA).map_err(|e| Error::Config(e.to_string()))?;
         let rope = ops.rope_tables(rope.cos().as_slice(), rope.sin().as_slice(), hd / 2)?;
-        Ok(Self { ops, config, ffn: f, moe, shapes: expected, params, grads, layers, rope, acts: None, fast: None, weights16: Vec::new(), weights16_stale: true, weights8: Vec::new(), training: true, seed: 0, tokens: None, targets: None, ready: false, pending_loss: false, bf16: false, fused: true, fp8: false })
+        let expert_biases_host = gpt.expert_biases();
+        let expert_biases = expert_biases_host.iter().map(|b| device.upload(b)).collect::<Result<Vec<_>>>()?;
+        let expert_loads = expert_biases_host.iter().map(|b| device.alloc::<i32>(b.len())).collect::<Result<Vec<_>>>()?;
+        Ok(Self { ops, config, ffn: f, moe, expert_biases, expert_biases_host, expert_loads, shapes: expected, params, grads, layers, rope, acts: None, fast: None, weights16: Vec::new(), weights16_stale: true, weights8: Vec::new(), training: true, seed: 0, tokens: None, targets: None, ready: false, pending_loss: false, bf16: false, fused: true, fp8: false })
     }
 
     /// The model's configuration.
@@ -414,7 +455,44 @@ impl GpuModel {
             let shape = p.value().shape().clone();
             p.set_value(Tensor::new(shape, buf.download()?).map_err(|e| Error::Config(e.to_string()))?).map_err(|e| Error::Config(e.to_string()))?;
         }
+        gpt.set_expert_biases(&self.expert_biases_host).map_err(|e| Error::Config(e.to_string()))
+    }
+
+    /// Every MoE layer's routing biases (empty for a dense model).
+    pub fn expert_biases(&self) -> &[Vec<f32>] {
+        &self.expert_biases_host
+    }
+
+    /// Sets every MoE layer's routing biases (`rust_gpt::model::Gpt::set_expert_biases`).
+    ///
+    /// # Errors
+    /// `Error::Config` unless there is one list of finite biases per layer and expert;
+    /// `Error::Driver` if a copy fails.
+    pub fn set_expert_biases(&mut self, biases: &[Vec<f32>]) -> Result<()> {
+        let experts = self.moe.map_or(0, |m| m.experts);
+        if biases.len() != self.expert_biases.len() || !biases.iter().all(|b| b.len() == experts && b.iter().all(|v| v.is_finite())) {
+            return Err(Error::Config(format!("{} layers of {experts} finite routing biases expected", self.expert_biases.len())));
+        }
+        for (dev, b) in self.expert_biases.iter_mut().zip(biases) {
+            dev.copy_from_host(b)?;
+        }
+        self.expert_biases_host = biases.to_vec();
         Ok(())
+    }
+
+    /// Every MoE layer's routing slots per expert of the training-mode forward passes since
+    /// the last call, which are reset (a training step's load, as
+    /// `rust_gpt::transformer::MixtureOfExperts::take_step_load`). Waits for the device.
+    ///
+    /// # Errors
+    /// `Error::Driver` if a copy fails.
+    pub fn take_expert_loads(&mut self) -> Result<Vec<Vec<usize>>> {
+        let mut loads = Vec::with_capacity(self.expert_loads.len());
+        for l in &mut self.expert_loads {
+            loads.push(l.download()?.iter().map(|&c| c.max(0) as usize).collect());
+            l.copy_from_host(&vec![0; l.len()])?;
+        }
+        Ok(loads)
     }
 
     /// Runs every matrix product on the tensor cores with bf16 inputs and f32 sums
@@ -442,9 +520,10 @@ impl GpuModel {
     /// v, attention output, SwiGLU output, logits and the gradients that meet the weights) is
     /// then stored in bf16 and multiplied by [`Ops::gemm_bf16`] against bf16 copies of the
     /// weights; the residual stream, the parameters, their gradients and the optimiser stay
-    /// f32. A mixture of experts runs the f32-activation path only (for now).
+    /// f32. In a mixture of experts the MLP width is the experts' (`hidden`) and the router
+    /// stays f32.
     pub fn uses_bf16_activations(&self) -> bool {
-        self.uses_flash() && self.config.vocab_size.is_multiple_of(8) && self.ffn.is_multiple_of(8) && self.moe.is_none()
+        self.uses_flash() && self.config.vocab_size.is_multiple_of(8) && self.mlp_width().is_multiple_of(8)
     }
 
     /// Runs the blocks' forward and input-gradient products in FP8 (see the module
@@ -465,10 +544,15 @@ impl GpuModel {
         Ok(())
     }
 
-    /// Whether the FP8 products run: [`GpuModel::set_fp8`] and the bf16 path, with the
-    /// model width a multiple of 16 (the FP8 product's K).
+    /// Whether the FP8 products run: [`GpuModel::set_fp8`] and the bf16 path of a dense
+    /// model, with the model width a multiple of 16 (the FP8 product's K).
     pub fn uses_fp8(&self) -> bool {
-        self.fp8 && self.uses_bf16_activations() && self.config.n_embd.is_multiple_of(16) && self.ffn.is_multiple_of(16)
+        self.fp8 && self.moe.is_none() && self.uses_bf16_activations() && self.config.n_embd.is_multiple_of(16) && self.ffn.is_multiple_of(16)
+    }
+
+    /// The MLP's hidden width: the dense MLP's, or every expert's.
+    fn mlp_width(&self) -> usize {
+        self.moe.map_or(self.ffn, |m| m.hidden)
     }
 
     /// Allows (default) or forbids the fused attention; without it, bf16 attention runs
@@ -557,6 +641,7 @@ impl GpuModel {
                             xg: z(hidden_rows * d)?,
                             yg: z(hidden_rows * d)?,
                             aux: z(m.experts)?,
+                            blocks: Vec::new(),
                         }),
                     },
                 })
@@ -619,7 +704,7 @@ impl GpuModel {
         self.ensure_acts(batch, t)?;
         self.ready = false;
         self.seed = seed;
-        let Self { ops, config, ffn, params, layers, rope, acts, bf16, training, .. } = self;
+        let Self { ops, config, ffn, params, layers, rope, acts, bf16, training, expert_biases, expert_loads, .. } = self;
         let mm = Mm { ops, bf16: *bf16 };
         let a = acts.as_mut().expect("allocated");
         let (b, d, f, h) = (batch, config.n_embd, *ffn, config.n_head);
@@ -687,13 +772,16 @@ impl GpuModel {
                 // the backward pass (training mode only, as the CPU model records it)
                 let (experts, hidden) = (cfg.experts, cfg.hidden);
                 mm.gemm(&Gemm::new(n, experts, d), &la.xn2, &params[router], &mut m.probs)?;
-                ops.moe_route(&mut m.probs, &mut m.routing)?;
+                ops.moe_route_biased(&mut m.probs, Some(&expert_biases[li]), &mut m.routing)?;
+                if *training {
+                    ops.moe_add_load(&m.routing, &mut expert_loads[li])?;
+                }
                 let coef = if *training && cfg.aux_weight > 0.0 { f64::from(grad_scale) * cfg.aux_weight * experts as f64 } else { 0.0 };
-                let slots = (n * cfg.top_k) as f64;
-                let aux: Vec<f32> = m.routing.counts().iter().map(|&c| (coef * c as f64 / slots) as f32).collect();
-                m.aux.copy_from_host(&aux)?;
+                ops.moe_aux(&m.routing, coef, &mut m.aux)?;
                 ops.moe_gather(&la.xn2, d, &m.routing, &mut m.xg)?;
-                let blocks = m.routing.blocks();
+                // (the f32 path launches a product per expert: it needs the counts on the host)
+                m.blocks = m.routing.blocks()?;
+                let blocks = &m.blocks;
                 for (e, &(o, c)) in blocks.iter().enumerate().filter(|(_, b)| b.1 > 0) {
                     let (wg, wu, _) = lp.expert(e);
                     let g = Gemm::new(c, hidden, d).offsets(o * d, 0, o * hidden);
@@ -798,7 +886,7 @@ impl GpuModel {
             if let (Some(m), Some(s), Some(router), Some(cfg)) = (la.moe.as_ref(), a.moe.as_mut(), lp.router, config.moe) {
                 let (experts, hidden) = (cfg.experts, cfg.hidden);
                 ops.moe_combine_backward(dm, &m.yg, d, &m.routing, &mut s.dyg, &mut s.dw)?;
-                let blocks = m.routing.blocks();
+                let blocks = &m.blocks;
                 for (e, &(o, c)) in blocks.iter().enumerate().filter(|(_, b)| b.1 > 0) {
                     let wp = lp.expert(e).2;
                     mm.gemm(&Gemm::new(hidden, d, c).trans_a().accumulate().offsets(o * hidden, o * d, 0), &la.h, &s.dyg, &mut grads[wp])?;
@@ -888,10 +976,16 @@ impl GpuModel {
         self.fast = None;
         self.acts = None;
         let dev = self.ops.device().clone();
-        let (d, f, v, h) = (self.config.n_embd, self.ffn, self.config.vocab_size, self.config.n_head);
+        let (d, v, h) = (self.config.n_embd, self.config.vocab_size, self.config.n_head);
         let n = b * t;
         let z = |len: usize| dev.alloc::<f32>(len);
         let z16 = |len: usize| dev.alloc::<Bf16>(len);
+        // the MLP's rows and width (one row per routing slot in a mixture of experts)
+        let (rows, f) = match self.moe {
+            None => (n, self.ffn),
+            Some(m) => (n * m.top_k, m.hidden),
+        };
+        let (ops, moe) = (&self.ops, self.moe);
         let layers = (0..self.config.n_layer)
             .map(|_| {
                 Ok(FastLayer {
@@ -904,9 +998,20 @@ impl GpuModel {
                     xm: z(n * d)?,
                     rstd2: z(n)?,
                     xn2: z16(n * d)?,
-                    g: z16(n * f)?,
-                    u: z16(n * f)?,
-                    h: z16(n * f)?,
+                    g: z16(rows * f)?,
+                    u: z16(rows * f)?,
+                    h: z16(rows * f)?,
+                    moe: match moe {
+                        None => None,
+                        Some(m) => Some(FastMoe {
+                            xn2: z(n * d)?,
+                            probs: z(n * m.experts)?,
+                            routing: ops.moe_routing(n, m.experts, m.top_k)?,
+                            xg: z16(rows * d)?,
+                            yg: z(rows * d)?,
+                            aux: z(m.experts)?,
+                        }),
+                    },
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -926,8 +1031,12 @@ impl GpuModel {
             d_o: z16(n * d)?,
             dqkv: z16(3 * n * d)?,
             delta: z(b * h * t)?,
-            dg: z16(n * f)?,
-            du: z16(n * f)?,
+            dg: z16(rows * f)?,
+            du: z16(rows * f)?,
+            moe: match moe {
+                None => None,
+                Some(m) => Some(FastMoeScratch { dyg: z16(rows * d)?, dxg: z(rows * d)?, dw: z(rows)?, dlogits: z(n * m.experts)? }),
+            },
             fp8: if fp8 { Some(Fp8Acts { d: Fp8Rows::new(&dev, n, d)?, ffn: Fp8Rows::new(&dev, n, f)?, qkv: Fp8Rows::new(&dev, n, 3 * d)? }) } else { None },
         });
         Ok(())
@@ -938,11 +1047,16 @@ impl GpuModel {
         let d = self.config.n_embd;
         if self.weights16.is_empty() {
             let dev = self.ops.device().clone();
-            let packed: Vec<usize> = self.layers.iter().flat_map(|l| [l.wk, l.wv]).collect();
+            let mut packed: Vec<usize> = self.layers.iter().flat_map(|l| [l.wk, l.wv]).collect();
             let qs: Vec<usize> = self.layers.iter().map(|l| l.wq).collect();
+            // a mixture of experts: expert 0's entry of each kind holds every expert's matrix
+            let experts = self.moe.map_or(1, |m| m.experts);
+            let firsts: Vec<usize> = self.layers.iter().filter(|_| self.moe.is_some()).flat_map(|l| [l.gate, l.up, l.down]).collect();
+            packed.extend(self.layers.iter().filter(|_| self.moe.is_some()).flat_map(|l| l.gate + 3..l.end));
             self.weights16 = (self.shapes.iter().enumerate())
                 .map(|(i, s)| match () {
                     _ if qs.contains(&i) => dev.alloc::<Bf16>(3 * d * d).map(Some),
+                    _ if firsts.contains(&i) => dev.alloc::<Bf16>(experts * s.iter().product::<usize>()).map(Some),
                     _ if i == 0 || s.len() != 2 || packed.contains(&i) => Ok(None),
                     _ => dev.alloc::<Bf16>(s.iter().product()).map(Some),
                 })
@@ -950,12 +1064,25 @@ impl GpuModel {
             self.weights16_stale = true;
         }
         if std::mem::take(&mut self.weights16_stale) {
-            let Self { ops, params, weights16, layers, .. } = self;
+            let Self { ops, params, weights16, layers, moe, .. } = self;
+            let experts = moe.map(|m| m.experts);
             for (i, (p, w)) in params.iter().zip(weights16.iter_mut()).enumerate() {
                 if let Some(w) = w
-                    && !layers.iter().any(|l| l.wq == i)
+                    && !layers.iter().any(|l| l.wq == i || (experts.is_some() && [l.gate, l.up, l.down].contains(&i)))
                 {
                     ops.to_bf16(p, w)?;
+                }
+            }
+            if let Some(experts) = experts {
+                for l in layers.iter() {
+                    for first in [l.gate, l.up, l.down] {
+                        let w = weights16[first].as_mut().expect("packed expert copies");
+                        let size = params[first].len();
+                        for e in 0..experts {
+                            let src = &params[first + 3 * e];
+                            ops.to_bf16_block(src, size, w, size, e * size)?; // one contiguous row
+                        }
+                    }
                 }
             }
             for l in layers.iter() {
@@ -1007,7 +1134,7 @@ impl GpuModel {
         self.refresh_weights16()?;
         self.ready = false;
         self.seed = seed;
-        let Self { ops, config, ffn, params, layers, rope, fast, weights16, weights8, .. } = self;
+        let Self { ops, config, ffn, params, layers, rope, fast, weights16, weights8, training, expert_biases, expert_loads, .. } = self;
         let a = fast.as_mut().expect("allocated");
         let w = |i: usize| weights16[i].as_ref().expect("a weight matrix");
         let w8 = |i: usize| weights8[i].as_ref().expect("an FP8 weight matrix");
@@ -1037,6 +1164,41 @@ impl GpuModel {
                 None => ops.gemm_bf16(&Gemm::new(n, d, d), &la.o, w(lp.wo), (&mut la.xm).into(), residual)?,
             }
             ops.rms_norm(&la.xm, &params[lp.ln2], &mut la.xn2, &mut la.rstd2, RMS_EPS)?;
+            if let (Some(m), Some(router), Some(cfg)) = (la.moe.as_mut(), lp.router, config.moe) {
+                // xm + dropout(Σ w·expert(xn2)), as the f32 path: the router in f32 on an f32
+                // copy of xn2, the experts' products in bf16 on their blocks of rows
+                let (experts, hidden) = (cfg.experts, cfg.hidden);
+                ops.rms_norm(&la.xm, &params[lp.ln2], &mut m.xn2, &mut la.rstd2, RMS_EPS)?;
+                ops.moe_router_logits(&m.xn2, &params[router], d, &mut m.probs)?;
+                ops.moe_route_biased(&mut m.probs, Some(&expert_biases[li]), &mut m.routing)?;
+                if *training {
+                    ops.moe_add_load(&m.routing, &mut expert_loads[li])?;
+                }
+                let coef = if *training && cfg.aux_weight > 0.0 { f64::from(grad_scale) * cfg.aux_weight * experts as f64 } else { 0.0 };
+                ops.moe_aux(&m.routing, coef, &mut m.aux)?;
+                ops.moe_gather(&la.xn2, d, &m.routing, &mut m.xg)?;
+                // every expert's rows times its matrices, one launch per product (expert 0's
+                // copies hold every expert's matrix)
+                let (wg, wu, wp) = lp.expert(0);
+                let nk = n * cfg.top_k;
+                let up = Gemm::new(nk, hidden, d).strides(0, d * hidden, 0);
+                ops.gemm_bf16_experts(&up, &m.routing, &m.xg, w(wg), (&mut la.g).into(), Epilogue::Plain)?;
+                ops.gemm_bf16_experts(&up, &m.routing, &m.xg, w(wu), (&mut la.u).into(), Epilogue::SwiGlu { gate: (&la.g).into(), h: (&mut la.h).into() })?;
+                ops.gemm_bf16_experts(&Gemm::new(nk, d, hidden).strides(0, hidden * d, 0), &m.routing, &la.h, w(wp), (&mut m.yg).into(), Epilogue::Plain)?;
+                // a.dy and a.dx are free until the backward pass
+                ops.moe_combine(&m.yg, d, &m.routing, &mut a.dy)?;
+                let next = match rest.first_mut() {
+                    Some(next) => &mut next.x,
+                    None => &mut a.x_out,
+                };
+                if a.dropout {
+                    ops.dropout(&a.dy, &mut a.dx, p_drop, site_seed(seed, 3 + 3 * li))?;
+                    ops.add(&la.xm, &a.dx, next)?;
+                } else {
+                    ops.add(&la.xm, &a.dy, next)?;
+                }
+                continue;
+            }
             match a.fp8.as_mut() {
                 Some(q) => {
                     let up = Gemm::new(n, f, d).trans_b();
@@ -1092,26 +1254,55 @@ impl GpuModel {
 
         for (bucket, (li, lp)) in (1..).zip(layers.iter().enumerate().rev()) {
             let la = &a.layers[li];
-            // ---- MLP: x_next = xm + dropout(h · down); dz = dropout(dx) is ready
-            ops.gemm_bf16(&Gemm::new(f, d, n).trans_a().accumulate(), &la.h, &a.dz, (&mut grads[lp.down]).into(), Epilogue::Plain)?;
-            let swiglu = Epilogue::SwiGluBackward { gate: (&la.g).into(), up: (&la.u).into(), d_up: (&mut a.du).into() };
-            match a.fp8.as_mut() {
-                Some(q) => ops.gemm_fp8(&Gemm::new(n, f, d).trans_b(), q.d.quantize(ops, &a.dz)?, w8(lp.down).backward(), (&mut a.dg).into(), swiglu)?,
-                None => ops.gemm_bf16(&Gemm::new(n, f, d).trans_b(), &a.dz, w(lp.down), (&mut a.dg).into(), swiglu)?,
-            }
-            ops.gemm_bf16(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.dg, (&mut grads[lp.gate]).into(), Epilogue::Plain)?;
-            ops.gemm_bf16(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.du, (&mut grads[lp.up]).into(), Epilogue::Plain)?;
-            let dx_gate = Gemm::new(n, d, f).trans_b();
-            match a.fp8.as_mut() {
-                Some(q) => ops.gemm_fp8(&dx_gate, q.ffn.quantize(ops, &a.dg)?, w8(lp.gate).backward(), (&mut a.dy).into(), Epilogue::Plain)?,
-                None => ops.gemm_bf16(&dx_gate, &a.dg, w(lp.gate), (&mut a.dy).into(), Epilogue::Plain)?,
-            }
-            let dropout = Some(((&mut a.dz).into(), p, site_seed(seed, 2 + 3 * li))); // for the attention below
-            let norm = RmsBackward { x: &la.xm, w: &params[lp.ln2], rstd: &la.rstd2, dx: &mut a.dx, dw: &mut grads[lp.ln2], add: true, dropout }; // gradient of xm
-            let dx_up = Gemm::new(n, d, f).trans_b().accumulate();
-            match a.fp8.as_mut() {
-                Some(q) => ops.gemm_fp8_rms_backward(&dx_up, q.ffn.quantize(ops, &a.du)?, w8(lp.up).backward(), &mut a.dy, norm)?,
-                None => ops.gemm_bf16_rms_backward(&dx_up, &a.du, w(lp.up), &mut a.dy, norm)?,
+            if let (Some(m), Some(sc), Some(router), Some(cfg)) = (la.moe.as_ref(), a.moe.as_mut(), lp.router, config.moe) {
+                // ---- mixture of experts: x_next = xm + dropout(Σ w·expert(xn2)); dz is ready
+                let (experts, hidden) = (cfg.experts, cfg.hidden);
+                ops.moe_combine_backward(&a.dz, &m.yg, d, &m.routing, &mut sc.dyg, &mut sc.dw)?;
+                // the grouped products (expert 0's bf16 copies hold every expert's matrix; the
+                // weight gradients go to each expert's own buffer)
+                let (wg, wu, wp) = lp.expert(0);
+                let nk = n * cfg.top_k;
+                let size = d * hidden;
+                fn expert_grads(grads: &mut [Buf], first: usize, experts: usize) -> Vec<&mut Buf> {
+                    grads[first..].iter_mut().step_by(3).take(experts).collect()
+                }
+                ops.gemm_bf16_expert_grads(&Gemm::new(hidden, d, nk).trans_a().accumulate(), &m.routing, &la.h, &sc.dyg, &mut expert_grads(grads, wp, experts))?;
+                let swiglu = Epilogue::SwiGluBackward { gate: (&la.g).into(), up: (&la.u).into(), d_up: (&mut a.du).into() };
+                ops.gemm_bf16_experts(&Gemm::new(nk, hidden, d).trans_b().strides(0, size, 0), &m.routing, &sc.dyg, w(wp), (&mut a.dg).into(), swiglu)?;
+                for (dgu, wi) in [(&a.dg, wg), (&a.du, wu)] {
+                    ops.gemm_bf16_expert_grads(&Gemm::new(d, hidden, nk).trans_a().accumulate(), &m.routing, &m.xg, dgu, &mut expert_grads(grads, wi, experts))?;
+                }
+                let dx = Gemm::new(nk, d, hidden).trans_b().strides(0, size, 0);
+                ops.gemm_bf16_experts(&dx, &m.routing, &a.dg, w(wg), (&mut sc.dxg).into(), Epilogue::Plain)?;
+                ops.gemm_bf16_experts(&dx.accumulate(), &m.routing, &a.du, w(wu), (&mut sc.dxg).into(), Epilogue::Plain)?;
+                ops.moe_router_backward(&m.probs, &m.routing, &sc.dw, &m.aux, &mut sc.dlogits)?;
+                ops.moe_router_weight_grad(&m.xn2, &sc.dlogits, d, &mut grads[router])?;
+                ops.moe_scatter_router(&sc.dxg, d, &m.routing, &sc.dlogits, &params[router], &mut a.dy)?;
+                let dropout = Some(((&mut a.dz).into(), p, site_seed(seed, 2 + 3 * li))); // for the attention below
+                let norm = RmsBackward { x: &la.xm, w: &params[lp.ln2], rstd: &la.rstd2, dx: &mut a.dx, dw: &mut grads[lp.ln2], add: true, dropout }; // gradient of xm
+                ops.rms_backward(&a.dy, norm)?;
+            } else {
+                // ---- MLP: x_next = xm + dropout(h · down); dz = dropout(dx) is ready
+                ops.gemm_bf16(&Gemm::new(f, d, n).trans_a().accumulate(), &la.h, &a.dz, (&mut grads[lp.down]).into(), Epilogue::Plain)?;
+                let swiglu = Epilogue::SwiGluBackward { gate: (&la.g).into(), up: (&la.u).into(), d_up: (&mut a.du).into() };
+                match a.fp8.as_mut() {
+                    Some(q) => ops.gemm_fp8(&Gemm::new(n, f, d).trans_b(), q.d.quantize(ops, &a.dz)?, w8(lp.down).backward(), (&mut a.dg).into(), swiglu)?,
+                    None => ops.gemm_bf16(&Gemm::new(n, f, d).trans_b(), &a.dz, w(lp.down), (&mut a.dg).into(), swiglu)?,
+                }
+                ops.gemm_bf16(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.dg, (&mut grads[lp.gate]).into(), Epilogue::Plain)?;
+                ops.gemm_bf16(&Gemm::new(d, f, n).trans_a().accumulate(), &la.xn2, &a.du, (&mut grads[lp.up]).into(), Epilogue::Plain)?;
+                let dx_gate = Gemm::new(n, d, f).trans_b();
+                match a.fp8.as_mut() {
+                    Some(q) => ops.gemm_fp8(&dx_gate, q.ffn.quantize(ops, &a.dg)?, w8(lp.gate).backward(), (&mut a.dy).into(), Epilogue::Plain)?,
+                    None => ops.gemm_bf16(&dx_gate, &a.dg, w(lp.gate), (&mut a.dy).into(), Epilogue::Plain)?,
+                }
+                let dropout = Some(((&mut a.dz).into(), p, site_seed(seed, 2 + 3 * li))); // for the attention below
+                let norm = RmsBackward { x: &la.xm, w: &params[lp.ln2], rstd: &la.rstd2, dx: &mut a.dx, dw: &mut grads[lp.ln2], add: true, dropout }; // gradient of xm
+                let dx_up = Gemm::new(n, d, f).trans_b().accumulate();
+                match a.fp8.as_mut() {
+                    Some(q) => ops.gemm_fp8_rms_backward(&dx_up, q.ffn.quantize(ops, &a.du)?, w8(lp.up).backward(), &mut a.dy, norm)?,
+                    None => ops.gemm_bf16_rms_backward(&dx_up, &a.du, w(lp.up), &mut a.dy, norm)?,
+                }
             }
 
             // ---- attention: xm = x + dropout(o · wo); dz = dropout(dx) is ready

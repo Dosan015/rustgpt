@@ -206,8 +206,32 @@ v0.1.0 deliberately had no arithmetic.
   `gemm_fp8` with every epilogue, `gemm_fp8_rms_backward`; kernel variants {plain, epi} × {no groups, groups} (a runtime group test cost 15%).
   FP8 kernels compile lazily on first use (≈ 20 s NVRTC). `GpuModel::set_fp8` / `uses_fp8`, `--precision fp8`: block forward and dx products
   in e4m3 (weights per-tensor, two copies `Wᵀ`/`W` from the bf16 copies); dW, attention, lm_head stay bf16. Error vs CPU f64 ≈ 12× bf16's.
-  Speed: L8 +1.5%, D 576 +0.5% only (small K, memory-bound SwiGLU epilogues, standalone quantisation 1.4 ms/step). Next (user decides):
-  fuse quantisation into RMSNorm / SwiGLU / RMS-backward producers (≤ 6%).
+  Speed: L8 +1.5%, D 576 +0.5% only (small K, memory-bound SwiGLU epilogues, standalone quantisation 1.4 ms/step). **A2 closed (user, 2026-12-10)**:
+  fusing quantisation into the producers (≤ 6%) is not done; revisit only for models with D ≥ 2048.
+- `rust-cuda` v0.14.0 (A3.3, 2026-12-10): MoE on the bf16-activation path (experts' hidden width % 8). Experts are bf16 cp.async GEMMs on
+  their row blocks; the SwiGLU epilogues accept `offset_c` (same-shaped matrices read/written at that offset; RoPE/residual still refuse
+  it). The router stays f32 on an f32 copy of xn2. `moe_gather`/`moe_combine_backward` take bf16, `Ops::rms_backward` (no product).
+  No FP8 for MoE. Discrete routing flips near-tied tokens under bf16 noise, so CPU comparisons use `top_k = experts`; `top_k < experts`
+  compares the loss only. L8 MoE (8 experts, top-2) 58.9 → 42.2 ms; dense 25 ms: per-expert GEMMs fill only ≈ 1/3 of the GPU.
+  The grouped expert GEMM followed in v0.15.0.
+- `rust-cuda` v0.15.0 (A3.4, 2026-12-10): grouped expert GEMMs (`GROUPED` in `gemm_bf16_cp.cu`): `Ops::gemm_bf16_experts` (tiles
+  `(expert, first, end row)` from `MoeRouting`'s table, B at `e · stride_b`; plain/SwiGLU epilogues) and `Ops::gemm_bf16_expert_grads` (batch
+  `e` sums its rows into its own gradient buffer, whose addresses a `set_pointers` kernel writes into a device table: no host copy, no wait).
+  Each tile keeps the unsplit `gemm_bf16` order: bits equal per-expert unsplit products. The bf16 expert copies are packed per kind in expert
+  0's `weights16` entry. Router kernels (`moe_router_logits`, `moe_router_weight_grad`, `moe_scatter_router`) replace the f32 GEMMs on the
+  bf16 path. `moe_route` no longer waits: `moe_plan` builds offsets + tiles on the device (grid sized for the most tiles, empty tiles return),
+  `Ops::moe_aux` the balancing factors; `MoeRouting::counts()`/`blocks()` download (f32 path, tests). L8 MoE 42.2 → 31.7 ms (dense 25).
+- `rust-gpt` v0.12.0 / `rust-cuda` v0.16.0 (A3.5 steps 1–2, 2026-12-10): expert load statistics (`MixtureOfExperts::take_step_load`,
+  `Gpt::balance_experts`, `StepLog::expert_imbalance` = max over layers of max/mean, logged as `experts max/mean`) and DeepSeek-V3's
+  loss-free balancing (`MoeConfig::bias_rate`, `--expert-bias-rate`; `f32` biases only in the top-k choice, `top_k_biased`; `update_bias`
+  after every optimiser step with an exact integer comparison). Biases are not parameters: `weights.bin` v2 (MoE models only) stores them;
+  v1 MoE files load zero biases. GPU: `moe_route_biased`, `moe_add_load`, `GpuModel::{take_expert_loads, set_expert_biases}`; the GPU
+  trainer sums the replicas' loads and sets the same biases everywhere. GPU routing equals the CPU f32 model bit for bit; against f64 a few
+  near-tied tokens move (fresh routers give p ≈ 1/E), so load comparisons use the f32 model.
+- MoE A/B (2026-12-10, 1 × L40S, sozkz50 shape, 4000 steps × 32K tokens, seed 1, `models/ab/`, guide §14): full val (all 4843 val
+  windows) dense 3.691, dense at equal time (4850 steps) 3.632, MoE 8×top-2 + aux 0.01 3.616, **+ bias 0.001 (aux 0) 3.599**, unbalanced
+  3.622 (collapses to max/mean ≈ 3.8). MoE ≈ 20% slower per step (245K vs 293K tokens/s). Recommend `--aux-loss 0 --expert-bias-rate 0.001`.
+  One seed: only the bias vs dense gap is clearly above noise. Next: a shared expert (A3.5 step 3).
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
@@ -431,7 +455,7 @@ The user works on two machines.
   `Dropout`s and expose `set_training`.
 - Model tests must keep the causality test and the finite-difference parameter-gradient
   test (`tests/model_test.rs`) passing for both `NormPosition`s and for `Architecture::Llama`.
-- `weights.bin` is versioned (`RGPT`, v1). Changing the layout or the
+- `weights.bin` is versioned (`RGPT`, v1; v2 = v1 + the MoE routing biases, written for MoE models only). Changing the layout or the
   `Module::parameters()` order breaks saved models: bump the version and keep a loader
   for v1. Loading validates everything before touching the model.
 - Resumed training must stay **bit-identical** to an uninterrupted run
@@ -440,6 +464,7 @@ The user works on two machines.
 - CLI parsing is pure (`cli::parse`) and is tested in `tests/cli_test.rs`, including an
   end-to-end train → generate run. Every new flag needs a parse test.
 - Reserved keyword: `gen` cannot be used as an identifier (edition 2024).
+- Never run `cargo fmt`: the code uses long lines and no rustfmt config reproduces its style.
 - `[profile.test] opt-level = 2` is set in the workspace, because training tests are slow
   without it.
 

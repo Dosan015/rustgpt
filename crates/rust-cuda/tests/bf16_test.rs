@@ -220,6 +220,160 @@ fn bf16_operand_epilogues_give_the_bits_of_the_staged_ones() {
     }
 }
 
+/// The SwiGLU epilogues on a block of rows (`offset_c`, as the experts of a mixture of
+/// experts use them): the block of every matrix gets the bits of the same product on its own
+/// rows, and nothing outside it is written. Other epilogues refuse an offset.
+#[test]
+fn swiglu_epilogues_at_a_row_offset_give_the_bits_of_a_separate_product() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    let (rows, n, k) = (300, 96, 64);
+    for (o, c) in [(0, 300), (72, 100), (299, 1), (8, 7)] {
+        let a = rand(rows * k, 1);
+        let (a16, b16) = (dev.upload(&to16(&a)).unwrap(), dev.upload(&to16(&rand(k * n, 2))).unwrap());
+        let block16 = dev.upload(&to16(&a[o * k..(o + c) * k])).unwrap();
+        let gate = to16(&rand(rows * n, 3).iter().map(|v| v * 6.0).collect::<Vec<_>>());
+        let up = to16(&rand(rows * n, 4));
+        let (gate_all, up_all) = (dev.upload(&gate).unwrap(), dev.upload(&up).unwrap());
+        let (gate_blk, up_blk) = (dev.upload(&gate[o * n..(o + c) * n]).unwrap(), dev.upload(&up[o * n..(o + c) * n]).unwrap());
+        let at = Gemm::new(c, n, k).offsets(o * k, 0, o * n);
+        let own = Gemm::new(c, n, k);
+        let zero = || dev.upload(&vec![Bf16::from_f32(0.0); rows * n]).unwrap();
+        let outside = |v: &[Bf16]| v[..o * n].iter().chain(&v[(o + c) * n..]).all(|x| x.to_f32() == 0.0);
+        // forward: u = x·W, h = silu(gate)·u
+        let (mut u, mut h) = (zero(), zero());
+        ops.gemm_bf16(&at, &a16, &b16, (&mut u).into(), Epilogue::SwiGlu { gate: (&gate_all).into(), h: (&mut h).into() }).unwrap();
+        let (mut u1, mut h1) = (dev.alloc::<Bf16>(c * n).unwrap(), dev.alloc::<Bf16>(c * n).unwrap());
+        ops.gemm_bf16(&own, &block16, &b16, (&mut u1).into(), Epilogue::SwiGlu { gate: (&gate_blk).into(), h: (&mut h1).into() }).unwrap();
+        let (u, h) = (u.download().unwrap(), h.download().unwrap());
+        assert_eq!(&u[o * n..(o + c) * n], &u1.download().unwrap()[..], "u, rows {o}..+{c}");
+        assert_eq!(&h[o * n..(o + c) * n], &h1.download().unwrap()[..], "h, rows {o}..+{c}");
+        assert!(outside(&u) && outside(&h), "rows {o}..+{c}");
+        // backward: d(gate), d(up)
+        let (mut dg, mut du) = (zero(), zero());
+        ops.gemm_bf16(&at, &a16, &b16, (&mut dg).into(), Epilogue::SwiGluBackward { gate: (&gate_all).into(), up: (&up_all).into(), d_up: (&mut du).into() }).unwrap();
+        let (mut dg1, mut du1) = (dev.alloc::<Bf16>(c * n).unwrap(), dev.alloc::<Bf16>(c * n).unwrap());
+        ops.gemm_bf16(&own, &block16, &b16, (&mut dg1).into(), Epilogue::SwiGluBackward { gate: (&gate_blk).into(), up: (&up_blk).into(), d_up: (&mut du1).into() }).unwrap();
+        let (dg, du) = (dg.download().unwrap(), du.download().unwrap());
+        assert_eq!(&dg[o * n..(o + c) * n], &dg1.download().unwrap()[..], "d(gate), rows {o}..+{c}");
+        assert_eq!(&du[o * n..(o + c) * n], &du1.download().unwrap()[..], "d(up), rows {o}..+{c}");
+        assert!(outside(&dg) && outside(&du), "rows {o}..+{c}");
+    }
+    // the residual (and RoPE) epilogues depend on the index: no offset
+    let (a16, x) = (dev.alloc::<Bf16>(64 * 64).unwrap(), dev.alloc::<f32>(64 * 64).unwrap());
+    let mut c = dev.alloc::<f32>(64 * 64).unwrap();
+    let g = Gemm::new(32, 64, 64).offsets(0, 0, 32 * 64);
+    assert!(matches!(ops.gemm_bf16(&g, &a16, &a16, (&mut c).into(), Epilogue::Residual { x: &x, p: 0.0, seed: 0 }), Err(Error::Config(_))));
+}
+
+/// The grouped products of a mixture of experts (`gemm_bf16_experts`: every expert's rows
+/// times its own matrix; `gemm_bf16_expert_grads`: every expert's weight gradient) have the
+/// bits of per-expert products on the same rows (K < 512: none of them is split).
+#[test]
+fn grouped_expert_products_give_the_bits_of_per_expert_products() {
+    let Some(ops) = ops() else { return };
+    let dev = ops.device();
+    let (tokens, experts, top_k, d, f) = (400, 4, 2, 64, 72);
+    let nk = tokens * top_k;
+    let mut logits = rand(tokens * experts, 11);
+    for r in 0..tokens {
+        logits[r * experts + experts - 1] = -50.0; // the last expert gets no rows
+    }
+    let mut probs = dev.upload(&logits).unwrap();
+    let mut routing = ops.moe_routing(tokens, experts, top_k).unwrap();
+    let x16 = dev.upload(&to16(&rand(nk * d, 12))).unwrap();
+    let w16 = dev.upload(&to16(&rand(experts * d * f, 13))).unwrap(); // [experts][d, f] (or [f, d])
+    let start = rand(nk * f, 14);
+    let rows = Gemm::new(nk, f, d).strides(0, d * f, 0);
+    let mut c = dev.upload(&start).unwrap();
+    assert!(matches!(ops.gemm_bf16_experts(&rows, &routing, &x16, &w16, (&mut c).into(), Epilogue::Plain), Err(Error::Config(_))), "not routed yet");
+    ops.moe_route(&mut probs, &mut routing).unwrap();
+    let blocks = routing.blocks().unwrap();
+    assert_eq!(blocks[experts - 1].1, 0);
+    assert!(blocks[..experts - 1].iter().all(|b| b.1 > 128 && b.1 < 512), "{blocks:?}");
+    let used: Vec<(usize, usize, usize)> = blocks.iter().enumerate().filter(|(_, b)| b.1 > 0).map(|(e, b)| (e, b.0, b.1)).collect();
+
+    // rows × the expert's matrix: plain (beta 0 and 1), B transposed
+    for (trans_b, accumulate) in [(false, false), (false, true), (true, false), (true, true)] {
+        let set = |g: Gemm| {
+            let g = if trans_b { g.trans_b() } else { g };
+            if accumulate { g.accumulate() } else { g }
+        };
+        let mut c = dev.upload(&start).unwrap();
+        ops.gemm_bf16_experts(&set(rows), &routing, &x16, &w16, (&mut c).into(), Epilogue::Plain).unwrap();
+        let mut want = dev.upload(&start).unwrap();
+        for &(e, o, n) in &used {
+            ops.gemm_bf16(&set(Gemm::new(n, f, d)).offsets(o * d, e * d * f, o * f), &x16, &w16, (&mut want).into(), Epilogue::Plain).unwrap();
+        }
+        assert_eq!(bits(&c.download().unwrap()), bits(&want.download().unwrap()), "trans_b {trans_b}, accumulate {accumulate}");
+    }
+
+    // the SwiGLU epilogues with bf16 matrices
+    let gate = dev.upload(&to16(&rand(nk * f, 15).iter().map(|v| v * 6.0).collect::<Vec<_>>())).unwrap();
+    let up = dev.upload(&to16(&rand(nk * f, 16))).unwrap();
+    let zero = || dev.upload(&vec![Bf16::from_f32(0.0); nk * f]).unwrap();
+    let (mut u, mut h, mut u1, mut h1) = (zero(), zero(), zero(), zero());
+    ops.gemm_bf16_experts(&rows, &routing, &x16, &w16, (&mut u).into(), Epilogue::SwiGlu { gate: (&gate).into(), h: (&mut h).into() }).unwrap();
+    for &(e, o, n) in &used {
+        ops.gemm_bf16(&Gemm::new(n, f, d).offsets(o * d, e * d * f, o * f), &x16, &w16, (&mut u1).into(), Epilogue::SwiGlu { gate: (&gate).into(), h: (&mut h1).into() }).unwrap();
+    }
+    assert_eq!(u.download().unwrap(), u1.download().unwrap());
+    assert_eq!(h.download().unwrap(), h1.download().unwrap());
+    let (mut dg, mut du, mut dg1, mut du1) = (zero(), zero(), zero(), zero());
+    ops.gemm_bf16_experts(&rows, &routing, &x16, &w16, (&mut dg).into(), Epilogue::SwiGluBackward { gate: (&gate).into(), up: (&up).into(), d_up: (&mut du).into() }).unwrap();
+    for &(e, o, n) in &used {
+        let g = Gemm::new(n, f, d).offsets(o * d, e * d * f, o * f);
+        ops.gemm_bf16(&g, &x16, &w16, (&mut dg1).into(), Epilogue::SwiGluBackward { gate: (&gate).into(), up: (&up).into(), d_up: (&mut du1).into() }).unwrap();
+    }
+    assert_eq!(dg.download().unwrap(), dg1.download().unwrap());
+    assert_eq!(du.download().unwrap(), du1.download().unwrap());
+
+    // every expert's gradient [f, d] = rowsᵀ · dy, into its own buffer (the expert without
+    // rows gets beta · C)
+    let (h16, dy16) = (dev.upload(&to16(&rand(nk * f, 17))).unwrap(), dev.upload(&to16(&rand(nk * d, 18))).unwrap());
+    let grads0: Vec<Vec<f32>> = (0..experts).map(|e| rand(f * d + 8, 19 + e as u64)).collect();
+    for (accumulate, offset) in [(true, 0), (false, 0), (true, 8)] {
+        let set = |g: Gemm| {
+            let g = if accumulate { g.accumulate() } else { g };
+            g.offsets(0, 0, offset)
+        };
+        let mut c: Vec<DeviceBuffer<f32>> = grads0.iter().map(|g| dev.upload(g).unwrap()).collect();
+        ops.gemm_bf16_expert_grads(&set(Gemm::new(f, d, nk).trans_a()), &routing, &h16, &dy16, &mut c.iter_mut().collect::<Vec<_>>()).unwrap();
+        for (e, ce) in c.iter().enumerate() {
+            let mut want = dev.upload(&grads0[e]).unwrap();
+            match used.iter().find(|u| u.0 == e) {
+                Some(&(_, o, n)) => {
+                    let g = set(Gemm::new(f, d, n).trans_a());
+                    ops.gemm_bf16(&g.offsets(o * f, o * d, offset), &h16, &dy16, (&mut want).into(), Epilogue::Plain).unwrap();
+                }
+                None if !accumulate => {
+                    let mut z = grads0[e].clone();
+                    z[offset..offset + f * d].iter_mut().for_each(|v| *v = 0.0);
+                    want = dev.upload(&z).unwrap();
+                }
+                None => {}
+            }
+            assert_eq!(bits(&ce.download().unwrap()), bits(&want.download().unwrap()), "expert {e}, accumulate {accumulate}, offset {offset}");
+        }
+    }
+
+    // refused: a wrong row count, a transposed A, the residual epilogue, a B outside the buffer,
+    // a K that is not the slot count
+    let mut c = dev.alloc::<f32>(nk * f).unwrap();
+    let bad = |g: Gemm, c: &mut DeviceBuffer<f32>| ops.gemm_bf16_experts(&g, &routing, &x16, &w16, c.into(), Epilogue::Plain);
+    assert!(matches!(bad(Gemm::new(nk - 8, f, d).strides(0, d * f, 0), &mut c), Err(Error::Config(_))));
+    assert!(matches!(bad(Gemm::new(nk, f, d).strides(0, d * f + 8, 0), &mut c), Err(Error::Config(_))));
+    assert!(matches!(bad(Gemm::new(nk, f, d).strides(0, d * f + 4, 0), &mut c), Err(Error::Config(_))));
+    let xf = dev.alloc::<f32>(nk * f).unwrap();
+    assert!(matches!(ops.gemm_bf16_experts(&rows, &routing, &x16, &w16, (&mut c).into(), Epilogue::Residual { x: &xf, p: 0.0, seed: 0 }), Err(Error::Config(_))));
+    let mut g: Vec<DeviceBuffer<f32>> = (0..experts).map(|_| dev.alloc::<f32>(f * d).unwrap()).collect();
+    for wrong in [Gemm::new(f, d, nk - 8).trans_a(), Gemm::new(f, d, nk), Gemm::new(f, d, nk).trans_a().trans_b(), Gemm::new(f, d, nk).trans_a().offsets(0, 0, 1)] {
+        assert!(matches!(ops.gemm_bf16_expert_grads(&wrong, &routing, &h16, &dy16, &mut g.iter_mut().collect::<Vec<_>>()), Err(Error::Config(_))), "{wrong:?}");
+    }
+    let mut short = g.iter_mut().take(experts - 1).collect::<Vec<_>>();
+    assert!(matches!(ops.gemm_bf16_expert_grads(&Gemm::new(f, d, nk).trans_a(), &routing, &h16, &dy16, &mut short), Err(Error::Config(_))), "one buffer short");
+}
+
 #[test]
 fn bf16_operand_gemm_rejects_bad_arguments() {
     let Some(ops) = ops() else { return };
