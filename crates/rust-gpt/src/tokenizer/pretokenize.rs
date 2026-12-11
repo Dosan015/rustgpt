@@ -18,6 +18,9 @@ pub enum Pretokenizer {
     /// `"Қазақ тілі, 1945"` → `["Қазақ", " тілі", ",", " 1", "9", "4", "5"]`. A whitespace
     /// run before a piece gives its last space to that piece if it is `' '`.
     ///
+    /// The case markers U+E000–U+E002 ([`super::Case::Marker`]) are always a piece of their
+    /// own, without a leading space.
+    ///
     /// Letters are `char::is_alphabetic` plus the combining marks U+0300–U+036F. Only
     /// characters added to Unicode after the saving toolchain can change class, which
     /// does not happen in Kazakh, Russian or English text.
@@ -29,6 +32,7 @@ enum Class {
     Space,
     Letter,
     Digit,
+    Marker,
     Other,
 }
 
@@ -37,7 +41,9 @@ fn class(c: char) -> Class {
         Class::Space
     } else if c.is_ascii_digit() {
         Class::Digit
-    } else if c.is_alphabetic() || ('\u{300}'..='\u{36f}').contains(&c) {
+    } else if super::case::is_marker(c) {
+        Class::Marker
+    } else if super::case::is_letter(c) {
         Class::Letter
     } else {
         Class::Other
@@ -104,8 +110,8 @@ fn split_words(text: &str) -> Vec<&str> {
             while e < chars.len() && class(chars[e].1) == Class::Space {
                 e += 1;
             }
-            // the last space goes to the following piece
-            let end = if e < chars.len() && chars[e - 1].1 == ' ' { e - 1 } else { e };
+            // the last space goes to the following piece (not to a marker)
+            let end = if e < chars.len() && chars[e - 1].1 == ' ' && class(chars[e].1) != Class::Marker { e - 1 } else { e };
             if end > start {
                 pieces.push(&text[at(start)..at(end)]);
                 k = end;
@@ -115,7 +121,7 @@ fn split_words(text: &str) -> Vec<&str> {
         }
         let kind = class(chars[k].1);
         k += 1;
-        if kind != Class::Digit {
+        if kind != Class::Digit && kind != Class::Marker {
             while k < chars.len() && class(chars[k].1) == kind {
                 k += 1;
             }
@@ -147,6 +153,8 @@ mod tests {
         assert_eq!(p.split("а\u{301}б ?!"), ["а\u{301}б", " ?!"]);
         assert_eq!(p.split("ab12"), ["ab", "1", "2"]);
         assert_eq!(p.split("😀😀 x"), ["😀😀", " x"]);
+        assert_eq!(p.split("сөз\u{E000} қазақ\u{E001}\u{E001}x"), ["сөз", "\u{E000}", " қазақ", "\u{E001}", "\u{E001}", "x"]);
+        assert_eq!(p.split("a \u{E000}b"), ["a", " ", "\u{E000}", "b"]);
         assert_eq!(p.split(" "), [" "]);
         assert_eq!(p.split("  "), ["  "]);
         assert!(p.split("").is_empty());

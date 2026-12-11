@@ -399,7 +399,28 @@ pub fn train_resumable(
     on_step: impl FnMut(&StepLog),
     on_save: impl FnMut(&GpuModel, &TrainState<f32>) -> Result<()>,
 ) -> Result<Vec<StepLog>> {
-    train_replicas(std::slice::from_mut(model), None, train, val, config, resume, on_step, on_save)
+    train_replicas(std::slice::from_mut(model), None, train, val, config, resume, on_step, on_save, || false)
+}
+
+/// [`train_resumable`] that also asks `stop` after every step but the last: when it returns
+/// `true`, `on_save` receives the state after that step (as at a save interval) and training
+/// ends early. The returned logs then end before `config.steps`; resuming from the saved
+/// state continues bit-identically.
+///
+/// # Errors
+/// As [`train_resumable`].
+#[allow(clippy::too_many_arguments)]
+pub fn train_resumable_until(
+    model: &mut GpuModel,
+    train: &TokenDataset,
+    val: Option<&TokenDataset>,
+    config: &TrainConfig,
+    resume: Option<TrainState<f32>>,
+    on_step: impl FnMut(&StepLog),
+    on_save: impl FnMut(&GpuModel, &TrainState<f32>) -> Result<()>,
+    stop: impl FnMut() -> bool,
+) -> Result<Vec<StepLog>> {
+    train_replicas(std::slice::from_mut(model), None, train, val, config, resume, on_step, on_save, stop)
 }
 
 /// [`train_resumable`] on every replica of `model`. The step's `config.grad_accum`
@@ -422,8 +443,26 @@ pub fn train_data_parallel(
     on_step: impl FnMut(&StepLog),
     on_save: impl FnMut(&GpuModel, &TrainState<f32>) -> Result<()>,
 ) -> Result<Vec<StepLog>> {
+    train_data_parallel_until(model, train, val, config, resume, on_step, on_save, || false)
+}
+
+/// [`train_data_parallel`] with an early stop, as [`train_resumable_until`].
+///
+/// # Errors
+/// As [`train_data_parallel`].
+#[allow(clippy::too_many_arguments)]
+pub fn train_data_parallel_until(
+    model: &mut DataParallel,
+    train: &TokenDataset,
+    val: Option<&TokenDataset>,
+    config: &TrainConfig,
+    resume: Option<TrainState<f32>>,
+    on_step: impl FnMut(&StepLog),
+    on_save: impl FnMut(&GpuModel, &TrainState<f32>) -> Result<()>,
+    stop: impl FnMut() -> bool,
+) -> Result<Vec<StepLog>> {
     let (replicas, comm) = model.parts();
-    train_replicas(replicas, comm, train, val, config, resume, on_step, on_save)
+    train_replicas(replicas, comm, train, val, config, resume, on_step, on_save, stop)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -436,6 +475,7 @@ fn train_replicas(
     resume: Option<TrainState<f32>>,
     mut on_step: impl FnMut(&StepLog),
     mut on_save: impl FnMut(&GpuModel, &TrainState<f32>) -> Result<()>,
+    mut stop: impl FnMut() -> bool,
 ) -> Result<Vec<StepLog>> {
     config.validate()?;
     let n = replicas.len();
@@ -528,9 +568,13 @@ fn train_replicas(
         let log = StepLog { step, train_loss, val_loss, learning_rate: lr, grad_norm, expert_imbalance };
         on_step(&log);
         logs.push(log);
-        if !last && config.save_interval.is_some_and(|n| (step + 1) % n == 0) {
+        let stopping = !last && stop();
+        if !last && (stopping || config.save_interval.is_some_and(|n| (step + 1) % n == 0)) {
             let state = TrainState { step: step + 1, rng: rng.state(), optimizer: opts[0].state(&replicas[0])?, dropout: dropout_states(&masks, count) };
             on_save(&replicas[0], &state)?;
+        }
+        if stopping {
+            break;
         }
     }
     Ok(logs)

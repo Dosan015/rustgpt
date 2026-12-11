@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use rust_gpt::tokenizer::Pretokenizer;
+use rust_gpt::tokenizer::{Case, Pretokenizer};
 use rust_gpt::cli::{parse, parse_invocation, run, run_invocation, Command, TokenizerKind, TokenizerSource, USAGE};
 use rust_gpt::model::{Architecture, NormPosition};
 use rust_gpt::trainer::OptimizerKind;
@@ -32,12 +32,24 @@ fn parse_commands() {
     assert_eq!((t.data, t.key, t.out), (PathBuf::from("c.jsonl"), "body".to_string(), PathBuf::from("m")));
     assert_eq!(t.tokenizer, TokenizerKind::Bpe(100, Pretokenizer::Space));
     let Command::Train(b) = parse(&args("train --data c.txt --tokenizer byte-bpe")).unwrap() else { panic!() };
-    assert_eq!(b.tokenizer, TokenizerKind::ByteBpe(512, Pretokenizer::Space));
+    assert_eq!(b.tokenizer, TokenizerKind::ByteBpe(512, Pretokenizer::Space, Case::Keep));
     let Command::Train(w) = parse(&args("train --data c.txt --tokenizer byte-bpe --pretokenizer words")).unwrap() else { panic!() };
-    assert_eq!(w.tokenizer, TokenizerKind::ByteBpe(512, Pretokenizer::Words));
+    assert_eq!(w.tokenizer, TokenizerKind::ByteBpe(512, Pretokenizer::Words, Case::Keep));
+    let Command::Train(u) = parse(&args("train --data c.txt --tokenizer unigram --vocab-size 4096 --pretokenizer words --case marker")).unwrap() else { panic!() };
+    assert_eq!(u.tokenizer, TokenizerKind::Unigram(4096, Pretokenizer::Words, Case::Marker));
+    let Command::Train(u) = parse(&args("train --data c.txt --tokenizer byte-bpe --pretokenizer words --case keep")).unwrap() else { panic!() };
+    assert_eq!(u.tokenizer, TokenizerKind::ByteBpe(512, Pretokenizer::Words, Case::Keep));
     let Command::Tokenize(k) = parse(&args("tokenize --data c.txt --tokenizer bpe --vocab-size 90 --pretokenizer space --text a")).unwrap() else { panic!() };
     assert!(matches!(k.source, TokenizerSource::Data { kind: TokenizerKind::Bpe(90, Pretokenizer::Space), .. }));
-    for bad in ["train --data c.txt --pretokenizer words", "train --data c.txt --tokenizer char --pretokenizer words", "train --data c.txt --tokenizer bpe --pretokenizer x"] {
+    for bad in [
+        "train --data c.txt --pretokenizer words",
+        "train --data c.txt --tokenizer char --pretokenizer words",
+        "train --data c.txt --tokenizer bpe --pretokenizer x",
+        "train --data c.txt --tokenizer byte-bpe --case marker",
+        "train --data c.txt --tokenizer bpe --pretokenizer words --case marker",
+        "train --data c.txt --tokenizer unigram --pretokenizer words --case upper",
+        "train --data c.txt --tokenizer wordpiece",
+    ] {
         assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
     }
     assert_eq!((t.model.n_layer, t.model.n_head, t.model.n_embd, t.model.block_size), (3, 2, 16, 32));
@@ -192,6 +204,26 @@ fn train_generate_tokenize_end_to_end() {
     )))
     .unwrap());
     assert!(std::fs::read_to_string(words_model.join("vocab.json")).unwrap().contains(r#""pretokenizer":"words""#));
+    // case markers and unigram: generation writes restored (capitalised) text
+    let cased = dir.join("cased.txt");
+    std::fs::write(&cased, "Абай Құнанбаев ақын. Абай ҚАЗАҚ ақыны. ".repeat(40)).unwrap();
+    for tok in ["byte-bpe --vocab-size 300", "unigram --vocab-size 300"] {
+        let m = dir.join("cased-model");
+        let _ = std::fs::remove_dir_all(&m);
+        output(parse(&args(&format!(
+            "train --data {} --out {} --tokenizer {tok} --pretokenizer words --case marker --steps 30 --batch 4 --block 16 --layers 1 --heads 2 --embd 16 --lr 0.02 --cache off",
+            cased.display(),
+            m.display()
+        )))
+        .unwrap());
+        let vocab = std::fs::read_to_string(m.join("vocab.json")).unwrap();
+        assert!(vocab.contains(r#""case":"marker""#), "{tok}");
+        let text = output(parse(&args(&format!("generate --model {} --prompt Абай --tokens 40 --temperature 0", m.display()))).unwrap());
+        assert!(text.starts_with("Абай") && !text.contains('\u{E000}') && !text.contains('\u{E001}'), "{tok}: {text:?}");
+        assert!(text.chars().skip(4).any(char::is_uppercase), "{tok}: the markers were not applied: {text:?}");
+        let t = output(parse(&args(&format!("tokenize --model {} --text {}", m.display(), "ҚАЗАҚ"))).unwrap());
+        assert!(t.contains("decoded: ҚАЗАҚ"), "{t}");
+    }
 
     // a Llama model learns the pattern too; config.json keeps the architecture
     let llama = dir.join("llama");

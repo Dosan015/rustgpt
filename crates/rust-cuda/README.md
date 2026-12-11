@@ -18,6 +18,16 @@ RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен**
 - Жаңа машинада бәрін бір командамен тексеруге болады: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
 - Генерация үшін керек `rustgpt` бинарына CUDA мүлдем қажет емес.
 
+## v0.17.0 — STOP файлымен тоқтату
+
+```sh
+touch models/run/STOP          # оқытып жатқан rustgpt-gpu: ағымдағы қадамнан кейін сақтап, шығады
+rustgpt-gpu train --resume models/run --data data/kk/kazakh_full.txt   # жалғастыру
+```
+
+- Әр қадамнан кейін (соңғысынан басқа) `--out` каталогындағы `STOP` файлы тексеріледі (бір `stat`). Бар болса, `train_state.bin` атомды сақталады, `STOP` өшіріледі, бағдарлама шығады. Жалғастыру бит-бітімен бірдей.
+- `train::train_resumable_until` / `train_data_parallel_until`: тоқтату шарты `stop: impl FnMut() -> bool`.
+
 ## v0.16.0 — маршрут ығысулары (SPEC §5e, A3.5)
 
 - `Ops::moe_route_biased`, `Ops::moe_add_load`, `GpuModel::{expert_biases, set_expert_biases, take_expert_loads}`. `rustgpt-gpu train --expert-bias-rate γ` CPU тренерімен бірдей ығысуға келеді. Журналда `experts max/mean` шығады.

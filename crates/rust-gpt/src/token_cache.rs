@@ -22,7 +22,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::cli::{build_tokenizer, TokenizerKind};
-use crate::tokenizer::{encode_parallel, AnyTokenizer, Pretokenizer, Tokenizer};
+use crate::tokenizer::{encode_parallel, AnyTokenizer, Case, Pretokenizer, Tokenizer};
 use crate::Result;
 
 const MAGIC: &[u8; 4] = b"RGTK";
@@ -117,7 +117,8 @@ fn kind_name(kind: TokenizerKind) -> String {
     match kind {
         TokenizerKind::Char => "char".into(),
         TokenizerKind::Bpe(n, pre) => format!("bpe-{n}{}", pre_suffix(pre)),
-        TokenizerKind::ByteBpe(n, pre) => format!("byte-bpe-{n}{}", pre_suffix(pre)),
+        TokenizerKind::ByteBpe(n, pre, case) => format!("byte-bpe-{n}{}{}", pre_suffix(pre), case_suffix(case)),
+        TokenizerKind::Unigram(n, pre, case) => format!("unigram-{n}{}{}", pre_suffix(pre), case_suffix(case)),
     }
 }
 
@@ -129,11 +130,20 @@ fn pre_suffix(pre: Pretokenizer) -> String {
     }
 }
 
+/// `""` without case markers, so existing cache entries keep their names.
+fn case_suffix(case: Case) -> String {
+    match case {
+        Case::Keep => String::new(),
+        c => format!("-case-{}", c.name()),
+    }
+}
+
 fn same_kind(t: &AnyTokenizer, kind: TokenizerKind) -> bool {
     match (t, kind) {
         (AnyTokenizer::Char(_), TokenizerKind::Char) => true,
         (AnyTokenizer::Bpe(t), TokenizerKind::Bpe(_, pre)) => t.pretokenizer() == pre,
-        (AnyTokenizer::ByteBpe(t), TokenizerKind::ByteBpe(_, pre)) => t.pretokenizer() == pre,
+        (AnyTokenizer::ByteBpe(t), TokenizerKind::ByteBpe(_, pre, case)) => t.pretokenizer() == pre && t.case() == case,
+        (AnyTokenizer::Unigram(t), TokenizerKind::Unigram(_, pre, case)) => t.pretokenizer() == pre && t.case() == case,
         _ => false,
     }
 }

@@ -236,7 +236,15 @@ v0.1.0 deliberately had no arithmetic.
   `"pretokenizer"` only for `words`, so old files and cache names are unchanged), `eval --text FILE` (held-out nats/char, chars/token;
   `dataset::load_documents`), `scripts/kk_split.py` (sha256-of-title split: `data/kk/train-20m.txt`, `val.txt`), `scripts/tok_exp.sh`
   (tiny Llama 4L D128 T128 B16, 600 steps, ≈ 20 min on the phone → `data/kk/exp/results.tsv`). Compare tokenizers only by `eval --text`
-  nats/char and with ≥ 2 seeds: at B8 the unigram plateau gave 0.25 seed noise; at B16 0.01–0.02. B16: space 1.601/1.610, words 1.603/1.580.
+  nats/char and with ≥ 2 seeds: at B8 the unigram plateau gave 0.25 seed noise; at B16 0.01–0.02. B16: space 1.601/1.610, words 1.603/1.580. Vocab (words): 1024 1.628, 2048 1.592, 4096 1.542, 8192 1.539 (flat; 1.45× slower), so 4096 for this model (more chars per step and params too).
+- `rust-gpt` v0.14.0 (K3, SPEC §5f): `tokenizer::case` (`--case marker`, words pre-tokenizer only: CAP/ALL/ESC private-use markers before
+  the word's leading space; `unfold(fold(s)) == s`; decode whole sequences, `generate` re-decodes its output) and `UnigramTokenizer`
+  (`--tokenizer unigram`: byte-level, BPE seeds ×4, EM over 64 fixed parts, 25% pruning; JSON type `unigram`). Saved files without
+  `"case"`/`"pretokenizer"` are unchanged. Phone, V 4096 words, 2 seeds: byte-BPE 1.542, + case 1.573, unigram 1.531 (3% fewer
+  tokens), unigram + case 1.539: case markers do not help the tiny model.
+- `rust-cuda` v0.17.0 (2026-12-11): `rustgpt-gpu train` checks `<out>/STOP` after every step but the last; if present it saves
+  `train_state.bin`, removes STOP and exits (`train::{train_resumable_until, train_data_parallel_until}`, `cli::STOP_FILE`).
+  GPU tests `an_early_stop_saves_the_state_and_resumes_bit_identically` and the CLI test are not yet run on a GPU.
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models

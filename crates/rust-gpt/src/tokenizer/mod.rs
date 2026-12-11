@@ -2,16 +2,20 @@
 
 mod bpe;
 mod byte_bpe;
+pub mod case;
 mod char;
 mod parallel;
 mod pretokenize;
+mod unigram;
 mod vocab;
 
 pub use bpe::BpeTokenizer;
 pub use byte_bpe::{ByteBpeTokenizer, Utf8Stream};
+pub use case::Case;
 pub use char::CharTokenizer;
 pub use parallel::encode_parallel;
 pub use pretokenize::Pretokenizer;
+pub use unigram::UnigramTokenizer;
 pub use vocab::Vocab;
 
 use crate::dataset::json::{self, Json};
@@ -54,14 +58,18 @@ pub enum AnyTokenizer {
     Bpe(BpeTokenizer),
     /// Byte-level byte-pair encoding (encodes any text).
     ByteBpe(ByteBpeTokenizer),
+    /// Byte-level unigram language model (encodes any text).
+    Unigram(UnigramTokenizer),
 }
 
 impl AnyTokenizer {
     /// Serialises as `{"type":"char","tokens":[…]}`,
     /// `{"type":"bpe","tokens":[…],"merges":[[a,b,id],…]}` or
-    /// `{"type":"byte_bpe","merges":[[a,b,id],…]}` (byte tokens are implicit). BPE
-    /// tokenizers add `"pretokenizer":"words"` unless they use [`Pretokenizer::Space`],
-    /// so their files are unchanged.
+    /// `{"type":"byte_bpe","merges":[[a,b,id],…]}` (byte tokens are implicit) or
+    /// `{"type":"unigram","tokens":[[byte,…],…],"scores":[…]}` (tokens from id 256, scores of
+    /// all ids). Tokenizers add `"pretokenizer":"words"` unless they use
+    /// [`Pretokenizer::Space`] and `"case":"marker"` unless [`Case::Keep`], so older files
+    /// are unchanged.
     pub fn to_json(&self) -> String {
         let tokens = |v: &Vocab| Json::Array(v.tokens().iter().cloned().map(Json::String).collect());
         let num = |n: usize| Json::Number(n as f64);
@@ -71,6 +79,10 @@ impl AnyTokenizer {
         let pre = |p: Pretokenizer| match p {
             Pretokenizer::Space => vec![],
             p => vec![("pretokenizer".to_string(), Json::String(p.name().into()))],
+        };
+        let case = |c: Case| match c {
+            Case::Keep => vec![],
+            c => vec![("case".to_string(), Json::String(c.name().into()))],
         };
         let value = match self {
             Self::Char(t) => Json::Object(vec![
@@ -89,7 +101,20 @@ impl AnyTokenizer {
                 .concat(),
             ),
             Self::ByteBpe(t) => Json::Object(
-                [vec![("type".into(), Json::String("byte_bpe".into())), ("merges".into(), merges(t.merges()))], pre(t.pretokenizer())].concat(),
+                [vec![("type".into(), Json::String("byte_bpe".into())), ("merges".into(), merges(t.merges()))], pre(t.pretokenizer()), case(t.case())]
+                    .concat(),
+            ),
+            Self::Unigram(t) => Json::Object(
+                [
+                    vec![
+                        ("type".into(), Json::String("unigram".into())),
+                        ("tokens".into(), Json::Array(t.learned().iter().map(|b| Json::Array(b.iter().map(|&x| num(usize::from(x))).collect())).collect())),
+                        ("scores".into(), Json::Array(t.scores().iter().map(|&x| Json::Number(x)).collect())),
+                    ],
+                    pre(t.pretokenizer()),
+                    case(t.case()),
+                ]
+                .concat(),
             ),
         };
         value.to_string()
@@ -132,10 +157,45 @@ impl AnyTokenizer {
                 Some(p) => Pretokenizer::from_name(p.as_str().ok_or_else(|| bad("\"pretokenizer\" is not a string"))?).map_err(|_| bad("unknown pretokenizer")),
             }
         };
+        let case = || -> Result<Case> {
+            match value.get("case") {
+                None => Ok(Case::Keep),
+                Some(c) => Case::from_name(c.as_str().ok_or_else(|| bad("\"case\" is not a string"))?).map_err(|_| bad("unknown case mode")),
+            }
+        };
+        let config = |e: Error| match e {
+            Error::Config(m) => bad(&m),
+            e => e,
+        };
         match value.get("type").and_then(Json::as_str) {
             Some("char") => Ok(Self::Char(CharTokenizer::from_vocab(vocab()?)?)),
             Some("bpe") => Ok(Self::Bpe(BpeTokenizer::from_parts(vocab()?, merges()?)?.with_pretokenizer(pre()?))),
-            Some("byte_bpe") => Ok(Self::ByteBpe(ByteBpeTokenizer::from_merges(merges()?)?.with_pretokenizer(pre()?))),
+            Some("byte_bpe") => Ok(Self::ByteBpe(ByteBpeTokenizer::from_merges(merges()?)?.with_pretokenizer(pre()?).with_case(case()?).map_err(config)?)),
+            Some("unigram") => {
+                let learned = value
+                    .get("tokens")
+                    .and_then(Json::as_array)
+                    .ok_or_else(|| bad("missing \"tokens\" array"))?
+                    .iter()
+                    .map(|t| {
+                        t.as_array()
+                            .and_then(|a| a.iter().map(|b| b.as_usize().and_then(|b| u8::try_from(b).ok())).collect::<Option<Vec<u8>>>())
+                            .ok_or_else(|| bad("a unigram token must be an array of bytes"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let scores = value
+                    .get("scores")
+                    .and_then(Json::as_array)
+                    .ok_or_else(|| bad("missing \"scores\" array"))?
+                    .iter()
+                    .map(|x| x.as_f64().ok_or_else(|| bad("a score is not a number")))
+                    .collect::<Result<Vec<_>>>()?;
+                let t = UnigramTokenizer::from_parts(learned, scores, pre()?, case()?).map_err(|e| match e {
+                    Error::Format(m) => bad(&m),
+                    e => config(e),
+                })?;
+                Ok(Self::Unigram(t))
+            }
             other => Err(bad(&format!("unknown tokenizer type {other:?}"))),
         }
     }
@@ -147,6 +207,7 @@ impl Tokenizer for AnyTokenizer {
             Self::Char(t) => t.encode(text),
             Self::Bpe(t) => t.encode(text),
             Self::ByteBpe(t) => t.encode(text),
+            Self::Unigram(t) => t.encode(text),
         }
     }
 
@@ -155,6 +216,7 @@ impl Tokenizer for AnyTokenizer {
             Self::Char(t) => t.decode(ids),
             Self::Bpe(t) => t.decode(ids),
             Self::ByteBpe(t) => t.decode(ids),
+            Self::Unigram(t) => t.decode(ids),
         }
     }
 
@@ -163,6 +225,7 @@ impl Tokenizer for AnyTokenizer {
             Self::Char(t) => t.decode_bytes(ids),
             Self::Bpe(t) => t.decode_bytes(ids),
             Self::ByteBpe(t) => t.decode_bytes(ids),
+            Self::Unigram(t) => t.decode_bytes(ids),
         }
     }
 
@@ -171,6 +234,7 @@ impl Tokenizer for AnyTokenizer {
             Self::Char(t) => t.vocab_size(),
             Self::Bpe(t) => t.vocab_size(),
             Self::ByteBpe(t) => t.vocab_size(),
+            Self::Unigram(t) => t.vocab_size(),
         }
     }
 }

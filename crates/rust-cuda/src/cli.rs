@@ -14,7 +14,7 @@ use rust_gpt::tokenizer::{AnyTokenizer, Tokenizer};
 use rust_gpt::trainer::{OptimizerKind, TrainConfig, TrainState};
 use rust_grad::nn::Module;
 
-use crate::train::train_data_parallel;
+use crate::train::train_data_parallel_until;
 use crate::{DataParallel, Device, Error, GpuModel, Result};
 
 /// Help text (followed by `rust_gpt::cli::USAGE` for the options).
@@ -37,7 +37,14 @@ tensor cores (compute capability 8.9+; e4m3 with a scale per 64 values). Weights
 bit for bit with the same precision. --grad-exchange bf16|f32 (several GPUs): send the
 gradients between GPUs as bf16 (half the bytes, each GPU rounds its own too) or f32
 (default, exact sums); resume with the same choice to stay bit for bit. Generate and tokenize with `rustgpt`: the checkpoint files are the same, and
-`rustgpt train --resume` can continue a GPU run (and the other way round).";
+`rustgpt train --resume` can continue a GPU run (and the other way round).
+
+To stop a run cleanly, create a file STOP in its --out directory (touch DIR/STOP): after the
+current step the training state is saved, STOP is removed and the program exits; continue
+with `rustgpt-gpu train --resume DIR --data FILE`.";
+
+/// The file that asks a running `rustgpt-gpu train` to save its state and exit.
+pub const STOP_FILE: &str = "STOP";
 
 /// A parsed `rustgpt-gpu` command line.
 #[derive(Debug, Clone, PartialEq)]
@@ -289,13 +296,36 @@ impl TrainJob {
                 }
             }
         };
-        let logs = train_data_parallel(&mut model, &train_set, Some(&val_set), &self.config, resume, on_step, on_save)?;
+        // one stat per step: negligible next to a GPU step
+        let stop_file = self.dir.join(STOP_FILE);
+        let stop = || stop_file.exists();
+        let logs = train_data_parallel_until(&mut model, &train_set, Some(&val_set), &self.config, resume, on_step, on_save, stop)?;
         if let Some(e) = write_err {
             return Err(e.into());
         }
+        let last = logs.last().expect("at least one step");
+        // STOP is removed after the state is saved (also when it came during the last step)
+        let removed = match std::fs::remove_file(&stop_file) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        if last.step + 1 < self.config.steps {
+            writeln!(
+                out,
+                "STOP: training state saved after step {} of {} in {:.1?}; continue with: rustgpt-gpu train --resume {} --data FILE",
+                last.step + 1,
+                self.config.steps,
+                start.elapsed(),
+                self.dir.display()
+            )?;
+            return Ok(());
+        }
+        if removed {
+            writeln!(out, "STOP came with the last step: the run is complete")?;
+        }
         model.replicas()[0].copy_to(&self.gpt)?;
         checkpoint::save(&self.dir, &self.gpt, &self.tokenizer)?;
-        let last = logs.last().expect("at least one step");
         writeln!(
             out,
             "done in {:.1?}: final loss {:.4}{}; saved to {}",

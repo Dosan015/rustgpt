@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use rust_gpt::cli::{build_tokenizer, TokenizerKind};
+use rust_gpt::tokenizer::Case::{Keep, Marker};
 use rust_gpt::tokenizer::Pretokenizer::{Space, Words};
 use rust_gpt::token_cache::{default_dir, encode, prepare, text_hash, Source};
 use rust_gpt::tokenizer::{AnyTokenizer, Tokenizer};
@@ -28,7 +29,7 @@ fn tokens_file(dir: &PathBuf) -> PathBuf {
 fn a_second_run_reads_what_the_first_stored() {
     let dir = temp_dir("reuse");
     let text = corpus();
-    for kind in [TokenizerKind::Char, TokenizerKind::Bpe(60, Space), TokenizerKind::ByteBpe(300, Space), TokenizerKind::ByteBpe(300, Words)] {
+    for kind in [TokenizerKind::Char, TokenizerKind::Bpe(60, Space), TokenizerKind::ByteBpe(300, Space, Keep), TokenizerKind::ByteBpe(300, Words, Keep), TokenizerKind::ByteBpe(300, Words, Marker), TokenizerKind::Unigram(300, Words, Marker)] {
         let tokenizer = build_tokenizer(&text, kind).unwrap();
         let tokens = tokenizer.encode(&text).unwrap();
         let first = prepare(&text, kind, Some(&dir)).unwrap();

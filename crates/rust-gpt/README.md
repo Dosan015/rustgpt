@@ -2,6 +2,16 @@
 
 GPT нөлден жазылған. Ол `rust-math` пен `rust-grad` үстіне құрылған және **тек Rust Standard Library** қолданады.
 
+## v0.14.0 — Unigram және бас әріп белгісі (SPEC §5f K3)
+
+```sh
+scripts/tok_exp.sh ug4096-case --tokenizer unigram --vocab-size 4096 --pretokenizer words --case marker
+rustgpt tokenize --data data/kk/train-20m.txt --tokenizer unigram --vocab-size 4096 --pretokenizer words --case marker --text "ҚАЗАҚ тілі"
+```
+
+- `--tokenizer unigram`: байт деңгейіндегі Unigram LM (SentencePiece сияқты EM + қысқарту, тұқымы byte-BPE), `UnigramTokenizer`.
+- `--case marker` (`--pretokenizer words` керек; byte-BPE мен Unigram): `Қазақ`/`ҚАЗАҚ` → белгі токені + ` қазақ`. Декодтау бас әріпті қалпына келтіреді (`tokenizer::case`).
+
 ## v0.13.0 — `--pretokenizer words` және `eval --text` (SPEC §5f K1)
 
 ```sh

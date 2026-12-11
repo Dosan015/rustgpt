@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::bpe::{apply_merges, count_pieces, encode_pieces, learn_merges, TokenTable};
-use super::{Pretokenizer, Tokenizer};
+use super::{Case, Pretokenizer, Tokenizer};
 use crate::{Error, Result};
 
 /// Byte-level byte-pair encoding (as in GPT-2).
@@ -18,6 +18,7 @@ pub struct ByteBpeTokenizer {
     merges: Vec<((usize, usize), usize)>,
     ranks: HashMap<(usize, usize), usize>,
     pre: Pretokenizer,
+    case: Case,
 }
 
 #[derive(Default)]
@@ -72,13 +73,25 @@ impl ByteBpeTokenizer {
     /// # Errors
     /// [`Error::Config`] if `vocab_size < 256`.
     pub fn train_with(text: &str, vocab_size: usize, pre: Pretokenizer) -> Result<Self> {
+        Self::train_cased(text, vocab_size, pre, Case::Keep)
+    }
+
+    /// [`ByteBpeTokenizer::train_with`] on text with its case folded as `case` says
+    /// (encoding folds and decoding restores it, see [`Case`]).
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `vocab_size < 256`, or for [`Case::Marker`] without
+    /// [`Pretokenizer::Words`] (only it keeps markers out of word pieces).
+    pub fn train_cased(text: &str, vocab_size: usize, pre: Pretokenizer, case: Case) -> Result<Self> {
         if vocab_size < 256 {
             return Err(Error::Config(format!("byte-level BPE needs vocab_size >= 256, got {vocab_size}")));
         }
-        let words = count_pieces(text, pre).into_iter().map(|(piece, n)| (byte_ids(piece), n)).collect();
+        check_case(pre, case)?;
+        let text = case.apply(text);
+        let words = count_pieces(&text, pre).into_iter().map(|(piece, n)| (byte_ids(piece), n)).collect();
         let mut table = ByteTable::with_bytes();
         let merges = learn_merges(words, &mut table, vocab_size);
-        Ok(Self::assemble(table.tokens, merges).with_pretokenizer(pre))
+        Ok(Self { case, ..Self::assemble(table.tokens, merges).with_pretokenizer(pre) })
     }
 
     /// Rebuilds a tokenizer from its merge list (the 256 byte tokens are implicit), with
@@ -102,7 +115,22 @@ impl ByteBpeTokenizer {
 
     fn assemble(tokens: Vec<Vec<u8>>, merges: Vec<((usize, usize), usize)>) -> Self {
         let ranks = merges.iter().enumerate().map(|(rank, &(pair, _))| (pair, rank)).collect();
-        Self { tokens, merges, ranks, pre: Pretokenizer::Space }
+        Self { tokens, merges, ranks, pre: Pretokenizer::Space, case: Case::Keep }
+    }
+
+    /// The same merges with another case mode (the one they were learned with, when loading).
+    ///
+    /// # Errors
+    /// [`Error::Config`] for [`Case::Marker`] without [`Pretokenizer::Words`].
+    pub fn with_case(mut self, case: Case) -> Result<Self> {
+        check_case(self.pre, case)?;
+        self.case = case;
+        Ok(self)
+    }
+
+    /// The case mode.
+    pub fn case(&self) -> Case {
+        self.case
     }
 
     /// The same merges with another pre-tokenizer (the one the merges were learned with,
@@ -128,13 +156,29 @@ impl ByteBpeTokenizer {
     }
 }
 
+/// The tokens (256 bytes, then merged byte strings) of byte-level BPE trained on `words`
+/// (byte ids with counts) up to `target` tokens.
+pub(crate) fn learn_byte_tokens(words: Vec<(Vec<usize>, usize)>, target: usize) -> Vec<Vec<u8>> {
+    let mut table = ByteTable::with_bytes();
+    learn_merges(words, &mut table, target);
+    table.tokens
+}
+
+/// Case markers need the `Words` pre-tokenizer.
+pub(crate) fn check_case(pre: Pretokenizer, case: Case) -> Result<()> {
+    if case == Case::Marker && pre != Pretokenizer::Words {
+        return Err(Error::Config("case markers need the words pre-tokenizer (--pretokenizer words)".into()));
+    }
+    Ok(())
+}
+
 fn byte_ids(piece: &str) -> Vec<usize> {
     piece.bytes().map(usize::from).collect()
 }
 
 impl Tokenizer for ByteBpeTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<usize>> {
-        encode_pieces(text, self.pre, |piece| Ok(apply_merges(byte_ids(piece), &self.ranks, &self.merges)))
+        encode_pieces(&self.case.apply(text), self.pre, |piece| Ok(apply_merges(byte_ids(piece), &self.ranks, &self.merges)))
     }
 
     /// Decodes to text; byte sequences that are not valid UTF-8 (e.g. a single token that
@@ -143,12 +187,14 @@ impl Tokenizer for ByteBpeTokenizer {
         Ok(String::from_utf8_lossy(&self.decode_bytes(ids)?).into_owned())
     }
 
+    /// With [`Case::Marker`], the restored text: decode a whole sequence, not token by token
+    /// (a marker and its word are separate tokens).
     fn decode_bytes(&self, ids: &[usize]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         for &id in ids {
             out.extend_from_slice(self.token_bytes(id).ok_or(Error::UnknownId(id))?);
         }
-        Ok(out)
+        Ok(self.case.restore(out))
     }
 
     fn vocab_size(&self) -> usize {

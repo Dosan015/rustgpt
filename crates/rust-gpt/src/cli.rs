@@ -15,7 +15,7 @@ use crate::dataset::{load_corpus, load_documents, TokenDataset};
 use crate::inference::{generate_naive, generate_with};
 use crate::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
 use crate::sampling::Sampler;
-use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, CharTokenizer, Pretokenizer, Tokenizer, Utf8Stream};
+use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, Case, CharTokenizer, Pretokenizer, Tokenizer, UnigramTokenizer, Utf8Stream};
 use crate::trainer::{train_resumable, OptimizerKind, TrainConfig, TrainState};
 use crate::{checkpoint, token_cache, Error, Result};
 
@@ -36,9 +36,12 @@ USAGE:
 DATA:      --data FILE (.txt | .jsonl | .csv)   --key NAME (jsonl field / csv column, default text)
            --cache DIR|off (train: tokenizer and tokens of the corpus, reused by later runs on the
            same text; default FILE.cache beside the corpus)
-TOKENIZER: --tokenizer char|bpe|byte-bpe (default char)  --vocab-size N (bpe: 256, byte-bpe: 512)
+TOKENIZER: --tokenizer char|bpe|byte-bpe|unigram (default char)  --vocab-size N (bpe: 256,
+           byte-bpe and unigram: 512; unigram: a byte-level unigram language model)
            --pretokenizer space|words (space: pieces start at whitespace; words: letters, single
            digits and other symbols are separate pieces, each with one leading space at most)
+           --case keep|marker (byte-bpe, unigram with --pretokenizer words; marker: capitalised
+           and all-capital words become a marker token + the lower-case word)
 MODEL:     --block N (64) --layers N (2) --heads N (4) --embd N (64) --dropout F (0.1) --norm pre|post
            --arch gpt2|llama (gpt2; llama: RoPE, RMSNorm, SwiGLU, no biases, pre-norm only)
            --experts N (llama: a mixture of N experts in every block) --expert-top-k K (2)
@@ -67,8 +70,10 @@ pub enum TokenizerKind {
     Char,
     /// [`BpeTokenizer`] (character-level) with the given vocabulary size and pre-tokenizer.
     Bpe(usize, Pretokenizer),
-    /// [`ByteBpeTokenizer`] with the given vocabulary size (≥ 256) and pre-tokenizer.
-    ByteBpe(usize, Pretokenizer),
+    /// [`ByteBpeTokenizer`] with the given vocabulary size (≥ 256), pre-tokenizer and case mode.
+    ByteBpe(usize, Pretokenizer, Case),
+    /// [`UnigramTokenizer`] with the given vocabulary size (> 256), pre-tokenizer and case mode.
+    Unigram(usize, Pretokenizer, Case),
 }
 
 /// Arguments of `rustgpt train`.
@@ -208,7 +213,7 @@ pub enum Command {
 }
 
 const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed", "experts", "expert-top-k", "expert-hidden", "aux-loss", "expert-bias-rate"];
-const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size", "pretokenizer"];
+const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size", "pretokenizer", "case"];
 
 struct Flags {
     command: &'static str,
@@ -316,15 +321,29 @@ impl Flags {
                 Some(p) => Pretokenizer::from_name(p).map_err(|e| Error::Config(format!("{}: {e}", self.command))),
             }
         };
+        let case = || -> Result<Case> {
+            let case = match self.values.get("case") {
+                None => Case::Keep,
+                Some(c) => Case::from_name(c).map_err(|e| Error::Config(format!("{}: {e}", self.command)))?,
+            };
+            if case == Case::Marker && pre()? != Pretokenizer::Words {
+                return Err(Error::Config(format!("{}: --case marker needs --pretokenizer words", self.command)));
+            }
+            Ok(case)
+        };
         let kind = self.values.get("tokenizer").map(String::as_str);
         if matches!(kind, None | Some("char")) && self.values.contains_key("pretokenizer") {
-            return Err(Error::Config(format!("{}: --pretokenizer needs --tokenizer bpe or byte-bpe", self.command)));
+            return Err(Error::Config(format!("{}: --pretokenizer needs --tokenizer bpe, byte-bpe or unigram", self.command)));
+        }
+        if matches!(kind, None | Some("char") | Some("bpe")) && self.values.contains_key("case") {
+            return Err(Error::Config(format!("{}: --case needs --tokenizer byte-bpe or unigram", self.command)));
         }
         match kind {
             None | Some("char") => Ok(TokenizerKind::Char),
             Some("bpe") => Ok(TokenizerKind::Bpe(self.get("vocab-size", 256)?, pre()?)),
-            Some("byte-bpe") => Ok(TokenizerKind::ByteBpe(self.get("vocab-size", 512)?, pre()?)),
-            Some(other) => Err(Error::Config(format!("{}: --tokenizer must be char, bpe or byte-bpe, got {other:?}", self.command))),
+            Some("byte-bpe") => Ok(TokenizerKind::ByteBpe(self.get("vocab-size", 512)?, pre()?, case()?)),
+            Some("unigram") => Ok(TokenizerKind::Unigram(self.get("vocab-size", 512)?, pre()?, case()?)),
+            Some(other) => Err(Error::Config(format!("{}: --tokenizer must be char, bpe, byte-bpe or unigram, got {other:?}", self.command))),
         }
     }
 }
@@ -493,7 +512,8 @@ pub fn build_tokenizer(text: &str, kind: TokenizerKind) -> Result<AnyTokenizer> 
     Ok(match kind {
         TokenizerKind::Char => AnyTokenizer::Char(CharTokenizer::from_text(text)),
         TokenizerKind::Bpe(n, pre) => AnyTokenizer::Bpe(BpeTokenizer::train_with(text, n, pre)?),
-        TokenizerKind::ByteBpe(n, pre) => AnyTokenizer::ByteBpe(ByteBpeTokenizer::train_with(text, n, pre)?),
+        TokenizerKind::ByteBpe(n, pre, case) => AnyTokenizer::ByteBpe(ByteBpeTokenizer::train_cased(text, n, pre, case)?),
+        TokenizerKind::Unigram(n, pre, case) => AnyTokenizer::Unigram(UnigramTokenizer::train(text, n, pre, case)?),
     })
 }
 
@@ -686,8 +706,26 @@ fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {
     let mut rng = Rng::new(a.seed);
     let mut write_err = None;
     let mut stream = Utf8Stream::new();
+    // with case markers a token's text depends on the next ones: decode the whole output and
+    // write what is new (the decoded text only grows; the last character may be incomplete)
+    let whole = matches!(&tokenizer, AnyTokenizer::ByteBpe(t) if t.case() == Case::Marker)
+        || matches!(&tokenizer, AnyTokenizer::Unigram(t) if t.case() == Case::Marker);
+    let (mut ids, mut written) = (Vec::new(), 0);
     generate_with(&gpt, &prompt, a.tokens, &a.sampler, &mut rng, |id| {
-        let text = stream.push(&tokenizer.decode_bytes(&[id]).unwrap_or_default());
+        let text = if whole {
+            ids.push(id);
+            let bytes = tokenizer.decode_bytes(&ids).unwrap_or_default();
+            // hold back an incomplete last character: its marker is not applied yet
+            let end = match std::str::from_utf8(&bytes) {
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                _ => bytes.len(),
+            };
+            let new = String::from_utf8_lossy(bytes.get(written..end).unwrap_or_default()).into_owned();
+            written = end.max(written);
+            new
+        } else {
+            stream.push(&tokenizer.decode_bytes(&[id]).unwrap_or_default())
+        };
         if let Err(e) = write!(out, "{text}").and_then(|()| out.flush()) {
             write_err.get_or_insert(e);
         }
@@ -695,7 +733,8 @@ fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {
     if let Some(e) = write_err {
         return Err(e.into());
     }
-    writeln!(out, "{}", stream.finish())?;
+    let rest = if whole { String::from_utf8_lossy(tokenizer.decode_bytes(&ids)?.get(written..).unwrap_or_default()).into_owned() } else { stream.finish() };
+    writeln!(out, "{rest}")?;
     Ok(())
 }
 

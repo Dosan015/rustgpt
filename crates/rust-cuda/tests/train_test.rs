@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use rust_cuda::train::{dropout_count, train_resumable, GpuAdamW, GpuMuon};
+use rust_cuda::train::{dropout_count, train_resumable, train_resumable_until, GpuAdamW, GpuMuon};
 use rust_cuda::{cli, Device, Error, GpuModel};
 use rust_gpt::checkpoint;
 use rust_gpt::cli::Command;
@@ -253,6 +253,40 @@ fn resumed_gpu_training_is_bit_identical() {
 }
 
 #[test]
+fn an_early_stop_saves_the_state_and_resumes_bit_identically() {
+    let Some(dev) = device() else { return };
+    let config = train_config(7, Some(0.5));
+    let (full_logs, full_weights, none) = run(&dev, &config, None);
+    assert!(none.is_none(), "no save interval: nothing saved");
+    let (train, val) = data();
+    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(model_config(0.1)).unwrap()).unwrap();
+    let (mut asked, mut saved) = (0, None);
+    let logs = train_resumable_until(&mut gpu, &train, Some(&val), &config, None, |_| {}, |m, s| {
+        saved = Some((weights(m), s.clone()));
+        Ok(())
+    }, || {
+        asked += 1;
+        asked == 3
+    })
+    .unwrap();
+    assert_eq!(logs[..], full_logs[..3]);
+    let (at3, state) = saved.expect("saved when stopping");
+    assert_eq!(state.step, 3);
+    let (rest_logs, rest_weights, _) = run(&dev, &config, Some((at3, state)));
+    assert_eq!(rest_logs[..], full_logs[3..]);
+    assert_eq!(rest_weights, full_weights);
+    // the last step is not asked about: the run completes
+    let mut asked = 0;
+    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(model_config(0.1)).unwrap()).unwrap();
+    let logs = train_resumable_until(&mut gpu, &train, Some(&val), &config, None, |_| {}, |_, _| Ok(()), || {
+        asked += 1;
+        false
+    })
+    .unwrap();
+    assert_eq!((logs.len(), asked), (7, 6));
+}
+
+#[test]
 fn resumed_gpu_muon_training_is_bit_identical() {
     let Some(dev) = device() else { return };
     let config = TrainConfig { save_interval: Some(3), optimizer: MUON, ..train_config(7, Some(0.5)) };
@@ -463,6 +497,20 @@ fn command_line_trains_saves_and_resumes_bit_identically() {
     checkpoint::save_training(&part, &gpt, &tokenizer, &a.train, fingerprint, &TrainState { step: 3, ..dummy_state(&gpt) }).unwrap();
     let r = cli::run(cli::parse(&args(&format!("train {TRAIN_FLAGS} --data {} --out {}", corpus.display(), part.display()))).unwrap(), &mut again);
     assert!(matches!(r, Err(Error::Gpt(rust_gpt::Error::Config(_)))));
+    // a STOP file ends a run after its current step, with the state saved; resuming finishes it
+    let stopped = dir.join("stopped");
+    std::fs::create_dir_all(&stopped).unwrap();
+    std::fs::write(stopped.join(cli::STOP_FILE), "").unwrap();
+    let mut out = Vec::new();
+    cli::run(cli::parse(&args(&format!("train {TRAIN_FLAGS} --data {} --out {}", corpus.display(), stopped.display()))).unwrap(), &mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("STOP: training state saved after step 1 of 6"), "{out}");
+    assert!(!stopped.join(cli::STOP_FILE).exists());
+    assert!(checkpoint::has_training(&stopped));
+    cli::run(cli::parse(&args(&format!("train --resume {} --data {}", stopped.display(), corpus.display()))).unwrap(), &mut Vec::new()).unwrap();
+    assert!(!checkpoint::has_training(&stopped));
+    let (resumed, _) = checkpoint::load::<f32>(&stopped).unwrap();
+    assert_eq!(cpu_weights(&resumed), cpu_weights(&finished));
     std::fs::write(&corpus, "другой текст ".repeat(100)).unwrap();
     let r = cli::run(cli::parse(&args(&format!("train --resume {} --data {}", part.display(), corpus.display()))).unwrap(), &mut again);
     assert!(matches!(r, Err(Error::Gpt(_))));
