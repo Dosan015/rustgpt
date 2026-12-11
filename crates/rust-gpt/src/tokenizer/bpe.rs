@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 
-use super::{Tokenizer, Vocab};
+use super::{Pretokenizer, Tokenizer, Vocab};
 use crate::{Error, Result};
 
 /// Two adjacent token ids.
@@ -12,25 +12,35 @@ type Pair = (usize, usize);
 ///
 /// Training starts from the distinct characters of the corpus and repeatedly
 /// merges the most frequent adjacent pair into a new token. Text is first split
-/// into pieces that start at a whitespace boundary (`"the cat"` → `"the"`, `" cat"`),
-/// so merges never cross words, as in GPT-2. Encoding replays the merges in the
-/// order they were learned, which reproduces the training segmentation.
+/// into pieces by a [`Pretokenizer`] (by default at whitespace boundaries:
+/// `"the cat"` → `"the"`, `" cat"`), so merges never cross words, as in GPT-2. Encoding
+/// replays the merges in the order they were learned, which reproduces the training
+/// segmentation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BpeTokenizer {
     vocab: Vocab,
     /// Learned merges in order: `(left, right) → merged`.
     merges: Vec<((usize, usize), usize)>,
     ranks: HashMap<(usize, usize), usize>,
+    pre: Pretokenizer,
 }
 
 impl BpeTokenizer {
     /// Learns merges from `text` until the vocabulary has `vocab_size` tokens or no
-    /// pair occurs at least twice. Ties are broken towards the smallest pair of ids,
-    /// so training is deterministic.
+    /// pair occurs at least twice, with [`Pretokenizer::Space`]. Ties are broken
+    /// towards the smallest pair of ids, so training is deterministic.
     ///
     /// # Errors
     /// [`Error::Config`] if `vocab_size` is smaller than the number of distinct characters.
     pub fn train(text: &str, vocab_size: usize) -> Result<Self> {
+        Self::train_with(text, vocab_size, Pretokenizer::Space)
+    }
+
+    /// [`BpeTokenizer::train`] with the given pre-tokenizer.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `vocab_size` is smaller than the number of distinct characters.
+    pub fn train_with(text: &str, vocab_size: usize, pre: Pretokenizer) -> Result<Self> {
         let base = super::CharTokenizer::from_text(text);
         let mut vocab = base.vocab().clone();
         if vocab_size < vocab.len() {
@@ -39,16 +49,17 @@ impl BpeTokenizer {
                 vocab.len()
             )));
         }
-        let words = count_pieces(text)
+        let words = count_pieces(text, pre)
             .into_iter()
             .map(|(piece, n)| Ok((base.encode(piece)?, n)))
             .collect::<Result<_>>()?;
         let merges = learn_merges(words, &mut vocab, vocab_size);
         let ranks = merges.iter().enumerate().map(|(rank, &(pair, _))| (pair, rank)).collect();
-        Ok(Self { vocab, merges, ranks })
+        Ok(Self { vocab, merges, ranks, pre })
     }
 
-    /// Rebuilds a tokenizer from a saved vocabulary and merge list.
+    /// Rebuilds a tokenizer from a saved vocabulary and merge list, with
+    /// [`Pretokenizer::Space`] (see [`BpeTokenizer::with_pretokenizer`]).
     ///
     /// # Errors
     /// [`Error::Format`] if a merge refers to an unknown id or its token is not the
@@ -61,7 +72,19 @@ impl BpeTokenizer {
             }
         }
         let ranks = merges.iter().enumerate().map(|(rank, &(pair, _))| (pair, rank)).collect();
-        Ok(Self { vocab, merges, ranks })
+        Ok(Self { vocab, merges, ranks, pre: Pretokenizer::Space })
+    }
+
+    /// The same merges with another pre-tokenizer (the one the merges were learned with,
+    /// when loading a saved tokenizer).
+    pub fn with_pretokenizer(mut self, pre: Pretokenizer) -> Self {
+        self.pre = pre;
+        self
+    }
+
+    /// The pre-tokenizer.
+    pub fn pretokenizer(&self) -> Pretokenizer {
+        self.pre
     }
 
     /// The vocabulary (characters first, then merged tokens).
@@ -179,17 +202,17 @@ fn pairs(word: &[usize]) -> impl Iterator<Item = Pair> + '_ {
     word.windows(2).map(|w| (w[0], w[1]))
 }
 
-/// Distinct pieces of `text` (see [`pretokenize`]) with their number of occurrences
+/// Distinct pieces of `text` (see [`Pretokenizer::split`]) with their number of occurrences
 /// (counted on several threads for large texts; the counts do not depend on them).
-pub(crate) fn count_pieces(text: &str) -> HashMap<&str, usize> {
-    super::parallel::count_pieces_in(text, super::parallel::workers(text.len()))
+pub(crate) fn count_pieces(text: &str, pre: Pretokenizer) -> HashMap<&str, usize> {
+    super::parallel::count_pieces_in(text, super::parallel::workers(text.len()), pre)
 }
 
 /// Encodes `text` piece by piece, calling `encode_piece` once per distinct piece.
-pub(crate) fn encode_pieces(text: &str, encode_piece: impl Fn(&str) -> Result<Vec<usize>>) -> Result<Vec<usize>> {
+pub(crate) fn encode_pieces(text: &str, pre: Pretokenizer, encode_piece: impl Fn(&str) -> Result<Vec<usize>>) -> Result<Vec<usize>> {
     let mut ids = Vec::new();
     let mut seen: HashMap<&str, Range<usize>> = HashMap::new();
-    for piece in pretokenize(text) {
+    for piece in pre.split(text) {
         if let Some(range) = seen.get(piece) {
             ids.extend_from_within(range.clone());
         } else {
@@ -232,29 +255,9 @@ pub(crate) fn merge(ids: &[usize], pair: (usize, usize), id: usize) -> Vec<usize
     out
 }
 
-/// Splits text so that a new piece starts at whitespace following non-whitespace:
-/// `"the cat  sat"` → `["the", " cat", "  sat"]`.
-pub(crate) fn pretokenize(text: &str) -> Vec<&str> {
-    let mut pieces = Vec::new();
-    let mut start = 0;
-    let mut prev_space = true;
-    for (i, c) in text.char_indices() {
-        let space = c.is_whitespace();
-        if space && !prev_space && i > start {
-            pieces.push(&text[start..i]);
-            start = i;
-        }
-        prev_space = space;
-    }
-    if start < text.len() {
-        pieces.push(&text[start..]);
-    }
-    pieces
-}
-
 impl Tokenizer for BpeTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<usize>> {
-        encode_pieces(text, |piece| self.encode_piece(piece))
+        encode_pieces(text, self.pre, |piece| self.encode_piece(piece))
     }
 
     fn decode(&self, ids: &[usize]) -> Result<String> {
@@ -311,7 +314,7 @@ mod tests {
                 .map(|_| if rng.gen_range(6).unwrap() == 0 { ' ' } else { (b'a' + rng.gen_range(letters).unwrap() as u8) as char })
                 .collect();
             let base = super::super::CharTokenizer::from_text(&text);
-            let words: Vec<_> = count_pieces(&text).into_iter().map(|(p, n)| (base.encode(p).unwrap(), n)).collect();
+            let words: Vec<_> = count_pieces(&text, Pretokenizer::Space).into_iter().map(|(p, n)| (base.encode(p).unwrap(), n)).collect();
             for target in [8, 40, 1000] {
                 let (mut a, mut b) = (base.vocab().clone(), base.vocab().clone());
                 let fast = learn_merges(words.clone(), &mut a, target);
@@ -319,17 +322,12 @@ mod tests {
                 assert_eq!(fast, slow, "case {case}, target {target}: {text:?}");
                 assert_eq!(a, b);
             }
-            let bpe = BpeTokenizer::train(&text, 40).unwrap();
-            let plain: Vec<usize> = pretokenize(&text).into_iter().flat_map(|p| bpe.encode_piece(p).unwrap()).collect();
-            assert_eq!(bpe.encode(&text).unwrap(), plain);
+            for pre in [Pretokenizer::Space, Pretokenizer::Words] {
+                let bpe = BpeTokenizer::train_with(&text, 40, pre).unwrap();
+                let plain: Vec<usize> = pre.split(&text).into_iter().flat_map(|p| bpe.encode_piece(p).unwrap()).collect();
+                assert_eq!(bpe.encode(&text).unwrap(), plain);
+            }
         }
-    }
-
-    #[test]
-    fn pretokenize_keeps_leading_space() {
-        assert_eq!(pretokenize("the cat  sat"), ["the", " cat", "  sat"]);
-        assert_eq!(pretokenize(" a\nb "), [" a", "\nb", " "]);
-        assert!(pretokenize("").is_empty());
     }
 
     #[test]

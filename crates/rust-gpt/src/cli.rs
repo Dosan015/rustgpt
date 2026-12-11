@@ -11,11 +11,11 @@ use rust_grad::nn::Module;
 use rust_math::Rng;
 
 use crate::checkpoint::DataFingerprint;
-use crate::dataset::{load_corpus, TokenDataset};
+use crate::dataset::{load_corpus, load_documents, TokenDataset};
 use crate::inference::{generate_naive, generate_with};
 use crate::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
 use crate::sampling::Sampler;
-use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, CharTokenizer, Tokenizer, Utf8Stream};
+use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, CharTokenizer, Pretokenizer, Tokenizer, Utf8Stream};
 use crate::trainer::{train_resumable, OptimizerKind, TrainConfig, TrainState};
 use crate::{checkpoint, token_cache, Error, Result};
 
@@ -28,7 +28,8 @@ USAGE:
   rustgpt train     --resume DIR --data FILE [--key --save-interval --log --cache]   continue a stopped run
   rustgpt generate  --model DIR --prompt TEXT [options]
   rustgpt tokenize  (--model DIR | --data FILE) --text TEXT
-  rustgpt eval      --model DIR [--belebele FILE] [--sib200 FILE] [--limit N]   zero-shot benchmarks
+  rustgpt eval      --model DIR [--text FILE] [--belebele FILE] [--sib200 FILE] [--limit N]
+                    held-out nats/char and zero-shot benchmarks
   rustgpt benchmark [model options]
   rustgpt help
 
@@ -36,6 +37,8 @@ DATA:      --data FILE (.txt | .jsonl | .csv)   --key NAME (jsonl field / csv co
            --cache DIR|off (train: tokenizer and tokens of the corpus, reused by later runs on the
            same text; default FILE.cache beside the corpus)
 TOKENIZER: --tokenizer char|bpe|byte-bpe (default char)  --vocab-size N (bpe: 256, byte-bpe: 512)
+           --pretokenizer space|words (space: pieces start at whitespace; words: letters, single
+           digits and other symbols are separate pieces, each with one leading space at most)
 MODEL:     --block N (64) --layers N (2) --heads N (4) --embd N (64) --dropout F (0.1) --norm pre|post
            --arch gpt2|llama (gpt2; llama: RoPE, RMSNorm, SwiGLU, no biases, pre-norm only)
            --experts N (llama: a mixture of N experts in every block) --expert-top-k K (2)
@@ -50,7 +53,9 @@ TRAINING:  --steps N (1000) --batch N (16) --lr F (3e-3) --min-lr F (3e-4) --war
            one --lr) --muon-momentum F (0.95)
            --seed N (42) --out DIR (model) --save-interval N (500, 0 = only at the end)
 GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
-EVAL:      --belebele FILE (Belebele kaz_Cyrl jsonl; also nats/char on its passages)
+EVAL:      --text FILE (held-out documents: .txt split at blank lines, .jsonl/.csv with --key;
+           nats/char and chars/token, comparable across tokenizers)
+           --belebele FILE (Belebele kaz_Cyrl jsonl; also nats/char on its passages)
            --sib200 FILE (SIB-200 kaz_Cyrl tsv: index_id, category, text) --limit N (first N items)
 BENCHMARK: model options plus --batch N (4) --iters N (5)
 ALL:       --threads N (default 2; 1 = single-threaded; 0 = auto: all cores if that measurably helps)";
@@ -60,10 +65,10 @@ ALL:       --threads N (default 2; 1 = single-threaded; 0 = auto: all cores if t
 pub enum TokenizerKind {
     /// [`CharTokenizer`].
     Char,
-    /// [`BpeTokenizer`] (character-level) with the given vocabulary size.
-    Bpe(usize),
-    /// [`ByteBpeTokenizer`] with the given vocabulary size (≥ 256).
-    ByteBpe(usize),
+    /// [`BpeTokenizer`] (character-level) with the given vocabulary size and pre-tokenizer.
+    Bpe(usize, Pretokenizer),
+    /// [`ByteBpeTokenizer`] with the given vocabulary size (≥ 256) and pre-tokenizer.
+    ByteBpe(usize, Pretokenizer),
 }
 
 /// Arguments of `rustgpt train`.
@@ -153,6 +158,10 @@ pub struct EvalArgs {
     pub belebele: Option<PathBuf>,
     /// A SIB-200 split (TSV).
     pub sib200: Option<PathBuf>,
+    /// Held-out documents for nats per character (`--text`, see [`load_documents`]).
+    pub text: Option<PathBuf>,
+    /// JSONL field / CSV column of `text`.
+    pub key: String,
     /// Only the first N items of each task (a quick check).
     pub limit: Option<usize>,
 }
@@ -199,7 +208,7 @@ pub enum Command {
 }
 
 const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed", "experts", "expert-top-k", "expert-hidden", "aux-loss", "expert-bias-rate"];
-const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size"];
+const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size", "pretokenizer"];
 
 struct Flags {
     command: &'static str,
@@ -301,10 +310,20 @@ impl Flags {
     }
 
     fn tokenizer(&self) -> Result<TokenizerKind> {
-        match self.values.get("tokenizer").map(String::as_str) {
+        let pre = || -> Result<Pretokenizer> {
+            match self.values.get("pretokenizer") {
+                None => Ok(Pretokenizer::Space),
+                Some(p) => Pretokenizer::from_name(p).map_err(|e| Error::Config(format!("{}: {e}", self.command))),
+            }
+        };
+        let kind = self.values.get("tokenizer").map(String::as_str);
+        if matches!(kind, None | Some("char")) && self.values.contains_key("pretokenizer") {
+            return Err(Error::Config(format!("{}: --pretokenizer needs --tokenizer bpe or byte-bpe", self.command)));
+        }
+        match kind {
             None | Some("char") => Ok(TokenizerKind::Char),
-            Some("bpe") => Ok(TokenizerKind::Bpe(self.get("vocab-size", 256)?)),
-            Some("byte-bpe") => Ok(TokenizerKind::ByteBpe(self.get("vocab-size", 512)?)),
+            Some("bpe") => Ok(TokenizerKind::Bpe(self.get("vocab-size", 256)?, pre()?)),
+            Some("byte-bpe") => Ok(TokenizerKind::ByteBpe(self.get("vocab-size", 512)?, pre()?)),
             Some(other) => Err(Error::Config(format!("{}: --tokenizer must be char, bpe or byte-bpe, got {other:?}", self.command))),
         }
     }
@@ -435,15 +454,17 @@ pub fn parse(args: &[String]) -> Result<Command> {
             Ok(Command::Tokenize(TokenizeArgs { source, text: f.required("text")? }))
         }
         "eval" => {
-            let f = Flags::parse("eval", rest, &[&["model", "belebele", "sib200", "limit"]])?;
+            let f = Flags::parse("eval", rest, &[&["model", "belebele", "sib200", "text", "key", "limit"]])?;
             let a = EvalArgs {
                 model: f.required("model")?.into(),
                 belebele: f.opt::<String>("belebele")?.map(PathBuf::from),
                 sib200: f.opt::<String>("sib200")?.map(PathBuf::from),
+                text: f.opt::<String>("text")?.map(PathBuf::from),
+                key: f.get("key", "text".to_string())?,
                 limit: f.opt("limit")?,
             };
-            if a.belebele.is_none() && a.sib200.is_none() {
-                return Err(Error::Config("eval: give --belebele FILE and/or --sib200 FILE".into()));
+            if a.belebele.is_none() && a.sib200.is_none() && a.text.is_none() {
+                return Err(Error::Config("eval: give --text FILE, --belebele FILE and/or --sib200 FILE".into()));
             }
             if a.limit == Some(0) {
                 return Err(Error::Config("eval: --limit must be > 0".into()));
@@ -471,8 +492,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
 pub fn build_tokenizer(text: &str, kind: TokenizerKind) -> Result<AnyTokenizer> {
     Ok(match kind {
         TokenizerKind::Char => AnyTokenizer::Char(CharTokenizer::from_text(text)),
-        TokenizerKind::Bpe(n) => AnyTokenizer::Bpe(BpeTokenizer::train(text, n)?),
-        TokenizerKind::ByteBpe(n) => AnyTokenizer::ByteBpe(ByteBpeTokenizer::train(text, n)?),
+        TokenizerKind::Bpe(n, pre) => AnyTokenizer::Bpe(BpeTokenizer::train_with(text, n, pre)?),
+        TokenizerKind::ByteBpe(n, pre) => AnyTokenizer::ByteBpe(ByteBpeTokenizer::train_with(text, n, pre)?),
     })
 }
 
@@ -624,6 +645,19 @@ pub fn run_eval(a: &EvalArgs, tokenizer: &AnyTokenizer, scorer: &mut dyn crate::
     use crate::eval::{evaluate_mc, evaluate_text, load_belebele, load_sib200, report_mc, report_text};
     let cut = |n: usize| a.limit.map_or(n, |l| l.min(n));
     let quiet = |_: usize, _: usize| {};
+    if let Some(path) = &a.text {
+        let mut docs = load_documents(path, &a.key)?;
+        docs.truncate(cut(docs.len()));
+        let start = Instant::now();
+        let r = evaluate_text(&docs, tokenizer, scorer, quiet)?;
+        writeln!(
+            out,
+            "{}, {:.3} chars/token ({:.0} s)",
+            report_text(&path.display().to_string(), &r),
+            r.chars as f64 / r.tokens.max(1) as f64,
+            start.elapsed().as_secs_f64()
+        )?;
+    }
     if let Some(path) = &a.belebele {
         let (mut task, mut passages) = load_belebele(path)?;
         task.items.truncate(cut(task.items.len()));

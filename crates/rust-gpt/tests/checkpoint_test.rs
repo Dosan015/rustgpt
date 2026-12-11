@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use rust_gpt::checkpoint::{load, load_weights_from_bytes, save, weights_to_bytes};
 use rust_gpt::dataset::json;
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
-use rust_gpt::tokenizer::{AnyTokenizer, BpeTokenizer, CharTokenizer, Tokenizer};
+use rust_gpt::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, CharTokenizer, Pretokenizer, Tokenizer};
 use rust_gpt::Error;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -77,8 +77,14 @@ fn llama_checkpoint_roundtrip() {
 
 #[test]
 fn tokenizer_json_roundtrip_and_errors() {
-    let text = "the cat sat on the mat, the cat";
-    for tok in [AnyTokenizer::Char(CharTokenizer::from_text(text)), AnyTokenizer::Bpe(BpeTokenizer::train(text, 30).unwrap())] {
+    let text = "the cat sat on the mat, the cat 1945";
+    let words = Pretokenizer::Words;
+    for tok in [
+        AnyTokenizer::Char(CharTokenizer::from_text(text)),
+        AnyTokenizer::Bpe(BpeTokenizer::train(text, 30).unwrap()),
+        AnyTokenizer::Bpe(BpeTokenizer::train_with(text, 30, words).unwrap()),
+        AnyTokenizer::ByteBpe(ByteBpeTokenizer::train_with(text, 270, words).unwrap()),
+    ] {
         let back = AnyTokenizer::from_json(&tok.to_json()).unwrap();
         assert_eq!(back, tok);
         assert_eq!(back.encode(text).unwrap(), tok.encode(text).unwrap());
@@ -96,9 +102,17 @@ fn tokenizer_json_roundtrip_and_errors() {
         r#"{"type":"bpe","tokens":["a","b","ba"],"merges":[[0,1,2]]}"#,
         r#"{"type":"bpe","tokens":["a","b"],"merges":[[0,1,5]]}"#,
         r#"{"type":"word","tokens":[]}"#,
+        r#"{"type":"byte_bpe","merges":[],"pretokenizer":"x"}"#,
+        r#"{"type":"byte_bpe","merges":[],"pretokenizer":1}"#,
     ] {
         assert!(matches!(AnyTokenizer::from_json(bad), Err(Error::Format(_))), "{bad}");
     }
+    // the original pre-tokenizer is not written, so older files are unchanged and still load
+    let space = AnyTokenizer::ByteBpe(ByteBpeTokenizer::train(text, 270).unwrap());
+    assert!(!space.to_json().contains("pretokenizer"));
+    let AnyTokenizer::ByteBpe(w) = AnyTokenizer::from_json(r#"{"type":"byte_bpe","merges":[],"pretokenizer":"words"}"#).unwrap() else { panic!() };
+    assert_eq!(w.pretokenizer(), words);
+    assert_eq!(w.encode("ab 12").unwrap(), [97, 98, 32, 49, 50]);
 }
 
 #[test]

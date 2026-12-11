@@ -2,8 +2,11 @@
 //! T = 512, vocabulary 8192 ≈ 46M parameters) on the GPU.
 //!
 //! ```sh
-//! cargo run -p rust-cuda --release --example model_bench -- [BATCH] [LAYERS] [EMBD] [bf16|fp8] [moe|moe-f32]
+//! cargo run -p rust-cuda --release --example model_bench -- [BATCH] [LAYERS] [EMBD] [T] [VOCAB] [bf16|fp8] [moe|moe-f32]
 //! ```
+//!
+//! `T` (default 512) and `VOCAB` (default 8192) give other shapes, e.g. sozkz50:
+//! `-- 16 8 576 1024 16384 bf16`.
 //!
 //! `moe`: 8 experts, top-2, each `ffn_hidden / 2` wide (rounded up to 32), on the bf16 path
 //! with `bf16`; `moe-f32`: the same 4 columns narrower, which keeps it on the f32-activation
@@ -22,8 +25,9 @@ fn main() -> Result<()> {
     let b = args.first().copied().unwrap_or(16);
     let layers = args.get(1).copied().unwrap_or(12);
     let d = args.get(2).copied().unwrap_or(512);
-    let t = 512;
-    let mut config = GptConfig { vocab_size: 8192, block_size: t, n_layer: layers, n_head: d / 64, n_embd: d, dropout: 0.1, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 1, moe: None };
+    let t = args.get(3).copied().unwrap_or(512);
+    let vocab = args.get(4).copied().unwrap_or(8192);
+    let mut config = GptConfig { vocab_size: vocab, block_size: t, n_layer: layers, n_head: d / 64, n_embd: d, dropout: 0.1, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 1, moe: None };
     if let Some(kind) = &moe {
         let hidden = config.ffn_hidden().div_ceil(2).next_multiple_of(32) - if kind == "moe-f32" { 4 } else { 0 };
         config.moe = Some(MoeConfig { experts: 8, top_k: 2, hidden, aux_weight: 0.01, bias_rate: 0.0 });
@@ -34,8 +38,8 @@ fn main() -> Result<()> {
     let mut gpu = GpuModel::new(&dev, &gpt)?;
     gpu.set_bf16(bf16)?;
     gpu.set_fp8(fp8)?;
-    let ids: Vec<usize> = (0..b * t).map(|i| (i * 7919) % 8192).collect();
-    let targets: Vec<usize> = (0..b * t).map(|i| (i * 104_729 + 1) % 8192).collect();
+    let ids: Vec<usize> = (0..b * t).map(|i| (i * 7919) % vocab).collect();
+    let targets: Vec<usize> = (0..b * t).map(|i| (i * 104_729 + 1) % vocab).collect();
     gpu.forward_backward(&ids, &targets, b, 1.0, 0)?; // warm-up and allocation
     let (free, total) = dev.memory_info()?;
     let steps = 10;

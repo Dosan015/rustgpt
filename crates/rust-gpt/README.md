@@ -2,6 +2,19 @@
 
 GPT нөлден жазылған. Ол `rust-math` пен `rust-grad` үстіне құрылған және **тек Rust Standard Library** қолданады.
 
+## v0.13.0 — `--pretokenizer words` және `eval --text` (SPEC §5f K1)
+
+```sh
+python3 scripts/kkwiki_extract.py data/raw/kkwiki-20261201-pages-articles.xml.bz2 data/kk/
+python3 scripts/kk_split.py data/kk/kkwiki_full.jsonl data/kk/        # train-20m.txt, val.txt
+scripts/tok_exp.sh bb2k-words --tokenizer byte-bpe --vocab-size 2048 --pretokenizer words
+scripts/tok_exp.sh show
+```
+
+- `Pretokenizer` (`--pretokenizer space|words`): `space` — бұрынғы ереже (бос орыннан кейін жаңа бөлік); `words` — әріптер, жеке цифрлар және басқа таңбалар бөлек бөлік, алдында ең көбі бір бос орын. `vocab.json`-да `"pretokenizer":"words"` жазылады; `space` үшін файл өзгермеген.
+- `rustgpt eval --model DIR --text FILE [--key NAME]`: бөлек құжаттардағы nats/таңба мен таңба/токен (`.txt` бос жолдармен бөлінеді). Әр түрлі токенизаторы бар модельдерді осымен салыстыру керек.
+- `scripts/kk_split.py` (тұрақты train/val бөлу), `scripts/tok_exp.sh` (кішкентай модельмен бір тәжірибе → `data/kk/exp/results.tsv`).
+
 ## v0.12.0 — эксперт жүктемесі және aux-loss-сыз теңгеру (SPEC §5e A3.5)
 
 ```sh

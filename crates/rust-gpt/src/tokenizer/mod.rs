@@ -4,12 +4,14 @@ mod bpe;
 mod byte_bpe;
 mod char;
 mod parallel;
+mod pretokenize;
 mod vocab;
 
 pub use bpe::BpeTokenizer;
 pub use byte_bpe::{ByteBpeTokenizer, Utf8Stream};
 pub use char::CharTokenizer;
 pub use parallel::encode_parallel;
+pub use pretokenize::Pretokenizer;
 pub use vocab::Vocab;
 
 use crate::dataset::json::{self, Json};
@@ -57,27 +59,38 @@ pub enum AnyTokenizer {
 impl AnyTokenizer {
     /// Serialises as `{"type":"char","tokens":[…]}`,
     /// `{"type":"bpe","tokens":[…],"merges":[[a,b,id],…]}` or
-    /// `{"type":"byte_bpe","merges":[[a,b,id],…]}` (byte tokens are implicit).
+    /// `{"type":"byte_bpe","merges":[[a,b,id],…]}` (byte tokens are implicit). BPE
+    /// tokenizers add `"pretokenizer":"words"` unless they use [`Pretokenizer::Space`],
+    /// so their files are unchanged.
     pub fn to_json(&self) -> String {
         let tokens = |v: &Vocab| Json::Array(v.tokens().iter().cloned().map(Json::String).collect());
         let num = |n: usize| Json::Number(n as f64);
         let merges = |m: &[((usize, usize), usize)]| {
             Json::Array(m.iter().map(|&((a, b), id)| Json::Array(vec![num(a), num(b), num(id)])).collect())
         };
+        let pre = |p: Pretokenizer| match p {
+            Pretokenizer::Space => vec![],
+            p => vec![("pretokenizer".to_string(), Json::String(p.name().into()))],
+        };
         let value = match self {
             Self::Char(t) => Json::Object(vec![
                 ("type".into(), Json::String("char".into())),
                 ("tokens".into(), tokens(t.vocab())),
             ]),
-            Self::Bpe(t) => Json::Object(vec![
-                ("type".into(), Json::String("bpe".into())),
-                ("tokens".into(), tokens(t.vocab())),
-                ("merges".into(), merges(t.merges())),
-            ]),
-            Self::ByteBpe(t) => Json::Object(vec![
-                ("type".into(), Json::String("byte_bpe".into())),
-                ("merges".into(), merges(t.merges())),
-            ]),
+            Self::Bpe(t) => Json::Object(
+                [
+                    vec![
+                        ("type".into(), Json::String("bpe".into())),
+                        ("tokens".into(), tokens(t.vocab())),
+                        ("merges".into(), merges(t.merges())),
+                    ],
+                    pre(t.pretokenizer()),
+                ]
+                .concat(),
+            ),
+            Self::ByteBpe(t) => Json::Object(
+                [vec![("type".into(), Json::String("byte_bpe".into())), ("merges".into(), merges(t.merges()))], pre(t.pretokenizer())].concat(),
+            ),
         };
         value.to_string()
     }
@@ -113,10 +126,16 @@ impl AnyTokenizer {
                 })
                 .collect()
         };
+        let pre = || -> Result<Pretokenizer> {
+            match value.get("pretokenizer") {
+                None => Ok(Pretokenizer::Space),
+                Some(p) => Pretokenizer::from_name(p.as_str().ok_or_else(|| bad("\"pretokenizer\" is not a string"))?).map_err(|_| bad("unknown pretokenizer")),
+            }
+        };
         match value.get("type").and_then(Json::as_str) {
             Some("char") => Ok(Self::Char(CharTokenizer::from_vocab(vocab()?)?)),
-            Some("bpe") => Ok(Self::Bpe(BpeTokenizer::from_parts(vocab()?, merges()?)?)),
-            Some("byte_bpe") => Ok(Self::ByteBpe(ByteBpeTokenizer::from_merges(merges()?)?)),
+            Some("bpe") => Ok(Self::Bpe(BpeTokenizer::from_parts(vocab()?, merges()?)?.with_pretokenizer(pre()?))),
+            Some("byte_bpe") => Ok(Self::ByteBpe(ByteBpeTokenizer::from_merges(merges()?)?.with_pretokenizer(pre()?))),
             other => Err(bad(&format!("unknown tokenizer type {other:?}"))),
         }
     }

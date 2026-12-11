@@ -6,4 +6,4 @@ pub mod json;
 mod loader;
 
 pub use batch::{Batch, TokenDataset};
-pub use loader::{load_corpus, load_csv, load_jsonl, load_txt, parse_csv, parse_jsonl};
+pub use loader::{load_corpus, load_csv, load_documents, load_jsonl, load_txt, parse_csv, parse_jsonl};

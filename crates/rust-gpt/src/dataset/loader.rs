@@ -87,3 +87,24 @@ pub fn load_corpus(path: impl AsRef<Path>, key: &str) -> Result<String> {
         _ => Err(Error::Config(format!("unsupported corpus file {}", path.display()))),
     }
 }
+
+/// Loads separate documents by file extension: `.txt` split at blank lines (each part
+/// trimmed of surrounding newlines; empty parts are skipped), `.jsonl` records (`key` is
+/// the field) or `.csv` rows (`key` is the column).
+///
+/// # Errors
+/// [`Error::Config`] for an unsupported extension or a file without documents, plus the
+/// loaders' errors.
+pub fn load_documents(path: impl AsRef<Path>, key: &str) -> Result<Vec<String>> {
+    let path = path.as_ref();
+    let docs: Vec<String> = match path.extension().and_then(|e| e.to_str()) {
+        Some("txt") => load_txt(path)?.replace("\r\n", "\n").split("\n\n").map(|d| d.trim_matches('\n')).filter(|d| !d.is_empty()).map(str::to_string).collect(),
+        Some("jsonl") => load_jsonl(path, key)?.into_iter().filter(|d| !d.is_empty()).collect(),
+        Some("csv") => load_csv(path, key)?.into_iter().filter(|d| !d.is_empty()).collect(),
+        _ => return Err(Error::Config(format!("unsupported corpus file {}", path.display()))),
+    };
+    if docs.is_empty() {
+        return Err(Error::Config(format!("{}: no documents", path.display())));
+    }
+    Ok(docs)
+}

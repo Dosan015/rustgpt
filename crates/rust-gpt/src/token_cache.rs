@@ -6,7 +6,7 @@
 //!
 //! | File | Contents |
 //! |---|---|
-//! | `<text>-<kind>.json` | the tokenizer trained on the text (`kind`: `char`, `bpe-N`, `byte-bpe-N`) |
+//! | `<text>-<kind>.json` | the tokenizer trained on the text (`kind`: `char`, `bpe-N`, `byte-bpe-N`, with `-words` for [`Pretokenizer::Words`]) |
 //! | `<text>-<tokenizer>.tokens` | the text's token ids under that tokenizer |
 //!
 //! `.tokens` layout (little-endian): `RGTK`, `u32` version 1, `u64` text hash, `u64` text
@@ -22,7 +22,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::cli::{build_tokenizer, TokenizerKind};
-use crate::tokenizer::{encode_parallel, AnyTokenizer, Tokenizer};
+use crate::tokenizer::{encode_parallel, AnyTokenizer, Pretokenizer, Tokenizer};
 use crate::Result;
 
 const MAGIC: &[u8; 4] = b"RGTK";
@@ -116,16 +116,26 @@ pub fn text_hash(text: &str) -> u64 {
 fn kind_name(kind: TokenizerKind) -> String {
     match kind {
         TokenizerKind::Char => "char".into(),
-        TokenizerKind::Bpe(n) => format!("bpe-{n}"),
-        TokenizerKind::ByteBpe(n) => format!("byte-bpe-{n}"),
+        TokenizerKind::Bpe(n, pre) => format!("bpe-{n}{}", pre_suffix(pre)),
+        TokenizerKind::ByteBpe(n, pre) => format!("byte-bpe-{n}{}", pre_suffix(pre)),
+    }
+}
+
+/// `""` for the original pre-tokenizer, so existing cache entries keep their names.
+fn pre_suffix(pre: Pretokenizer) -> String {
+    match pre {
+        Pretokenizer::Space => String::new(),
+        p => format!("-{}", p.name()),
     }
 }
 
 fn same_kind(t: &AnyTokenizer, kind: TokenizerKind) -> bool {
-    matches!(
-        (t, kind),
-        (AnyTokenizer::Char(_), TokenizerKind::Char) | (AnyTokenizer::Bpe(_), TokenizerKind::Bpe(_)) | (AnyTokenizer::ByteBpe(_), TokenizerKind::ByteBpe(_))
-    )
+    match (t, kind) {
+        (AnyTokenizer::Char(_), TokenizerKind::Char) => true,
+        (AnyTokenizer::Bpe(t), TokenizerKind::Bpe(_, pre)) => t.pretokenizer() == pre,
+        (AnyTokenizer::ByteBpe(t), TokenizerKind::ByteBpe(_, pre)) => t.pretokenizer() == pre,
+        _ => false,
+    }
 }
 
 /// Writes `bytes` to `path` through a temporary file and a rename.

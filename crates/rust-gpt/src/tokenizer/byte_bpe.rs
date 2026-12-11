@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::bpe::{apply_merges, count_pieces, encode_pieces, learn_merges, TokenTable};
-use super::Tokenizer;
+use super::{Pretokenizer, Tokenizer};
 use crate::{Error, Result};
 
 /// Byte-level byte-pair encoding (as in GPT-2).
@@ -17,6 +17,7 @@ pub struct ByteBpeTokenizer {
     tokens: Vec<Vec<u8>>,
     merges: Vec<((usize, usize), usize)>,
     ranks: HashMap<(usize, usize), usize>,
+    pre: Pretokenizer,
 }
 
 #[derive(Default)]
@@ -58,21 +59,30 @@ impl TokenTable for ByteTable {
 
 impl ByteBpeTokenizer {
     /// Learns merges from `text` until there are `vocab_size` tokens (or no pair occurs
-    /// twice). Deterministic.
+    /// twice), with [`Pretokenizer::Space`]. Deterministic.
     ///
     /// # Errors
     /// [`Error::Config`] if `vocab_size < 256`.
     pub fn train(text: &str, vocab_size: usize) -> Result<Self> {
+        Self::train_with(text, vocab_size, Pretokenizer::Space)
+    }
+
+    /// [`ByteBpeTokenizer::train`] with the given pre-tokenizer.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `vocab_size < 256`.
+    pub fn train_with(text: &str, vocab_size: usize, pre: Pretokenizer) -> Result<Self> {
         if vocab_size < 256 {
             return Err(Error::Config(format!("byte-level BPE needs vocab_size >= 256, got {vocab_size}")));
         }
-        let words = count_pieces(text).into_iter().map(|(piece, n)| (byte_ids(piece), n)).collect();
+        let words = count_pieces(text, pre).into_iter().map(|(piece, n)| (byte_ids(piece), n)).collect();
         let mut table = ByteTable::with_bytes();
         let merges = learn_merges(words, &mut table, vocab_size);
-        Ok(Self::assemble(table.tokens, merges))
+        Ok(Self::assemble(table.tokens, merges).with_pretokenizer(pre))
     }
 
-    /// Rebuilds a tokenizer from its merge list (the 256 byte tokens are implicit).
+    /// Rebuilds a tokenizer from its merge list (the 256 byte tokens are implicit), with
+    /// [`Pretokenizer::Space`] (see [`ByteBpeTokenizer::with_pretokenizer`]).
     ///
     /// # Errors
     /// [`Error::Format`] if a merge refers to an unknown id or produces an id that is
@@ -92,7 +102,19 @@ impl ByteBpeTokenizer {
 
     fn assemble(tokens: Vec<Vec<u8>>, merges: Vec<((usize, usize), usize)>) -> Self {
         let ranks = merges.iter().enumerate().map(|(rank, &(pair, _))| (pair, rank)).collect();
-        Self { tokens, merges, ranks }
+        Self { tokens, merges, ranks, pre: Pretokenizer::Space }
+    }
+
+    /// The same merges with another pre-tokenizer (the one the merges were learned with,
+    /// when loading a saved tokenizer).
+    pub fn with_pretokenizer(mut self, pre: Pretokenizer) -> Self {
+        self.pre = pre;
+        self
+    }
+
+    /// The pre-tokenizer.
+    pub fn pretokenizer(&self) -> Pretokenizer {
+        self.pre
     }
 
     /// The learned merges, in order.
@@ -112,7 +134,7 @@ fn byte_ids(piece: &str) -> Vec<usize> {
 
 impl Tokenizer for ByteBpeTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<usize>> {
-        encode_pieces(text, |piece| Ok(apply_merges(byte_ids(piece), &self.ranks, &self.merges)))
+        encode_pieces(text, self.pre, |piece| Ok(apply_merges(byte_ids(piece), &self.ranks, &self.merges)))
     }
 
     /// Decodes to text; byte sequences that are not valid UTF-8 (e.g. a single token that

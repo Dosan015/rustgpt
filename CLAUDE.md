@@ -232,6 +232,11 @@ v0.1.0 deliberately had no arithmetic.
   windows) dense 3.691, dense at equal time (4850 steps) 3.632, MoE 8×top-2 + aux 0.01 3.616, **+ bias 0.001 (aux 0) 3.599**, unbalanced
   3.622 (collapses to max/mean ≈ 3.8). MoE ≈ 20% slower per step (245K vs 293K tokens/s). Recommend `--aux-loss 0 --expert-bias-rate 0.001`.
   One seed: only the bias vs dense gap is clearly above noise. Next: a shared expert (A3.5 step 3).
+- `rust-gpt` v0.13.0 (K1, SPEC §5f, 2026-12-11): `tokenizer::Pretokenizer` (`--pretokenizer space|words`; `vocab.json` gets
+  `"pretokenizer"` only for `words`, so old files and cache names are unchanged), `eval --text FILE` (held-out nats/char, chars/token;
+  `dataset::load_documents`), `scripts/kk_split.py` (sha256-of-title split: `data/kk/train-20m.txt`, `val.txt`), `scripts/tok_exp.sh`
+  (tiny Llama 4L D128 T128 B16, 600 steps, ≈ 20 min on the phone → `data/kk/exp/results.tsv`). Compare tokenizers only by `eval --text`
+  nats/char and with ≥ 2 seeds: at B8 the unigram plateau gave 0.25 seed noise; at B16 0.01–0.02. B16: space 1.601/1.610, words 1.603/1.580.
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models

@@ -2,4 +2,5 @@
 *.bin
 /data
 /models
+/prof
 __pycache__/

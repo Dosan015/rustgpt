@@ -1,12 +1,11 @@
 //! Tokenizer work on large texts spread over threads. Text is cut only where a new
-//! pre-tokenizer piece starts (whitespace after non-whitespace, see `bpe::pretokenize`),
-//! so every chunk holds whole pieces and the results equal the single-threaded ones for
+//! pre-tokenizer piece starts (whitespace after non-whitespace, a piece boundary for every
+//! [`Pretokenizer`]), so every chunk holds whole pieces and the results equal the single-threaded ones for
 //! any number of threads.
 
 use std::collections::{HashMap, HashSet};
 
-use super::bpe::pretokenize;
-use super::Tokenizer;
+use super::{Pretokenizer, Tokenizer};
 use crate::Result;
 
 /// Bytes of text per thread below which work stays on fewer threads.
@@ -65,10 +64,10 @@ pub(crate) fn map_chunks<'a, R: Send>(text: &'a str, parts: usize, f: impl Fn(&'
 }
 
 /// Distinct pieces with their counts, over `parts` threads.
-pub(crate) fn count_pieces_in(text: &str, parts: usize) -> HashMap<&str, usize> {
+pub(crate) fn count_pieces_in(text: &str, parts: usize, pre: Pretokenizer) -> HashMap<&str, usize> {
     let mut maps = map_chunks(text, parts, |chunk| {
         let mut counts: HashMap<&str, usize> = HashMap::new();
-        for piece in pretokenize(chunk) {
+        for piece in pre.split(chunk) {
             *counts.entry(piece).or_default() += 1;
         }
         counts
@@ -118,7 +117,7 @@ mod tests {
     use rust_math::Rng;
 
     fn text(seed: u64, n: usize) -> String {
-        let alphabet: Vec<char> = "ab cdeқәө \n\t  .,ё😀x".chars().collect();
+        let alphabet: Vec<char> = "ab cdeқәө \n\t  .,ё😀x1«-9\u{301}".chars().collect();
         let mut rng = Rng::new(seed);
         (0..n).map(|_| alphabet[rng.gen_range(alphabet.len()).unwrap()]).collect()
     }
@@ -127,13 +126,16 @@ mod tests {
     fn chunks_hold_whole_pieces() {
         for seed in 0..50 {
             let t = text(seed, 300 + seed as usize * 7);
-            let whole = pretokenize(&t);
-            for parts in [1, 2, 3, 7, 64, 1000] {
-                let chunks = split_at_pieces(&t, parts);
-                assert!(chunks.len() <= parts.max(1));
-                assert_eq!(chunks.concat(), t);
-                let joined: Vec<&str> = chunks.iter().flat_map(|c| pretokenize(c)).collect();
-                assert_eq!(joined, whole, "seed {seed}, {parts} parts");
+            for pre in [Pretokenizer::Space, Pretokenizer::Words] {
+                let whole = pre.split(&t);
+                assert_eq!(whole.concat(), t);
+                for parts in [1, 2, 3, 7, 64, 1000] {
+                    let chunks = split_at_pieces(&t, parts);
+                    assert!(chunks.len() <= parts.max(1));
+                    assert_eq!(chunks.concat(), t);
+                    let joined: Vec<&str> = chunks.iter().flat_map(|c| pre.split(c)).collect();
+                    assert_eq!(joined, whole, "{pre:?}, seed {seed}, {parts} parts");
+                }
             }
         }
         assert_eq!(split_at_pieces("", 4), [""]);
@@ -146,10 +148,14 @@ mod tests {
         let t = text(7, 20_000);
         let bpe = BpeTokenizer::train(&t, 80).unwrap();
         let byte = ByteBpeTokenizer::train(&t, 300).unwrap();
+        let words = ByteBpeTokenizer::train_with(&t, 300, Pretokenizer::Words).unwrap();
         let chars = CharTokenizer::from_text(&t);
-        let one = count_pieces_in(&t, 1);
+        let one = count_pieces_in(&t, 1, Pretokenizer::Space);
+        let one_words = count_pieces_in(&t, 1, Pretokenizer::Words);
         for parts in [2, 5, 16] {
-            assert_eq!(count_pieces_in(&t, parts), one);
+            assert_eq!(count_pieces_in(&t, parts, Pretokenizer::Space), one);
+            assert_eq!(count_pieces_in(&t, parts, Pretokenizer::Words), one_words);
+            assert_eq!(encode_in(&words, &t, parts).unwrap(), words.encode(&t).unwrap());
             assert_eq!(distinct_chars_in(&t, parts), distinct_chars_in(&t, 1));
             assert_eq!(encode_in(&bpe, &t, parts).unwrap(), bpe.encode(&t).unwrap());
             assert_eq!(encode_in(&byte, &t, parts).unwrap(), byte.encode(&t).unwrap());

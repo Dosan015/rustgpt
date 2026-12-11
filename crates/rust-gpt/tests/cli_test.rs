@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use rust_gpt::tokenizer::Pretokenizer;
 use rust_gpt::cli::{parse, parse_invocation, run, run_invocation, Command, TokenizerKind, TokenizerSource, USAGE};
 use rust_gpt::model::{Architecture, NormPosition};
 use rust_gpt::trainer::OptimizerKind;
@@ -29,9 +30,16 @@ fn parse_commands() {
     ))
     .unwrap() else { panic!() };
     assert_eq!((t.data, t.key, t.out), (PathBuf::from("c.jsonl"), "body".to_string(), PathBuf::from("m")));
-    assert_eq!(t.tokenizer, TokenizerKind::Bpe(100));
+    assert_eq!(t.tokenizer, TokenizerKind::Bpe(100, Pretokenizer::Space));
     let Command::Train(b) = parse(&args("train --data c.txt --tokenizer byte-bpe")).unwrap() else { panic!() };
-    assert_eq!(b.tokenizer, TokenizerKind::ByteBpe(512));
+    assert_eq!(b.tokenizer, TokenizerKind::ByteBpe(512, Pretokenizer::Space));
+    let Command::Train(w) = parse(&args("train --data c.txt --tokenizer byte-bpe --pretokenizer words")).unwrap() else { panic!() };
+    assert_eq!(w.tokenizer, TokenizerKind::ByteBpe(512, Pretokenizer::Words));
+    let Command::Tokenize(k) = parse(&args("tokenize --data c.txt --tokenizer bpe --vocab-size 90 --pretokenizer space --text a")).unwrap() else { panic!() };
+    assert!(matches!(k.source, TokenizerSource::Data { kind: TokenizerKind::Bpe(90, Pretokenizer::Space), .. }));
+    for bad in ["train --data c.txt --pretokenizer words", "train --data c.txt --tokenizer char --pretokenizer words", "train --data c.txt --tokenizer bpe --pretokenizer x"] {
+        assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
+    }
     assert_eq!((t.model.n_layer, t.model.n_head, t.model.n_embd, t.model.block_size), (3, 2, 16, 32));
     assert_eq!((t.model.norm, t.model.seed), (NormPosition::Post, 9));
     assert_eq!((t.train.steps, t.train.batch_size, t.train.grad_clip, t.train.seed), (10, 4, None, 9));
@@ -56,7 +64,9 @@ fn parse_commands() {
     let Command::Eval(e) = parse(&args("eval --model m --belebele b.jsonl --limit 5")).unwrap() else { panic!() };
     assert_eq!((e.model, e.belebele, e.sib200, e.limit), (PathBuf::from("m"), Some(PathBuf::from("b.jsonl")), None, Some(5)));
     let Command::Eval(e) = parse(&args("eval --model m --sib200 s.tsv")).unwrap() else { panic!() };
-    assert_eq!((e.belebele, e.sib200, e.limit), (None, Some(PathBuf::from("s.tsv")), None));
+    assert_eq!((e.belebele, e.sib200, e.limit, e.text), (None, Some(PathBuf::from("s.tsv")), None, None));
+    let Command::Eval(e) = parse(&args("eval --model m --text v.jsonl --key body")).unwrap() else { panic!() };
+    assert_eq!((e.text, e.key.as_str()), (Some(PathBuf::from("v.jsonl")), "body"));
     for bad in ["eval --model m", "eval --belebele b", "eval --model m --sib200 s --limit 0", "eval --model m --sib200 s --steps 3"] {
         assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
     }
@@ -166,6 +176,22 @@ fn train_generate_tokenize_end_to_end() {
     let report = output(parse(&args(&format!("eval --model {} --belebele {} --sib200 {}", eval_model.display(), bb.display(), sib.display()))).unwrap());
     assert!(report.contains("Belebele passages (FLORES): 1 texts, 3 chars") && report.contains("Belebele: 1 items"), "{report}");
     assert!(report.contains("SIB-200: 2 items, chance 14.3%") && report.contains("per char"), "{report}");
+    // held-out documents: a .txt file is split at blank lines
+    let held = dir.join("held.txt");
+    std::fs::write(&held, "\nabc def\n\n\n\ngh\n").unwrap();
+    let report = output(parse(&args(&format!("eval --model {} --text {}", eval_model.display(), held.display()))).unwrap());
+    assert!(report.contains(": 2 texts, 9 chars, 9 tokens: ") && report.contains("1.000 chars/token"), "{report}");
+    std::fs::write(&held, "\n\n").unwrap();
+    assert!(matches!(run(parse(&args(&format!("eval --model {} --text {}", eval_model.display(), held.display()))).unwrap(), &mut Vec::new()), Err(Error::Config(_))));
+    // a words pre-tokenizer is kept in the saved model
+    let words_model = dir.join("words-model");
+    output(parse(&args(&format!(
+        "train --data {} --out {} --tokenizer byte-bpe --vocab-size 260 --pretokenizer words --steps 1 --batch 1 --block 8 --layers 1 --heads 2 --embd 16 --cache off",
+        long.display(),
+        words_model.display()
+    )))
+    .unwrap());
+    assert!(std::fs::read_to_string(words_model.join("vocab.json")).unwrap().contains(r#""pretokenizer":"words""#));
 
     // a Llama model learns the pattern too; config.json keeps the architecture
     let llama = dir.join("llama");
