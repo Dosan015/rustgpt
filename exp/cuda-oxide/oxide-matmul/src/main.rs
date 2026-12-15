@@ -7,6 +7,9 @@
 //!   shared memory and the block reuses it 16 times.
 //! * `blocked`: register blocking, 128 × 128 tiles of C per 256-thread block, 8 × 8
 //!   outputs per thread, 8-deep shared-memory steps.
+//! * `blocked2`: `blocked` plus double buffering and 128-bit shared-memory reads, the
+//!   algorithm of rustgpt's CUDA C `gemm.cu`; `blocked2-lb` is the same kernel with
+//!   `#[launch_bounds(256, 2)]` (≤ 128 registers, two blocks per SM).
 //!
 //! ```sh
 //! cargo oxide run -- check                 # compare with a CPU f64 product
@@ -16,7 +19,7 @@
 //! ```
 
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig, Stream};
-use cuda_device::{DisjointSlice, SharedArray, kernel, thread};
+use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, thread, vector::F32x4};
 use cuda_host::cuda_module;
 use std::sync::Arc;
 use std::time::Instant;
@@ -214,6 +217,240 @@ mod kernels {
             i += 1;
         }
     }
+    /// The register-blocked kernel with the two remaining features of rustgpt's CUDA C
+    /// `gemm.cu`: double buffering (the next K-step's tiles are loaded from global memory
+    /// into registers while the current step multiplies; one barrier per step) and 128-bit
+    /// shared-memory reads (the tiles are arrays of 16-byte aligned `F32x4`). A thread owns
+    /// rows `tr·4 + i` and `64 + tr·4 + i` and columns `tc·4 + j` and `64 + tc·4 + j`
+    /// (i, j < 4) of the block's 128 × 128 tile, as in `gemm.cu`. Same launch as
+    /// `matmul_blocked`: 256 × 1 × 1 threads, `ceil(n / 128) × ceil(m / 128)` blocks.
+    #[kernel]
+    pub fn matmul_blocked2(m: u32, n: u32, k: u32, a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
+        // [buffer][kk][row or column], as F32x4 quads: 2 · 8 · 128 / 4 = 512 quads (8 KiB) each
+        static mut AS: SharedArray<F32x4, { 2 * BK * BM / 4 }> = SharedArray::UNINIT;
+        static mut BS: SharedArray<F32x4, { 2 * BK * BN / 4 }> = SharedArray::UNINIT;
+
+        let (m, n, k) = (m as usize, n as usize, k as usize);
+        let tid = thread::threadIdx_x() as usize;
+        let (tr, tc) = (tid / 16, tid % 16);
+        let row0 = thread::blockIdx_y() as usize * BM;
+        let col0 = thread::blockIdx_x() as usize * BN;
+        // SAFETY: AS and BS are this kernel's block-shared arrays, obtained with `&raw mut`
+        // as `as_raw_mut_ptr` requires; the accesses below stay disjoint between barriers.
+        let (qa, qb) = unsafe { (SharedArray::as_raw_mut_ptr(&raw mut AS), SharedArray::as_raw_mut_ptr(&raw mut BS)) };
+        // float views of the same storage for the scalar stores
+        let (fa, fb) = (qa as *mut f32, qb as *mut f32);
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+
+        let mut ra = [0.0f32; 4];
+        let mut rb = [0.0f32; 4];
+        let mut acc = [0.0f32; 64];
+        let mut buf = 0usize;
+
+        // prologue: tiles of step 0 into buffer 0
+        if k > 0 {
+            load_tiles((m, n, k), row0, col0, 0, tid, pa, pb, &mut ra, &mut rb);
+            store_tiles(fa, fb, 0, tid, &ra, &rb);
+        }
+        thread::sync_threads();
+        let mut k0 = 0usize;
+        while k0 < k {
+            let more = k0 + BK < k;
+            if more {
+                // global loads of the next step, in flight during the products below
+                load_tiles((m, n, k), row0, col0, k0 + BK, tid, pa, pb, &mut ra, &mut rb);
+            }
+            let base = buf * BK * BM / 4;
+            let mut kk = 0usize;
+            #[unroll]
+            while kk < BK {
+                let q = base + kk * BM / 4;
+                // SAFETY: buf < 2, kk < 8, tr, tc < 16 ⇒ quad index < 2·8·32 = 512 (the array
+                // size). Buffer `buf` was written before the latest barrier and is written
+                // again only after the next one, so these reads race with nothing.
+                let (a0, a1, b0, b1) = unsafe { (*qa.add(q + tr), *qa.add(q + 16 + tr), *qb.add(q + tc), *qb.add(q + 16 + tc)) };
+                let av = [a0.0[0], a0.0[1], a0.0[2], a0.0[3], a1.0[0], a1.0[1], a1.0[2], a1.0[3]];
+                let bv = [b0.0[0], b0.0[1], b0.0[2], b0.0[3], b1.0[0], b1.0[1], b1.0[2], b1.0[3]];
+                let mut i = 0usize;
+                #[unroll]
+                while i < 8 {
+                    let mut j = 0usize;
+                    #[unroll]
+                    while j < 8 {
+                        acc[i * 8 + j] += av[i] * bv[j];
+                        j += 1;
+                    }
+                    i += 1;
+                }
+                kk += 1;
+            }
+            if more {
+                // Buffer buf ^ 1 was last read in the previous step, which every thread
+                // finished before the barrier that ended it.
+                store_tiles(fa, fb, buf ^ 1, tid, &ra, &rb);
+                thread::sync_threads();
+                buf ^= 1;
+            }
+            k0 += BK;
+        }
+
+        let mut i = 0usize;
+        #[unroll]
+        while i < 8 {
+            let row = row0 + if i < 4 { tr * 4 + i } else { 64 + tr * 4 + i - 4 };
+            let mut j = 0usize;
+            #[unroll]
+            while j < 8 {
+                let col = col0 + if j < 4 { tc * 4 + j } else { 64 + tc * 4 + j - 4 };
+                if row < m && col < n {
+                    // SAFETY: row < m, col < n and the host checks c.len() == m·n, so the index
+                    // is in bounds. Blocks own disjoint 128 × 128 tiles; inside a block the row
+                    // sets {tr·4 + i, 64 + tr·4 + i} and column sets {tc·4 + j, 64 + tc·4 + j}
+                    // are disjoint for different tr (tc), and (tr, tc) is unique per thread,
+                    // so each (row, col) is written by exactly one thread.
+                    unsafe { *c.get_unchecked_mut(row * n + col) = acc[i * 8 + j] };
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    /// `matmul_blocked2` with `#[launch_bounds(256, 2)]`: ptxas must fit two 256-thread blocks
+    /// per SM, i.e. ≤ 128 registers (without it the kernel uses 163, so one block per SM).
+    /// The body is a verbatim copy, because `#[unroll]` works only inside a `#[kernel]`.
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    pub fn matmul_blocked2_lb(m: u32, n: u32, k: u32, a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
+        // [buffer][kk][row or column], as F32x4 quads: 2 · 8 · 128 / 4 = 512 quads (8 KiB) each
+        static mut AS: SharedArray<F32x4, { 2 * BK * BM / 4 }> = SharedArray::UNINIT;
+        static mut BS: SharedArray<F32x4, { 2 * BK * BN / 4 }> = SharedArray::UNINIT;
+
+        let (m, n, k) = (m as usize, n as usize, k as usize);
+        let tid = thread::threadIdx_x() as usize;
+        let (tr, tc) = (tid / 16, tid % 16);
+        let row0 = thread::blockIdx_y() as usize * BM;
+        let col0 = thread::blockIdx_x() as usize * BN;
+        // SAFETY: AS and BS are this kernel's block-shared arrays, obtained with `&raw mut`
+        // as `as_raw_mut_ptr` requires; the accesses below stay disjoint between barriers.
+        let (qa, qb) = unsafe { (SharedArray::as_raw_mut_ptr(&raw mut AS), SharedArray::as_raw_mut_ptr(&raw mut BS)) };
+        // float views of the same storage for the scalar stores
+        let (fa, fb) = (qa as *mut f32, qb as *mut f32);
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+
+        let mut ra = [0.0f32; 4];
+        let mut rb = [0.0f32; 4];
+        let mut acc = [0.0f32; 64];
+        let mut buf = 0usize;
+
+        // prologue: tiles of step 0 into buffer 0
+        if k > 0 {
+            load_tiles((m, n, k), row0, col0, 0, tid, pa, pb, &mut ra, &mut rb);
+            store_tiles(fa, fb, 0, tid, &ra, &rb);
+        }
+        thread::sync_threads();
+        let mut k0 = 0usize;
+        while k0 < k {
+            let more = k0 + BK < k;
+            if more {
+                // global loads of the next step, in flight during the products below
+                load_tiles((m, n, k), row0, col0, k0 + BK, tid, pa, pb, &mut ra, &mut rb);
+            }
+            let base = buf * BK * BM / 4;
+            let mut kk = 0usize;
+            #[unroll]
+            while kk < BK {
+                let q = base + kk * BM / 4;
+                // SAFETY: buf < 2, kk < 8, tr, tc < 16 ⇒ quad index < 2·8·32 = 512 (the array
+                // size). Buffer `buf` was written before the latest barrier and is written
+                // again only after the next one, so these reads race with nothing.
+                let (a0, a1, b0, b1) = unsafe { (*qa.add(q + tr), *qa.add(q + 16 + tr), *qb.add(q + tc), *qb.add(q + 16 + tc)) };
+                let av = [a0.0[0], a0.0[1], a0.0[2], a0.0[3], a1.0[0], a1.0[1], a1.0[2], a1.0[3]];
+                let bv = [b0.0[0], b0.0[1], b0.0[2], b0.0[3], b1.0[0], b1.0[1], b1.0[2], b1.0[3]];
+                let mut i = 0usize;
+                #[unroll]
+                while i < 8 {
+                    let mut j = 0usize;
+                    #[unroll]
+                    while j < 8 {
+                        acc[i * 8 + j] += av[i] * bv[j];
+                        j += 1;
+                    }
+                    i += 1;
+                }
+                kk += 1;
+            }
+            if more {
+                // Buffer buf ^ 1 was last read in the previous step, which every thread
+                // finished before the barrier that ended it.
+                store_tiles(fa, fb, buf ^ 1, tid, &ra, &rb);
+                thread::sync_threads();
+                buf ^= 1;
+            }
+            k0 += BK;
+        }
+
+        let mut i = 0usize;
+        #[unroll]
+        while i < 8 {
+            let row = row0 + if i < 4 { tr * 4 + i } else { 64 + tr * 4 + i - 4 };
+            let mut j = 0usize;
+            #[unroll]
+            while j < 8 {
+                let col = col0 + if j < 4 { tc * 4 + j } else { 64 + tc * 4 + j - 4 };
+                if row < m && col < n {
+                    // SAFETY: row < m, col < n and the host checks c.len() == m·n, so the index
+                    // is in bounds. Blocks own disjoint 128 × 128 tiles; inside a block the row
+                    // sets {tr·4 + i, 64 + tr·4 + i} and column sets {tc·4 + j, 64 + tc·4 + j}
+                    // are disjoint for different tr (tc), and (tr, tc) is unique per thread,
+                    // so each (row, col) is written by exactly one thread.
+                    unsafe { *c.get_unchecked_mut(row * n + col) = acc[i * 8 + j] };
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    /// Loads this thread's 4 elements of A's `128 × 8` and B's `8 × 128` slices at step `k0`
+    /// (zero outside the matrices) into registers, as `gemm.cu`'s `load`.
+    #[inline(always)]
+    fn load_tiles((m, n, k): (usize, usize, usize), row0: usize, col0: usize, k0: usize, tid: usize, pa: *const f32, pb: *const f32, ra: &mut [f32; 4], rb: &mut [f32; 4]) {
+        let mut l = 0usize;
+        // (#[unroll] works only inside #[kernel]; LLVM unrolls these 4 trips itself)
+        while l < 4 {
+            let idx = tid + 256 * l;
+            let (ga, gk) = (row0 + idx / BK, k0 + idx % BK);
+            let (gb, gc) = (k0 + idx / BN, col0 + idx % BN);
+            // SAFETY: the host checks a.len() ≥ m·k and b.len() ≥ k·n, so the guarded reads
+            // are in bounds (ga < m, gk < k ⇒ ga·k + gk < m·k; likewise for B).
+            unsafe {
+                ra[l] = if ga < m && gk < k { *pa.add(ga * k + gk) } else { 0.0 };
+                rb[l] = if gb < k && gc < n { *pb.add(gb * n + gc) } else { 0.0 };
+            }
+            l += 1;
+        }
+    }
+
+    /// Writes this thread's registers into shared buffer `buf` (A transposed: `[kk][row]`).
+    #[inline(always)]
+    fn store_tiles(fa: *mut f32, fb: *mut f32, buf: usize, tid: usize, ra: &[f32; 4], rb: &[f32; 4]) {
+        let base = buf * BK * BM;
+        let mut l = 0usize;
+        // (#[unroll] works only inside #[kernel]; LLVM unrolls these 4 trips itself)
+        while l < 4 {
+            let idx = tid + 256 * l;
+            // SAFETY: fa/fb view the 2·8·128-float shared arrays; buf < 2 and idx < 1024 (256
+            // threads, l < 4), so (idx % 8)·128 + idx / 8 and (idx / 128)·128 + idx % 128 are
+            // < 1024 and base + that < 2048. idx is unique per (tid, l), so each slot has one
+            // writer, and no thread reads buffer `buf` until the barrier after this store.
+            unsafe {
+                *fa.add(base + (idx % BK) * BM + idx / BK) = ra[l];
+                *fb.add(base + (idx / BN) * BN + idx % BN) = rb[l];
+            }
+            l += 1;
+        }
+    }
 }
 
 /// The kernels of this crate.
@@ -222,9 +459,11 @@ enum Kind {
     Naive,
     Tiled,
     Blocked,
+    Blocked2,
+    Blocked2Lb,
 }
 
-const KINDS: [Kind; 3] = [Kind::Naive, Kind::Tiled, Kind::Blocked];
+const KINDS: [Kind; 5] = [Kind::Naive, Kind::Tiled, Kind::Blocked, Kind::Blocked2, Kind::Blocked2Lb];
 
 impl Kind {
     fn name(self) -> &'static str {
@@ -232,6 +471,8 @@ impl Kind {
             Kind::Naive => "oxide-naive",
             Kind::Tiled => "oxide-tiled",
             Kind::Blocked => "oxide-blocked",
+            Kind::Blocked2 => "oxide-blocked2",
+            Kind::Blocked2Lb => "oxide-blocked2-lb",
         }
     }
 }
@@ -268,6 +509,17 @@ fn launch(module: &Module, stream: &Arc<Stream>, kind: Kind, (m, n, k): (usize, 
             // hold m·k, k·n and m·n elements (asserted above), which the kernel's unchecked
             // reads and writes rely on. Static shared memory only (8 KiB).
             unsafe { module.matmul_blocked(stream.as_ref(), cfg, m32, n32, k32, a, b, c) }?
+        }
+        Kind::Blocked2 => {
+            let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(BN as u32), (m as u32).div_ceil(BM as u32), 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // SAFETY: as for Blocked (same launch shape and buffer sizes); static shared
+            // memory only (16 KiB).
+            unsafe { module.matmul_blocked2(stream.as_ref(), cfg, m32, n32, k32, a, b, c) }?
+        }
+        Kind::Blocked2Lb => {
+            let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(BN as u32), (m as u32).div_ceil(BM as u32), 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // SAFETY: as for Blocked2 (same kernel body); 256 threads respect launch_bounds(256).
+            unsafe { module.matmul_blocked2_lb(stream.as_ref(), cfg, m32, n32, k32, a, b, c) }?
         }
     }
     Ok(())
@@ -429,7 +681,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let sizes: Vec<usize> = if args.len() > 1 { args[1..].iter().map(|s| s.parse()).collect::<Result<_, _>>()? } else { vec![256, 512, 1024, 2048, 4096, 8192] };
             bench(&sizes)?;
         }
-        Some(other) => return Err(format!("unknown command {other:?} (check | bench [N ...])").into()),
+        Some("dump") if args.len() == 4 => {
+            // dump N KIND FILE: C = A·B for the bench's N × N inputs, raw little-endian f32
+            let n: usize = args[1].parse()?;
+            let kind = KINDS.into_iter().find(|k| k.name() == args[2]).ok_or("unknown kernel name")?;
+            let ctx = CudaContext::new(0)?;
+            let stream = ctx.default_stream();
+            let module = load(&ctx)?;
+            let mut seed = n as u64;
+            let (a, b) = (random(n * n, &mut seed), random(n * n, &mut seed));
+            let (a_dev, b_dev) = (DeviceBuffer::from_host(&stream, &a)?, DeviceBuffer::from_host(&stream, &b)?);
+            let mut c_dev = DeviceBuffer::<f32>::zeroed(&stream, n * n)?;
+            launch(&module, &stream, kind, (n, n, n), &a_dev, &b_dev, &mut c_dev)?;
+            let c = c_dev.to_host_vec(&stream)?;
+            std::fs::write(&args[3], c.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        }
+        Some(other) => return Err(format!("unknown command {other:?} (check | bench [N ...] | dump N KERNEL FILE)").into()),
     }
     Ok(())
 }

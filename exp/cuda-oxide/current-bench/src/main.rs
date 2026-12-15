@@ -53,7 +53,22 @@ fn check(dev: &Device, ops: &Ops, n: usize) -> Res<f64> {
 }
 
 fn main() -> Res<()> {
-    let args: Vec<usize> = std::env::args().skip(1).map(|s| s.parse()).collect::<Result<_, _>>()?;
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("dump") && raw.len() == 3 {
+        // dump N FILE: C = A·B for the bench's N × N inputs, raw little-endian f32
+        let n: usize = raw[1].parse()?;
+        let dev = Device::new(0)?;
+        let ops = Ops::new(&dev)?;
+        let mut seed = n as u64;
+        let (a, b) = (random(n * n, &mut seed), random(n * n, &mut seed));
+        let mut c = dev.alloc::<f32>(n * n)?;
+        let g = Gemm::new(n, n, n);
+        eprintln!("split_k = {}", ops.gemm_splits(&g));
+        ops.gemm(&g, &dev.upload(&a)?, &dev.upload(&b)?, &mut c)?;
+        std::fs::write(&raw[2], c.download()?.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        return Ok(());
+    }
+    let args: Vec<usize> = raw.iter().map(|s| s.parse()).collect::<Result<_, _>>()?;
     let sizes = if args.is_empty() { vec![256, 512, 1024, 2048, 4096, 8192] } else { args };
     let dev = Device::new(0)?;
     let ops = Ops::new(&dev)?;
