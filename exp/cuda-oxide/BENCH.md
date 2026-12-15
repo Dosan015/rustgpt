@@ -25,6 +25,7 @@ rustgpt-тің қазіргі GPU kernel-імен және cuBLAS-пен сал�
 | `current-f32` | rustgpt-тің қазіргі f32 GEMM-і: NVRTC-мен компиляцияланған CUDA C, 128×128 блок тайлы, BK 8, 256 thread (бір thread-ке 64 шығыс), K ≥ 512 болса split-K (`Ops::gemm_splits`) | `current-bench/` |
 | `oxide-naive` | Rust, бір thread — C-ның бір элементі, A мен B тікелей global memory-ден | `oxide-matmul/src/main.rs` |
 | `oxide-tiled` | Rust, 16×16 блок, A мен B-нің 16×16 тайлдары shared memory-де (2 KiB), бір thread — бір шығыс | `oxide-matmul/src/main.rs` |
+| `oxide-blocked` | Rust, register blocking (2-кезең): 128×128 блок тайлы, BK 8, 256 thread, бір thread-ке 8×8 шығыс регистрде; ішкі цикл `#[unroll]`, shared/global оқу мен C-ға жазу `unsafe` (SAFETY түсіндірмесімен), bounds check жоқ | `oxide-matmul/src/main.rs` |
 | `cublas-sgemm` | эталон: `cublasSgemm`, `CUBLAS_DEFAULT_MATH` (TF32 жоқ), бөлек C++ программа | `cublas-bench/sgemm_bench.cu` |
 | `unchecked-*` | қосымша: сол oxide kernel-дері `cargo oxide build --unchecked-indexing`-пен (slice bounds check жоқ) | `bench.sh`, `UNCHECKED=1` |
 
@@ -37,11 +38,11 @@ synchronize-дан кейін алынды, медианасы көрсетіл�
 CPU↔GPU көшіру kernel уақытына кірмейді, ол бөлек өлшенді. GFLOPS = 2·N³ / уақыт / 1e9.
 
 Қайта іске қосу: `bash exp/cuda-oxide/setup-oxide.sh`, содан кейін
-`UNCHECKED=1 OUT=results/run3 bash exp/cuda-oxide/bench.sh`.
+`UNCHECKED=1 OUT=results/run5 bash exp/cuda-oxide/bench.sh`.
 
 ## Дұрыстығы (benchmark-тан бұрын)
 
-CPU-дағы f64 көбейтіндімен салыстырдық (`oxide-matmul check`, сондай-ақ `cargo oxide test`).
+CPU-дағы f64 көбейтіндімен салыстырдық (`oxide-matmul check`, сондай-ақ `cargo oxide test -- --release`).
 Шек: салыстырмалы қателік < 1e-4. Екі өлшем қолданылды: Frobenius ‖Δ‖/‖C‖ және max|Δ| / max|C|.
 Шығыс буфері алдын ала NaN-мен толтырылды, сондықтан kernel бір элементті өткізіп жіберсе, тест құлайды.
 
@@ -52,7 +53,14 @@ CPU-дағы f64 көбейтіндімен салыстырдық (`oxide-matmu
 | 512×512 · 512×512 | 4.05e-7 / 9.42e-7 | 4.05e-7 / 9.42e-7 |
 | 128×256 · 256×64 | 2.85e-7 / 5.25e-7 | 2.85e-7 / 5.25e-7 |
 
-Бәрі өтті. N = 512-де Frobenius қателігі: `current-f32` 2.89e-7, cuBLAS 2.07e-7.
+Бәрі өтті. 2-кезеңде `oxide-blocked` та осы төрт өлшемде дәл сондай қателік берді (k бойынша
+қосу реті бірдей). Тайлға (16, 128) де, BK-ға (8) де бөлінбейтін тағы бір өлшем қосылды:
+100×37 · 37×130, онда үш kernel-дің қателігі 1.08e-7 / 1.95e-7 (`results/run3/check.tsv`).
+`cargo oxide test` debug профилінде компиляция кезінде құлайды: cuda-oxide
+`DisjointSlice::get_unchecked_mut` ішіндегі `debug_assert!(idx < self.len)`-ты аудара алмайды
+(`MirFieldAddrOp pointer must point to a struct … got: mir.disjoint_slice`). Бұл cuda-oxide-тың
+ақауы сияқты, бірақ бөлек тексерілген жоқ. Release профилінде тест өтеді.
+N = 512-де Frobenius қателігі: `current-f32` 2.89e-7, cuBLAS 2.07e-7.
 `--unchecked-indexing` нұсқасы да тексерілді (PASSED).
 
 ## Нәтиже: kernel уақыты (run1, медиана)
@@ -103,7 +111,28 @@ run1-де 2310 MHz). Clock-ты бекіткен жоқпыз. Әр конфиг
 naive — 23 регистр. Драйвер PTX-ті өзі JIT етеді, сондықтан нақты сандар сәл басқа болуы мүмкін:
 олар **өлшенген жоқ**. Nsight профилі де жасалған жоқ: nsys/ncu орнатылмаған.
 
+## 2-кезең: register-blocked kernel (run3, run4)
+
+Төрт программа қайта бір рет қатар жүргізілді (`results/run3`, `results/run4`), 20 қайталау,
+медиана. Төменде run3 берілген. run4 одан ≤ 2.4% ауытқыды, тек cuBLAS 4096 (+5.9%, 3.03 мс)
+мен oxide-tiled 8192 (+17%) ерекшеленді. oxide-blocked-тың өзі ≤ 0.9% ауытқыды.
+
+| N | oxide-blocked, мс / GFLOPS | cuBLAS-тың %-ы | current-f32-нің %-ы | tiled-тен неше есе жылдам | current-f32, мс |
+|---|---|---|---|---|---|
+| 256 | 0.0494 / 679 | 24.3% | 85% | 0.28× (баяу) | 0.0421 |
+| 512 | 0.0934 / 2 875 | 20.6% | 49% | 0.56× (баяу) | 0.0458 |
+| 1024 | 0.1787 / 12 020 | 41.9% | 51% | 1.74× | 0.0920 |
+| 2048 | 0.6317 / 27 198 | 58.7% | 85% | 4.13× | 0.5372 |
+| 4096 | 5.043 / 27 253 | 56.7% | 80% | 3.94× | 4.057 |
+| 8192 | 41.67 / 26 384 | 63.5% | 88% | 5.36× | 36.76 |
+
+`ptxas -v` (13.5, `sm_89`): 126 регистр, 0 spill, 8192 B smem. PTX-те local memory жоқ.
+Негізгі цикл толық unroll болды: бір K-қадамда 512 `fma`, 128 `ld.shared` (32-биттік),
+`trap` (bounds check) жоқ.
+
 ## Қорытынды
+
+### 1-кезең: naive мен tiled
 
 **Tiled қазіргі kernel-ден жылдам ба?** Тек N = 256-да: 0.0134 мс пен 0.0424 мс, 3.2 есе жылдам.
 N = 512-де current 1.13 есе озады. N = 1024-те 3.4 есе, 2048–4096-да 4.9 есе, 8192-де 6.5 есе озады.
@@ -125,17 +154,36 @@ N = 512-де current 1.13 есе озады. N = 1024-те 3.4 есе, 2048–40
   жазылғанда қанша беретіні **өлшенген жоқ**. Сондықтан «Rust PTX-і C-дан баяу ма» деген
   сұраққа бұл тәжірибе жауап бермейді.
 
-**Келесі жақсарту (маңыздылық ретімен):**
-1. Register blocking. Блок тайлын 64×64 немесе 128×128-ге үлкейтіп, бір thread-ке 4×4–8×8
-   шығыс беру керек (қазіргі CUDA C kernel-дегідей). Әр жүктелген мән регистрде бірнеше рет
-   қолданылады. Ең үлкен ұтыс осыдан күтіледі.
-2. Ішкі циклды толық unroll ету. cuda-oxide-та unroll құралдары бар (`unroll_smoke` мысалы).
-   Hot loop-тағы bounds check-ті `get_unchecked` пен SAFETY түсіндірмесі арқылы алып тастау керек.
-3. Global жүктеулерді векторлау (`float4`) және A тайлын shared memory-де транспонирлеп сақтау,
-   bank conflict-тен құтылу үшін.
-4. `cp.async` арқылы double buffering. cuda-oxide-та `cp_async_*` мысалдары бар.
-5. Кіші N үшін қазіргі backend-те кішірек тайл немесе K < 512-де де split-K. Бұл бөлек жұмыс.
-   rust-cuda-ға бұл тәжірибеде тиіскен жоқпыз.
+1-кезеңде ұсынылған келесі қадам — register blocking, ішкі циклды толық unroll ету және
+hot loop-тан bounds check-ті алып тастау. Бұлар 2-кезеңде жасалды.
 
-**Өлшенбегендер:** launch пен synchronize шығыны бөлек; pinned memory көшіру; бекітілген clock;
-Nsight профилі; драйвер JIT-тен кейінгі регистр саны; осы алгоритмнің CUDA C нұсқасы; TF32 немесе bf16.
+### 2-кезең: register-blocked
+
+**Жылдамырақ па?** Ірі матрицаларда иә. N ≥ 2048-де tiled-тен 3.9–5.4 есе жылдам:
+26.4–27.3 TFLOP/s. Бұл қазіргі CUDA C kernel-дің 80–88%-ы және cuBLAS-тың 57–64%-ы.
+N ≤ 512-де tiled-тен де баяу. 128×128 тайл 256-да 4 блок, 512-де 16 блок қана береді, ал
+GPU-да 142 SM бар. Қазіргі kernel де N = 256-да дәл осы себептен баяу.
+
+**Қазіргі kernel-мен айырма неден.** Тайл, BK, thread саны және 8×8 шығыс екеуінде бірдей.
+Қазіргі kernel-де мыналар бар, ал Rust нұсқасында жоқ:
+- double buffering: келесі тайлды global memory-ден регистрге алдын ала жүктейді, әр
+  K-қадамда бір barrier, менде екеу;
+- shared memory-ден `float4` оқу: әр k-ға 4 оқу, менде 16 скаляр оқу;
+- split-K: N = 512 мен 1024-те 2 және 4 бөлік. 1024-тегі 2 есе айырманың басым бөлігі осыдан
+  болуы ықтимал: менің 64 блогым 142 SM-ді толтырмайды. Бұл профильмен тексерілген жоқ.
+
+Сондықтан қалған 12–20%-ды cuda-oxide-тың кодогенерациясына жатқызуға әлі болмайды. Дәл сол
+алгоритм Rust-та жазылмайынша, «Rust PTX-і CUDA C-дан баяу ма» деген сұрақ ашық қалады.
+
+**Келесі жақсарту (маңыздылық ретімен):**
+1. Қазіргі kernel-дің екі артықшылығын Rust-қа көшіру: регистр арқылы double buffering және
+   shared memory-ден 128-биттік (`float4`) оқу. Сонда екі kernel-дің алгоритмі бірдей болады
+   да, тікелей «Rust пен CUDA C» салыстыруын алуға болады.
+2. Кіші N үшін split-K немесе кіші тайл (64×64).
+3. Global memory-ден `float4` жүктеу және `cp.async` (cuda-oxide-та `cp_async_*` мысалдары бар).
+4. Rust kernel-ді rustgpt-ке қосу (`rust-cuda`-ның NVRTC жолын ауыстыру) — бұл бөлек шешім.
+   Бұл тәжірибеде `rust-cuda` өзгерген жоқ.
+
+**Өлшенбегендер (екі кезеңде де):** launch пен synchronize шығыны бөлек; pinned memory көшіру; бекітілген clock;
+Nsight профилі; драйвер JIT-тен кейінгі регистр саны; tiled алгоритмінің CUDA C нұсқасы; TF32 немесе bf16;
+register-blocked kernel-дің double buffering мен `float4` қосылған Rust нұсқасы.
