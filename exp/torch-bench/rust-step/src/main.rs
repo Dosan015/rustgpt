@@ -112,6 +112,56 @@ fn main() -> Result<()> {
                 total as f64 / 1e9
             );
         }
+        Some("train") => {
+            // rust-step train DATA f32|bf16: the 1000-step quality run (same weights as dump,
+            // DATA/steps.u32 windows in order, warm-up 100 + cosine 6e-4 → 6e-5), loss every
+            // 100 steps and the validation loss over DATA/val.u32 at the end
+            let dir = std::path::PathBuf::from(&args[1]);
+            let bf16 = args.get(2).map(String::as_str) == Some("bf16");
+            let read = |name: &str| -> Vec<usize> {
+                std::fs::read(dir.join(name)).expect("data").chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as usize).collect()
+            };
+            let (steps_data, val) = (read("steps.u32"), read("val.u32"));
+            let split = |w: &[usize]| -> (Vec<usize>, Vec<usize>) {
+                let (mut i, mut t) = (Vec::new(), Vec::new());
+                for row in w.chunks_exact(T + 1) {
+                    i.extend_from_slice(&row[..T]);
+                    t.extend_from_slice(&row[1..]);
+                }
+                (i, t)
+            };
+            let steps = steps_data.len() / (B * (T + 1));
+            gpu.set_bf16(bf16)?;
+            let mut opt = GpuAdamW::new(&gpu)?;
+            gpu.zero_grad()?;
+            gpu.set_training(true);
+            let mut window = 0.0;
+            for s in 0..steps {
+                let lr = if s < 100 { 6e-4 * (s + 1) as f64 / 100.0 } else { 6e-5 + 0.5 * (6e-4 - 6e-5) * (1.0 + (std::f64::consts::PI * (s - 100) as f64 / (steps - 100) as f64).cos()) };
+                let (i, t) = split(&steps_data[s * B * (T + 1)..(s + 1) * B * (T + 1)]);
+                let loss = gpu.forward_backward(&i, &t, B, 1.0, s as u64)?;
+                let n = gpu.gradient_norm()?;
+                if n > 1.0 {
+                    gpu.scale_gradients((1.0 / (n + 1e-12)) as f32)?;
+                }
+                opt.step(&mut gpu, lr as f32, 0.01)?;
+                gpu.zero_grad()?;
+                window += loss;
+                if (s + 1) % 100 == 0 {
+                    println!("STEP {} loss {loss:.4} mean100 {:.4}", s + 1, window / 100.0);
+                    window = 0.0;
+                }
+            }
+            gpu.set_training(false);
+            let (mut sum, mut count) = (0.0, 0);
+            for w in val.chunks_exact(B * (T + 1)) {
+                let (i, t) = split(w);
+                sum += gpu.forward_backward(&i, &t, B, 1.0, 0)?;
+                gpu.zero_grad()?;
+                count += 1;
+            }
+            println!("VAL {:.4}", sum / count as f64);
+        }
         _ => eprintln!("usage: rust-step dump DIR | bench f32|bf16 [STEPS] [WARMUP]"),
     }
     Ok(())

@@ -1,22 +1,25 @@
 # cuda-oxide тәжірибесі: таза Rust-тағы f32 matmul kernel-дері (L40S)
 
-## Қорытынды: rustgpt пен PyTorch бір L8 моделінде (2026-12-15, 1 × L40S, еркін clock; толығы соңғы бөлімде)
+## Қорытынды: rustgpt пен PyTorch бір L8 моделінде (2026-12-15, 1 × L40S, еркін clock; толығы 17–18-кезеңде)
 
-1. Модель екі жақта бірдей: Llama, 12 қабат, D 512, 8 head, SwiGLU 1376, V 8192, tying жоқ, T 512, B 16, dropout 0, 46 346 752 параметр.
-2. Дұрыстық: rustgpt салмақтары PyTorch-қа жүктелді, бір batch-та loss айырмасы 3.0e-9, grad norm айырмасы 6.9e-9 (f32 және f64; шегі 1e-4).
-3. Толық қадам (fwd+bwd, clip 1.0, AdamW, zero_grad), 100 қадам медианасы, 2 кезектескен айналымның орташасы:
-4. f32: rustgpt main 121.0 ms, қазіргі 105.4 ms; PyTorch (a) eager 167.7 ms, (b) compile+SDPA 99.0 ms → (b) қазіргіден 6% жылдам.
-5. bf16: rustgpt main 26.2 ms, қазіргі 26.3 ms (311K tokens/s); PyTorch (c) 29.8 ms (275K) → rustgpt 13% жылдам.
-6. VRAM: f32 rustgpt 6.68 GB, (a) 8.30, (b) 4.78 GB; bf16 rustgpt 3.20, (c) 3.24 GB.
-7. f32 қадамының GPU уақыты: rustgpt 104.3 ms, (b) 95.1 ms. matmul 80.9% / 65.8%, softmax+attention 13.0% / 13.4%, norm+активация 1.8% / 13.2%, optimizer 3.2% / 7.1%.
-8. Өлшенген айырма 1: attention. rustgpt 32.6 ms (128 батчты 512×512 GEMM 19.8 ms + softmax/backward/permute/rope 12.7 ms), PyTorch fmha 11.6 ms. rustgpt +21.0 ms баяу.
-9. Өлшенген айырма 2: сызықтық қабаттар + norm/активация. rustgpt 66.4 ms (SwiGLU/residual epilogue GEMM ішінде), PyTorch 75.1 ms (62.5 GEMM + 12.6 Triton). rustgpt 8.7 ms жылдам.
-10. Өлшенген айырма 3: optimizer + clip. rustgpt 3.4 ms, PyTorch 6.7 ms (бірнеше multi_tensor_apply өтуі). rustgpt 3.3 ms жылдам.
-11. Тағы: PyTorch-та GPU бос уақыты ≈ 3.5 ms (медиана 98.6 − kernel қосындысы 95.1, бөлек жүгіріс), rustgpt-те ≈ 0.5 ms.
-12. Себеп өлшенген: rustgpt-тің fused flash attention-ы тек bf16 жолында (`uses_flash`: `self.bf16 && …`); f32 жолы скорды толық матрица етіп жазады.
-13. Болжам, өлшенбеді: f32 VRAM айырмасы (+1.9 GB) осы толық скор матрицаларынан (бір қабатқа 134 MB).
-14. Болжам, өлшенбеді: таза GEMM жылдамдығын салыстыру мүмкін емес, себебі rustgpt-тің GEMM уақытына fused epilogue-тар кіреді.
-15. Түзету басталған жоқ. Код пен шикі нәтижелер `exp/torch-bench/` ішінде (`bench.py`, `rust-step/`, `run.sh`, `classify.py`, `results/`).
+1. Модель екі жақта бірдей: Llama, 12 қабат, D 512, 8 head, SwiGLU 1376, V 8192, tying жоқ, T 512, B 16. Параметр саны 46 346 752. Loss айырмасы 3.0e-9, grad norm айырмасы 6.9e-9.
+2. **Баптаған PyTorch bf16 rustgpt bf16-дан озады.** PyTorch: compile max-autotune + fused AdamW + таза bf16, 23.76 ms/қадам (345K tokens/s). rustgpt қазіргі нұсқасы: 25.97 ms (315K). PyTorch 9% жылдам.
+3. PyTorch bf16 жеке баптаулары, ms/қадам (2 айналымның орташасы): әдепкі (autocast + foreach AdamW) 29.92; fused AdamW 26.24; таза bf16 29.88; max-autotune 27.56; autocast + fused + max 24.01.
+4. Әр баптаудың әсері: fused AdamW −3.7 ms, max-autotune −2.4 ms. Таза bf16 autocast-тан өзгеше емес. Бұл модельде ол autocast-пен сан жағынан да бірдей: бастапқы loss тең.
+5. PyTorch AdamW әдепкіде `foreach=True, fused=False` режимінде тұрды. Бұрынғы 29.8 ms соның салдары.
+6. f32 нәтижесі өзгерген жоқ (17-кезең). PyTorch compile+SDPA 99.0 ms, rustgpt 105.4 ms, PyTorch 6% жылдам. f32 attention-да rustgpt +21 ms артта, себебі f32 жолында flash attention жоқ.
+7. SDPA bf16-да шынымен FlashAttention-2 қолданады: профильде `pytorch_flash::flash_fwd/bwd` kernel-дері бар, ал `sdpa_kernel(FLASH_ATTENTION)` мәжбүрлегенде қате шықпады. f32-де flash жоқ, mem-efficient cutlass fmha жұмыс істейді.
+8. bf16 сапасы: бірдей салмақ, бірдей дерек ретімен 1000 қадам жүргізілді. Деректер — Python stdlib байттары. val loss: rustgpt bf16 0.9028, rustgpt f32 0.9124, PyTorch bf16 0.9040. bf16 сапаны бұзбайды. Бір seed ғана жүргізілді.
+9. rustgpt bf16 қадамының GPU уақыты 25.5 ms. Бөлінісі: matmul 62.9%, attention+loss 12.7%, norm+активация 10.5%, optimizer 11.3%, қалғаны 2.7%.
+10. Ең үлкен 3 шығын: GEMM 16.0 ms; flash attention 2.85 ms + CE 0.38 ms; optimizer 2.9 ms (adamw 1.8, grad norm 0.6, clip 0.25, memset 0.24). Төртінші: rms backward 1.8 ms.
+11. rustgpt пен ең жақсы PyTorch-тың айырмасы, өлшенген (GPU 25.5 / 23.1 ms):
+    - GEMM + norm/активация: 19.4 / 17.8 ms, rustgpt +1.6 ms;
+    - flash attention: 2.85 / 1.93 ms, rustgpt +0.9 ms;
+    - optimizer: 2.9 / 2.9 ms, тең.
+12. Болжам, өлшенбеді: max-autotune-ның Triton GEMM шаблондары epilogue ретінде norm/SiLU/кастарды көбірек біріктіреді. PyTorch-тың FA2 backward-ы бір kernel-де dq, dk, dv есептейді, ал rustgpt-те бұл екі kernel.
+13. rustgpt main мен қазіргі нұсқа bf16-да тең: 26.2 мен 26.3 ms. cuda-oxide кезеңдері тек f32 GEMM-ді жылдамдатты: 121.0 → 105.4 ms.
+14. VRAM: rustgpt bf16 3.20 GB; PyTorch ең жақсы нұсқасы 3.16 GB, max-autotune-сыз autocast 3.25 GB.
+15. Түзету жасалған жоқ. Код пен нәтижелер `exp/torch-bench/` ішінде: `bench.py`, `rust-step/`, `run.sh`, `run_bf16.sh`, `prep_data.py`, `sdpa_check.py`, `classify.py`, `results/`.
 
 Мақсат: NVIDIA cuda-oxide (Rust → PTX) арқылы жазылған matmul kernel-дерінің жылдамдығын
 rustgpt-тің қазіргі GPU kernel-імен және cuBLAS-пен салыстыру. Қолданыстағы GPU backend
@@ -1314,3 +1317,79 @@ Nsight профилі; драйвер JIT-тен кейінгі регистр �
 - PyTorch бос уақыты: Python/compile-graph іске қосу және optimizer-дің хост жағы.
 
 Түзету жасалған жоқ: нұсқау бойынша kernel-ге тиісуге болмайды.
+
+
+## 18-кезең: PyTorch bf16-ны баптау, bf16 сапасы, rustgpt bf16 бөлінісі (2026-12-15)
+
+Конфигурациялар:
+- Әдепкі әр нұсқада `torch.compile` бар.
+- `c` = bf16 autocast, AdamW әдепкі режимі (`foreach=True, fused=False`).
+- `fused` = AdamW `fused=True`.
+- `pure` = rustgpt-тің bf16 схемасы, autocast-сыз:
+  - f32 master салмақтар, optimizer f32, градиенттер f32;
+  - әр product-та салмақтың bf16 көшірмесі;
+  - product-қа кіретін активациялар bf16: xn, q/k/v, attention шығысы, g/u/h, xf, logits;
+  - residual ағыны f32; RMSNorm пен RoPE f32-де есептеліп, bf16-ға кастталады; CE f32-де.
+- `max` = `torch.compile(mode="max-autotune")`, CUDA graph-тарды қоса.
+
+rustgpt схемасынан айырмашылықтар:
+- PyTorch-та dW bf16 GEMM нәтижесі ретінде шығып, f32-ге кастталады. rustgpt-те dW f32-де жиналып, сол күйі сақталады.
+- PyTorch-та o/proj шығысы bf16 болып дөңгелектеніп, кейін f32 residual-ға қосылады. rustgpt-те f32 epilogue бар.
+
+Өлшеу әдісі бұрынғыдай: 20 warmup, 100 қадам, медиана, rustgpt-пен кезектесіп, 2 айналым (`run_bf16.sh`, `results/bench_bf16.txt`). rustgpt бір айналымда 2 рет жүрді.
+
+| нұсқа | ms/қадам (1, 2-айналым) | орташа | tokens/s | VRAM GB |
+|---|---|---|---|---|
+| rustgpt қазіргі, bf16 | 25.79, 25.93, 26.03, 26.13 | 25.97 | 315 400 | 3.20 |
+| PyTorch c | 29.84, 29.99 | 29.92 | 273 800 | 3.25 |
+| c+fused | 26.16, 26.32 | 26.24 | 312 200 | 3.20 |
+| pure | 29.82, 29.93 | 29.88 | 274 200 | 3.27 |
+| c+max | 27.50, 27.62 | 27.56 | 297 200 | 3.73 |
+| pure+fused | 26.14, 26.26 | 26.20 | 312 700 | 3.22 |
+| c+fused+max | 24.00, 24.02 | 24.01 | 341 200 | 3.13 |
+| **pure+fused+max** | 23.72, 23.79 | **23.76** | **344 800** | 3.16 |
+
+Сапа жүгірісі (`prep_data.py`, `rust-step train`, `bench.py train`):
+- Деректер: `/usr/lib/python3.12` ішіндегі .py файлдардың байттары. Әр 20-шы файл validation-ға кетті. train 10.5M байт, val 0.49M байт.
+- 1000 қадамның терезелері (numpy seed 0) және 64 val терезесі файлға жазылды. Екі жақ бірдей ретпен оқиды.
+- Салмақтар 17-кезеңдегі dump салмақтарымен бірдей.
+- Оқыту: warm-up 100, содан кейін cosine 6e-4 → 6e-5; clip 1.0; wd 0.01. PyTorch `pure+fused+max` режимінде.
+- Кестеде соңғы 100 қадамның орташа train loss-ы:
+
+| қадам | rustgpt bf16 | rustgpt f32 | PyTorch bf16 |
+|---|---|---|---|
+| 100 | 3.4933 | 3.4898 | 3.4999 |
+| 200 | 1.6781 | 1.6823 | 1.6953 |
+| 300 | 1.3542 | 1.3568 | 1.3625 |
+| 400 | 1.1876 | 1.1919 | 1.1886 |
+| 500 | 1.0846 | 1.0931 | 1.0806 |
+| 600 | 0.9912 | 0.9988 | 0.9851 |
+| 700 | 0.9241 | 0.9330 | 0.9226 |
+| 800 | 0.8655 | 0.8720 | 0.8662 |
+| 900 | 0.8329 | 0.8408 | 0.8345 |
+| 1000 | 0.8069 | 0.8131 | 0.8072 |
+| **val loss** | **0.9028** | **0.9124** | **0.9040** |
+
+Бір seed жүргізілді. Үш нұсқаның айырмасы 0.01 шамасында, бұл шу деңгейі (K1 тәжірибесінде, басқа модельде, seed шуы 0.01–0.02 болған). bf16 сапаға зиян келтірген жоқ.
+
+Бөліну. rustgpt bf16: nsys, 102 қадам (`results/rust-bf16-split.txt`). PyTorch `pure+fused+max`: nsys `--cuda-graph-trace=node`, 10 қадам (`results/torch-best-split.txt`). Бірлігі — ms/қадам:
+
+| бөлік | rustgpt bf16 | PyTorch ең жақсы |
+|---|---|---|
+| GEMM (rustgpt: epilogue-пен; PyTorch: Triton шаблондары + cuBLAS/cutlass) | 16.02 | 11.57 |
+| norm + активация + қалғаны | 2.66 + 0.68 | 5.17 + 1.07 |
+| GEMM + elementwise барлығы | 19.36 | 17.81 |
+| flash attention | 2.85 | 1.93 |
+| cross-entropy (бөлек kernel-дер) | 0.38 | 0.48 |
+| optimizer + grad norm + clip | 2.89 | 2.91 |
+| GPU барлығы / медиана | 25.5 / 26.0 | 23.1 / 23.8 |
+
+Өлшенгені:
+- PyTorch жалпы 2.4 ms ұтады.
+- Оның 1.6 ms-і GEMM мен elementwise-та, 0.9 ms-і attention-да. Optimizer тең.
+- rustgpt-тің ең үлкен kernel-дері: `gemm_bf16_cp_nt` 5.5 ms, `gemm_bf16_cp_nn` 5.1 ms, `gemm_bf16_cp_tn` 4.7 ms, `adamw` 1.8 ms, `rms_backward_rows_4` 1.8 ms, flash dkv/dq/fwd 1.1/0.95/0.67 ms.
+
+Болжам, өлшенбеді:
+- max-autotune-ның Triton шаблондары rustgpt-тің cp.async GEMM-інен жылдам. Себебі тайл таңдауы әр пішінге бөлек жасалады және epilogue-қа кастар мен SiLU кіреді.
+- FA2 backward-ы бір kernel-де орындалады, ал rustgpt-те dq мен dkv бөлек.
+- CUDA graph іске қосу шығынын азайтады. Бірақ rustgpt-тің бос уақыты онсыз да ≈ 0.5 ms.

@@ -1,0 +1,36 @@
+GPU time per step: 23.13 ms
+  matmul                             11.57 ms   50.0%
+        2.208 ms  void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x128_32x4_nt_align8>(T1::Params)
+        1.900 ms  triton_tem_fused_mm_t_12
+        1.392 ms  triton_tem_fused__to_copy__unsafe_view_add_mm_mul_view_7
+        1.258 ms  triton_tem_fused__unsafe_view_mm_mul_silu_view_9
+        1.052 ms  triton_tem_fused__to_copy_mm_mul_view_2
+        0.980 ms  triton_tem_fused_mm_13
+  softmax/attention (+loss)           2.41 ms   10.4%
+        1.258 ms  void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<(int)64, (int)64, (in
+        0.461 ms  void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<(int)64, (int)128, (int)128, (int)4, (bool)0, (bo
+        0.324 ms  triton_red_fused__log_softmax__log_softmax_backward_data__to_copy__unsafe_view_arange_eq_expand_nll_loss_backw
+        0.147 ms  triton_red_fused__log_softmax__to_copy__unsafe_view_prepare_softmax_online_view_16
+        0.126 ms  void pytorch_flash::flash_bwd_dot_do_o_kernel<(bool)1, Flash_bwd_kernel_traits<(int)64, (int)64, (int)128, (in
+        0.086 ms  void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<(int)64, (int)64, (int)128, (int)8, (i
+  norm+activation                     5.17 ms   22.4%
+        1.423 ms  triton_poi_fused__unsafe_view_mul_silu_silu_backward_view_8
+        0.720 ms  triton_per_fused__to_copy_add_div_expand_mul_pow_sum_view_17
+        0.682 ms  triton_per_fused__to_copy_add_div_expand_mul_pow_sum_view_11
+        0.645 ms  triton_per_fused__to_copy__unsafe_view_add_mean_mul_pow_rsqrt_11
+        0.369 ms  triton_red_fused__to_copy_add_mul_sum_view_10
+        0.285 ms  triton_red_fused__to_copy_add_mul_sum_view_16
+  optimizer (+norm, clip, zero)       2.91 ms   12.6%
+        2.126 ms  void at::native::<unnamed>::multi_tensor_apply_kernel<at::native::<unnamed>::FusedOptimizerTensorListMetadata<
+        0.491 ms  void at::native::<unnamed>::multi_tensor_apply_kernel<at::native::<unnamed>::TensorListMetadata<(int)1>, at::n
+        0.284 ms  void at::native::<unnamed>::multi_tensor_apply_kernel<at::native::<unnamed>::TensorListMetadata<(int)1>, at::n
+        0.003 ms  void at::native::<unnamed>::multi_tensor_apply_kernel<at::native::<unnamed>::TensorListMetadata<(int)1>, at::n
+        0.003 ms  void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<float, at::native::NormTwoOps<float, flo
+        0.002 ms  void at::native::<unnamed>::multi_tensor_apply_kernel<at::native::<unnamed>::TensorListMetadata<(int)2>, at::n
+  rest                                1.07 ms    4.6%
+        0.275 ms  void at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::dire
+        0.227 ms  triton_poi_fused__to_copy_t_1
+        0.204 ms  triton_poi_fused__to_copy_t_6
+        0.100 ms  triton_poi_fused__to_copy_t_8
+        0.087 ms  triton_poi_fused__to_copy_7
+        0.069 ms  triton_poi_fused__to_copy_14

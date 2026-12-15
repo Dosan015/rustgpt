@@ -11,6 +11,10 @@ GROUPS = ["matmul", "softmax/attention (+loss)", "norm+activation", "optimizer (
 def group(name, torch):
     n = name.lower()
     if torch:
+        if re.search(r"pytorch_flash|fmha", n):
+            return GROUPS[1]
+        if n.startswith("triton_tem"):  # max-autotune GEMM templates (epilogues fused in)
+            return GROUPS[0]
         if re.search(r"adam|multi_tensor|foreach|_amp_|lerp|clip|norm_kernel|reduce_kernel.*norm|fill|zero", n) and "rsqrt" not in n:
             return GROUPS[3]
         if re.search(r"gemm|sgemm|cutlass(?!.*fmha)|xmma|cublas|ampere_|sm80|sm89|sm90|splitk|gemv|dot_kernel", n) and "fmha" not in n:

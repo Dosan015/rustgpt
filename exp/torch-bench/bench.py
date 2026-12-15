@@ -19,13 +19,25 @@ V, T, D, H, L, FF, B = 8192, 512, 512, 8, 12, 1376, 16
 HD = D // H
 
 
+PURE = False  # rustgpt's bf16 scheme without autocast (set by setup)
+
+
+def lin(x, layer):
+    """A product: in the pure-bf16 mode bf16 operands (the weight rounded from its f32 master)."""
+    if PURE:
+        return F.linear(x.to(torch.bfloat16), layer.weight.to(torch.bfloat16))
+    return layer(x)
+
+
 class RMSNorm(nn.Module):
     def __init__(self):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(D))
 
     def forward(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * self.weight
+        x = x.float()
+        y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * self.weight
+        return y.to(torch.bfloat16) if PURE else y
 
 
 def rope_tables(dtype, device):
@@ -35,8 +47,10 @@ def rope_tables(dtype, device):
 
 
 def rope(x, cos, sin):  # x [B, H, T, hd]; pairs (i, i + hd/2)
+    dt = x.dtype
+    x = x.float() if PURE else x
     a, b = x[..., : HD // 2], x[..., HD // 2 :]
-    return torch.cat([a * cos - b * sin, b * cos + a * sin], dim=-1)
+    return torch.cat([a * cos - b * sin, b * cos + a * sin], dim=-1).to(dt)
 
 
 class Block(nn.Module):
@@ -52,17 +66,18 @@ class Block(nn.Module):
     def attn(self, x, cos, sin, mask):
         b, t, _ = x.shape
         heads = lambda y: y.view(b, t, H, HD).transpose(1, 2)
-        q, k, v = rope(heads(self.q(x)), cos, sin), rope(heads(self.k(x)), cos, sin), heads(self.v(x))
+        q, k, v = rope(heads(lin(x, self.q)), cos, sin), rope(heads(lin(x, self.k)), cos, sin), heads(lin(x, self.v))
         if self.sdpa:
             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         else:  # by hand, as rustgpt's CPU model
             s = (q @ k.transpose(-1, -2)) * (1.0 / math.sqrt(HD))
             y = s.masked_fill(mask, float("-inf")).softmax(-1) @ v
-        return self.o(y.transpose(1, 2).reshape(b, t, D))
+        return lin(y.transpose(1, 2).reshape(b, t, D), self.o)
 
     def forward(self, x, cos, sin, mask):
-        x = x + self.attn(self.ln1(x), cos, sin, mask)
-        return x + self.proj(F.silu(self.gate(self.ln2(x))) * self.fc(self.ln2(x)))
+        x = x + self.attn(self.ln1(x), cos, sin, mask).float()
+        xn = self.ln2(x)
+        return x + lin(F.silu(lin(xn, self.gate)) * lin(xn, self.fc), self.proj).float()
 
 
 class Gpt(nn.Module):
@@ -77,7 +92,7 @@ class Gpt(nn.Module):
         x = self.emb(ids)
         for blk in self.blocks:
             x = blk(x, cos, sin, mask)
-        logits = self.lm_head(self.ln_f(x))
+        logits = lin(self.ln_f(x), self.lm_head)
         return F.cross_entropy(logits.float().view(-1, V), targets.view(-1))
 
     def rust_order(self):
@@ -134,24 +149,47 @@ def check(d):
 
 
 def setup(mode, d):
+    """mode: a | b | c, or '+'-joined options: c (autocast) | pure, fused, max (max-autotune)."""
+    global PURE
     no_tf32()
     dev = "cuda"
-    m = Gpt(sdpa=mode != "a").to(dev)
+    opts = set(mode.split("+"))
+    PURE = "pure" in opts
+    m = Gpt(sdpa="a" not in opts).to(dev)
     load(m, d)
     ids, tg = batch(d, dev)
     cos, sin = rope_tables(torch.float32, dev)
     mask = torch.triu(torch.ones(T, T, dtype=torch.bool, device=dev), 1)
-    opt = torch.optim.AdamW(m.parameters(), lr=6e-4, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
-    fwd = torch.compile(m) if mode in "bc" else m
+    # default (None, None) = foreach on CUDA; fused=True only with the 'fused' option
+    opt = torch.optim.AdamW(m.parameters(), lr=6e-4, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01,
+                            fused=True if "fused" in opts else None)
+    if "a" in opts:
+        fwd = m
+    else:
+        fwd = torch.compile(m, mode="max-autotune" if "max" in opts else None)
+    graphs = "max" in opts  # max-autotune also captures CUDA graphs
 
-    def step():
-        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=mode == "c"):
+    def step(ids=ids, tg=tg, lr=None):
+        if graphs:
+            torch.compiler.cudagraph_mark_step_begin()
+        if lr is not None:
+            for g in opt.param_groups:
+                g["lr"] = lr
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled="c" in opts):
             loss = fwd(ids, tg, cos, sin, mask)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
         opt.step()
         opt.zero_grad(set_to_none=True)
-        return loss
+        return loss.detach().clone() if graphs else loss
+
+    def evaluate(ids, tg):
+        if graphs:
+            torch.compiler.cudagraph_mark_step_begin()
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled="c" in opts):
+            return float(fwd(ids, tg, cos, sin, mask))
+    step.evaluate = evaluate
+    step.opt = opt
     return m, step
 
 
@@ -177,9 +215,16 @@ def bench(mode, steps, warmup, d):
 def profile(mode, d, out):
     from torch.profiler import profile as prof, ProfilerActivity
     m, step = setup(mode, d)
-    for _ in range(15):
+    for _ in range(25):
         step()
     torch.cuda.synchronize()
+    if out == "nsys":  # under nsys --capture-range=cudaProfilerApi (CUDA graphs: --cuda-graph-trace=node)
+        torch.cuda.profiler.start()
+        for _ in range(10):
+            step()
+        torch.cuda.synchronize()
+        torch.cuda.profiler.stop()
+        return
     with prof(activities=[ProfilerActivity.CUDA]) as p:
         for _ in range(10):
             step()
@@ -190,6 +235,23 @@ def profile(mode, d, out):
                 f.write(f"{e.device_time_total / 10:.1f}\t{e.count // 10}\t{e.key}\n")
 
 
+def train(mode, data, d):
+    """The 1000-step quality run of rust-step train with the same weights, windows and schedule."""
+    m, step = setup(mode, d)
+    w = torch.tensor(np.fromfile(f"{data}/steps.u32", dtype="<u4").astype(np.int64), device="cuda").view(-1, B, T + 1)
+    val = torch.tensor(np.fromfile(f"{data}/val.u32", dtype="<u4").astype(np.int64), device="cuda").view(-1, B, T + 1)
+    steps, window = w.shape[0], 0.0
+    for s in range(steps):
+        lr = 6e-4 * (s + 1) / 100 if s < 100 else 6e-5 + 0.5 * (6e-4 - 6e-5) * (1 + math.cos(math.pi * (s - 100) / (steps - 100)))
+        loss = float(step(w[s, :, :T].contiguous(), w[s, :, 1:].contiguous(), lr))
+        window += loss
+        if (s + 1) % 100 == 0:
+            print(f"STEP {s + 1} loss {loss:.4f} mean100 {window / 100:.4f}", flush=True)
+            window = 0.0
+    v = [step.evaluate(val[i, :, :T].contiguous(), val[i, :, 1:].contiguous()) for i in range(val.shape[0])]
+    print(f"VAL {sum(v) / len(v):.4f}")
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "check":
@@ -197,5 +259,7 @@ if __name__ == "__main__":
     elif cmd == "bench":
         bench(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 100, int(sys.argv[4]) if len(sys.argv) > 4 else 20,
               sys.argv[5] if len(sys.argv) > 5 else "/home/nvidia/torch-bench/l8")
+    elif cmd == "train":
+        train(sys.argv[2], sys.argv[3], sys.argv[4])
     elif cmd == "profile":
         profile(sys.argv[2], sys.argv[3], sys.argv[4])

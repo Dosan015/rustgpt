@@ -1,0 +1,62 @@
+2208.1	0	void cutlass::Kernel2<cutlass_80_tensorop_bf16_s16816gemm_relu_bf16_128x128_32x4_nt_align8>(T1::Params)
+2125.9	0	void at::native::<unnamed>::multi_tensor_apply_kernel<at::native::<unnamed>::FusedOptimizerTensorListMetadata<(int)4>, at::native::<unnamed>::FusedAdamMathFunctor<float, (int)4, (at::native::ADAM_MODE)1, (bool)0>, const float *, double, double, double, double, double, bool, const float *, const float *>(T1, T2, T3...)
+1900.2	0	triton_tem_fused_mm_t_12
+1422.8	0	triton_poi_fused__unsafe_view_mul_silu_silu_backward_view_8
+1392.2	0	triton_tem_fused__to_copy__unsafe_view_add_mm_mul_view_7
+1258.2	0	triton_tem_fused__unsafe_view_mm_mul_silu_view_9
+1257.5	0	void pytorch_flash::flash_bwd_dq_dk_dv_loop_seqk_parallel_kernel<Flash_bwd_kernel_traits<(int)64, (int)64, (int)128, (int)8, (int)2, (int)4, (int)4, (bool)1, (bool)0, cutlass::bfloat16_t, Flash_kernel_traits<(int)64, (int)64, (int)128, (int)8, cutlass::bfloat16_t>>, (bool)0, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)0>(pytorch_flash::Flash_bwd_params)
+1052.2	0	triton_tem_fused__to_copy_mm_mul_view_2
+979.9	0	triton_tem_fused_mm_13
+748.0	0	triton_tem_fused_mm_6
+719.5	0	triton_per_fused__to_copy_add_div_expand_mul_pow_sum_view_17
+682.1	0	triton_per_fused__to_copy_add_div_expand_mul_pow_sum_view_11
+645.2	0	triton_per_fused__to_copy__unsafe_view_add_mean_mul_pow_rsqrt_11
+625.2	0	ampere_bf16_s16816gemm_bf16_256x128_ldg8_f2f_stages_32x3_tn
+491.2	0	void at::native::<unnamed>::multi_tensor_apply_kernel<at::native::<unnamed>::TensorListMetadata<(int)1>, at::native::<unnamed>::BinaryOpScalarTensorFunctor<float, (int)1, (int)1, (int)0>, std::multiplies<float>, float *, float>(T1, T2, T3...)
+461.4	0	void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<(int)64, (int)128, (int)128, (int)4, (bool)0, (bool)0, cutlass::bfloat16_t, Flash_kernel_traits<(int)64, (int)128, (int)128, (int)4, cutlass::bfloat16_t>>, (bool)0, (bool)1, (bool)0, (bool)0, (bool)1, (bool)1, (bool)0, (bool)0>(pytorch_flash::Flash_fwd_params)
+368.9	0	triton_red_fused__to_copy_add_mul_sum_view_10
+351.5	0	triton_tem_fused__to_copy_mm_mul_view_15
+323.7	0	triton_red_fused__log_softmax__log_softmax_backward_data__to_copy__unsafe_view_arange_eq_expand_nll_loss_backward_scalar_tensor_view_0
+317.4	0	triton_tem_fused__log_softmax__log_softmax_backward_data__to_copy__unsafe_view_arange_eq_expand_mm_nll_loss_backward_scalar_tensor_view_2
+316.5	0	triton_tem_fused__log_softmax__log_softmax_backward_data__to_copy__unsafe_view_arange_eq_expand_mm_nll_loss_backward_scalar_tensor_t_view_1
+285.1	0	triton_red_fused__to_copy_add_mul_sum_view_16
+284.4	0	void at::native::<unnamed>::multi_tensor_apply_kernel<at::native::<unnamed>::TensorListMetadata<(int)1>, at::native::LpNormFunctor<float, (at::native::NormType)2, float, (int)1, (int)1, (int)0>, float *, const long *>(T1, T2, T3...)
+275.4	0	void at::native::elementwise_kernel<(int)128, (int)4, void at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 12)]::operator ()() const::[lambda(c10::BFloat16) (instance 1)]>(at::TensorIteratorBase &, const T1 &)::[lambda(int) (instance 1)]>(int, T3)
+227.4	0	triton_poi_fused__to_copy_t_1
+222.0	0	triton_poi_fused__to_copy_add_clone_mul_neg_slice_slice_backward_transpose_15
+205.3	0	triton_poi_fused__to_copy__unsafe_view_add_cat_mul_slice_sub_transpose_view_3
+204.2	0	triton_poi_fused__to_copy_t_6
+182.6	0	triton_poi_fused__unsafe_view_mul_silu_9
+147.3	0	triton_red_fused__log_softmax__to_copy__unsafe_view_prepare_softmax_online_view_16
+132.0	0	void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, __nv_bfloat16, __nv_bfloat16, float, __nv_bfloat16, (bool)0, __nv_bfloat16, __nv_bfloat16, __nv_bfloat16, (bool)1, (bool)0, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)
+127.1	0	triton_tem_fused__to_copy_mm_t_20
+126.0	0	void pytorch_flash::flash_bwd_dot_do_o_kernel<(bool)1, Flash_bwd_kernel_traits<(int)64, (int)64, (int)128, (int)8, (int)2, (int)4, (int)4, (bool)1, (bool)0, cutlass::bfloat16_t, Flash_kernel_traits<(int)64, (int)64, (int)128, (int)8, cutlass::bfloat16_t>>>(pytorch_flash::Flash_bwd_params)
+99.7	0	triton_poi_fused__to_copy_t_8
+87.0	0	triton_poi_fused__to_copy_7
+86.4	0	void pytorch_flash::flash_bwd_convert_dq_kernel<Flash_bwd_kernel_traits<(int)64, (int)64, (int)128, (int)8, (int)2, (int)4, (int)4, (bool)1, (bool)0, cutlass::bfloat16_t, Flash_kernel_traits<(int)64, (int)64, (int)128, (int)8, cutlass::bfloat16_t>>>(pytorch_flash::Flash_bwd_params, int)
+83.5	0	triton_per_fused__to_copy_add_div_embedding_dense_backward_expand_mul_pow_sum_view_22
+82.3	0	triton_per_fused__to_copy__unsafe_view_add_div_expand_mul_pow_sum_view_18
+80.0	0	triton_tem_fused__to_copy__unsafe_view_mm_mul_silu_view_13
+77.9	0	triton_tem_fused__to_copy__unsafe_view_mm_mul_silu_view_12
+68.8	0	triton_poi_fused__to_copy_14
+60.9	0	triton_per_fused__to_copy__unsafe_view_add_mean_mul_pow_rsqrt_10
+60.8	0	triton_poi_fused_clone_transpose_4
+58.7	0	triton_red_fused__to_copy__unsafe_view_add_mul_sum_view_19
+53.6	0	triton_per_fused__to_copy_add_embedding_mean_mul_pow_rsqrt_0
+39.3	0	triton_poi_fused__to_copy_t_14
+32.0	0	triton_per_fused__to_copy_mul_sum_view_4
+25.8	0	triton_per_fused__to_copy_add_div_expand_mul_pow_sum_view_5
+25.2	0	triton_red_fused__to_copy_mul_sum_view_3
+9.6	0	triton_per_fused__to_copy__unsafe_view_add_mean_mul_pow_rsqrt_5
+7.5	0	triton_red_fused__log_softmax__to_copy__unsafe_view_nll_loss_forward_view_17
+7.1	0	triton_poi_fused__to_copy_add_div_embedding_dense_backward_expand_mul_pow_view_21
+2.9	0	void at::native::lpnorm_cleanup<float, (at::native::NormType)2, float, (bool)1, float>(const T5 *, at::native::TensorListAddresses, const long *, int)
+2.9	0	void at::native::<unnamed>::multi_tensor_apply_kernel<at::native::<unnamed>::TensorListMetadata<(int)1>, at::native::<unnamed>::BinaryOpScalarFunctor<float, (int)1, (int)1, (int)0>, std::plus<float>, float>(T1, T2, T3...)
+2.6	0	void at::native::reduce_kernel<(int)512, (int)1, at::native::ReduceOp<float, at::native::NormTwoOps<float, float, float, (bool)1>, unsigned int, float, (int)4, (int)4>>(T3)
+2.3	0	void at::native::<unnamed>::multi_tensor_apply_kernel<at::native::<unnamed>::TensorListMetadata<(int)2>, at::native::<unnamed>::UnaryOpFunctor<float, (int)2, (int)1, (int)1>, at::native::Copy<float, float>>(T1, T2, T3...)
+2.1	0	void at::native::<unnamed>::CatArrayBatchedCopy_alignedK_contig<at::native::<unnamed>::OpaqueType<(unsigned int)4>, unsigned int, (int)1, (int)128, (int)1, (int)16>(T1 *, at::native::<unnamed>::CatArrInputTensorMetadata<T1, T2, T4, T5>, at::native::<unnamed>::TensorSizeStride<T2, (unsigned int)4>, int, T2)
+1.5	0	void at::native::vectorized_elementwise_kernel<(int)4, at::native::FillFunctor<float>, std::array<char *, (unsigned long)1>, (bool)0>(int, T2, T3)
+1.3	0	void at::native::vectorized_elementwise_kernel<(int)4, at::native::reciprocal_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 2)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (bool)0>(int, T2, T3)
+1.3	0	void at::native::vectorized_elementwise_kernel<(int)4, at::native::<unnamed>::launch_clamp_scalar(at::TensorIteratorBase &, c10::Scalar, c10::Scalar, at::native::detail::ClampLimits)::[lambda() (instance 1)]::operator ()() const::[lambda() (instance 7)]::operator ()() const::[lambda(float) (instance 1)], std::array<char *, (unsigned long)2>, (bool)0>(int, T2, T3)
+1.2	0	void at::native::vectorized_elementwise_kernel<(int)4, at::native::AUnaryFunctor<float, float, float, at::native::binary_internal::MulFunctor<float>>, std::array<char *, (unsigned long)2>, (bool)0>(int, T2, T3)
+1.1	0	void at::native::vectorized_elementwise_kernel<(int)4, at::native::CUDAFunctorOnSelf_add<float>, std::array<char *, (unsigned long)2>, (bool)0>(int, T2, T3)
