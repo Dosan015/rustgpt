@@ -1,0 +1,2 @@
+check (pipeline false): N=512 frobenius relative error vs CPU f64 = 2.894e-7
+check (pipeline true): N=512 frobenius relative error vs CPU f64 = 2.894e-7
