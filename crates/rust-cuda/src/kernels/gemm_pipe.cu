@@ -1,14 +1,19 @@
 // Single-precision GEMM with a cp.async pipeline (compute capability 8.0+): the product of
 // gemm.cu (same arguments, batch strides, split-K and epilogues) with its shared tiles filled
-// by 16-byte `cp.async.cg` copies straight from global memory, STAGES deep, one barrier per
-// K step. Every output still sums its products in ascending k with one fmaf each, so for
-// the same split the bits equal gemm.cu's.
+// by 16-byte `cp.async.cg` copies straight from global memory, 3 stages of 16 k (PBK), one
+// barrier per step; the copies ask L2 to fetch whole 128-byte lines (`L2::128B`), since each
+// row of A (and of B with TB) gives only 64 bytes per step. Every output still sums its
+// products in ascending k with one fmaf each, so for the same split the bits equal gemm.cu's
+// (zero-filled k beyond a split's end only add exact zeros).
+// Measured on an L40S (2026-12-15) against 4 stages of 8 k: the L2 hint 4–7% faster (NN and
+// NT), 16-k steps 2–8% more (NN 1024³ 0.0748 → 0.0720 ms, NT 4096³ −2%); 2 stages of 16 k
+// were slower than 3. 48 KiB of shared memory for 128 × 128 tiles (two blocks per SM).
 //
 // A copy cannot transpose, so each operand keeps the layout of its quads in memory:
-//   A (M×K, !TA): [row][2 quads along k]     read as quads along k, half a step at a time;
+//   A (M×K, !TA): [row][PBK/4 quads along k] read as quads along k, a quarter step at a time;
 //   A (K×M,  TA): [k][TM/4 quads along m]    read as quads along m (gemm.cu's layout);
 //   B (K×N, !TB): [k][TM/4 quads along n]    read as quads along n (gemm.cu's layout);
-//   B (N×K,  TB): [2 halves][n % 4][n / 4]   read as quads along k: column n = 4a + b sits at
+//   B (N×K,  TB): [PBK/4][n % 4][n / 4]      read as quads along k: column n = 4a + b sits at
 //                                            b·TM/4 + a, so the threads tc of a warp, which want
 //                                            the columns 4·tc + b, read consecutive quads.
 // (Two other TB layouts were measured on an L40S, 2026-12-15, and dropped: B transposed into
@@ -16,7 +21,8 @@
 // Both were 15% slower at 1024³ with split-K, whose stores lose the coalescing of tc + 16·j,
 // and no faster elsewhere.)
 // (Before that, TB columns were tc + 16·j, read from [half][n]: same speed in the main loop,
-// but no float4 stores.)
+// but no float4 stores. An XOR swizzle of the TB quads, meant against bank conflicts of the
+// copies, was 2–3% slower.)
 // The rows of a thread are (i / 4)·64 + tr·4 + i % 4; its columns (j / 4)·64 + tc·4 + j % 4.
 // The plain epilogue writes the four columns tc·4 … +3 as one float4 where C allows it
 // (NN 1024³ split in 4: 0.088 → 0.074 ms). Tiles are TM × TM (128 or 64) per 256 threads, R × R = TM/16 ×
@@ -26,12 +32,12 @@
 // aligned quads; ops.rs checks it). Partial quads at the ends of rows, at K and at a split's
 // end are copied with a smaller source size and the rest zero-filled.
 
-#define PIPE_STAGES 4
-#define PBK 8
+#define PIPE_STAGES 3
+#define PBK 16
 
 __device__ __forceinline__ void pipe_copy(float4* dst, const float* src, int floats) {
     unsigned d = (unsigned)__cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(d), "l"(src), "r"(floats * 4));
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;" ::"r"(d), "l"(src), "r"(floats * 4));
 }
 
 template <int TM, bool TA, bool TB>
@@ -42,6 +48,8 @@ __device__ __forceinline__ void gemm_pipe_tile(int M, int N, int K, const float*
     constexpr int R = TM / 16;           // outputs per thread along each axis
     constexpr int Q = TM * PBK / 4;      // quads per operand and stage
     constexpr int TQ = TM / 4;           // quads per row of a [k][…] tile
+    constexpr int H = PBK / 4;           // quads per row of a [row][…] tile (along k)
+    constexpr int PER = 2 * Q / 256;     // quads each thread copies per step
     // TB, 128 × 128: two B quads live at a time (measured: faster than 4, as fast as 1); 64 × 64:
     // all four (fewest spills)
     constexpr int JG = TB && R == 8 ? 2 : R;
@@ -64,7 +72,7 @@ __device__ __forceinline__ void gemm_pipe_tile(int M, int N, int K, const float*
     // (64 × 64: threads 0–127 A, 128–255 B)
     auto copy_a = [&](int s, int k0, int q) {
         if (!TA) {
-            int gm = m0 + q / 2, gk = k0 + 4 * (q % 2);
+            int gm = m0 + q / H, gk = k0 + 4 * (q % H);
             int f = gm < M ? max(0, min(4, kend - gk)) : 0;
             pipe_copy(&As[s][q], f ? A + (long long)gm * lda + gk : A, f);
         } else {
@@ -79,7 +87,7 @@ __device__ __forceinline__ void gemm_pipe_tile(int M, int N, int K, const float*
             int f = gk < kend ? max(0, min(4, N - gn)) : 0;
             pipe_copy(&Bs[s][q], f ? B + (long long)gk * ldb + gn : B, f);
         } else {
-            int n = q / 2, h = q % 2;
+            int n = q / H, h = q % H;
             int gn = n0 + n, gk = k0 + 4 * h;
             int f = gn < N ? max(0, min(4, kend - gk)) : 0;
             pipe_copy(&Bs[s][h * TM + (n % 4) * TQ + n / 4], f ? B + (long long)gn * ldb + gk : B, f);
@@ -87,13 +95,15 @@ __device__ __forceinline__ void gemm_pipe_tile(int M, int N, int K, const float*
     };
     auto issue = [&](int step) {
         const int k0 = kbegin + step * PBK, s = step % PIPE_STAGES;
-        if (Q == 256) {
-            copy_a(s, k0, tid);
-            copy_b(s, k0, tid);
-        } else if (tid < Q) {
-            copy_a(s, k0, tid);
+        if (PER == 1) {
+            if (tid < Q) copy_a(s, k0, tid);
+            else copy_b(s, k0, tid - Q);
         } else {
-            copy_b(s, k0, tid - Q);
+#pragma unroll
+            for (int r = 0; r < PER; r++) {
+                if (256 * r < Q) copy_a(s, k0, tid + 256 * r);
+                else copy_b(s, k0, tid + 256 * r - Q);
+            }
         }
     };
 
@@ -119,11 +129,11 @@ __device__ __forceinline__ void gemm_pipe_tile(int M, int N, int K, const float*
         const float4* as = As[t % PIPE_STAGES];
         const float4* bs = Bs[t % PIPE_STAGES];
 #pragma unroll
-        for (int h = 0; h < 2; h++) {
+        for (int h = 0; h < H; h++) {
             float4 aq[R];
             if (!TA) {
 #pragma unroll
-                for (int i = 0; i < R; i++) aq[i] = as[((i / 4) * 64 + tr * 4 + i % 4) * 2 + h];
+                for (int i = 0; i < R; i++) aq[i] = as[((i / 4) * 64 + tr * 4 + i % 4) * H + h];
             }
 #pragma unroll
             for (int jg = 0; jg < R; jg += JG) {
