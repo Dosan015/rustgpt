@@ -899,15 +899,16 @@ sozkz50 пішіні (8 қабат, D 576, 9 head, T 1024, BPE 16K, 49.6M ток
 | V2 ✅ | Оқыту ядролары: NT/TN/batched GEMM, embedding, RMSNorm, RoPE, SwiGLU, attention (softmax), cross-entropy, AdamW, grad norm (forward + backward) | 14 ops тесті: GEMM, add/axpy/scale, embedding, RoPE, permute, AdamW моменттері бит-бітімен; қалғаны f64-пен 1e-6…1e-5; Intel UHD мен lavapipe-те өтеді |
 | V3 ✅ | GPU Llama: forward + loss + backward | `GpuModel`, 6 model тесті: logits/loss < 1e-5, әр градиент < 2e-4 (CPU f64 `Gpt`-пен); Intel UHD мен lavapipe-те өтеді |
 | V4 ✅ | `rustgpt-vk train`: `rustgpt train`-мен бірдей флагтар мен файлдар | 7 train тесті: CPU trainer-ге 1e-4, бит-бітімен resume (STOP да), CLI end-to-end, `rustgpt` Vulkan жүгірісін жалғастырады; Fedora-да CPU-дан 4.9–6.3× |
+| v0.5.0 ✅ | Vulkan 1.1 / SPIR-V 1.3 (телефонның Adreno 512-сі), `examples/vk_bandwidth` | Intel UHD мен lavapipe-те 44/44, GEMM жылдамдығы өзгермеді; Adreno-да 41/44 (бит-бітімен 3 GEMM тесті бірнеше ulp) |
 
 V2–V4 пайдаланушымен бекітілді (2026-12-15).
 
-### Телефонның GPU-ы: Adreno 512 (2026-12-15, commit-ке дейін, нұсқа көтерілмеген)
+### Телефонның GPU-ы: Adreno 512 ✅ (rust-vulkan v0.5.0, 2026-12-15)
 - Телефон: Snapdragon 660 (`sdm660`), **Adreno 512**, Qualcomm драйвері **Vulkan 1.1.87**, subgroup 32, жұмыс тобы ≤ 512, push 128 Б, `float64` жоқ, Vulkan арқылы жады 1859 МБ (unified). Termux-тың Khronos loader-і тек lavapipe-ті көреді; Adreno тек Android loader-і арқылы: `RUST_VULKAN_LIBRARY=/system/lib64/libvulkan.so`. shaderc: `pkg install shaderc` (Termux).
 - **Өзгеріс:** `rust-vulkan` енді Vulkan 1.1 сұрайды (`sys::API_1_1`, shaderc нысаны SPIR-V 1.3; бұрын 1.2 / SPIR-V 1.5). 1.2-ге тән функция қолданылмаған; рефлексия SPIR-V 1.3-те де `StorageBuffer` класын көреді. `tests/device_test.rs` `info_is_sane` ≥ (1, 1). Жаңа мысал `examples/vk_bandwidth.rs` (GPU-дың grid-stride `uvec4` оқуы vs CPU 1 және T ағын, бір процесте кезектесіп, қосындылар тексеріледі).
 - **Оқу жылдамдығы (телефон, 256–512 МБ):** GPU 1024+ топпен 8.1–9.1 ГБ/с (256 топпен 3.1–6.9), CPU 1 ағын 2.7–4.9, 4 ағын 4.4–6.3, 8 ағын 5.5. Генерация жадқа тіреледі, сондықтан чатқа шек ≈ 1.4–1.6× (өлшенбеген: Q8/Q4 GEMV шейдері әлі жоқ).
 - **Тесттер Adreno-да** (`RUST_VULKAN_REQUIRED=1 RUST_VULKAN_LIBRARY=/system/lib64/libvulkan.so cargo test -p rust-vulkan -- --test-threads=1`; Android драйвері қатар `vkCreateInstance`-те `VK_ERROR_INITIALIZATION_FAILED` береді): device 12/12, model 7/7, train 7/7, ops 12/15. Құлағандары бит-бітімен GEMM тесттері (`gemm_matches_the_fma_loop_bit_for_bit`, `chained_products_in_one_batch`, `gemm_with_batches_offsets_leading_dimensions_and_accumulation`): нәтиже fma циклінен бірнеше ulp (62.7043 vs 62.70432). Себебі анықталмаған (болжам: Adreno `fma`-ны біріктірмейді). Шешім пайдаланушыда: бит тексерісін тек Intel/lavapipe-ке қалдыру немесе себебін іздеу.
-- **Ашық: Fedora-да тексеру (Claude Fedora-ға қосылғанда өзі жүргізеді, нәтижені осында жазады):**
+- **Fedora-да тексерілді (2026-12-15, Intel UHD TGL GT2, Mesa ANV):**
   ```sh
   RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan                                   # Intel UHD (ANV), SPIR-V 1.3-пен
   VK_LOADER_DRIVERS_SELECT='*lvp*' RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan  # lavapipe
@@ -916,7 +917,8 @@ V2–V4 пайдаланушымен бекітілді (2026-12-15).
   cargo run -p rust-vulkan --release --example vk_bandwidth                          # Intel UHD vs CPU оқу жылдамдығы
   cargo run -p rust-vulkan --release --example vk_gemm_bench -- --gpu-only           # SPIR-V 1.3 жылдамдықты өзгертпегенін (1024³ ≈ 489)
   ```
-  Күтілетіні: барлық тест өтеді (бит-бітімен GEMM да), clippy/doc таза, GEMM жылдамдығы бұрынғыдай. Өтсе: `rust-vulkan` v0.5.0, README мен осы бөлімді жаңарту; өтпесе — себебін тауып, 1.1-ге көшуді түзету.
+  Нәтиже: SPIR-V 1.3-пен Intel UHD-да да, lavapipe-те де 44/44 тест өтеді (бит-бітімен GEMM тесттері де), clippy мен doc таза. GEMM (тек GPU, GFLOP/с, екі жүгіріс): 2048³ 512/516 (бұрын 517), 2048×512×2048 508/527 (521), 2048×512×1536 522/521, 1000×700×300 276/273 (268), 2048×512×65 148/148 (152), бәрі CPU-мен 100% бірдей бит; кіші пішіндер (256³–1024³: 283–478) жиілік көтерілгенше шулы. Яғни 1.1-ге көшу жылдамдықты өзгертпеді. `vk_bandwidth` (256 МБ): Intel UHD 44.5–47.2 ГБ/с (128 × 1024 топ ең жақсы), CPU 1 ағын 8.9, 4 ағын 22.0. Fedora-да GPU CPU-дан ≈ 2.1× жылдам оқиды (телефонда ≈ 1.4–1.6×). `rust-vulkan` v0.5.0.
+  Ашық қалғаны: Adreno-дағы 3 GEMM тесті (жоғарыда): шешім пайдаланушыда.
 
 ### V4 нәтижесі ✅ (rust-vulkan v0.4.0, 2026-12-15)
 - `train::{train_resumable, train_resumable_until, evaluate, GpuAdamW, dropout_count}`: rust-cuda-ның бір GPU-лық циклінің көшірмесі (сол `Rng` батчтары, warm-up + cosine, f32-ге дөңгелектелген clipping, AdamW моменттері GPU-да). `train_state.bin` форматы өзгермеді: `rustgpt`, `rustgpt-gpu`, `rustgpt-vk` бір-бірінің жүгірісін жалғастыра алады (бит-бітімен тек сақтаған құрылғыда). Muon мен MoE жоқ (`Error::Config`).

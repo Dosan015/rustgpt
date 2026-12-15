@@ -10,7 +10,7 @@ Crate-тер де, `build.rs` да жоқ. Vulkan жүктегіші (`libvulkan
 |---|---|---|
 | Vulkan жүктегіші мен драйвер (Intel үшін Mesa ANV) | Fedora-да әдепкі бойынша бар; Ubuntu: `mesa-vulkan-drivers` | `cargo run -p rust-vulkan --release --example vk_info` |
 | shaderc, `libshaderc_shared.so.1` | Fedora: `libshaderc`; Ubuntu: `libshaderc1` | сол `vk_info` (кішкентай ядро компиляцияланады) |
-| Vulkan 1.2, `VK_KHR_push_descriptor`, `robustBufferAccess` | қазіргі Mesa, NVIDIA, AMD драйверлері | `vk_info`-дағы `unsupported` жолы |
+| Vulkan 1.1 (v0.5.0-ден; шейдерлер SPIR-V 1.3), `VK_KHR_push_descriptor`, `robustBufferAccess` | қазіргі Mesa, NVIDIA, AMD драйверлері; Android-тағы Adreno 512 (Qualcomm 1.1.87) | `vk_info`-дағы `unsupported` жолы |
 
 - Кітапханаларды іздеу реті: `RUST_VULKAN_LIBRARY` пен `RUST_VULKAN_SHADERC` (толық жол), содан кейін жүйедегі атаулар.
 - Құрылғыны жүктегіштің айнымалысымен таңдауға болады, мысалы тек lavapipe: `VK_LOADER_DRIVERS_SELECT='*lvp*'`.
@@ -99,6 +99,23 @@ touch DIR/STOP     # келесі қадамнан кейін күйді сақ�
 |---|---|---|---|
 | 4L D256 T128 B16, byte-BPE 2048, 60 қадам | 9.0 с (≈ 14 500 токен/с) | 57.0 с | 6.3× |
 | L8: 12L D512 T512 B2×4, V8192, 46.3M | ≈ 1 095 токен/с | ≈ 222 токен/с | ≈ 4.9× |
+
+## v0.5.0 — Vulkan 1.1, телефонның GPU-ы
+
+- Құрылғыдан Vulkan 1.1 сұралады, shaderc SPIR-V 1.3 шығарады (бұрын 1.2 / 1.5): Android-тағы Adreno 512 (Snapdragon 660) осылай іске қосылады. Intel UHD мен lavapipe-те барлық тест өтеді, GEMM жылдамдығы өзгермеді.
+- Телефонда: `pkg install shaderc`, содан кейін Android-тың жүктегішімен (Termux-тың жүктегіші тек lavapipe-ті көреді; драйвер қатар ашуды көтермейді):
+
+  ```sh
+  RUST_VULKAN_REQUIRED=1 RUST_VULKAN_LIBRARY=/system/lib64/libvulkan.so cargo test -p rust-vulkan -- --test-threads=1
+  ```
+
+  Adreno-да device, model, train тесттері өтеді; бит-бітімен GEMM-нің 3 тесті бірнеше ulp-ке ерекшеленеді (себебі анықталмаған).
+- `examples/vk_bandwidth`: GPU мен CPU-дың жадты оқу жылдамдығы, бір процесте кезектесіп (256 МБ, ГБ/с):
+
+| Құрылғы | GPU | CPU 1 ағын | CPU барлық ағын |
+|---|---|---|---|
+| Fedora, Intel UHD (TGL GT2) | 44.5–47.2 | 8.9 | 22.0 (4) |
+| Телефон, Adreno 512 | 8.1–9.1 | 2.7–4.9 | 4.4–6.3 (4) |
 
 ## Жылдамдық (Fedora, i3-1115G4, Intel UHD TGL GT2, 2026-12-15)
 
