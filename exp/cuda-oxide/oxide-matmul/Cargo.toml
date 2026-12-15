@@ -1,0 +1,16 @@
+[package]
+name = "oxide-matmul"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Experiment: f32 matmul kernels written in Rust with NVIDIA cuda-oxide (naive and shared-memory tiled)"
+
+# Standalone: cuda-oxide pins Rust 1.99.1 (rustc-dev, its own codegen backend), the
+# rustgpt workspace builds with stable 1.100, so this crate stays out of that workspace.
+[workspace]
+
+[dependencies]
+# All three must come from the same cuda-rust commit (cuda-host depends on cuda-core).
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
+cuda-host = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "6450374d9b346a46c0de11f283ebd4d8db036622" }
