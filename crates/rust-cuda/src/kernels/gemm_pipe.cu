@@ -8,15 +8,18 @@
 //   A (M×K, !TA): [row][2 quads along k]     read as quads along k, half a step at a time;
 //   A (K×M,  TA): [k][TM/4 quads along m]    read as quads along m (gemm.cu's layout);
 //   B (K×N, !TB): [k][TM/4 quads along n]    read as quads along n (gemm.cu's layout);
-//   B (N×K,  TB): [2 halves][TM columns]     read as quads along k; this thread's columns are
-//                                            tc + 16·j, so a warp reads consecutive quads.
+//   B (N×K,  TB): [2 halves][n % 4][n / 4]   read as quads along k: column n = 4a + b sits at
+//                                            b·TM/4 + a, so the threads tc of a warp, which want
+//                                            the columns 4·tc + b, read consecutive quads.
 // (Two other TB layouts were measured on an L40S, 2026-12-15, and dropped: B transposed into
 // a [k][n] tile, through registers one step ahead or from the cp.async stage, read like !TB.
 // Both were 15% slower at 1024³ with split-K, whose stores lose the coalescing of tc + 16·j,
 // and no faster elsewhere.)
-// The rows of a thread are (i / 4)·64 + tr·4 + i % 4; its columns (j / 4)·64 + tc·4 + j % 4
-// (or tc + 16·j with TB). Without TB the plain epilogue writes the four columns tc·4 … +3 as
-// one float4 where C allows it (1024³ split in 4: 0.088 → 0.074 ms). Tiles are TM × TM (128 or 64) per 256 threads, R × R = TM/16 ×
+// (Before that, TB columns were tc + 16·j, read from [half][n]: same speed in the main loop,
+// but no float4 stores.)
+// The rows of a thread are (i / 4)·64 + tr·4 + i % 4; its columns (j / 4)·64 + tc·4 + j % 4.
+// The plain epilogue writes the four columns tc·4 … +3 as one float4 where C allows it
+// (NN 1024³ split in 4: 0.088 → 0.074 ms). Tiles are TM × TM (128 or 64) per 256 threads, R × R = TM/16 ×
 // TM/16 outputs each.
 //
 // Needs lda, ldb, the batch strides and the offsets of A and B to be multiples of 4 (16-byte
@@ -39,7 +42,9 @@ __device__ __forceinline__ void gemm_pipe_tile(int M, int N, int K, const float*
     constexpr int R = TM / 16;           // outputs per thread along each axis
     constexpr int Q = TM * PBK / 4;      // quads per operand and stage
     constexpr int TQ = TM / 4;           // quads per row of a [k][…] tile
-    constexpr int JG = TB ? 2 : R;  // TB: two B quads live at a time (measured: faster than 4, as fast as 1)
+    // TB, 128 × 128: two B quads live at a time (measured: faster than 4, as fast as 1); 64 × 64:
+    // all four (fewest spills)
+    constexpr int JG = TB && R == 8 ? 2 : R;
     __shared__ float4 As[PIPE_STAGES][Q];
     __shared__ float4 Bs[PIPE_STAGES][Q];
 
@@ -77,7 +82,7 @@ __device__ __forceinline__ void gemm_pipe_tile(int M, int N, int K, const float*
             int n = q / 2, h = q % 2;
             int gn = n0 + n, gk = k0 + 4 * h;
             int f = gn < N ? max(0, min(4, kend - gk)) : 0;
-            pipe_copy(&Bs[s][h * TM + n], f ? B + (long long)gn * ldb + gk : B, f);
+            pipe_copy(&Bs[s][h * TM + (n % 4) * TQ + n / 4], f ? B + (long long)gn * ldb + gk : B, f);
         }
     };
     auto issue = [&](int step) {
@@ -125,7 +130,7 @@ __device__ __forceinline__ void gemm_pipe_tile(int M, int N, int K, const float*
                 float4 bq[JG];
                 if (TB) {
 #pragma unroll
-                    for (int j = 0; j < JG; j++) bq[j] = bs[h * TM + tc + 16 * (jg + j)];
+                    for (int j = 0; j < JG; j++) bq[j] = bs[h * TM + ((jg + j) % 4) * TQ + ((jg + j) / 4) * 16 + tc];
                 }
 #pragma unroll
                 for (int kk = 0; kk < 4; kk++) {
@@ -171,27 +176,17 @@ __device__ __forceinline__ void gemm_pipe_tile(int M, int N, int K, const float*
             int gm = m0 + (i / 4) * 64 + tr * 4 + i % 4;
             if (gm >= M) continue;
 #pragma unroll
-            if (!TB) {
+            for (int g = 0; g < R / 4; g++) {
+                int gn = n0 + g * 64 + tc * 4;
+                long long e = (long long)gm * ldc + gn;
+                if (gn + 3 < N && aligned16(C + e)) {
+                    float4 v = make_float4(__fmul_rn(alpha, acc[i][4 * g]), __fmul_rn(alpha, acc[i][4 * g + 1]), __fmul_rn(alpha, acc[i][4 * g + 2]), __fmul_rn(alpha, acc[i][4 * g + 3]));
+                    epilogue4(C, e, v, beta, 0, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half, rope_cols);
+                } else {
 #pragma unroll
-                for (int g = 0; g < R / 4; g++) {
-                    int gn = n0 + g * 64 + tc * 4;
-                    long long e = (long long)gm * ldc + gn;
-                    if (gn + 3 < N && aligned16(C + e)) {
-                        float4 v = make_float4(__fmul_rn(alpha, acc[i][4 * g]), __fmul_rn(alpha, acc[i][4 * g + 1]), __fmul_rn(alpha, acc[i][4 * g + 2]), __fmul_rn(alpha, acc[i][4 * g + 3]));
-                        epilogue4(C, e, v, beta, 0, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half, rope_cols);
-                    } else {
-#pragma unroll
-                        for (int j = 0; j < 4; j++)
-                            if (gn + j < N) epilogue(C, e + j, __fmul_rn(alpha, acc[i][4 * g + j]), beta, 0, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half, rope_cols);
-                    }
+                    for (int j = 0; j < 4; j++)
+                        if (gn + j < N) epilogue(C, e + j, __fmul_rn(alpha, acc[i][4 * g + j]), beta, 0, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half, rope_cols);
                 }
-                continue;
-            }
-#pragma unroll
-            for (int j = 0; j < R; j++) {
-                int gn = n0 + (TB ? tc + 16 * j : (j / 4) * 64 + tc * 4 + j % 4);
-                if (gn >= N) continue;
-                epilogue(C, (long long)gm * ldc + gn, __fmul_rn(alpha, acc[i][j]), beta, 0, e0, e1, e2, p, keep_scale, seed, rope_t, rope_half, rope_cols);
             }
         }
         return;
@@ -202,7 +197,7 @@ __device__ __forceinline__ void gemm_pipe_tile(int M, int N, int K, const float*
         if (gm >= M) continue;
 #pragma unroll
         for (int j = 0; j < R; j++) {
-            int gn = n0 + (TB ? tc + 16 * j : (j / 4) * 64 + tc * 4 + j % 4);
+            int gn = n0 + (j / 4) * 64 + tc * 4 + j % 4;
             if (gn >= N) continue;
             epilogue(C, (long long)gm * ldc + gn, __fmul_rn(alpha, acc[i][j]), beta, EPI_ARGS);
         }
