@@ -1,0 +1,10 @@
+1305 L8 none: energy 39.59 J/step, 280.4 W forward + backward 141.2 ms 
+1305 L8 wave: energy 38.68 J/step, 273.9 W forward + backward 141.2 ms 
+1305 L8 all: energy 38.04 J/step, 254.7 W forward + backward 149.4 ms 
+1305 L8 t128: energy 38.71 J/step, 261.7 W forward + backward 147.9 ms 
+1305 L8 t128all: energy 38.81 J/step, 268.4 W forward + backward 144.6 ms 
+1305 L8 none: energy 40.01 J/step, 283.5 W forward + backward 141.2 ms 
+1305 L8 wave: energy 38.52 J/step, 272.7 W forward + backward 141.2 ms 
+1305 L8 all: energy 37.93 J/step, 254.0 W forward + backward 149.4 ms 
+1305 L8 t128: energy 38.94 J/step, 263.4 W forward + backward 147.9 ms 
+1305 L8 t128all: energy 39.12 J/step, 270.6 W forward + backward 144.5 ms 

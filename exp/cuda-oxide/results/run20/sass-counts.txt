@@ -1,0 +1,6 @@
+gemm_pipe_nn       FFMA  2183  LDS   73 (LDS.128   64)  LDL 2
+gemm_pipe_nt       FFMA  2183  LDS   73 (LDS.128   64)  LDL 3
+gemm_pipe256_nn    FFMA  4359  LDS  105 (LDS.128   96)  LDL 0
+gemm_pipe256_nt    FFMA  3335  LDS   57 (LDS.128   48)  LDL 2
+gemm_pipe128t_nn   FFMA  4359  LDS  102 (LDS.128   96)  LDL 0
+gemm_pipe128t_nt   FFMA  3335  LDS   54 (LDS.128   48)  LDL 4
