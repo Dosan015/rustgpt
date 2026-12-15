@@ -544,8 +544,8 @@ struct Fp8Kernels {
 struct Compiled {
     gemm: [Kernel; 4],
     /// The cp.async f32 products (`gemm_pipe.cu`): 128 × 128 tiles `nn, nt, tn, tt`, then
-    /// 64 × 64; `None` below compute capability 8.0.
-    gemm_pipe: Option<[Kernel; 8]>,
+    /// 64 × 64, then 256 × 128 (dynamic shared memory); `None` below compute capability 8.0.
+    gemm_pipe: Option<[Kernel; 12]>,
     /// `None` below compute capability 8.0.
     gemm_bf16: Option<Bf16Kernels>,
     /// Forward, delta, dQ, dK/dV for f32, then for bf16; `None` below compute capability 8.0.
@@ -692,12 +692,18 @@ impl std::fmt::Debug for MoeRouting {
     }
 }
 
-/// The kernel and square tile size of a cp.async f32 product (see `Ops::f32_plan`).
+/// The kernel and tile of a cp.async f32 product (see `Ops::f32_plan`).
 struct F32Plan<'a> {
     kernel: &'a Kernel,
-    tile: usize,
+    /// Rows and columns of C per block.
+    tile: (usize, usize),
     per_sm: usize,
+    /// Dynamic shared memory per block in bytes.
+    shared: u32,
 }
+
+/// Dynamic shared memory of the 256 × 128 f32 tiles: 3 stages of 16 k of A and B in floats.
+const PIPE256_SHARED: u32 = 3 * (256 + 128) * 16 * 4;
 
 /// The training kernels of one device, compiled once. Scratch memory for split-K products
 /// and column sums is kept between calls.
@@ -749,12 +755,17 @@ impl Ops {
         let gemm = device.compile(&format!("{COMMON_SRC}\n{GEMM_SRC}"), "gemm.cu", &[])?;
         let gemm_pipe = if device.info().compute_capability.0 >= 8 {
             let m = device.compile(&format!("{COMMON_SRC}\n{GEMM_PIPE_SRC}"), "gemm_pipe.cu", &[])?;
-            let names = ["gemm_pipe_nn", "gemm_pipe_nt", "gemm_pipe_tn", "gemm_pipe_tt", "gemm_pipe64_nn", "gemm_pipe64_nt", "gemm_pipe64_tn", "gemm_pipe64_tt"];
-            let mut kernels = Vec::with_capacity(8);
-            for name in names {
-                kernels.push(m.kernel(name)?);
+            let mut kernels = Vec::with_capacity(12);
+            for size in ["", "64", "256"] {
+                for which in ["nn", "nt", "tn", "tt"] {
+                    let k = m.kernel(&format!("gemm_pipe{size}_{which}"))?;
+                    if size == "256" {
+                        k.set_max_dynamic_shared(PIPE256_SHARED)?;
+                    }
+                    kernels.push(k);
+                }
             }
-            Some(kernels.try_into().unwrap_or_else(|_| unreachable!("eight names")))
+            Some(kernels.try_into().unwrap_or_else(|_| unreachable!("twelve names")))
         } else {
             None
         };
@@ -904,7 +915,7 @@ impl Ops {
     pub fn gemm_splits(&self, g: &Gemm) -> usize {
         match self.f32_plan(g) {
             Some(F32Plan { tile, per_sm, .. }) => self.splits_tiled(g, tile, per_sm),
-            None => self.splits_tiled(g, TILE, 2),
+            None => self.splits_tiled(g, (TILE, TILE), 2),
         }
     }
 
@@ -919,7 +930,11 @@ impl Ops {
     /// (bf16, the pipeline switched off or unavailable, or operands whose rows, offsets or
     /// batch strides are not 16-byte aligned). Tiles are 64 × 64 while 128 × 128 tiles would
     /// give fewer blocks than a quarter of the SMs (measured on an L40S, 2026-12-15: 64 × 64
-    /// was 2.0× faster at 256³ and 1.65× at 512³, slower from 1024³ on).
+    /// was 2.0× faster at 256³ and 1.65× at 512³, slower from 1024³ on), and 256 × 128 (one
+    /// block per SM) while those make one wave of ¾ to all of the SMs (same day: the L8 f32
+    /// step 113.4 → 111.8 ms; 256 × 128 for every larger product too made it 114.2 ms, and
+    /// sozkz50's 263 → 270 ms: run among other kernels, more than one wave of them was slower,
+    /// though faster in a process of its own).
     fn f32_plan(&self, g: &Gemm) -> Option<F32Plan<'_>> {
         let kernels = self.k.gemm_pipe.as_ref()?;
         let aligned = [g.lda, g.ldb, g.offset_a, g.offset_b].iter().all(|v| v.is_multiple_of(4))
@@ -927,21 +942,28 @@ impl Ops {
         if g.bf16 || !self.f32_pipeline.get() || !aligned {
             return None;
         }
+        let sms = self.device.info().multiprocessors as usize;
         let tiles = g.m.div_ceil(TILE) * g.n.div_ceil(TILE) * g.batch;
-        let small = 4 * tiles < self.device.info().multiprocessors as usize;
+        let large = g.m.div_ceil(2 * TILE) * g.n.div_ceil(TILE) * g.batch;
         let which = usize::from(g.trans_a) * 2 + usize::from(g.trans_b);
-        let (tile, per_sm, index) = if small { (TILE / 2, 4, 4 + which) } else { (TILE, 2, which) };
-        Some(F32Plan { kernel: &kernels[index], tile, per_sm })
+        let (tile, per_sm, index, shared) = if 4 * tiles < sms {
+            ((TILE / 2, TILE / 2), 4, 4 + which, 0)
+        } else if 4 * large >= 3 * sms && large <= sms {
+            ((2 * TILE, TILE), 1, 8 + which, PIPE256_SHARED)
+        } else {
+            ((TILE, TILE), 2, which, 0)
+        };
+        Some(F32Plan { kernel: &kernels[index], tile, per_sm, shared })
     }
 
-    /// [`Ops::gemm_splits`]' cost model for square `tile × tile` blocks of which `per_sm` are
+    /// [`Ops::gemm_splits`]' cost model for `tile.0 × tile.1` blocks of which `per_sm` are
     /// resident on one SM.
-    fn splits_tiled(&self, g: &Gemm, tile: usize, per_sm: usize) -> usize {
+    fn splits_tiled(&self, g: &Gemm, tile: (usize, usize), per_sm: usize) -> usize {
         // (launch, floats per unit): bf16 tensor cores ≈ 26 ns per unit, f32 ≈ 0.55 µs;
         // the reduction moves ≈ 2 TB/s and starts in ≈ 3 µs
         let (launch, floats_per_unit) = if g.bf16 { (116, 6_450) } else { (6, 136_000) };
         let step = if g.bf16 { BK_BF16 } else { BK };
-        let tiles = g.m.div_ceil(tile) * g.n.div_ceil(tile) * g.batch;
+        let tiles = g.m.div_ceil(tile.0) * g.n.div_ceil(tile.1) * g.batch;
         let resident = per_sm * self.device.info().multiprocessors as usize;
         if g.k < 512 || tiles >= resident {
             return 1;
@@ -1001,21 +1023,21 @@ impl Ops {
         let rope_args = [u32_of("rope positions", rope.0).map(|v| KernelArg::I32(v as i32))?, KernelArg::I32(rope.1 as i32), KernelArg::I32(rope.2 as i32)];
         let epi = [KernelArg::I32(kind), e0, e1, e2, p.into(), (1.0 / (1.0 - p)).into(), seed.into(), rope_args[0], rope_args[1], rope_args[2]];
         let which = usize::from(g.trans_a) * 2 + usize::from(g.trans_b);
-        let (kernel, tile) = if g.bf16 {
+        let (kernel, tile, shared) = if g.bf16 {
             let Some(k) = &self.k.gemm_bf16 else {
                 return Err(Error::Config("bf16 GEMM needs compute capability 8.0 or newer".into()));
             };
-            (&k.staged[which], TILE)
+            (&k.staged[which], (TILE, TILE), 0)
         } else if let Some(plan) = self.f32_plan(g) {
-            (plan.kernel, plan.tile)
+            (plan.kernel, plan.tile, plan.shared)
         } else {
-            (&self.k.gemm[which], TILE)
+            (&self.k.gemm[which], (TILE, TILE), 0)
         };
-        let grid_xy = [u32_of("n tiles", g.n.div_ceil(tile))?, u32_of("m tiles", g.m.div_ceil(tile))?];
+        let grid_xy = [u32_of("n tiles", g.n.div_ceil(tile.1))?, u32_of("m tiles", g.m.div_ceil(tile.0))?];
         let i = |v: usize| KernelArg::I32(v as i32);
         let l = |v: usize| KernelArg::I64(v as i64);
         if splits == 1 {
-            let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch", g.batch)?], block: [THREADS, 1, 1], shared_bytes: 0 };
+            let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch", g.batch)?], block: [THREADS, 1, 1], shared_bytes: shared };
             let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 4), i(g.lda), at(b.arg(), g.offset_b, 4), i(g.ldb), at(c.arg(), g.offset_c, 4), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), g.beta.into(), i(1), i(g.k)];
             return kernel.launch(config, &[&args[..], &epi].concat());
         }
@@ -1023,7 +1045,7 @@ impl Ops {
         let mn = g.m * g.n;
         let scratch = self.scratch(g.batch * splits * mn)?;
         let p = scratch.as_ref().expect("allocated");
-        let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch × splits", g.batch * splits)?], block: [THREADS, 1, 1], shared_bytes: 0 };
+        let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch × splits", g.batch * splits)?], block: [THREADS, 1, 1], shared_bytes: shared };
         let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 4), i(g.lda), at(b.arg(), g.offset_b, 4), i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), 0.0f32.into(), i(splits), i(chunk)];
         let plain = [KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0), KernelArg::I32(0)];
         kernel.launch(config, &[&args[..], &plain].concat())?;
@@ -1148,7 +1170,7 @@ impl Ops {
             return Err(Error::Config(format!("gemm_bf16: a RoPE epilogue needs a head size dividing {TILE} and a multiple of 8")));
         }
         // fused epilogues and bf16 outputs are written by the product itself: no split-K
-        let splits = if e.kind != 0 || c.is_bf16() { 1 } else { self.splits_tiled(g, TILE, 2) };
+        let splits = if e.kind != 0 || c.is_bf16() { 1 } else { self.splits_tiled(g, (TILE, TILE), 2) };
         let rope_args = [u32_of("rope positions", e.rope.0).map(|v| KernelArg::I32(v as i32))?, KernelArg::I32(e.rope.1 as i32), KernelArg::I32(e.rope.2 as i32)];
         let flags = KernelArg::I32(i32::from(c.is_bf16()) | (i32::from(e.e2_bf16) << 1) | (i32::from(e.inputs_bf16) << 2));
         let epi = [flags, KernelArg::I32(e.kind), e.e0, e.e1, e.e2, e.p.into(), (1.0 / (1.0 - e.p)).into(), e.seed.into(), rope_args[0], rope_args[1], rope_args[2]];
@@ -1493,7 +1515,7 @@ impl Ops {
     /// The number of K splits of an FP8 product: [`Ops::gemm_splits`]' choice, with slices
     /// rounded to whole K tiles of 64.
     fn fp8_splits(&self, g: &Gemm) -> usize {
-        let splits = self.splits_tiled(g, TILE, 2);
+        let splits = self.splits_tiled(g, (TILE, TILE), 2);
         g.k.div_ceil(g.k.div_ceil(splits).next_multiple_of(BK_FP8))
     }
 

@@ -156,9 +156,10 @@ fn pipelined_f32_gemm_matches_the_reference_and_the_staged_kernel() {
     }
     let ld = |v: usize| v.next_multiple_of(4);
     let mut seed = 1;
-    // 64 × 64 tiles (few tiles), 128 × 128 tiles (768², ≥ SMs / 4 tiles on 142 SMs), ragged
-    // edges, K not a multiple of 4 or 8 (partial quads), split-K on both tile sizes
-    for (m, n, k, batch) in [(1, 1, 1, 2), (131, 77, 45, 3), (5, 300, 129, 2), (257, 3, 17, 2), (130, 70, 1030, 1), (768, 768, 1030, 1), (700, 900, 40, 1)] {
+    // 64 × 64 tiles (few tiles), 128 × 128 tiles (768², ≥ SMs / 4 tiles on 142 SMs), 256 ×
+    // 128 tiles (a batch of 20: 120, one wave of ¾ to all SMs), ragged edges, K not a multiple of 4 or 8
+    // (partial quads), split-K on the two smaller tile sizes
+    for (m, n, k, batch) in [(1, 1, 1, 2), (131, 77, 45, 3), (5, 300, 129, 2), (257, 3, 17, 2), (130, 70, 1030, 1), (768, 768, 1030, 1), (700, 900, 40, 1), (300, 260, 70, 20)] {
         for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
             let (lda, ldb) = (ld(if ta { m } else { k }), ld(if tb { k } else { n }));
             let (rows_a, rows_b) = (if ta { k } else { m }, if tb { n } else { k });
