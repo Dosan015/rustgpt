@@ -933,8 +933,12 @@ impl Ops {
     /// was 2.0× faster at 256³ and 1.65× at 512³, slower from 1024³ on), and 256 × 128 (one
     /// block per SM) while those make one wave of ¾ to all of the SMs (same day: the L8 f32
     /// step 113.4 → 111.8 ms; 256 × 128 for every larger product too made it 114.2 ms, and
-    /// sozkz50's 263 → 270 ms: run among other kernels, more than one wave of them was slower,
-    /// though faster in a process of its own).
+    /// sozkz50's 263 → 270 ms). The f32 kernels run into the L40S's 350 W power cap: at a locked
+    /// 1305 MHz 256 × 128 is per clock within 1% of 128 × 128 in NN and 8–9% faster in NT
+    /// within one wave, 0–21% slower in NN and 12% slower to 6% faster in NT beyond it, and
+    /// draws ≈ 10% less power, so under the cap it gets a higher clock (8192³ alone: 1815 vs
+    /// 1350 MHz). The gain of one-wave 256 × 128 in the model is that clock (the L8 step is
+    /// 141.2 ms both ways at 1305 MHz).
     fn f32_plan(&self, g: &Gemm) -> Option<F32Plan<'_>> {
         let kernels = self.k.gemm_pipe.as_ref()?;
         let aligned = [g.lda, g.ldb, g.offset_a, g.offset_b].iter().all(|v| v.is_multiple_of(4))
