@@ -13,6 +13,8 @@
 //! * `blocked2-sk`, `blocked2-lb-sk`: the same with split-K, chosen like rust-cuda's
 //!   `Ops::gemm_splits`: K splits write partial products to a scratch buffer and
 //!   `split_reduce` adds them in order (the bits of `gemm.cu`'s `gemm_reduce`).
+//! * `pipe`: `blocked2-lb-sk` with a 4-stage `cp.async` pipeline from global to shared
+//!   memory (A kept as `[row][k]`); needs k and n multiples of 4, else it runs `blocked2-lb-sk`.
 //!
 //! ```sh
 //! cargo oxide run -- check                 # compare with a CPU f64 product
@@ -22,6 +24,7 @@
 //! ```
 
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig, Stream};
+use cuda_device::async_copy::{cp_async_cg_zfill_16, cp_async_commit_group, cp_async_wait_all, cp_async_wait_group};
 use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, thread, vector, vector::F32x4};
 use cuda_host::cuda_module;
 use std::sync::Arc;
@@ -35,6 +38,9 @@ const BM: usize = 128;
 const BN: usize = 128;
 /// Depth of one shared-memory step of the register-blocked kernel.
 const BK: usize = 8;
+/// Shared-memory stages of the cp.async pipeline (4 measured 2–5% faster than 3 on the L40S,
+/// and without the 12-byte spill that 3 had under launch_bounds(256, 2)).
+const STAGES: usize = 4;
 
 #[cuda_module]
 mod kernels {
@@ -469,6 +475,154 @@ mod kernels {
             l += 1;
         }
     }
+    /// `cp.async` pipeline: `STAGES` (4) shared-memory stages, filled with 16-byte
+    /// `cp.async.cg` copies straight from global memory (no register staging), so the
+    /// next tiles stream in while the block multiplies; one barrier per K-step. Since a copy
+    /// cannot transpose, A's tile is kept as `[row][k]` (two quads per row) and read as
+    /// quads along k; each step is done in two halves of 4 k so that every output still sums
+    /// its products in ascending k with one FMA each (the bits of `matmul_blocked2`). Output
+    /// layout, split-K (`kchunk`, `blockIdx.z`) and launch as `matmul_blocked2`.
+    /// Needs `k % 4 == 0` and `n % 4 == 0` (16-byte aligned rows; the host checks it).
+    #[kernel]
+    #[launch_bounds(256, 2)]
+    pub fn matmul_pipe(m: u32, n: u32, k: u32, kchunk: u32, a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
+        // per stage: A 128 rows × 2 quads, B 8 rows × 32 quads (256 quads = 4 KiB each)
+        static mut AS: SharedArray<F32x4, { STAGES * 256 }> = SharedArray::UNINIT;
+        static mut BS: SharedArray<F32x4, { STAGES * 256 }> = SharedArray::UNINIT;
+
+        let (m, n, k) = (m as usize, n as usize, k as usize);
+        let tid = thread::threadIdx_x() as usize;
+        let (tr, tc) = (tid / 16, tid % 16);
+        let row0 = thread::blockIdx_y() as usize * BM;
+        let col0 = thread::blockIdx_x() as usize * BN;
+        let z = thread::blockIdx_z() as usize;
+        let kbegin = z * kchunk as usize;
+        let kend = if kbegin + (kchunk as usize) < k { kbegin + kchunk as usize } else { k };
+        let out0 = z * m * n;
+        let steps = (kend - kbegin).div_ceil(BK);
+        // SAFETY: AS and BS are this kernel's block-shared arrays, obtained with `&raw mut`.
+        let (qa, qb) = unsafe { (SharedArray::as_raw_mut_ptr(&raw mut AS), SharedArray::as_raw_mut_ptr(&raw mut BS)) };
+        let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        // this thread's copy each step: A quad (row tid / 2, k half tid % 2), B quad (k row
+        // tid / 32, column quad tid % 32)
+        let (a_row, a_half) = (tid / 2, tid % 2);
+        let (b_row, b_quad) = (tid / 32, tid % 32);
+
+        let mut acc = [0.0f32; 64];
+        // prologue: steps 0 .. STAGES − 1 (a group per stage, empty past the end)
+        let mut s = 0usize;
+        while s < STAGES - 1 {
+            if s < steps {
+                issue_copies((m, n, k), kend, row0, col0, kbegin + s * BK, s, (a_row, a_half, b_row, b_quad), pa, pb, qa, qb);
+            }
+            // SAFETY: commits only this thread's own copies.
+            unsafe { cp_async_commit_group() };
+            s += 1;
+        }
+        let mut t = 0usize;
+        while t < steps {
+            // SAFETY: waits for this thread's copies; with STAGES − 1 groups issued ahead, at
+            // most STAGES − 2 may stay pending once step t's group is complete. The barrier
+            // then makes every thread's copies of step t visible to the block, and tells
+            // everyone that step t − 1's stage, refilled below, is no longer being read.
+            unsafe { cp_async_wait_group((STAGES - 2) as u32) };
+            thread::sync_threads();
+            let next = t + STAGES - 1;
+            if next < steps {
+                issue_copies((m, n, k), kend, row0, col0, kbegin + next * BK, next % STAGES, (a_row, a_half, b_row, b_quad), pa, pb, qa, qb);
+            }
+            // SAFETY: commits only this thread's own copies (possibly none: an empty group
+            // keeps the count that the wait above relies on).
+            unsafe { cp_async_commit_group() };
+
+            let base = (t % STAGES) * 256;
+            let mut h = 0usize;
+            #[unroll]
+            while h < 2 {
+                // A: quads (row, half h) of this thread's 8 rows
+                let mut av = [F32x4([0.0; 4]); 8];
+                let mut i = 0usize;
+                #[unroll]
+                while i < 8 {
+                    let r = if i < 4 { tr * 4 + i } else { 64 + tr * 4 + i - 4 };
+                    // SAFETY: base < STAGES·256, r < 128, h < 2 ⇒ index < STAGES·256 (the array
+                    // size); stage t % STAGES was completed by the wait + barrier above and is
+                    // refilled only after the next barrier.
+                    av[i] = unsafe { *qa.add(base + r * 2 + h) };
+                    i += 1;
+                }
+                let mut kk = 0usize;
+                #[unroll]
+                while kk < 4 {
+                    let q = base + (h * 4 + kk) * 32;
+                    // SAFETY: q + 16 + tc < base + 8·32 ≤ STAGES·256; same stage as above.
+                    let (b0, b1) = unsafe { (*qb.add(q + tc), *qb.add(q + 16 + tc)) };
+                    let bv = [b0.0[0], b0.0[1], b0.0[2], b0.0[3], b1.0[0], b1.0[1], b1.0[2], b1.0[3]];
+                    let mut i = 0usize;
+                    #[unroll]
+                    while i < 8 {
+                        let x = av[i].0[kk];
+                        let mut j = 0usize;
+                        #[unroll]
+                        while j < 8 {
+                            acc[i * 8 + j] += x * bv[j];
+                            j += 1;
+                        }
+                        i += 1;
+                    }
+                    kk += 1;
+                }
+                h += 1;
+            }
+            t += 1;
+        }
+        // SAFETY: drains this thread's remaining (empty) groups before the kernel ends.
+        unsafe { cp_async_wait_all() };
+
+        let mut i = 0usize;
+        #[unroll]
+        while i < 8 {
+            let row = row0 + if i < 4 { tr * 4 + i } else { 64 + tr * 4 + i - 4 };
+            let mut j = 0usize;
+            #[unroll]
+            while j < 8 {
+                let col = col0 + if j < 4 { tc * 4 + j } else { 64 + tc * 4 + j - 4 };
+                if row < m && col < n {
+                    // SAFETY: as in matmul_blocked2: row < m, col < n, z < gridDim.z and the
+                    // host checks c.len() ≥ gridDim.z · m · n; each (z, row, col) has one writer.
+                    unsafe { *c.get_unchecked_mut(out0 + row * n + col) = acc[i * 8 + j] };
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    /// Starts this thread's two 16-byte copies of step `k0` into stage `stage`: A quad
+    /// (row0 + a_row, k0 + 4·a_half) and B quad (k0 + b_row, col0 + 4·b_quad). Quads outside
+    /// the matrices or past `kend` are zero-filled (source size 0).
+    #[inline(always)]
+    fn issue_copies((m, n, k): (usize, usize, usize), kend: usize, row0: usize, col0: usize, k0: usize, stage: usize, (a_row, a_half, b_row, b_quad): (usize, usize, usize, usize), pa: *const f32, pb: *const f32, qa: *mut F32x4, qb: *mut F32x4) {
+        let (ga, gk) = (row0 + a_row, k0 + 4 * a_half);
+        let (gb, gc) = (k0 + b_row, col0 + 4 * b_quad);
+        let a_ok = ga < m && gk < kend;
+        let b_ok = gb < kend && gc < n;
+        // SAFETY: destinations: stage < STAGES, a_row·2 + a_half < 256 and b_row·32 + b_quad
+        // < 256, so both quads lie in this stage of AS/BS, 16-byte aligned (F32x4 arrays),
+        // and only this thread writes them; no thread reads the stage until the wait +
+        // barrier of its step. Sources: with k % 4 == 0 and n % 4 == 0 (host check), and
+        // kend and gk, gc multiples of 4, a quad is either wholly inside its row (a_ok/b_ok,
+        // ga·k + gk + 3 < m·k ≤ a.len(), gb·n + gc + 3 < k·n ≤ b.len()) and 16-byte aligned
+        // (device allocations are 256-byte aligned), or copied with source size 0 from the
+        // matrix's first, aligned element, which reads nothing.
+        unsafe {
+            let src_a = if a_ok { pa.add(ga * k + gk) } else { pa };
+            let src_b = if b_ok { pb.add(gb * n + gc) } else { pb };
+            cp_async_cg_zfill_16(qa.add(stage * 256 + a_row * 2 + a_half) as *mut u32, src_a as *const u8, if a_ok { 16 } else { 0 });
+            cp_async_cg_zfill_16(qb.add(stage * 256 + b_row * 32 + b_quad) as *mut u32, src_b as *const u8, if b_ok { 16 } else { 0 });
+        }
+    }
+
     /// Split-K reduction: `c[e] = Σ_{s < splits} parts[s·mn + e]`, added in ascending `s`
     /// from 0.0 like `gemm.cu`'s `gemm_reduce`, so the bits equal the CUDA C path. One
     /// thread per 4 consecutive elements (128-bit loads and stores when `mn % 4 == 0`).
@@ -526,9 +680,10 @@ enum Kind {
     Blocked2Lb,
     Blocked2Sk,
     Blocked2LbSk,
+    Pipe,
 }
 
-const KINDS: [Kind; 7] = [Kind::Naive, Kind::Tiled, Kind::Blocked, Kind::Blocked2, Kind::Blocked2Lb, Kind::Blocked2Sk, Kind::Blocked2LbSk];
+const KINDS: [Kind; 8] = [Kind::Naive, Kind::Tiled, Kind::Blocked, Kind::Blocked2, Kind::Blocked2Lb, Kind::Blocked2Sk, Kind::Blocked2LbSk, Kind::Pipe];
 
 impl Kind {
     fn name(self) -> &'static str {
@@ -540,6 +695,7 @@ impl Kind {
             Kind::Blocked2Lb => "oxide-blocked2-lb",
             Kind::Blocked2Sk => "oxide-blocked2-sk",
             Kind::Blocked2LbSk => "oxide-blocked2-lb-sk",
+            Kind::Pipe => "oxide-pipe",
         }
     }
 }
@@ -622,12 +778,23 @@ impl Gpu {
             Kind::Blocked2 => unsafe { module.matmul_blocked2(stream, blocked(1), m32, n32, k32, k32, a, b, c) }?,
             // SAFETY: as for Blocked2.
             Kind::Blocked2Lb => unsafe { module.matmul_blocked2_lb(stream, blocked(1), m32, n32, k32, k32, a, b, c) }?,
-            Kind::Blocked2Sk | Kind::Blocked2LbSk => {
+            Kind::Blocked2Sk | Kind::Blocked2LbSk | Kind::Pipe => {
+                // the pipeline copies 16-byte quads: rows of A and B must be multiples of 4
+                // floats; otherwise it falls back to blocked2-lb-sk
+                let kind = if kind == Kind::Pipe && !(k.is_multiple_of(4) && n.is_multiple_of(4)) { Kind::Blocked2LbSk } else { kind };
                 let lb = kind == Kind::Blocked2LbSk;
+                let pipe = kind == Kind::Pipe;
                 let splits = self.splits(m, n, k);
                 if splits == 1 {
-                    // SAFETY: as for Blocked2.
-                    return Ok(if lb { unsafe { module.matmul_blocked2_lb(stream, blocked(1), m32, n32, k32, k32, a, b, c) }? } else { unsafe { module.matmul_blocked2(stream, blocked(1), m32, n32, k32, k32, a, b, c) }? });
+                    // SAFETY: as for Blocked2 (the pipe kernel has the same launch, buffer and
+                    // launch_bounds contract, plus k % 4 == n % 4 == 0, checked above).
+                    return Ok(if pipe {
+                        unsafe { module.matmul_pipe(stream, blocked(1), m32, n32, k32, k32, a, b, c) }?
+                    } else if lb {
+                        unsafe { module.matmul_blocked2_lb(stream, blocked(1), m32, n32, k32, k32, a, b, c) }?
+                    } else {
+                        unsafe { module.matmul_blocked2(stream, blocked(1), m32, n32, k32, k32, a, b, c) }?
+                    });
                 }
                 let chunk = k.div_ceil(splits).next_multiple_of(BK);
                 let mn = m * n;
@@ -642,7 +809,9 @@ impl Gpu {
                 // BK, so (splits − 1)·chunk < k), and `parts` holds ≥ splits · m · n elements,
                 // the kernel's out0 + row·n + col bound.
                 unsafe {
-                    if lb {
+                    if pipe {
+                        module.matmul_pipe(stream, blocked(splits), m32, n32, k32, chunk as u32, a, b, &mut *parts)?
+                    } else if lb {
                         module.matmul_blocked2_lb(stream, blocked(splits), m32, n32, k32, chunk as u32, a, b, &mut *parts)?
                     } else {
                         module.matmul_blocked2(stream, blocked(splits), m32, n32, k32, chunk as u32, a, b, &mut *parts)?
@@ -793,7 +962,7 @@ fn bench(sizes: &[usize]) -> Result<(), Box<dyn std::error::Error>> {
             let t = (0..reps).map(|_| once()).collect::<Result<Vec<_>, _>>()?;
             let ms = median(t);
             let gflops = 2.0 * (n as f64).powi(3) / (ms * 1e-3) / 1e9;
-            let splits = if matches!(kind, Kind::Blocked2Sk | Kind::Blocked2LbSk) { gpu.splits(n, n, n) } else { 1 };
+            let splits = if matches!(kind, Kind::Blocked2Sk | Kind::Blocked2LbSk | Kind::Pipe) { gpu.splits(n, n, n) } else { 1 };
             println!("{}\t{n}\t{reps}\t{ms:.4}\t{h2d:.4}\t{d2h:.4}\t{gflops:.1}\t{splits}", kind.name());
         }
     }
