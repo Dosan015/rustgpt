@@ -41,7 +41,7 @@ version = "0.21.0"
 
 [[package]]
 name = "rust-vulkan"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "rust-gpt",
  "rust-grad",

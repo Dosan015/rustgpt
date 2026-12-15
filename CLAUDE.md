@@ -306,8 +306,10 @@ v0.1.0 deliberately had no arithmetic.
   Fedora `train`: 4L D256 6.3× the CPU (9.0 vs 57.0 s), L8 46.3M ≈ 1095 tokens/s (CPU ≈ 222).
 - `rust-vulkan` v0.5.0 (2026-12-15): Vulkan 1.1 / SPIR-V 1.3 so the phone's Adreno 512 runs it (`RUST_VULKAN_LIBRARY=/system/lib64/libvulkan.so`,
   `--test-threads=1`), `examples/vk_bandwidth`. Fedora: 44/44 tests on Intel UHD and lavapipe, GEMM speed unchanged (2048³ ≈ 515), read
-  bandwidth GPU 44.5–47.2 vs CPU 8.9 (1 thread) / 22.0 GB/s (4); phone GPU 8.1–9.1 vs CPU 4.4–6.3. **Open:** on the Adreno 3 bit-exact
-  GEMM tests differ by a few ulp (cause unknown); the user decides whether to keep bit checks for Intel/lavapipe only or investigate.
+  bandwidth GPU 44.5–47.2 vs CPU 8.9 (1 thread) / 22.0 GB/s (4); phone GPU 8.1–9.1 vs CPU 4.4–6.3.
+- `rust-vulkan` v0.5.1 (2026-12-15): Adreno 512 rounds GLSL `fma` twice (`a·b` then `+ c`; `examples/vk_float_probe`), so its GEMM equals
+  the `a * b + acc` loop, not `mul_add`. `Device::fused_fma()` measures it once (cached); GEMM tests pick the matching reference. Phone:
+  Adreno 45/45, lavapipe 45/45, clippy/doc clean. **Open:** run the tests, clippy and doc on Fedora (ANV should report `fused_fma` true).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -549,7 +551,8 @@ The user works on two machines.
 - Exactness on Mesa ANV (measured 2026-12-15): `+ − ×` are correctly rounded; `/`, `sqrt`, `log` are not (a few ulp), and there is no
   `shaderFloat64`. GLSL `fma` is split into mul + add and re-fused only when the product is used nowhere else and is not `precise`, so a
   `precise` fma (or one whose product is CSE'd) is *not* fused: never build rounding corrections on `fma`, and never mark GEMM
-  accumulators `precise`. Mark CPU-exact expressions without fma `precise` (no contraction). `common.glsl`'s `exp_cpu` must stay an
+  accumulators `precise`. Qualcomm Adreno 512 never fuses GLSL `fma` (two roundings, `precise` or not): bit-exact product references
+  must follow `Device::fused_fma()`. Mark CPU-exact expressions without fma `precise` (no contraction). `common.glsl`'s `exp_cpu` must stay an
   operation-for-operation copy of `vmath::exp_f32`. Ops tests state per op whether bits or an f64 tolerance are checked; keep that split.
 - Kernel sources: `#version 450` + `common.glsl` + the kernel (`ops.rs::source`). `ops.comp` holds one kernel per `#if defined(NAME)`;
   each must use all its bindings (unused ones are removed and the reflection rejects the gap). Per-row kernels take `WG` (power of two).

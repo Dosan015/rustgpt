@@ -350,7 +350,9 @@ impl Ops {
     /// Each element is accumulated with fused multiply-adds in increasing `p`, from zero (or
     /// from C's value with [`Gemm::accumulate`]), so C equals the sequential loop
     /// `acc = a[i][p].mul_add(b[p][j], acc)` bit for bit (and rust-math's AVX2/NEON gemm,
-    /// which accumulates the same way). Products whose shapes are whole 64 × 64 tiles
+    /// which accumulates the same way) on devices whose `fma` rounds once; where it rounds
+    /// twice ([`Device::fused_fma`] is false, e.g. Adreno 512) C equals the loop
+    /// `acc = a[i][p] * b[p][j] + acc` instead. Products whose shapes are whole 64 × 64 tiles
     /// (`k % 16 == 0`, leading dimensions, offsets and strides multiples of 4) use the
     /// vectorised kernel, others a bounds-checked one with the same results.
     ///

@@ -3,8 +3,20 @@ use crate::error::{Error, Result};
 use crate::kernel::{Commands, Kernel, KernelArg};
 use crate::sys::{self, limits};
 use crate::Buffer;
+use std::cell::OnceCell;
 use std::rc::Rc;
 use std::time::Duration;
+
+/// `fma(x, x, c)` with x = 1 + 2⁻¹², c = −(1 + 2⁻¹¹): x² = 1 + 2⁻¹¹ + 2⁻²⁴ exactly, which a
+/// separate f32 multiply rounds (a tie, to even) to 1 + 2⁻¹¹. So the result is 2⁻²⁴ with one
+/// rounding and 0 with two. The operands come from push constants so the compiler cannot
+/// fold them.
+const FMA_PROBE: &str = r"#version 450
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) writeonly buffer BufO { float o[]; };
+layout(push_constant) uniform P { float x; float c; } p;
+void main() { o[0] = fma(p.x, p.x, p.c); }
+";
 
 /// What kind of device a Vulkan implementation reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +126,7 @@ impl DeviceInfo {
 pub struct Device {
     pub(crate) ctx: Rc<Context>,
     info: Rc<DeviceInfo>,
+    fused_fma: Rc<OnceCell<bool>>,
 }
 
 impl Device {
@@ -141,7 +154,7 @@ impl Device {
         };
         let info = DeviceInfo::from_physical(index, p);
         let ctx = Context::new(inst.clone(), p)?;
-        Ok(Self { ctx, info: Rc::new(info) })
+        Ok(Self { ctx, info: Rc::new(info), fused_fma: Rc::new(OnceCell::new()) })
     }
 
     /// Opens the most capable supported device: a discrete GPU, else an integrated one, else
@@ -169,6 +182,35 @@ impl Device {
     /// The device's description.
     pub fn info(&self) -> &DeviceInfo {
         &self.info
+    }
+
+    /// Whether GLSL `fma` rounds once on this device, as `f32::mul_add` does (Mesa ANV,
+    /// lavapipe), or twice, as `a * b + c` (Qualcomm Adreno 512: Vulkan does not require a
+    /// fused `fma`). [`Ops::gemm`](crate::Ops::gemm) accumulates with `fma`, so its results
+    /// equal the `mul_add` loop when this is true and the loop `acc = a * b + acc` when it is
+    /// false. Measured once by a one-thread kernel, then remembered.
+    ///
+    /// # Errors
+    /// As [`Device::compile`] and [`Device::run`]; [`Error::Unavailable`] if the probe
+    /// gives neither the fused nor the unfused result.
+    pub fn fused_fma(&self) -> Result<bool> {
+        if let Some(&f) = self.fused_fma.get() {
+            return Ok(f);
+        }
+        let k = self.compile(FMA_PROBE, "fma_probe", &[])?;
+        let out = self.alloc::<f32>(1)?;
+        let x = 1.0 + 2f32.powi(-12);
+        let c = -(1.0 + 2f32.powi(-11));
+        self.run(&k, [1, 1, 1], &[out.arg(), KernelArg::from(x), KernelArg::from(c)])?;
+        let r = out.download()?[0];
+        let fused = if r == 2f32.powi(-24) {
+            true
+        } else if r == 0.0 {
+            false
+        } else {
+            return Err(Error::Unavailable(format!("fma({x}, {x}, {c}) gave {r}: neither one rounding (2^-24) nor two (0)")));
+        };
+        Ok(*self.fused_fma.get_or_init(|| fused))
     }
 
     /// A zero-filled buffer of `len` elements.

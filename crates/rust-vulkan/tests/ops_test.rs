@@ -1,5 +1,5 @@
 //! Training kernels against independent CPU references: the sequential fused multiply-add
-//! loop for products, `rust-grad` in `f32` where the GPU must give the same bits, and in
+//! loop for products (the unfused `a * b + acc` loop on devices whose `fma` rounds twice), `rust-grad` in `f32` where the GPU must give the same bits, and in
 //! `f64` (with a tolerance) where it divides, takes roots or reduces in another order.
 //! Skips without Vulkan or shaderc unless `RUST_VULKAN_REQUIRED=1`.
 
@@ -94,8 +94,9 @@ fn run(ops: &Ops, f: impl FnOnce(&mut rust_vulkan::Commands) -> rust_vulkan::Res
 // ------------------------------------------------------------------ GEMM
 
 /// The sequential loop `acc = a.mul_add(b, acc)` over p = 0, 1, … from 0 (or from C) for
-/// every product of `g`, on the host buffers.
-fn gemm_reference(g: &Gemm, a: &[f32], b: &[f32], c: &mut [f32]) {
+/// every product of `g`, on the host buffers; with `fused == false` (a device whose GLSL
+/// `fma` rounds twice, see `Device::fused_fma`) the loop `acc = a * b + acc`.
+fn gemm_reference(g: &Gemm, a: &[f32], b: &[f32], c: &mut [f32], fused: bool) {
     for z in 0..g.batch {
         for i in 0..g.m {
             for j in 0..g.n {
@@ -104,7 +105,7 @@ fn gemm_reference(g: &Gemm, a: &[f32], b: &[f32], c: &mut [f32]) {
                 for p in 0..g.k {
                     let x = a[g.offset_a + z * g.stride_a + if g.trans_a { p * g.lda + i } else { i * g.lda + p }];
                     let y = b[g.offset_b + z * g.stride_b + if g.trans_b { j * g.ldb + p } else { p * g.ldb + j }];
-                    acc = x.mul_add(y, acc);
+                    acc = if fused { x.mul_add(y, acc) } else { x * y + acc };
                 }
                 c[at] = acc;
             }
@@ -118,7 +119,7 @@ fn check_gemm(ops: &Ops, g: Gemm, (la, lb, lc): (usize, usize, usize), seed: u64
     let (a, b, mut c) = (values(la, seed), values(lb, seed + 1), values(lc, seed + 2));
     let (ga, gb, gc) = (up(ops, &a), up(ops, &b), up(ops, &c));
     run(ops, |cmd| ops.gemm(cmd, &g, &ga, &gb, &gc));
-    gemm_reference(&g, &a, &b, &mut c);
+    gemm_reference(&g, &a, &b, &mut c, ops.device().fused_fma().unwrap());
     assert_bits(&gc.download().unwrap(), &c, &format!("{g:?}"));
 }
 
@@ -181,10 +182,11 @@ fn chained_products_in_one_batch() {
     ops.gemm(&mut cmd, &Gemm::new(m, n, k), &ga, &gb, &c1).unwrap();
     ops.gemm(&mut cmd, &Gemm::new(m, q, n), &c1, &gd, &c2).unwrap();
     cmd.submit().unwrap();
+    let fused = dev.fused_fma().unwrap();
     let mut r1 = vec![0.0; m * n];
-    gemm_reference(&Gemm::new(m, n, k), &a, &b, &mut r1);
+    gemm_reference(&Gemm::new(m, n, k), &a, &b, &mut r1, fused);
     let mut r2 = vec![0.0; m * q];
-    gemm_reference(&Gemm::new(m, q, n), &r1, &d, &mut r2);
+    gemm_reference(&Gemm::new(m, q, n), &r1, &d, &mut r2, fused);
     assert_bits(&c1.download().unwrap(), &r1, "first");
     assert_bits(&c2.download().unwrap(), &r2, "second");
 }

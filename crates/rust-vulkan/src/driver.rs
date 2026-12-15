@@ -204,7 +204,8 @@ impl Instance {
 
 /// A NUL-terminated `char` array as a `String` (lossy; the whole array if there is no NUL).
 pub(crate) fn c_string(chars: &[c_char]) -> String {
-    let bytes: Vec<u8> = chars.iter().map(|&c| c as u8).take_while(|&b| b != 0).collect();
+    // `c_char` is `i8` on x86_64 and `u8` on aarch64: take the byte either way.
+    let bytes: Vec<u8> = chars.iter().map(|&c| c.to_ne_bytes()[0]).take_while(|&b| b != 0).collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 

@@ -2,7 +2,7 @@
 //! test prints "skipped" and passes, unless `RUST_VULKAN_REQUIRED=1` is set (then
 //! unavailability fails).
 
-use rust_vulkan::{Device, Error, Kernel, Scalar};
+use rust_vulkan::{Device, DeviceKind, Error, Kernel, Scalar};
 
 fn required() -> bool {
     std::env::var("RUST_VULKAN_REQUIRED").as_deref() == Ok("1")
@@ -294,4 +294,20 @@ fn recorded_buffers_live_until_the_batch_runs() {
     drop(add);
     cmd.submit().unwrap();
     assert_eq!(c.download().unwrap(), [11.0, 22.0, 33.0]);
+}
+
+#[test]
+fn fused_fma_is_measured_and_remembered() {
+    let Some(dev) = device() else { return };
+    let fused = dev.fused_fma().unwrap();
+    assert_eq!(dev.clone().fused_fma().unwrap(), fused);
+    let info = dev.info();
+    // Measured with examples/vk_float_probe (2026-12-15): Mesa ANV and lavapipe round once,
+    // the phone's Adreno 512 (Qualcomm, vendor 0x5143) twice.
+    if info.kind == DeviceKind::Cpu || info.vendor_id == 0x8086 {
+        assert!(fused, "{}", info.name);
+    }
+    if info.name.contains("Adreno (TM) 512") {
+        assert!(!fused, "{}", info.name);
+    }
 }
