@@ -48,6 +48,8 @@ MODEL:     --block N (64) --layers N (2) --heads N (4) --embd N (64) --dropout F
            --expert-hidden N (dense width / K, the dense MLP's compute) --aux-loss F (0.01)
            --expert-bias-rate F (0 = off; DeepSeek-V3's loss-free balancing, e.g. 0.001 with
            --aux-loss 0: a per-expert routing bias moved by F towards balance after every step)
+           --shared-expert N (0 = none; a shared expert of width N that every token passes
+           through, added to the routed experts' output)
 TRAINING:  --steps N (1000) --batch N (16) --lr F (3e-3) --min-lr F (3e-4) --warmup N (100)
            --weight-decay F (0.01) --clip F (1.0, 0 = off) --eval-interval N (100) --log N (50)
            --grad-accum N (1): sum the gradients of N batches per step (batch N × --batch
@@ -212,7 +214,7 @@ pub enum Command {
     Help,
 }
 
-const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed", "experts", "expert-top-k", "expert-hidden", "aux-loss", "expert-bias-rate"];
+const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed", "experts", "expert-top-k", "expert-hidden", "aux-loss", "expert-bias-rate", "shared-expert"];
 const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size", "pretokenizer", "case"];
 
 struct Flags {
@@ -295,7 +297,7 @@ impl Flags {
         };
         match self.opt::<usize>("experts")? {
             None | Some(0) => {
-                if let Some(k) = ["expert-top-k", "expert-hidden", "aux-loss", "expert-bias-rate"].iter().find(|k| self.values.contains_key(**k)) {
+                if let Some(k) = ["expert-top-k", "expert-hidden", "aux-loss", "expert-bias-rate", "shared-expert"].iter().find(|k| self.values.contains_key(**k)) {
                     return Err(Error::Config(format!("{}: --{k} needs --experts N", self.command)));
                 }
             }
@@ -306,6 +308,7 @@ impl Flags {
                     hidden: self.get("expert-hidden", default.hidden)?,
                     aux_weight: self.get("aux-loss", default.aux_weight)?,
                     bias_rate: self.get("expert-bias-rate", default.bias_rate)?,
+                    shared: self.get("shared-expert", default.shared)?,
                     ..default
                 });
             }

@@ -59,8 +59,8 @@ impl<'a, T: Float> Decoder<'a, T> {
             v: vec![T::ZERO; d],
             att: vec![T::ZERO; d],
             y: vec![T::ZERO; d],
-            hidden: vec![T::ZERO; c.moe.map_or(c.ffn_hidden(), |m| m.hidden)],
-            gate: vec![T::ZERO; c.moe.map_or(c.ffn_hidden(), |m| m.hidden)],
+            hidden: vec![T::ZERO; c.moe.map_or(c.ffn_hidden(), |m| m.hidden.max(m.shared))],
+            gate: vec![T::ZERO; c.moe.map_or(c.ffn_hidden(), |m| m.hidden.max(m.shared))],
             probs: vec![T::ZERO; c.moe.map_or(0, |m| m.experts)],
             expert_out: vec![T::ZERO; d],
             scores: vec![T::ZERO; c.block_size],
@@ -248,7 +248,7 @@ struct MlpBuffers<'a, T> {
 
 /// A block's MLP for one row. A mixture of experts as `MixtureOfExperts::forward`: softmax of
 /// the router (as the fused op), the `top_k` experts (by `p + bias`), weights `p / Σ p` (sum in `f64`), and
-/// the weighted outputs added in ascending expert order.
+/// the weighted outputs added in ascending expert order, then the shared expert's output.
 fn mlp_forward<T: Float>(x: &[T], mlp: &Mlp<T>, b: &mut MlpBuffers<'_, T>, out: &mut [T]) -> Result<()> {
     let moe = match mlp {
         Mlp::Dense(f) => {
@@ -258,7 +258,7 @@ fn mlp_forward<T: Float>(x: &[T], mlp: &Mlp<T>, b: &mut MlpBuffers<'_, T>, out: 
         }
         Mlp::Moe(m) => m,
     };
-    let (router, experts, config) = moe.parts();
+    let (router, experts, shared, config) = moe.parts();
     linear(x, router, b.probs)?;
     let max = b.probs.iter().fold(T::NEG_INFINITY, |m, &v| if v > m { v } else { m });
     b.probs.iter_mut().for_each(|p| *p = *p - max);
@@ -275,6 +275,13 @@ fn mlp_forward<T: Float>(x: &[T], mlp: &Mlp<T>, b: &mut MlpBuffers<'_, T>, out: 
         feed_forward(x, Some(&ex.gate), &ex.up, &ex.proj, &mut b.gated[..h], &mut b.hidden[..h], b.expert_out)?;
         for (o, &y) in out.iter_mut().zip(&*b.expert_out) {
             *o = if i == 0 { y * w } else { *o + y * w };
+        }
+    }
+    if let Some(s) = shared {
+        let h = config.shared;
+        feed_forward(x, Some(&s.gate), &s.up, &s.proj, &mut b.gated[..h], &mut b.hidden[..h], b.expert_out)?;
+        for (o, &y) in out.iter_mut().zip(&*b.expert_out) {
+            *o = *o + y;
         }
     }
     Ok(())

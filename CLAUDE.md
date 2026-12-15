@@ -275,6 +275,11 @@ v0.1.0 deliberately had no arithmetic.
 - Time estimates given to the user (2026-12-15, extrapolated, not measured): ≈ 87 TFLOP/s effective (6·N·tokens/s at L8's 315K tok/s),
   20 tokens/param: 125M ≈ 6 h, 350M ≈ 2 days, 1B ≈ 16 days on 1 L40S bf16; 2 GPUs ≈ 1.8×. The limit is Kazakh data (≈ 50–64M
   tokens of wiki; sozkz50's val stalls after ≈ 6 epochs), not the GPU. rustgpt-gpu is untested above ≈ 50M parameters.
+- `rust-gpt` v0.15.0 / `rust-cuda` v0.19.0 (A3.5 step 3, 2026-12-15): shared expert (`MoeConfig::shared`, `--shared-expert N`; added after the
+  routed sum, parameters after the routed experts, `"shared"` in config.json only when > 0). GPU uses existing gemm/SwiGLU epilogues (no new
+  kernel; bf16 needs N % 8). Tests pass on 1 × L40S. Quality A/B not run (server shut down): plan in SPEC §5e A3.5.
+- Muon A/B (A1, 2026-12-15, sozkz50, unfinished): AdamW 10k full val 3.475 (0.797 nat/char, 300K tok/s); Muon ≈ 221K tok/s, stopped at
+  step 2591 (log val at 2499: Muon 3.860 vs AdamW 3.885). The rest not measured; models were on the server only.
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models

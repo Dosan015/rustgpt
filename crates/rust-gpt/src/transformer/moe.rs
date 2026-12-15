@@ -92,6 +92,8 @@ pub fn imbalance(load: &[usize]) -> f64 {
 pub struct MixtureOfExperts<T: Float> {
     router: Linear<T>,
     experts: Vec<Expert<T>>,
+    /// The shared expert (`MoeConfig::shared` > 0): every token, weight 1.
+    shared: Option<Expert<T>>,
     config: MoeConfig,
     dropout: Dropout<T>,
     /// The load-balancing loss of the last training-mode forward pass.
@@ -125,9 +127,18 @@ impl<T: Float> MixtureOfExperts<T> {
                 })
             })
             .collect::<Result<_>>()?;
+        let shared = match moe.shared {
+            0 => None,
+            s => Some(Expert {
+                gate: Linear::normal(d, s, false, std, rng)?,
+                up: Linear::normal(d, s, false, std, rng)?,
+                proj: Linear::normal(s, d, false, T::from_f64(config.residual_init_std()), rng)?,
+            }),
+        };
         Ok(Self {
             router,
             experts,
+            shared,
             config: moe,
             dropout: Dropout::new(T::from_f64(config.dropout), rng.next_u64())?,
             aux: RefCell::new(None),
@@ -175,7 +186,10 @@ impl<T: Float> MixtureOfExperts<T> {
                 Some(o) => o.add(&y)?,
             });
         }
-        let out = out.expect("every token is routed to top_k ≥ 1 experts");
+        let mut out = out.expect("every token is routed to top_k ≥ 1 experts");
+        if let Some(shared) = &self.shared {
+            out = out.add(&shared.forward(&xf)?)?;
+        }
         *self.load.borrow_mut() = routed.iter().map(|(rows, _)| rows.len()).collect();
         if self.dropout.is_training() {
             self.step_load.borrow_mut().iter_mut().zip(&routed).for_each(|(l, (rows, _))| *l += rows.len());
@@ -244,20 +258,29 @@ impl<T: Float> MixtureOfExperts<T> {
         f(&self.bias.borrow())
     }
 
-    /// The router, the experts and the configuration (for the decoder).
-    pub(crate) fn parts(&self) -> (&Linear<T>, &[Expert<T>], MoeConfig) {
-        (&self.router, &self.experts, self.config)
+    /// The router, the experts, the shared expert and the configuration (for the decoder).
+    pub(crate) fn parts(&self) -> MoeParts<'_, T> {
+        (&self.router, &self.experts, self.shared.as_ref(), self.config)
     }
 }
 
+/// What [`MixtureOfExperts::parts`] lends the decoder: the router, the routed experts, the
+/// shared expert and the configuration.
+pub(crate) type MoeParts<'a, T> = (&'a Linear<T>, &'a [Expert<T>], Option<&'a Expert<T>>, MoeConfig);
+
 impl<T: Float> Module<T> for MixtureOfExperts<T> {
-    /// The router's weight, then `gate`, `up`, `proj` of every expert.
+    /// The router's weight, then `gate`, `up`, `proj` of every expert, then of the shared expert.
     fn parameters(&self) -> Vec<Var<T>> {
         let mut p = self.router.parameters();
         for e in &self.experts {
             p.extend(e.gate.parameters());
             p.extend(e.up.parameters());
             p.extend(e.proj.parameters());
+        }
+        if let Some(s) = &self.shared {
+            p.extend(s.gate.parameters());
+            p.extend(s.up.parameters());
+            p.extend(s.proj.parameters());
         }
         p
     }

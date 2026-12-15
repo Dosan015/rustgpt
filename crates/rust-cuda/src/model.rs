@@ -105,6 +105,8 @@ struct LayerParams {
     gate: usize,
     up: usize,
     down: usize,
+    /// `gate` of the shared expert (`up` and `proj` follow), after the routed experts.
+    shared: Option<usize>,
     /// One past the block's last parameter.
     end: usize,
 }
@@ -114,6 +116,18 @@ impl LayerParams {
     fn expert(&self, e: usize) -> (usize, usize, usize) {
         (self.gate + 3 * e, self.up + 3 * e, self.down + 3 * e)
     }
+
+    /// One past the routed experts' last parameter.
+    fn experts_end(&self) -> usize {
+        self.shared.unwrap_or(self.end)
+    }
+}
+
+/// The shared expert's activations (`[n, shared]`, one row per token) or their gradients.
+struct SharedMlp<B> {
+    g: B,
+    u: B,
+    h: B,
 }
 
 /// What a mixture-of-experts block keeps besides [`LayerActs`] (whose `g`, `u`, `h` are then
@@ -130,6 +144,8 @@ struct MoeActs {
     aux: Buf,
     /// `(first row, rows)` of every expert's block (from the forward pass's routing).
     blocks: Vec<(usize, usize)>,
+    /// The shared expert's activations.
+    shared: Option<SharedMlp<Buf>>,
 }
 
 /// Backward scratch of the mixture-of-experts blocks.
@@ -139,6 +155,8 @@ struct MoeScratch {
     dxg: Buf,
     dw: Buf,
     dlogits: Buf,
+    /// The shared expert's `dg`, `du` (and `h` unused).
+    shared: Option<SharedMlp<Buf>>,
 }
 
 /// What one block keeps for its backward pass. `q`, `k`, `v` are in `[b, h, t, hd]` (q and
@@ -229,6 +247,8 @@ struct FastMoe {
     yg: Buf,
     /// Gradient of the load-balancing loss for every router probability of expert `e`.
     aux: Buf,
+    /// The shared expert's activations.
+    shared: Option<SharedMlp<B16>>,
 }
 
 /// Backward scratch of the mixture-of-experts blocks on the bf16 path.
@@ -237,6 +257,8 @@ struct FastMoeScratch {
     dxg: Buf,
     dw: Buf,
     dlogits: Buf,
+    /// The shared expert's `dg`, `du` (and `h` unused).
+    shared: Option<SharedMlp<B16>>,
 }
 
 /// Activations and scratch of the bf16 path for one `(batch, t)` shape.
@@ -358,7 +380,11 @@ impl GpuModel {
                 None => expected.extend([vec![d, f], vec![d, f], vec![f, d]]),
                 Some(m) => (0..m.experts).for_each(|_| expected.extend([vec![d, m.hidden], vec![d, m.hidden], vec![m.hidden, d]])),
             }
-            layers.push(LayerParams { ln1: b, wq: b + 1, wk: b + 2, wv: b + 3, wo: b + 4, ln2: b + 5, router, gate: first, up: first + 1, down: first + 2, end: expected.len() });
+            let shared = moe.filter(|m| m.shared > 0).map(|m| {
+                expected.extend([vec![d, m.shared], vec![d, m.shared], vec![m.shared, d]]);
+                expected.len() - 3
+            });
+            layers.push(LayerParams { ln1: b, wq: b + 1, wk: b + 2, wv: b + 3, wo: b + 4, ln2: b + 5, router, gate: first, up: first + 1, down: first + 2, shared, end: expected.len() });
         }
         expected.extend([vec![d], vec![d, v]]);
         let cpu = gpt.parameters();
@@ -521,9 +547,9 @@ impl GpuModel {
     /// then stored in bf16 and multiplied by [`Ops::gemm_bf16`] against bf16 copies of the
     /// weights; the residual stream, the parameters, their gradients and the optimiser stay
     /// f32. In a mixture of experts the MLP width is the experts' (`hidden`) and the router
-    /// stays f32.
+    /// stays f32; a shared expert's width must be a multiple of 8 too.
     pub fn uses_bf16_activations(&self) -> bool {
-        self.uses_flash() && self.config.vocab_size.is_multiple_of(8) && self.mlp_width().is_multiple_of(8)
+        self.uses_flash() && self.config.vocab_size.is_multiple_of(8) && self.mlp_width().is_multiple_of(8) && self.moe.is_none_or(|m| m.shared.is_multiple_of(8))
     }
 
     /// Runs the blocks' forward and input-gradient products in FP8 (see the module
@@ -642,6 +668,7 @@ impl GpuModel {
                             yg: z(hidden_rows * d)?,
                             aux: z(m.experts)?,
                             blocks: Vec::new(),
+                            shared: if m.shared > 0 { Some(SharedMlp { g: z(n * m.shared)?, u: z(n * m.shared)?, h: z(n * m.shared)? }) } else { None },
                         }),
                     },
                 })
@@ -671,7 +698,14 @@ impl GpuModel {
             du: z(hidden_rows * f)?,
             moe: match moe {
                 None => None,
-                Some(m) => Some(MoeScratch { dyg: z(hidden_rows * d)?, dh: z(hidden_rows * f)?, dxg: z(hidden_rows * d)?, dw: z(hidden_rows)?, dlogits: z(n * m.experts)? }),
+                Some(m) => Some(MoeScratch {
+                    dyg: z(hidden_rows * d)?,
+                    dh: z(hidden_rows * f)?,
+                    dxg: z(hidden_rows * d)?,
+                    dw: z(hidden_rows)?,
+                    dlogits: z(n * m.experts)?,
+                    shared: if m.shared > 0 { Some(SharedMlp { g: z(n * m.shared)?, u: z(n * m.shared)?, h: z(1)? }) } else { None },
+                }),
             },
         });
         Ok(())
@@ -793,6 +827,13 @@ impl GpuModel {
                     mm.gemm(&Gemm::new(c, d, hidden).offsets(o * hidden, 0, o * d), &la.h, &params[lp.expert(e).2], &mut m.yg)?;
                 }
                 ops.moe_combine(&m.yg, d, &m.routing, &mut a.tmp)?;
+                if let (Some(sa), Some(si)) = (m.shared.as_mut(), lp.shared) {
+                    // + the shared expert, which every token passes through
+                    let s = cfg.shared;
+                    mm.gemm(&Gemm::new(n, s, d), &la.xn2, &params[si], &mut sa.g)?;
+                    mm.gemm_with(&Gemm::new(n, s, d), &la.xn2, &params[si + 1], &mut sa.u, Epilogue::SwiGlu { gate: (&sa.g).into(), h: (&mut sa.h).into() })?;
+                    mm.gemm(&Gemm::new(n, d, s).accumulate(), &sa.h, &params[si + 2], &mut a.tmp)?;
+                }
                 let next = match rest.first_mut() {
                     Some(next) => &mut next.x,
                     None => &mut a.x_out,
@@ -905,6 +946,16 @@ impl GpuModel {
                 mm.gemm(&Gemm::new(d, experts, n).trans_a().accumulate(), &la.xn2, &s.dlogits, &mut grads[router])?;
                 mm.gemm(&Gemm::new(n, d, experts).trans_b(), &s.dlogits, &params[router], &mut a.dy)?;
                 ops.moe_scatter(&s.dxg, d, &m.routing, &mut a.dy, true)?;
+                if let (Some(sa), Some(ss), Some(si)) = (m.shared.as_ref(), s.shared.as_mut(), lp.shared) {
+                    let sw = cfg.shared;
+                    mm.gemm(&Gemm::new(sw, d, n).trans_a().accumulate(), &sa.h, dm, &mut grads[si + 2])?;
+                    let swiglu = Epilogue::SwiGluBackward { gate: (&sa.g).into(), up: (&sa.u).into(), d_up: (&mut ss.u).into() };
+                    mm.gemm_with(&Gemm::new(n, sw, d).trans_b(), dm, &params[si + 2], &mut ss.g, swiglu)?;
+                    mm.gemm(&Gemm::new(d, sw, n).trans_a().accumulate(), &la.xn2, &ss.g, &mut grads[si])?;
+                    mm.gemm(&Gemm::new(d, sw, n).trans_a().accumulate(), &la.xn2, &ss.u, &mut grads[si + 1])?;
+                    mm.gemm(&Gemm::new(n, d, sw).trans_b().accumulate(), &ss.g, &params[si], &mut a.dy)?;
+                    mm.gemm(&Gemm::new(n, d, sw).trans_b().accumulate(), &ss.u, &params[si + 1], &mut a.dy)?;
+                }
             } else {
                 mm.gemm(&Gemm::new(f, d, n).trans_a().accumulate(), &la.h, dm, &mut grads[lp.down])?;
                 let swiglu = Epilogue::SwiGluBackward { gate: (&la.g).into(), up: (&la.u).into(), d_up: (&mut a.du).into() };
@@ -1010,6 +1061,7 @@ impl GpuModel {
                             xg: z16(rows * d)?,
                             yg: z(rows * d)?,
                             aux: z(m.experts)?,
+                            shared: if m.shared > 0 { Some(SharedMlp { g: z16(n * m.shared)?, u: z16(n * m.shared)?, h: z16(n * m.shared)? }) } else { None },
                         }),
                     },
                 })
@@ -1035,7 +1087,13 @@ impl GpuModel {
             du: z16(rows * f)?,
             moe: match moe {
                 None => None,
-                Some(m) => Some(FastMoeScratch { dyg: z16(rows * d)?, dxg: z(rows * d)?, dw: z(rows)?, dlogits: z(n * m.experts)? }),
+                Some(m) => Some(FastMoeScratch {
+                    dyg: z16(rows * d)?,
+                    dxg: z(rows * d)?,
+                    dw: z(rows)?,
+                    dlogits: z(n * m.experts)?,
+                    shared: if m.shared > 0 { Some(SharedMlp { g: z16(n * m.shared)?, u: z16(n * m.shared)?, h: z16(8)? }) } else { None },
+                }),
             },
             fp8: if fp8 { Some(Fp8Acts { d: Fp8Rows::new(&dev, n, d)?, ffn: Fp8Rows::new(&dev, n, f)?, qkv: Fp8Rows::new(&dev, n, 3 * d)? }) } else { None },
         });
@@ -1052,7 +1110,7 @@ impl GpuModel {
             // a mixture of experts: expert 0's entry of each kind holds every expert's matrix
             let experts = self.moe.map_or(1, |m| m.experts);
             let firsts: Vec<usize> = self.layers.iter().filter(|_| self.moe.is_some()).flat_map(|l| [l.gate, l.up, l.down]).collect();
-            packed.extend(self.layers.iter().filter(|_| self.moe.is_some()).flat_map(|l| l.gate + 3..l.end));
+            packed.extend(self.layers.iter().filter(|_| self.moe.is_some()).flat_map(|l| l.gate + 3..l.experts_end()));
             self.weights16 = (self.shapes.iter().enumerate())
                 .map(|(i, s)| match () {
                     _ if qs.contains(&i) => dev.alloc::<Bf16>(3 * d * d).map(Some),
@@ -1187,6 +1245,13 @@ impl GpuModel {
                 ops.gemm_bf16_experts(&Gemm::new(nk, d, hidden).strides(0, hidden * d, 0), &m.routing, &la.h, w(wp), (&mut m.yg).into(), Epilogue::Plain)?;
                 // a.dy and a.dx are free until the backward pass
                 ops.moe_combine(&m.yg, d, &m.routing, &mut a.dy)?;
+                if let (Some(sa), Some(si)) = (m.shared.as_mut(), lp.shared) {
+                    // + the shared expert, which every token passes through
+                    let s = cfg.shared;
+                    ops.gemm_bf16(&Gemm::new(n, s, d), &la.xn2, w(si), (&mut sa.g).into(), Epilogue::Plain)?;
+                    ops.gemm_bf16(&Gemm::new(n, s, d), &la.xn2, w(si + 1), (&mut sa.u).into(), Epilogue::SwiGlu { gate: (&sa.g).into(), h: (&mut sa.h).into() })?;
+                    ops.gemm_bf16(&Gemm::new(n, d, s).accumulate(), &sa.h, w(si + 2), (&mut a.dy).into(), Epilogue::Plain)?;
+                }
                 let next = match rest.first_mut() {
                     Some(next) => &mut next.x,
                     None => &mut a.x_out,
@@ -1278,6 +1343,16 @@ impl GpuModel {
                 ops.moe_router_backward(&m.probs, &m.routing, &sc.dw, &m.aux, &mut sc.dlogits)?;
                 ops.moe_router_weight_grad(&m.xn2, &sc.dlogits, d, &mut grads[router])?;
                 ops.moe_scatter_router(&sc.dxg, d, &m.routing, &sc.dlogits, &params[router], &mut a.dy)?;
+                if let (Some(sa), Some(ss), Some(si)) = (m.shared.as_ref(), sc.shared.as_mut(), lp.shared) {
+                    let sw = cfg.shared;
+                    ops.gemm_bf16(&Gemm::new(sw, d, n).trans_a().accumulate(), &sa.h, &a.dz, (&mut grads[si + 2]).into(), Epilogue::Plain)?;
+                    let swiglu = Epilogue::SwiGluBackward { gate: (&sa.g).into(), up: (&sa.u).into(), d_up: (&mut ss.u).into() };
+                    ops.gemm_bf16(&Gemm::new(n, sw, d).trans_b(), &a.dz, w(si + 2), (&mut ss.g).into(), swiglu)?;
+                    ops.gemm_bf16(&Gemm::new(d, sw, n).trans_a().accumulate(), &la.xn2, &ss.g, (&mut grads[si]).into(), Epilogue::Plain)?;
+                    ops.gemm_bf16(&Gemm::new(d, sw, n).trans_a().accumulate(), &la.xn2, &ss.u, (&mut grads[si + 1]).into(), Epilogue::Plain)?;
+                    ops.gemm_bf16(&Gemm::new(n, d, sw).trans_b().accumulate(), &ss.g, w(si), (&mut a.dy).into(), Epilogue::Plain)?;
+                    ops.gemm_bf16(&Gemm::new(n, d, sw).trans_b().accumulate(), &ss.u, w(si + 1), (&mut a.dy).into(), Epilogue::Plain)?;
+                }
                 let dropout = Some(((&mut a.dz).into(), p, site_seed(seed, 2 + 3 * li))); // for the attention below
                 let norm = RmsBackward { x: &la.xm, w: &params[lp.ln2], rstd: &la.rstd2, dx: &mut a.dx, dw: &mut grads[lp.ln2], add: true, dropout }; // gradient of xm
                 ops.rms_backward(&a.dy, norm)?;

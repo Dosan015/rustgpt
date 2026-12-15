@@ -16,7 +16,7 @@ use rust_gpt::Error;
 use rust_math::{Rng, Tensor};
 
 fn moe(experts: usize, top_k: usize, hidden: usize, aux_weight: f64) -> MoeConfig {
-    MoeConfig { experts, top_k, hidden, aux_weight, bias_rate: 0.0 }
+    MoeConfig { experts, top_k, hidden, aux_weight, bias_rate: 0.0, shared: 0 }
 }
 
 /// A small Llama with 4 experts, 2 per token.
@@ -147,7 +147,8 @@ fn balancing_follows_the_load_of_the_step() {
 /// The layer on rows `x` computed densely in f64 from its parameters (router, then gate, up,
 /// proj per expert): every expert on every row, weighted by renormalised top-k
 /// probabilities, and the load-balancing loss. The experts are chosen by `p + bias` (the
-/// layer's routing biases), the weights stay `p / Σ p`.
+/// layer's routing biases), the weights stay `p / Σ p`. A shared expert (parameters after
+/// the routed experts') adds its output with weight 1.
 fn dense_reference(layer: &MixtureOfExperts<f64>, x: &[f64], d: usize, m: MoeConfig) -> (Vec<f64>, f64) {
     let bias: Vec<f64> = layer.bias().iter().map(|&b| f64::from(b)).collect();
     let p = layer.parameters();
@@ -181,6 +182,16 @@ fn dense_reference(layer: &MixtureOfExperts<f64>, x: &[f64], d: usize, m: MoeCon
                 *o += probs[e] / denom * yv;
             }
         }
+        if m.shared > 0 {
+            let s = 1 + 3 * m.experts;
+            let (gate, up, proj) = (val(s), val(s + 1), val(s + 2));
+            let g = matvec(&gate, row, m.shared);
+            let u = matvec(&up, row, m.shared);
+            let h: Vec<f64> = g.iter().zip(&u).map(|(&g, &u)| g / (1.0 + (-g).exp()) * u).collect();
+            for (o, yv) in out[r * d..(r + 1) * d].iter_mut().zip(matvec(&proj, &h, d)) {
+                *o += yv;
+            }
+        }
     }
     let aux = m.aux_weight * m.experts as f64 * share.iter().zip(&mean).map(|(f, p)| f * p).sum::<f64>();
     (out, aux)
@@ -188,8 +199,8 @@ fn dense_reference(layer: &MixtureOfExperts<f64>, x: &[f64], d: usize, m: MoeCon
 
 #[test]
 fn layer_matches_a_dense_reference() {
-    for (experts, k) in [(4, 2), (4, 1), (3, 3), (6, 2)] {
-        let m = moe(experts, k, 10, 0.05);
+    for (experts, k, shared) in [(4, 2, 0), (4, 1, 0), (3, 3, 0), (6, 2, 0), (4, 2, 6), (3, 1, 10)] {
+        let m = MoeConfig { shared, ..moe(experts, k, 10, 0.05) };
         let c = GptConfig { moe: Some(m), ..config() };
         let layer = MixtureOfExperts::<f64>::new(&c, &mut Rng::new(experts as u64)).unwrap();
         let mut rng = Rng::new(9);
@@ -199,7 +210,7 @@ fn layer_matches_a_dense_reference() {
         assert_eq!(y.shape().dims(), [3, 5, 8]);
         let (want, aux) = dense_reference(&layer, &x, 8, m);
         for (a, b) in y.value().iter().zip(&want) {
-            assert!((a - b).abs() < 1e-12, "{experts}/{k}: {a} vs {b}");
+            assert!((a - b).abs() < 1e-12, "{experts}/{k}/{shared}: {a} vs {b}");
         }
         assert_eq!(layer.load().iter().sum::<usize>(), 15 * k);
         let got = layer.take_aux().expect("training mode records the loss").item().unwrap();
@@ -253,6 +264,15 @@ fn parameters_count_and_muon_takes_the_expert_matrices() {
     let shapes: Vec<Vec<usize>> = gpt.parameters().iter().map(|p| p.shape().dims()).collect();
     let picked = orthogonal_parameters(&c, &shapes).iter().filter(|&&m| m).count();
     assert_eq!(picked, 2 * (4 + 1 + 3 * e));
+    // a shared expert of width s: 3 more matrices per layer, after the routed experts
+    let s = 6;
+    let c = GptConfig { moe: Some(MoeConfig { shared: s, ..moe(e, 2, h, 0.01) }), ..config() };
+    let gpt = Gpt::<f32>::new(c.clone()).unwrap();
+    let total: usize = gpt.parameters().iter().map(|p| p.value().len()).sum();
+    assert_eq!(total, v * d + 2 * (per_layer + 3 * d * s) + d + d * v);
+    let shapes: Vec<Vec<usize>> = gpt.parameters().iter().map(|p| p.shape().dims()).collect();
+    assert_eq!(shapes[8 + 3 * e..11 + 3 * e], [vec![d, s], vec![d, s], vec![s, d]]);
+    assert_eq!(orthogonal_parameters(&c, &shapes).iter().filter(|&&m| m).count(), 2 * (4 + 1 + 3 * e + 3));
 }
 
 #[test]
@@ -272,7 +292,9 @@ fn moe_models_are_causal_and_batches_independent() {
 
 #[test]
 fn parameter_gradients_include_the_balancing_loss() {
-    let gpt = Gpt::<f64>::new(GptConfig { moe: Some(moe(4, 2, 12, 0.5)), ..config() }).unwrap();
+    // 6 tokens, top-2 of 4: with shared = 6 every routed expert still gets a token (seed-dependent).
+    for shared in [0, 6] {
+    let gpt = Gpt::<f64>::new(GptConfig { moe: Some(MoeConfig { shared, ..moe(4, 2, 12, 0.5) }), ..config() }).unwrap();
     let (ids, targets) = ([1, 2, 3, 4, 5, 6], [2, 3, 4, 5, 6, 0]);
     let total = |gpt: &Gpt<f64>| {
         let loss = gpt.loss(&ids, &targets, 2).unwrap();
@@ -298,16 +320,17 @@ fn parameter_gradients_include_the_balancing_loss() {
         }
         p.set_value(base).unwrap();
     }
-    assert!(worst < 1e-5, "worst gradient error {worst}");
+    assert!(worst < 1e-5, "worst gradient error {worst} (shared {shared})");
     // evaluation mode: no balancing loss
     gpt.set_training(false);
     gpt.loss(&ids, &targets, 2).unwrap();
     assert!(gpt.aux_loss().unwrap().is_none());
+    }
 }
 
 #[test]
 fn decoder_and_kv_cache_match_the_full_forward() {
-    for (m, biased) in [(moe(4, 2, 12, 0.01), false), (moe(3, 1, 8, 0.0), false), (moe(5, 5, 4, 0.01), false), (moe(4, 2, 12, 0.01), true), (moe(3, 1, 8, 0.0), true)] {
+    for (m, biased) in [(moe(4, 2, 12, 0.01), false), (moe(3, 1, 8, 0.0), false), (moe(5, 5, 4, 0.01), false), (moe(4, 2, 12, 0.01), true), (moe(3, 1, 8, 0.0), true), (MoeConfig { shared: 16, ..moe(4, 2, 12, 0.01) }, true), (MoeConfig { shared: 4, ..moe(3, 1, 8, 0.0) }, false)] {
         let gpt = Gpt::<f64>::new(GptConfig { moe: Some(m), ..config() }).unwrap();
         if biased {
             let mut rng = Rng::new(4);
@@ -384,6 +407,15 @@ fn checkpoints_keep_the_experts() {
         assert!(matches!(load_weights_from_bytes(&back, &bad), Err(Error::Format(_))));
     }
     assert_eq!(back.expert_biases(), vec![vec![0.0f32; 4]; 2], "unchanged after errors");
+    // a shared expert: stored in config.json and the weights; files without it are unchanged
+    let shared = Gpt::<f32>::new(GptConfig { moe: Some(MoeConfig { shared: 6, ..moe(4, 2, 12, 0.01) }), ..config() }).unwrap();
+    save(&dir, &shared, &tokenizer).unwrap();
+    assert!(std::fs::read_to_string(dir.join("config.json")).unwrap().contains("\"shared\""));
+    let (back, _) = load::<f32>(&dir).unwrap();
+    assert_eq!(back.config(), shared.config());
+    assert_eq!(weights_to_bytes(&back), weights_to_bytes(&shared));
+    assert!(load_weights_from_bytes(&gpt, &weights_to_bytes(&shared)).is_err());
+    assert!(!gpt.config().to_json().unwrap().contains("shared"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -401,6 +433,8 @@ fn command_line_options() {
     assert_eq!(t.model.moe, Some(moe(4, 1, 64, 0.0)));
     let Command::Train(t) = parse(&args("train --data d.txt --arch llama --experts 4 --aux-loss 0 --expert-bias-rate 0.001")).unwrap() else { panic!() };
     assert_eq!(t.model.moe.map(|m| (m.aux_weight, m.bias_rate)), Some((0.0, 0.001)));
+    let Command::Train(t) = parse(&args("train --data d.txt --arch llama --experts 4 --shared-expert 48")).unwrap() else { panic!() };
+    assert_eq!(t.model.moe.map(|m| m.shared), Some(48));
     let Command::Train(t) = parse(&args("train --data d.txt --arch llama --experts 0")).unwrap() else { panic!() };
     assert_eq!(t.model.moe, None);
     for bad in [
@@ -412,6 +446,8 @@ fn command_line_options() {
         "train --data d.txt --arch llama --experts 4 --aux-loss -1",
         "train --data d.txt --arch llama --experts 4 --expert-bias-rate -0.1",
         "train --data d.txt --arch llama --expert-bias-rate 0.001",
+        "train --data d.txt --arch llama --shared-expert 32",
+        "train --data d.txt --arch llama --experts 4 --shared-expert -1",
         "train --resume m --data d.txt --experts 4",
     ] {
         assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");

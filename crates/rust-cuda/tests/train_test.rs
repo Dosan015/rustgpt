@@ -132,12 +132,12 @@ fn gpu_training_learns() {
 }
 
 fn moe_config(dropout: f64) -> GptConfig {
-    GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 32, aux_weight: 0.01, bias_rate: 0.0 }), ..model_config(dropout) }
+    GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 32, aux_weight: 0.01, bias_rate: 0.0, shared: 0 }), ..model_config(dropout) }
 }
 
 /// The loss-free balancing (A3.5) instead of the balancing loss.
 fn biased_moe_config(dropout: f64) -> GptConfig {
-    GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 32, aux_weight: 0.0, bias_rate: 0.02 }), ..model_config(dropout) }
+    GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 32, aux_weight: 0.0, bias_rate: 0.02, shared: 0 }), ..model_config(dropout) }
 }
 
 /// A mixture of experts (stage A3.2) trains on the GPU as on the CPU, with AdamW and Muon
@@ -150,6 +150,10 @@ fn gpu_moe_training_follows_the_cpu_trainer() {
     follows_the_cpu_trainer_with(&dev, moe_config(0.0), &TrainConfig { optimizer: MUON, ..train_config(6, Some(0.5)) }, 2e-4);
     // the routing biases move as on the CPU (the same loads, so the same biases)
     follows_the_cpu_trainer_with(&dev, biased_moe_config(0.0), &train_config(6, Some(0.5)), 1e-4);
+    // a shared expert (A3.5 step 3), with AdamW and Muon (its matrices are Muon's too)
+    let shared = GptConfig { moe: moe_config(0.0).moe.map(|m| MoeConfig { shared: 24, ..m }), ..moe_config(0.0) };
+    follows_the_cpu_trainer_with(&dev, shared.clone(), &train_config(6, Some(0.5)), 1e-4);
+    follows_the_cpu_trainer_with(&dev, shared, &TrainConfig { optimizer: MUON, ..train_config(6, Some(0.5)) }, 2e-4);
 }
 
 /// Weights, routing biases and training state saved mid-run.

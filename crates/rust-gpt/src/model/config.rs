@@ -91,6 +91,10 @@ pub struct MoeConfig {
     /// `p / Σ p`); after each optimiser step it moves by γ towards balance,
     /// `b_e += γ · sign(mean load − load_e)`. 0 turns it off (the biases stay 0).
     pub bias_rate: f64,
+    /// Hidden width of a shared expert that every token passes through with weight 1, its
+    /// output added after the routed experts' (DeepSeekMoE); 0 means none. Its parameters
+    /// follow the routed experts' in `parameters()`.
+    pub shared: usize,
 }
 
 impl MoeConfig {
@@ -99,7 +103,7 @@ impl MoeConfig {
     /// usual load-balancing weight 0.01.
     pub fn for_model(config: &GptConfig, experts: usize, top_k: usize) -> Self {
         let hidden = config.ffn_hidden().div_ceil(top_k.max(1)).next_multiple_of(32);
-        Self { experts, top_k, hidden, aux_weight: 0.01, bias_rate: 0.0 }
+        Self { experts, top_k, hidden, aux_weight: 0.01, bias_rate: 0.0, shared: 0 }
     }
 }
 
@@ -231,6 +235,10 @@ impl GptConfig {
             if m.bias_rate != 0.0 {
                 moe.push(("bias_rate".into(), Json::Number(m.bias_rate)));
             }
+            // (and files without a shared expert as v0.12.0 wrote them)
+            if m.shared != 0 {
+                moe.push(("shared".into(), n(m.shared)));
+            }
             fields.push(("moe".into(), Json::Object(moe)));
         }
         Ok(Json::Object(fields).to_string())
@@ -238,7 +246,7 @@ impl GptConfig {
 
     /// Parses and validates the `config.json` format. A file without `"arch"` (written
     /// before v0.7.0) is GPT-2; one without `"moe"` is dense; a `"moe"` without
-    /// `"bias_rate"` has rate 0.
+    /// `"bias_rate"` has rate 0, one without `"shared"` no shared expert.
     ///
     /// # Errors
     /// [`Error::Format`] for invalid JSON or a missing/mistyped field;
@@ -275,7 +283,11 @@ impl GptConfig {
                         None => 0.0,
                         Some(r) => r.as_f64().ok_or_else(|| bad("\"moe\".\"bias_rate\" must be a number".into()))?,
                     };
-                    Some(MoeConfig { experts: int("experts")?, top_k: int("top_k")?, hidden: int("hidden")?, aux_weight: aux, bias_rate })
+                    let shared = match m.get("shared") {
+                        None => 0,
+                        Some(_) => int("shared")?,
+                    };
+                    Some(MoeConfig { experts: int("experts")?, top_k: int("top_k")?, hidden: int("hidden")?, aux_weight: aux, bias_rate, shared })
                 }
             },
         };

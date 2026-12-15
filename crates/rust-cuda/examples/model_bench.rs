@@ -30,7 +30,7 @@ fn main() -> Result<()> {
     let mut config = GptConfig { vocab_size: vocab, block_size: t, n_layer: layers, n_head: d / 64, n_embd: d, dropout: 0.1, norm: NormPosition::Pre, arch: Architecture::Llama, seed: 1, moe: None };
     if let Some(kind) = &moe {
         let hidden = config.ffn_hidden().div_ceil(2).next_multiple_of(32) - if kind == "moe-f32" { 4 } else { 0 };
-        config.moe = Some(MoeConfig { experts: 8, top_k: 2, hidden, aux_weight: 0.01, bias_rate: 0.0 });
+        config.moe = Some(MoeConfig { experts: 8, top_k: 2, hidden, aux_weight: 0.01, bias_rate: 0.0, shared: 0 });
     }
     let gpt = Gpt::<f32>::new(config).expect("model");
     let params: usize = gpt.parameters().iter().map(|p| p.value().len()).sum();

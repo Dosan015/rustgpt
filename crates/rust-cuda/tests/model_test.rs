@@ -295,7 +295,12 @@ fn dropout_gradient_matches_finite_differences() {
 }
 
 fn moe_config(embd: usize, experts: usize, top_k: usize, hidden: usize, aux_weight: f64, dropout: f64) -> GptConfig {
-    GptConfig { moe: Some(MoeConfig { experts, top_k, hidden, aux_weight, bias_rate: 0.0 }), ..config(50, 16, 2, 2, embd, dropout) }
+    GptConfig { moe: Some(MoeConfig { experts, top_k, hidden, aux_weight, bias_rate: 0.0, shared: 0 }), ..config(50, 16, 2, 2, embd, dropout) }
+}
+
+/// `cfg` with a shared expert of width `shared`.
+fn shared_moe(cfg: GptConfig, shared: usize) -> GptConfig {
+    GptConfig { moe: cfg.moe.map(|m| MoeConfig { shared, ..m }), ..cfg }
 }
 
 /// A mixture of experts (stage A3.2) against the CPU f64 model: logits, the reported loss
@@ -309,6 +314,9 @@ fn mixture_of_experts_matches_the_cpu_model() {
         (moe_config(32, 4, 2, 48, 0.01, 0.0), 3, 11),
         (moe_config(32, 3, 1, 32, 0.01, 0.0), 2, 16),
         (moe_config(64, 5, 3, 40, 0.5, 0.0), 2, 13),
+        // with a shared expert (A3.5 step 3)
+        (shared_moe(moe_config(32, 4, 2, 48, 0.01, 0.0), 40), 3, 11),
+        (shared_moe(moe_config(32, 3, 1, 32, 0.1, 0.0), 24), 2, 16),
     ] {
         let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
         let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
@@ -358,7 +366,7 @@ fn mixture_of_experts_matches_the_cpu_model() {
 #[test]
 fn routing_biases_follow_the_cpu_model() {
     let Some(dev) = device() else { return };
-    let cfg = GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 48, aux_weight: 0.0, bias_rate: 0.01 }), ..config(50, 16, 2, 2, 32, 0.0) };
+    let cfg = GptConfig { moe: Some(MoeConfig { experts: 4, top_k: 2, hidden: 48, aux_weight: 0.0, bias_rate: 0.01, shared: 0 }), ..config(50, 16, 2, 2, 32, 0.0) };
     let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
     // routers scaled up: well separated probabilities, so f32 and f64 choose alike (at
     // initialisation p ≈ 1/4 for every expert and rounding moves near-tied tokens)
@@ -419,9 +427,10 @@ fn mixture_of_experts_on_the_bf16_path_matches_the_cpu_model() {
         return;
     }
     // all of 4, all of 3 (a router width that is not a multiple of 8) with α 0.5, top-2 of 5
-    for (experts, top_k, hidden, aux) in [(4, 4, 96, 0.01), (3, 3, 64, 0.5), (5, 2, 64, 0.01)] {
+    // and with a shared expert (A3.5 step 3)
+    for (experts, top_k, hidden, aux, shared) in [(4, 4, 96, 0.01, 0), (3, 3, 64, 0.5, 0), (5, 2, 64, 0.01, 0), (4, 4, 64, 0.01, 96), (5, 2, 64, 0.01, 128)] {
         let exact = top_k == experts;
-        let cfg = GptConfig { moe: Some(MoeConfig { experts, top_k, hidden, aux_weight: aux, bias_rate: 0.0 }), ..config(104, 80, 2, 2, 128, 0.0) };
+        let cfg = GptConfig { moe: Some(MoeConfig { experts, top_k, hidden, aux_weight: aux, bias_rate: 0.0, shared }), ..config(104, 80, 2, 2, 128, 0.0) };
         let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
         let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
         gpu.set_bf16(true).unwrap();
@@ -468,7 +477,8 @@ fn mixture_of_experts_on_the_bf16_path_matches_the_cpu_model() {
 #[test]
 fn mixture_of_experts_dropout_gradient_matches_finite_differences() {
     let Some(dev) = device() else { return };
-    let gpt = Gpt::<f32>::new(moe_config(32, 4, 2, 32, 0.0, 0.25)).unwrap();
+    for shared in [0, 24] {
+    let gpt = Gpt::<f32>::new(shared_moe(moe_config(32, 4, 2, 32, 0.0, 0.25), shared)).unwrap();
     let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
     let (ids, targets) = batch(32, 50, 13);
     let seed = 99;
@@ -486,7 +496,8 @@ fn mixture_of_experts_dropout_gradient_matches_finite_differences() {
         gpu.forward_backward(&ids, &targets, 2, 1.0, seed).unwrap()
     };
     let numeric = (loss_at(1.0) - loss_at(-1.0)) / (2.0 * eps);
-    assert!((numeric - norm).abs() < 0.02 * norm, "directional derivative {numeric} vs |g| = {norm}");
+    assert!((numeric - norm).abs() < 0.02 * norm, "shared {shared}: directional derivative {numeric} vs |g| = {norm}");
+    }
 }
 
 #[test]
