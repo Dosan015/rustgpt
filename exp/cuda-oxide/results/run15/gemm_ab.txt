@@ -1,0 +1,6 @@
+NT 8192x512x8192       split 11 staged  24.97 pipe  25.03 TFLOP/s, median ratio 1.007 (min 0.996 max 1.033)
+NN 8192x512x8192       split 11 staged  24.72 pipe  29.06 TFLOP/s, median ratio 1.188 (min 1.098 max 1.194)
+NN 8192x2048x8192      split  1 staged  29.24 pipe  33.65 TFLOP/s, median ratio 1.149 (min 1.096 max 1.169)
+NT 8192x2048x8192      split  1 staged  28.10 pipe  26.84 TFLOP/s, median ratio 0.957 (min 0.944 max 0.973)
+NT 4096x4096x4096      split  1 staged  30.73 pipe  30.10 TFLOP/s, median ratio 0.985 (min 0.946 max 1.027)
+NN 4096x4096x4096      split  1 staged  30.76 pipe  34.78 TFLOP/s, median ratio 1.131 (min 1.049 max 1.133)

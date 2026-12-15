@@ -1,0 +1,1 @@
+cuBLAS 131100; check: N=512 frobenius relative error vs CPU f64 = 2.073e-07

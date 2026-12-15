@@ -1,0 +1,28 @@
+== new
+NT 8192x512x8192       split 11 staged  25.20 pipe  25.18 TFLOP/s, median ratio 0.998 (min 0.972 max 1.006)
+NN 8192x512x8192       split 11 staged  24.65 pipe  29.09 TFLOP/s, median ratio 1.149 (min 1.094 max 1.189)
+NN 8192x2048x8192      split  1 staged  29.66 pipe  35.41 TFLOP/s, median ratio 1.200 (min 1.173 max 1.226)
+NT 8192x2048x8192      split  1 staged  29.23 pipe  28.70 TFLOP/s, median ratio 0.988 (min 0.943 max 1.052)
+NT 4096x4096x4096      split  1 staged  31.09 pipe  31.28 TFLOP/s, median ratio 1.009 (min 0.938 max 1.034)
+NN 4096x4096x4096      split  1 staged  30.86 pipe  36.12 TFLOP/s, median ratio 1.170 (min 1.098 max 1.180)
+== old
+NT 8192x512x8192       split 11 staged  25.09 pipe  25.35 TFLOP/s, median ratio 1.009 (min 0.987 max 1.028)
+NN 8192x512x8192       split 11 staged  24.60 pipe  28.73 TFLOP/s, median ratio 1.163 (min 1.084 max 1.176)
+NN 8192x2048x8192      split  1 staged  29.32 pipe  35.40 TFLOP/s, median ratio 1.212 (min 1.178 max 1.226)
+NT 8192x2048x8192      split  1 staged  28.94 pipe  28.06 TFLOP/s, median ratio 0.957 (min 0.942 max 1.004)
+NT 4096x4096x4096      split  1 staged  31.22 pipe  30.76 TFLOP/s, median ratio 0.977 (min 0.932 max 0.991)
+NN 4096x4096x4096      split  1 staged  30.92 pipe  36.17 TFLOP/s, median ratio 1.167 (min 1.097 max 1.179)
+== new
+NT 8192x512x8192       split 11 staged  25.21 pipe  25.17 TFLOP/s, median ratio 0.997 (min 0.972 max 1.021)
+NN 8192x512x8192       split 11 staged  25.04 pipe  29.11 TFLOP/s, median ratio 1.156 (min 1.074 max 1.173)
+NN 8192x2048x8192      split  1 staged  29.07 pipe  35.10 TFLOP/s, median ratio 1.205 (min 1.162 max 1.223)
+NT 8192x2048x8192      split  1 staged  28.72 pipe  28.40 TFLOP/s, median ratio 0.998 (min 0.967 max 1.024)
+NT 4096x4096x4096      split  1 staged  31.03 pipe  31.23 TFLOP/s, median ratio 1.007 (min 0.961 max 1.022)
+NN 4096x4096x4096      split  1 staged  30.76 pipe  36.03 TFLOP/s, median ratio 1.171 (min 1.117 max 1.195)
+== old
+NT 8192x512x8192       split 11 staged  25.06 pipe  25.31 TFLOP/s, median ratio 1.007 (min 0.992 max 1.022)
+NN 8192x512x8192       split 11 staged  24.65 pipe  28.66 TFLOP/s, median ratio 1.162 (min 1.071 max 1.175)
+NN 8192x2048x8192      split  1 staged  29.47 pipe  34.98 TFLOP/s, median ratio 1.190 (min 1.175 max 1.236)
+NT 8192x2048x8192      split  1 staged  28.79 pipe  27.68 TFLOP/s, median ratio 0.952 (min 0.930 max 1.008)
+NT 4096x4096x4096      split  1 staged  31.33 pipe  30.33 TFLOP/s, median ratio 0.968 (min 0.961 max 0.997)
+NN 4096x4096x4096      split  1 staged  30.99 pipe  36.08 TFLOP/s, median ratio 1.169 (min 1.083 max 1.180)
