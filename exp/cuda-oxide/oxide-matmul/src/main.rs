@@ -10,6 +10,9 @@
 //! * `blocked2`: `blocked` plus double buffering and 128-bit shared-memory reads, the
 //!   algorithm of rustgpt's CUDA C `gemm.cu`; `blocked2-lb` is the same kernel with
 //!   `#[launch_bounds(256, 2)]` (≤ 128 registers, two blocks per SM).
+//! * `blocked2-sk`, `blocked2-lb-sk`: the same with split-K, chosen like rust-cuda's
+//!   `Ops::gemm_splits`: K splits write partial products to a scratch buffer and
+//!   `split_reduce` adds them in order (the bits of `gemm.cu`'s `gemm_reduce`).
 //!
 //! ```sh
 //! cargo oxide run -- check                 # compare with a CPU f64 product
@@ -19,7 +22,7 @@
 //! ```
 
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig, Stream};
-use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, thread, vector::F32x4};
+use cuda_device::{DisjointSlice, SharedArray, kernel, launch_bounds, thread, vector, vector::F32x4};
 use cuda_host::cuda_module;
 use std::sync::Arc;
 use std::time::Instant;
@@ -225,7 +228,7 @@ mod kernels {
     /// (i, j < 4) of the block's 128 × 128 tile, as in `gemm.cu`. Same launch as
     /// `matmul_blocked`: 256 × 1 × 1 threads, `ceil(n / 128) × ceil(m / 128)` blocks.
     #[kernel]
-    pub fn matmul_blocked2(m: u32, n: u32, k: u32, a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
+    pub fn matmul_blocked2(m: u32, n: u32, k: u32, kchunk: u32, a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
         // [buffer][kk][row or column], as F32x4 quads: 2 · 8 · 128 / 4 = 512 quads (8 KiB) each
         static mut AS: SharedArray<F32x4, { 2 * BK * BM / 4 }> = SharedArray::UNINIT;
         static mut BS: SharedArray<F32x4, { 2 * BK * BN / 4 }> = SharedArray::UNINIT;
@@ -241,6 +244,12 @@ mod kernels {
         // float views of the same storage for the scalar stores
         let (fa, fb) = (qa as *mut f32, qb as *mut f32);
         let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        // split-K: block z sums k in [z·kchunk, min(k, (z+1)·kchunk)) into slice z of `c`
+        // (`c` holds gridDim.z m × n slices; one slice and kchunk = k without a split)
+        let z = thread::blockIdx_z() as usize;
+        let kbegin = z * kchunk as usize;
+        let kend = if kbegin + (kchunk as usize) < k { kbegin + kchunk as usize } else { k };
+        let out0 = z * m * n;
 
         let mut ra = [0.0f32; 4];
         let mut rb = [0.0f32; 4];
@@ -248,17 +257,17 @@ mod kernels {
         let mut buf = 0usize;
 
         // prologue: tiles of step 0 into buffer 0
-        if k > 0 {
-            load_tiles((m, n, k), row0, col0, 0, tid, pa, pb, &mut ra, &mut rb);
+        if kbegin < kend {
+            load_tiles((m, n, k), kend, row0, col0, kbegin, tid, pa, pb, &mut ra, &mut rb);
             store_tiles(fa, fb, 0, tid, &ra, &rb);
         }
         thread::sync_threads();
-        let mut k0 = 0usize;
-        while k0 < k {
-            let more = k0 + BK < k;
+        let mut k0 = kbegin;
+        while k0 < kend {
+            let more = k0 + BK < kend;
             if more {
                 // global loads of the next step, in flight during the products below
-                load_tiles((m, n, k), row0, col0, k0 + BK, tid, pa, pb, &mut ra, &mut rb);
+                load_tiles((m, n, k), kend, row0, col0, k0 + BK, tid, pa, pb, &mut ra, &mut rb);
             }
             let base = buf * BK * BM / 4;
             let mut kk = 0usize;
@@ -303,12 +312,13 @@ mod kernels {
             while j < 8 {
                 let col = col0 + if j < 4 { tc * 4 + j } else { 64 + tc * 4 + j - 4 };
                 if row < m && col < n {
-                    // SAFETY: row < m, col < n and the host checks c.len() == m·n, so the index
-                    // is in bounds. Blocks own disjoint 128 × 128 tiles; inside a block the row
+                    // SAFETY: row < m, col < n, z < gridDim.z and the host checks
+                    // c.len() ≥ gridDim.z · m · n, so out0 + row·n + col is in bounds. Slices z
+                    // are disjoint; within one, blocks own disjoint 128 × 128 tiles; inside a block the row
                     // sets {tr·4 + i, 64 + tr·4 + i} and column sets {tc·4 + j, 64 + tc·4 + j}
                     // are disjoint for different tr (tc), and (tr, tc) is unique per thread,
                     // so each (row, col) is written by exactly one thread.
-                    unsafe { *c.get_unchecked_mut(row * n + col) = acc[i * 8 + j] };
+                    unsafe { *c.get_unchecked_mut(out0 + row * n + col) = acc[i * 8 + j] };
                 }
                 j += 1;
             }
@@ -321,7 +331,7 @@ mod kernels {
     /// The body is a verbatim copy, because `#[unroll]` works only inside a `#[kernel]`.
     #[kernel]
     #[launch_bounds(256, 2)]
-    pub fn matmul_blocked2_lb(m: u32, n: u32, k: u32, a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
+    pub fn matmul_blocked2_lb(m: u32, n: u32, k: u32, kchunk: u32, a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
         // [buffer][kk][row or column], as F32x4 quads: 2 · 8 · 128 / 4 = 512 quads (8 KiB) each
         static mut AS: SharedArray<F32x4, { 2 * BK * BM / 4 }> = SharedArray::UNINIT;
         static mut BS: SharedArray<F32x4, { 2 * BK * BN / 4 }> = SharedArray::UNINIT;
@@ -337,6 +347,12 @@ mod kernels {
         // float views of the same storage for the scalar stores
         let (fa, fb) = (qa as *mut f32, qb as *mut f32);
         let (pa, pb) = (a.as_ptr(), b.as_ptr());
+        // split-K: block z sums k in [z·kchunk, min(k, (z+1)·kchunk)) into slice z of `c`
+        // (`c` holds gridDim.z m × n slices; one slice and kchunk = k without a split)
+        let z = thread::blockIdx_z() as usize;
+        let kbegin = z * kchunk as usize;
+        let kend = if kbegin + (kchunk as usize) < k { kbegin + kchunk as usize } else { k };
+        let out0 = z * m * n;
 
         let mut ra = [0.0f32; 4];
         let mut rb = [0.0f32; 4];
@@ -344,17 +360,17 @@ mod kernels {
         let mut buf = 0usize;
 
         // prologue: tiles of step 0 into buffer 0
-        if k > 0 {
-            load_tiles((m, n, k), row0, col0, 0, tid, pa, pb, &mut ra, &mut rb);
+        if kbegin < kend {
+            load_tiles((m, n, k), kend, row0, col0, kbegin, tid, pa, pb, &mut ra, &mut rb);
             store_tiles(fa, fb, 0, tid, &ra, &rb);
         }
         thread::sync_threads();
-        let mut k0 = 0usize;
-        while k0 < k {
-            let more = k0 + BK < k;
+        let mut k0 = kbegin;
+        while k0 < kend {
+            let more = k0 + BK < kend;
             if more {
                 // global loads of the next step, in flight during the products below
-                load_tiles((m, n, k), row0, col0, k0 + BK, tid, pa, pb, &mut ra, &mut rb);
+                load_tiles((m, n, k), kend, row0, col0, k0 + BK, tid, pa, pb, &mut ra, &mut rb);
             }
             let base = buf * BK * BM / 4;
             let mut kk = 0usize;
@@ -399,12 +415,13 @@ mod kernels {
             while j < 8 {
                 let col = col0 + if j < 4 { tc * 4 + j } else { 64 + tc * 4 + j - 4 };
                 if row < m && col < n {
-                    // SAFETY: row < m, col < n and the host checks c.len() == m·n, so the index
-                    // is in bounds. Blocks own disjoint 128 × 128 tiles; inside a block the row
+                    // SAFETY: row < m, col < n, z < gridDim.z and the host checks
+                    // c.len() ≥ gridDim.z · m · n, so out0 + row·n + col is in bounds. Slices z
+                    // are disjoint; within one, blocks own disjoint 128 × 128 tiles; inside a block the row
                     // sets {tr·4 + i, 64 + tr·4 + i} and column sets {tc·4 + j, 64 + tc·4 + j}
                     // are disjoint for different tr (tc), and (tr, tc) is unique per thread,
                     // so each (row, col) is written by exactly one thread.
-                    unsafe { *c.get_unchecked_mut(row * n + col) = acc[i * 8 + j] };
+                    unsafe { *c.get_unchecked_mut(out0 + row * n + col) = acc[i * 8 + j] };
                 }
                 j += 1;
             }
@@ -413,20 +430,21 @@ mod kernels {
     }
 
     /// Loads this thread's 4 elements of A's `128 × 8` and B's `8 × 128` slices at step `k0`
-    /// (zero outside the matrices) into registers, as `gemm.cu`'s `load`.
+    /// (zero outside the matrices and at k ≥ `kend`, the end of this split) into registers,
+    /// as `gemm.cu`'s `load`.
     #[inline(always)]
-    fn load_tiles((m, n, k): (usize, usize, usize), row0: usize, col0: usize, k0: usize, tid: usize, pa: *const f32, pb: *const f32, ra: &mut [f32; 4], rb: &mut [f32; 4]) {
+    fn load_tiles((m, n, k): (usize, usize, usize), kend: usize, row0: usize, col0: usize, k0: usize, tid: usize, pa: *const f32, pb: *const f32, ra: &mut [f32; 4], rb: &mut [f32; 4]) {
         let mut l = 0usize;
         // (#[unroll] works only inside #[kernel]; LLVM unrolls these 4 trips itself)
         while l < 4 {
             let idx = tid + 256 * l;
             let (ga, gk) = (row0 + idx / BK, k0 + idx % BK);
             let (gb, gc) = (k0 + idx / BN, col0 + idx % BN);
-            // SAFETY: the host checks a.len() ≥ m·k and b.len() ≥ k·n, so the guarded reads
-            // are in bounds (ga < m, gk < k ⇒ ga·k + gk < m·k; likewise for B).
+            // SAFETY: the host checks a.len() ≥ m·k and b.len() ≥ k·n and kend ≤ k, so the
+            // guarded reads are in bounds (ga < m, gk < k ⇒ ga·k + gk < m·k; likewise for B).
             unsafe {
-                ra[l] = if ga < m && gk < k { *pa.add(ga * k + gk) } else { 0.0 };
-                rb[l] = if gb < k && gc < n { *pb.add(gb * n + gc) } else { 0.0 };
+                ra[l] = if ga < m && gk < kend { *pa.add(ga * k + gk) } else { 0.0 };
+                rb[l] = if gb < kend && gc < n { *pb.add(gb * n + gc) } else { 0.0 };
             }
             l += 1;
         }
@@ -451,6 +469,51 @@ mod kernels {
             l += 1;
         }
     }
+    /// Split-K reduction: `c[e] = Σ_{s < splits} parts[s·mn + e]`, added in ascending `s`
+    /// from 0.0 like `gemm.cu`'s `gemm_reduce`, so the bits equal the CUDA C path. One
+    /// thread per 4 consecutive elements (128-bit loads and stores when `mn % 4 == 0`).
+    /// Launch with a 1-D grid of at least `ceil(mn / 4)` threads.
+    #[kernel]
+    pub fn split_reduce(mn: u32, splits: u32, parts: &[f32], mut c: DisjointSlice<f32>) {
+        let mn = mn as usize;
+        let q = thread::blockIdx_x() as usize * thread::blockDim_x() as usize + thread::threadIdx_x() as usize;
+        let e0 = 4 * q;
+        if e0 >= mn {
+            return;
+        }
+        let quads = if mn % 4 == 0 { vector::as_vectors::<F32x4>(parts) } else { None };
+        let out = c.as_mut_ptr();
+        if let Some(quads) = quads {
+            let mut acc = F32x4([0.0; 4]);
+            let mut s = 0usize;
+            while s < splits as usize {
+                let v = quads[s * (mn / 4) + q];
+                acc.0[0] += v.0[0];
+                acc.0[1] += v.0[1];
+                acc.0[2] += v.0[2];
+                acc.0[3] += v.0[3];
+                s += 1;
+            }
+            // SAFETY: the host checks c.len() == mn and parts.len() ≥ splits·mn; e0 + 3 < mn
+            // because mn % 4 == 0 and e0 < mn, and quad q is written by thread q only. `out`
+            // comes from a device allocation (≥ 256-byte aligned) and e0 is a multiple of 4,
+            // so the F32x4 store is 16-byte aligned.
+            unsafe { *(out.add(e0) as *mut F32x4) = acc };
+        } else {
+            let mut e = e0;
+            while e < e0 + 4 && e < mn {
+                let mut acc = 0.0f32;
+                let mut s = 0usize;
+                while s < splits as usize {
+                    acc += parts[s * mn + e];
+                    s += 1;
+                }
+                // SAFETY: e < mn = c.len() (host check); elements e0..e0+4 belong to thread q only.
+                unsafe { *out.add(e) = acc };
+                e += 1;
+            }
+        }
+    }
 }
 
 /// The kernels of this crate.
@@ -461,9 +524,11 @@ enum Kind {
     Blocked,
     Blocked2,
     Blocked2Lb,
+    Blocked2Sk,
+    Blocked2LbSk,
 }
 
-const KINDS: [Kind; 5] = [Kind::Naive, Kind::Tiled, Kind::Blocked, Kind::Blocked2, Kind::Blocked2Lb];
+const KINDS: [Kind; 7] = [Kind::Naive, Kind::Tiled, Kind::Blocked, Kind::Blocked2, Kind::Blocked2Lb, Kind::Blocked2Sk, Kind::Blocked2LbSk];
 
 impl Kind {
     fn name(self) -> &'static str {
@@ -473,56 +538,125 @@ impl Kind {
             Kind::Blocked => "oxide-blocked",
             Kind::Blocked2 => "oxide-blocked2",
             Kind::Blocked2Lb => "oxide-blocked2-lb",
+            Kind::Blocked2Sk => "oxide-blocked2-sk",
+            Kind::Blocked2LbSk => "oxide-blocked2-lb-sk",
         }
     }
 }
 
-type Module = kernels::LoadedModule;
-
-/// Loads the PTX embedded in this binary.
-fn load(ctx: &Arc<CudaContext>) -> Result<Module, Box<dyn std::error::Error>> {
-    // At this cuda-oxide commit `load` is safe: it reads the bundle that cuda-oxide embedded
-    // for the `kernels` module of this very binary.
-    Ok(kernels::load(ctx)?)
+/// The device, its stream, this binary's kernels and the split-K scratch buffer (kept and
+/// grown like rust-cuda's `Ops::scratch`, so timed runs do not allocate).
+struct Gpu {
+    stream: Arc<Stream>,
+    module: kernels::LoadedModule,
+    multiprocessors: usize,
+    scratch: Option<DeviceBuffer<f32>>,
+    _ctx: Arc<CudaContext>,
 }
 
-/// Launches `kind` for `C = A · B` (no synchronisation).
-fn launch(module: &Module, stream: &Arc<Stream>, kind: Kind, (m, n, k): (usize, usize, usize), a: &DeviceBuffer<f32>, b: &DeviceBuffer<f32>, c: &mut DeviceBuffer<f32>) -> Result<(), Box<dyn std::error::Error>> {
-    assert!(a.len() >= m * k && b.len() >= k * n && c.len() == m * n, "buffers do not match {m}×{k}·{k}×{n}");
-    assert!(m < 1 << 24 && n < 1 << 24 && k < 1 << 24, "dimension too large for u32 indices");
-    let t = TILE as u32;
-    let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(t), (m as u32).div_ceil(t), 1), block_dim: (t, t, 1), shared_mem_bytes: 0 };
-    let (m32, n32, k32) = (m as u32, n as u32, k as u32);
-    match kind {
-        // SAFETY: a 2-D launch whose x extent covers n columns and y extent covers m rows,
-        // as both kernels expect; `c` is bound with row width n and holds m·n elements, A and
-        // B hold m·k and k·n elements (asserted above), so every access stays in bounds
-        // (the kernels also bounds-check their slices). The tiled kernel's static shared
-        // memory (2 KiB) needs no dynamic bytes, and its block is exactly TILE × TILE.
-        Kind::Naive => unsafe { module.matmul_naive(stream.as_ref(), cfg, m32, n32, k32, a, b, cuda_host::RowWidth::new(c, n32)) }?,
-        // SAFETY: as above.
-        Kind::Tiled => unsafe { module.matmul_tiled(stream.as_ref(), cfg, m32, n32, k32, a, b, cuda_host::RowWidth::new(c, n32)) }?,
-        Kind::Blocked => {
-            let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(BN as u32), (m as u32).div_ceil(BM as u32), 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+impl Gpu {
+    fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let ctx = CudaContext::new(0)?;
+        let stream = ctx.default_stream();
+        // At this cuda-oxide commit `load` is safe: it reads the bundle that cuda-oxide
+        // embedded for the `kernels` module of this very binary.
+        let module = kernels::load(&ctx)?;
+        let multiprocessors = ctx.multiprocessor_count()? as usize;
+        Ok(Self { stream, module, multiprocessors, scratch: None, _ctx: ctx })
+    }
+
+    /// Number of K splits, chosen exactly as rust-cuda's `Ops::gemm_splits` for an f32
+    /// product (128 × 128 tiles, BK 8, two resident blocks per SM, its f32 cost constants),
+    /// so both sides split the same products the same way.
+    fn splits(&self, m: usize, n: usize, k: usize) -> usize {
+        let (launch, floats_per_unit) = (6, 136_000);
+        let tiles = m.div_ceil(BM) * n.div_ceil(BN);
+        let resident = 2 * self.multiprocessors;
+        if k < 512 || tiles >= resident {
+            return 1;
+        }
+        let floats = m * n;
+        let mut best = (usize::MAX, 1);
+        for wanted in 1..=k / 256 {
+            let chunk = k.div_ceil(wanted).next_multiple_of(BK);
+            let splits = k.div_ceil(chunk);
+            let waves = (tiles * splits).div_ceil(resident);
+            let reduce = if splits > 1 { launch + (splits + 1) * floats / floats_per_unit } else { 0 };
+            let cost = waves * chunk + reduce;
+            if cost < best.0 {
+                best = (cost, splits);
+            }
+        }
+        best.1
+    }
+
+    fn synchronize(&self) -> Result<(), Box<dyn std::error::Error>> {
+        Ok(self.stream.synchronize()?)
+    }
+
+    /// Launches `kind` for `C = A · B` (no synchronisation).
+    fn launch(&mut self, kind: Kind, (m, n, k): (usize, usize, usize), a: &DeviceBuffer<f32>, b: &DeviceBuffer<f32>, c: &mut DeviceBuffer<f32>) -> Result<(), Box<dyn std::error::Error>> {
+        assert!(a.len() >= m * k && b.len() >= k * n && c.len() == m * n, "buffers do not match {m}×{k}·{k}×{n}");
+        assert!(m < 1 << 24 && n < 1 << 24 && k < 1 << 24, "dimension too large for u32 indices");
+        let (module, stream) = (&self.module, self.stream.as_ref());
+        let t = TILE as u32;
+        let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(t), (m as u32).div_ceil(t), 1), block_dim: (t, t, 1), shared_mem_bytes: 0 };
+        let blocked = |z: usize| LaunchConfig { grid_dim: ((n as u32).div_ceil(BN as u32), (m as u32).div_ceil(BM as u32), z as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let (m32, n32, k32) = (m as u32, n as u32, k as u32);
+        match kind {
+            // SAFETY: a 2-D launch whose x extent covers n columns and y extent covers m rows,
+            // as both kernels expect; `c` is bound with row width n and holds m·n elements, A and
+            // B hold m·k and k·n elements (asserted above), so every access stays in bounds
+            // (the kernels also bounds-check their slices). The tiled kernel's static shared
+            // memory (2 KiB) needs no dynamic bytes, and its block is exactly TILE × TILE.
+            Kind::Naive => unsafe { module.matmul_naive(stream, cfg, m32, n32, k32, a, b, cuda_host::RowWidth::new(c, n32)) }?,
+            // SAFETY: as above.
+            Kind::Tiled => unsafe { module.matmul_tiled(stream, cfg, m32, n32, k32, a, b, cuda_host::RowWidth::new(c, n32)) }?,
             // SAFETY: 256 × 1 × 1 threads (the kernel's tid / 16, tid % 16 mapping needs exactly
             // that) and a grid covering n columns and m rows in 128 × 128 tiles; A, B and C
             // hold m·k, k·n and m·n elements (asserted above), which the kernel's unchecked
             // reads and writes rely on. Static shared memory only (8 KiB).
-            unsafe { module.matmul_blocked(stream.as_ref(), cfg, m32, n32, k32, a, b, c) }?
+            Kind::Blocked => unsafe { module.matmul_blocked(stream, blocked(1), m32, n32, k32, a, b, c) }?,
+            // SAFETY: as for Blocked, with gridDim.z = 1 and kchunk = k (one slice: C itself);
+            // static shared memory only (16 KiB); 256 threads respect launch_bounds(256).
+            Kind::Blocked2 => unsafe { module.matmul_blocked2(stream, blocked(1), m32, n32, k32, k32, a, b, c) }?,
+            // SAFETY: as for Blocked2.
+            Kind::Blocked2Lb => unsafe { module.matmul_blocked2_lb(stream, blocked(1), m32, n32, k32, k32, a, b, c) }?,
+            Kind::Blocked2Sk | Kind::Blocked2LbSk => {
+                let lb = kind == Kind::Blocked2LbSk;
+                let splits = self.splits(m, n, k);
+                if splits == 1 {
+                    // SAFETY: as for Blocked2.
+                    return Ok(if lb { unsafe { module.matmul_blocked2_lb(stream, blocked(1), m32, n32, k32, k32, a, b, c) }? } else { unsafe { module.matmul_blocked2(stream, blocked(1), m32, n32, k32, k32, a, b, c) }? });
+                }
+                let chunk = k.div_ceil(splits).next_multiple_of(BK);
+                let mn = m * n;
+                if self.scratch.as_ref().is_none_or(|s| s.len() < splits * mn) {
+                    self.scratch = None; // free the old one first
+                    self.scratch = Some(DeviceBuffer::<f32>::zeroed(&self.stream, splits * mn)?);
+                }
+                let parts = self.scratch.as_mut().expect("allocated");
+                let (module, stream) = (&self.module, self.stream.as_ref());
+                // SAFETY: as for Blocked2, with gridDim.z = splits and kchunk = chunk: every
+                // z < splits has kbegin = z·chunk < k (chunk = ceil(k / splits) rounded up to
+                // BK, so (splits − 1)·chunk < k), and `parts` holds ≥ splits · m · n elements,
+                // the kernel's out0 + row·n + col bound.
+                unsafe {
+                    if lb {
+                        module.matmul_blocked2_lb(stream, blocked(splits), m32, n32, k32, chunk as u32, a, b, &mut *parts)?
+                    } else {
+                        module.matmul_blocked2(stream, blocked(splits), m32, n32, k32, chunk as u32, a, b, &mut *parts)?
+                    }
+                }
+                let threads = mn.div_ceil(4);
+                let cfg = LaunchConfig { grid_dim: (threads.div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                // SAFETY: a 1-D launch of ≥ ceil(mn / 4) threads as the kernel expects; `parts`
+                // holds ≥ splits·mn elements and `c` exactly mn (asserted above).
+                unsafe { module.split_reduce(stream, cfg, mn as u32, splits as u32, &*parts, c) }?;
+            }
         }
-        Kind::Blocked2 => {
-            let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(BN as u32), (m as u32).div_ceil(BM as u32), 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            // SAFETY: as for Blocked (same launch shape and buffer sizes); static shared
-            // memory only (16 KiB).
-            unsafe { module.matmul_blocked2(stream.as_ref(), cfg, m32, n32, k32, a, b, c) }?
-        }
-        Kind::Blocked2Lb => {
-            let cfg = LaunchConfig { grid_dim: ((n as u32).div_ceil(BN as u32), (m as u32).div_ceil(BM as u32), 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-            // SAFETY: as for Blocked2 (same kernel body); 256 threads respect launch_bounds(256).
-            unsafe { module.matmul_blocked2_lb(stream.as_ref(), cfg, m32, n32, k32, a, b, c) }?
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Uniform values in [-1, 1) from a fixed LCG (same generator as rust-cuda's gemm_bench).
@@ -574,9 +708,8 @@ const CHECK_TOLERANCE: f64 = 1e-4;
 /// Runs all kernels on [`CHECK_SHAPES`] and returns whether all errors are below
 /// [`CHECK_TOLERANCE`].
 fn check() -> Result<bool, Box<dyn std::error::Error>> {
-    let ctx = CudaContext::new(0)?;
-    let stream = ctx.default_stream();
-    let module = load(&ctx)?;
+    let mut gpu = Gpu::new()?;
+    let stream = gpu.stream.clone();
     let mut seed = 7u64;
     let mut ok = true;
     println!("kernel\tm×k · k×n\tfrobenius_rel\tmax_rel\tresult");
@@ -589,7 +722,7 @@ fn check() -> Result<bool, Box<dyn std::error::Error>> {
         for kind in KINDS {
             // NaN-filled output: a kernel that skips an element cannot pass by accident.
             let mut c_dev = DeviceBuffer::from_host(&stream, &vec![f32::NAN; m * n])?;
-            launch(&module, &stream, kind, (m, n, k), &a_dev, &b_dev, &mut c_dev)?;
+            gpu.launch(kind, (m, n, k), &a_dev, &b_dev, &mut c_dev)?;
             let got = c_dev.to_host_vec(&stream)?;
             let (fro, max) = relative_errors(&got, &want);
             let pass = fro < CHECK_TOLERANCE && max < CHECK_TOLERANCE;
@@ -618,10 +751,9 @@ fn reps_for(ms: f64) -> usize {
 /// kernel time (launch → synchronise, host clock), host → device copy of A and B,
 /// device → host copy of C (pageable memory), all medians in ms.
 fn bench(sizes: &[usize]) -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = CudaContext::new(0)?;
-    let stream = ctx.default_stream();
-    let module = load(&ctx)?;
-    println!("impl\tN\treps\tkernel_ms\th2d_ms\td2h_ms\tgflops");
+    let mut gpu = Gpu::new()?;
+    let stream = gpu.stream.clone();
+    println!("impl\tN\treps\tkernel_ms\th2d_ms\td2h_ms\tgflops\tsplit_k");
     for &n in sizes {
         let mut seed = n as u64;
         let a = random(n * n, &mut seed);
@@ -651,8 +783,8 @@ fn bench(sizes: &[usize]) -> Result<(), Box<dyn std::error::Error>> {
         for kind in KINDS {
             let mut once = || -> Result<f64, Box<dyn std::error::Error>> {
                 let s = Instant::now();
-                launch(&module, &stream, kind, (n, n, n), &a_dev, &b_dev, &mut c_dev)?;
-                stream.synchronize()?;
+                gpu.launch(kind, (n, n, n), &a_dev, &b_dev, &mut c_dev)?;
+                gpu.synchronize()?;
                 Ok(s.elapsed().as_secs_f64() * 1e3)
             };
             let warm = once()?;
@@ -661,7 +793,8 @@ fn bench(sizes: &[usize]) -> Result<(), Box<dyn std::error::Error>> {
             let t = (0..reps).map(|_| once()).collect::<Result<Vec<_>, _>>()?;
             let ms = median(t);
             let gflops = 2.0 * (n as f64).powi(3) / (ms * 1e-3) / 1e9;
-            println!("{}\t{n}\t{reps}\t{ms:.4}\t{h2d:.4}\t{d2h:.4}\t{gflops:.1}", kind.name());
+            let splits = if matches!(kind, Kind::Blocked2Sk | Kind::Blocked2LbSk) { gpu.splits(n, n, n) } else { 1 };
+            println!("{}\t{n}\t{reps}\t{ms:.4}\t{h2d:.4}\t{d2h:.4}\t{gflops:.1}\t{splits}", kind.name());
         }
     }
     Ok(())
@@ -685,14 +818,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // dump N KIND FILE: C = A·B for the bench's N × N inputs, raw little-endian f32
             let n: usize = args[1].parse()?;
             let kind = KINDS.into_iter().find(|k| k.name() == args[2]).ok_or("unknown kernel name")?;
-            let ctx = CudaContext::new(0)?;
-            let stream = ctx.default_stream();
-            let module = load(&ctx)?;
+            let mut gpu = Gpu::new()?;
+            let stream = gpu.stream.clone();
             let mut seed = n as u64;
             let (a, b) = (random(n * n, &mut seed), random(n * n, &mut seed));
             let (a_dev, b_dev) = (DeviceBuffer::from_host(&stream, &a)?, DeviceBuffer::from_host(&stream, &b)?);
             let mut c_dev = DeviceBuffer::<f32>::zeroed(&stream, n * n)?;
-            launch(&module, &stream, kind, (n, n, n), &a_dev, &b_dev, &mut c_dev)?;
+            gpu.launch(kind, (n, n, n), &a_dev, &b_dev, &mut c_dev)?;
             let c = c_dev.to_host_vec(&stream)?;
             std::fs::write(&args[3], c.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         }
