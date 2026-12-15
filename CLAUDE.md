@@ -245,6 +245,11 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-cuda` v0.17.0 (2026-12-11): `rustgpt-gpu train` checks `<out>/STOP` after every step but the last; if present it saves
   `train_state.bin`, removes STOP and exits (`train::{train_resumable_until, train_data_parallel_until}`, `cli::STOP_FILE`).
   GPU tests `an_early_stop_saves_the_state_and_resumes_bit_identically` and the CLI test are not yet run on a GPU.
+- `rust-cuda` v0.18.0 (2026-12-15): f32 products on the cp.async kernel `kernels/gemm_pipe.cu` (float4 stores, NT/TT keep B in the NN
+  column layout) behind `Ops::f32_plan`: 64×64 tiles below ¼ of the SMs, 256×128 (one block per SM) for one wave of ¾–all SMs, else
+  128×128. `gemm.cu` stays the fallback (`Ops::set_f32_pipeline(false)`; same bits for the same K splits). L40S L8 f32 step 121.0 →
+  105.4 ms; bf16 unchanged. The f32 kernels hit the 350 W power cap: compare tiles at a locked clock (`nvidia-smi -lgc`). Experiment log:
+  `exp/cuda-oxide/BENCH.md` on branch `exp/cuda-oxide` (also the PyTorch comparison: tuned PyTorch bf16 23.8 vs rustgpt 26.0 ms).
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models

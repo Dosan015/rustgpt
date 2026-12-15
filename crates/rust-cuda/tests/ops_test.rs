@@ -129,6 +129,74 @@ fn gemm_matches_the_reference_in_every_layout() {
     }
 }
 
+/// Runs `g` with the cp.async kernels on and off and returns both outputs (C starts from the
+/// same values) and whether the two used the same number of K splits.
+fn pipelined_and_staged(ops: &Ops, g: &Gemm, seed: u64) -> (Vec<f32>, Vec<f32>, bool) {
+    let len = |rows: usize, cols: usize, ld: usize, stride: usize| (g.batch - 1) * stride + (rows - 1) * ld + cols;
+    let (ar, ac) = if g.trans_a { (g.k, g.m) } else { (g.m, g.k) };
+    let (br, bc) = if g.trans_b { (g.n, g.k) } else { (g.k, g.n) };
+    let (a, b) = (up(ops, &rand(g.offset_a + len(ar, ac, g.lda, g.stride_a), seed)), up(ops, &rand(g.offset_b + len(br, bc, g.ldb, g.stride_b), seed + 1)));
+    let c0 = rand(g.offset_c + len(g.m, g.n, g.ldc, g.stride_c), seed + 2);
+    let run = |on: bool| {
+        ops.set_f32_pipeline(on);
+        let mut c = up(ops, &c0);
+        ops.gemm(g, &a, &b, &mut c).unwrap();
+        (c.download().unwrap(), ops.gemm_splits(g))
+    };
+    let ((x, sx), (y, sy)) = (run(true), run(false));
+    ops.set_f32_pipeline(true);
+    (x, y, sx == sy)
+}
+
+#[test]
+fn pipelined_f32_gemm_matches_the_reference_and_the_staged_kernel() {
+    let Some(ops) = ops() else { return };
+    if ops.device().info().compute_capability.0 < 8 {
+        return;
+    }
+    let ld = |v: usize| v.next_multiple_of(4);
+    let mut seed = 1;
+    // 64 × 64 tiles (few tiles), 128 × 128 tiles (768², ≥ SMs / 4 tiles on 142 SMs), 256 ×
+    // 128 tiles (a batch of 20: 120, one wave of ¾ to all SMs), ragged edges, K not a multiple of 4 or 8
+    // (partial quads), split-K on the two smaller tile sizes
+    for (m, n, k, batch) in [(1, 1, 1, 2), (131, 77, 45, 3), (5, 300, 129, 2), (257, 3, 17, 2), (130, 70, 1030, 1), (768, 768, 1030, 1), (700, 900, 40, 1), (300, 260, 70, 20)] {
+        for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (lda, ldb) = (ld(if ta { m } else { k }), ld(if tb { k } else { n }));
+            let (rows_a, rows_b) = (if ta { k } else { m }, if tb { n } else { k });
+            let mut g = Gemm::new(m, n, k);
+            if ta {
+                g = g.trans_a();
+            }
+            if tb {
+                g = g.trans_b();
+            }
+            let g = g.leading(lda, ldb, n + 1).batched(batch).strides(rows_a * lda, rows_b * ldb, m * (n + 1)).scale(0.5, -1.5);
+            check_gemm(&ops, g, seed);
+            let (pipe, staged, same_splits) = pipelined_and_staged(&ops, &g, seed);
+            if same_splits {
+                assert!(pipe.iter().zip(&staged).all(|(p, q)| p.to_bits() == q.to_bits()), "{g:?}");
+            }
+            seed += 10;
+        }
+    }
+    // offsets (column blocks of wider matrices), and B shared by the batch
+    let g = Gemm::new(70, 60, 50).leading(200, 64, 60).offsets(12, 4, 0).batched(2).strides(16, 0, 70 * 60);
+    check_gemm_with_offsets(&ops, g);
+    // a 128 × 128 product split in K gives the staged kernel's bits (same splits)
+    let g = Gemm::new(768, 768, 4096);
+    let (pipe, staged, same_splits) = pipelined_and_staged(&ops, &g, 5);
+    assert!(same_splits && ops.gemm_splits(&g) > 1);
+    assert!(pipe.iter().zip(&staged).all(|(p, q)| p.to_bits() == q.to_bits()));
+}
+
+/// The pipelined and staged kernels agree to f32 rounding on a product with offsets (whose
+/// reference `check_gemm` does not cover).
+fn check_gemm_with_offsets(ops: &Ops, g: Gemm) {
+    let (pipe, staged, same_splits) = pipelined_and_staged(ops, &g, 7);
+    assert!(same_splits);
+    assert!(pipe.iter().zip(&staged).all(|(p, q)| p.to_bits() == q.to_bits()), "{g:?}");
+}
+
 #[test]
 fn gemm_with_leading_dimensions_strides_and_shared_operands() {
     let Some(ops) = ops() else { return };

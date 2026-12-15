@@ -17,11 +17,12 @@ use crate::driver::Bf16;
 use crate::error::{Error, Result};
 use crate::fp8::{Fp8Format, GroupScales};
 use crate::kernel::{Kernel, KernelArg, LaunchConfig};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 /// Put in front of every kernel source (dropout mask, SwiGLU, GEMM epilogues).
 const COMMON_SRC: &str = include_str!("kernels/common.cu");
 const GEMM_SRC: &str = include_str!("kernels/gemm.cu");
+const GEMM_PIPE_SRC: &str = include_str!("kernels/gemm_pipe.cu");
 const GEMM_BF16_SRC: &str = include_str!("kernels/gemm_bf16.cu");
 const GEMM_BF16_CP_SRC: &str = include_str!("kernels/gemm_bf16_cp.cu");
 /// FP8 GEMM and conversion (compute capability 8.9+; uses the bf16 sources' helpers).
@@ -542,6 +543,9 @@ struct Fp8Kernels {
 
 struct Compiled {
     gemm: [Kernel; 4],
+    /// The cp.async f32 products (`gemm_pipe.cu`): 128 × 128 tiles `nn, nt, tn, tt`, then
+    /// 64 × 64, then 256 × 128 (dynamic shared memory); `None` below compute capability 8.0.
+    gemm_pipe: Option<[Kernel; 12]>,
     /// `None` below compute capability 8.0.
     gemm_bf16: Option<Bf16Kernels>,
     /// Forward, delta, dQ, dK/dV for f32, then for bf16; `None` below compute capability 8.0.
@@ -688,6 +692,19 @@ impl std::fmt::Debug for MoeRouting {
     }
 }
 
+/// The kernel and tile of a cp.async f32 product (see `Ops::f32_plan`).
+struct F32Plan<'a> {
+    kernel: &'a Kernel,
+    /// Rows and columns of C per block.
+    tile: (usize, usize),
+    per_sm: usize,
+    /// Dynamic shared memory per block in bytes.
+    shared: u32,
+}
+
+/// Dynamic shared memory of the 256 × 128 f32 tiles: 3 stages of 16 k of A and B in floats.
+const PIPE256_SHARED: u32 = 3 * (256 + 128) * 16 * 4;
+
 /// The training kernels of one device, compiled once. Scratch memory for split-K products
 /// and column sums is kept between calls.
 pub struct Ops {
@@ -696,6 +713,8 @@ pub struct Ops {
     /// Compiled on first use (compute capability 8.9 or newer).
     fp8: OnceCell<Fp8Kernels>,
     scratch: RefCell<Option<DeviceBuffer<f32>>>,
+    /// Whether f32 products may use the cp.async kernels ([`Ops::set_f32_pipeline`]).
+    f32_pipeline: Cell<bool>,
     scratch64: RefCell<Option<DeviceBuffer<f64>>>,
     /// Device pointers of the buffers of one grouped product (written by a kernel).
     pointers: RefCell<Option<DeviceBuffer<u64>>>,
@@ -734,6 +753,22 @@ impl Ops {
     /// for this device, `Error::Driver` if loading fails.
     pub fn new(device: &Device) -> Result<Self> {
         let gemm = device.compile(&format!("{COMMON_SRC}\n{GEMM_SRC}"), "gemm.cu", &[])?;
+        let gemm_pipe = if device.info().compute_capability.0 >= 8 {
+            let m = device.compile(&format!("{COMMON_SRC}\n{GEMM_PIPE_SRC}"), "gemm_pipe.cu", &[])?;
+            let mut kernels = Vec::with_capacity(12);
+            for size in ["", "64", "256"] {
+                for which in ["nn", "nt", "tn", "tt"] {
+                    let k = m.kernel(&format!("gemm_pipe{size}_{which}"))?;
+                    if size == "256" {
+                        k.set_max_dynamic_shared(PIPE256_SHARED)?;
+                    }
+                    kernels.push(k);
+                }
+            }
+            Some(kernels.try_into().unwrap_or_else(|_| unreachable!("twelve names")))
+        } else {
+            None
+        };
         let gemm_bf16 = if device.info().compute_capability.0 >= 8 {
             let m = device.compile(&format!("{COMMON_SRC}\n{GEMM_BF16_SRC}\n{GEMM_BF16_CP_SRC}"), "gemm_bf16.cu", &[])?;
             Some(Bf16Kernels {
@@ -760,6 +795,7 @@ impl Ops {
         let o = |name: &str| ops.kernel(name);
         let k = Compiled {
             gemm: [gemm.kernel("gemm_nn")?, gemm.kernel("gemm_nt")?, gemm.kernel("gemm_tn")?, gemm.kernel("gemm_tt")?],
+            gemm_pipe,
             gemm_bf16,
             flash,
             gemm_reduce: gemm.kernel("gemm_reduce")?,
@@ -809,7 +845,7 @@ impl Ops {
                 scatter_router: o("moe_scatter_router")?,
             },
         };
-        Ok(Self { device: device.clone(), k, fp8: OnceCell::new(), scratch: RefCell::new(None), scratch64: RefCell::new(None), pointers: RefCell::new(None) })
+        Ok(Self { device: device.clone(), k, fp8: OnceCell::new(), scratch: RefCell::new(None), f32_pipeline: Cell::new(true), scratch64: RefCell::new(None), pointers: RefCell::new(None) })
     }
 
     /// Compiles the FP8 kernels (only on first use: they take NVRTC about 20 s).
@@ -877,12 +913,62 @@ impl Ops {
     /// L40S, 2026-12-09). Products with K < 512 and splits shorter than 256 are not split.
     /// Depends only on the shape, the precision and the SM count.
     pub fn gemm_splits(&self, g: &Gemm) -> usize {
+        match self.f32_plan(g) {
+            Some(F32Plan { tile, per_sm, .. }) => self.splits_tiled(g, tile, per_sm),
+            None => self.splits_tiled(g, (TILE, TILE), 2),
+        }
+    }
+
+    /// Lets f32 products use the cp.async kernels (on, the default) or keeps them on the
+    /// register-staged kernel of `gemm.cu` (off), e.g. to compare the two. Both sum every
+    /// output in ascending k; for the same number of K splits they give the same bits.
+    pub fn set_f32_pipeline(&self, on: bool) {
+        self.f32_pipeline.set(on);
+    }
+
+    /// The cp.async kernel for the f32 product `g`, or `None` if it must use `gemm.cu`
+    /// (bf16, the pipeline switched off or unavailable, or operands whose rows, offsets or
+    /// batch strides are not 16-byte aligned). Tiles are 64 × 64 while 128 × 128 tiles would
+    /// give fewer blocks than a quarter of the SMs (measured on an L40S, 2026-12-15: 64 × 64
+    /// was 2.0× faster at 256³ and 1.65× at 512³, slower from 1024³ on), and 256 × 128 (one
+    /// block per SM) while those make one wave of ¾ to all of the SMs (same day: the L8 f32
+    /// step 113.4 → 111.8 ms; 256 × 128 for every larger product too made it 114.2 ms, and
+    /// sozkz50's 263 → 270 ms). The f32 kernels run into the L40S's 350 W power cap: at a locked
+    /// 1305 MHz 256 × 128 is per clock within 1% of 128 × 128 in NN and 8–9% faster in NT
+    /// within one wave, 0–21% slower in NN and 12% slower to 6% faster in NT beyond it, and
+    /// draws ≈ 10% less power, so under the cap it gets a higher clock (8192³ alone: 1815 vs
+    /// 1350 MHz). The gain of one-wave 256 × 128 in the model is that clock (the L8 step is
+    /// 141.2 ms both ways at 1305 MHz).
+    fn f32_plan(&self, g: &Gemm) -> Option<F32Plan<'_>> {
+        let kernels = self.k.gemm_pipe.as_ref()?;
+        let aligned = [g.lda, g.ldb, g.offset_a, g.offset_b].iter().all(|v| v.is_multiple_of(4))
+            && (g.batch == 1 || (g.stride_a.is_multiple_of(4) && g.stride_b.is_multiple_of(4)));
+        if g.bf16 || !self.f32_pipeline.get() || !aligned {
+            return None;
+        }
+        let sms = self.device.info().multiprocessors as usize;
+        let tiles = g.m.div_ceil(TILE) * g.n.div_ceil(TILE) * g.batch;
+        let large = g.m.div_ceil(2 * TILE) * g.n.div_ceil(TILE) * g.batch;
+        let which = usize::from(g.trans_a) * 2 + usize::from(g.trans_b);
+        let (tile, per_sm, index, shared) = if 4 * tiles < sms {
+            ((TILE / 2, TILE / 2), 4, 4 + which, 0)
+        } else if 4 * large >= 3 * sms && large <= sms {
+            ((2 * TILE, TILE), 1, 8 + which, PIPE256_SHARED)
+        } else {
+            ((TILE, TILE), 2, which, 0)
+        };
+        Some(F32Plan { kernel: &kernels[index], tile, per_sm, shared })
+    }
+
+    /// [`Ops::gemm_splits`]' cost model for `tile.0 × tile.1` blocks of which `per_sm` are
+    /// resident on one SM.
+    fn splits_tiled(&self, g: &Gemm, tile: (usize, usize), per_sm: usize) -> usize {
         // (launch, floats per unit): bf16 tensor cores ≈ 26 ns per unit, f32 ≈ 0.55 µs;
         // the reduction moves ≈ 2 TB/s and starts in ≈ 3 µs
         let (launch, floats_per_unit) = if g.bf16 { (116, 6_450) } else { (6, 136_000) };
         let step = if g.bf16 { BK_BF16 } else { BK };
-        let tiles = g.m.div_ceil(TILE) * g.n.div_ceil(TILE) * g.batch;
-        let resident = 2 * self.device.info().multiprocessors as usize;
+        let tiles = g.m.div_ceil(tile.0) * g.n.div_ceil(tile.1) * g.batch;
+        let resident = per_sm * self.device.info().multiprocessors as usize;
         if g.k < 512 || tiles >= resident {
             return 1;
         }
@@ -941,19 +1027,21 @@ impl Ops {
         let rope_args = [u32_of("rope positions", rope.0).map(|v| KernelArg::I32(v as i32))?, KernelArg::I32(rope.1 as i32), KernelArg::I32(rope.2 as i32)];
         let epi = [KernelArg::I32(kind), e0, e1, e2, p.into(), (1.0 / (1.0 - p)).into(), seed.into(), rope_args[0], rope_args[1], rope_args[2]];
         let which = usize::from(g.trans_a) * 2 + usize::from(g.trans_b);
-        let kernel = if g.bf16 {
+        let (kernel, tile, shared) = if g.bf16 {
             let Some(k) = &self.k.gemm_bf16 else {
                 return Err(Error::Config("bf16 GEMM needs compute capability 8.0 or newer".into()));
             };
-            &k.staged[which]
+            (&k.staged[which], (TILE, TILE), 0)
+        } else if let Some(plan) = self.f32_plan(g) {
+            (plan.kernel, plan.tile, plan.shared)
         } else {
-            &self.k.gemm[which]
+            (&self.k.gemm[which], (TILE, TILE), 0)
         };
-        let grid_xy = [u32_of("n tiles", g.n.div_ceil(TILE))?, u32_of("m tiles", g.m.div_ceil(TILE))?];
+        let grid_xy = [u32_of("n tiles", g.n.div_ceil(tile.1))?, u32_of("m tiles", g.m.div_ceil(tile.0))?];
         let i = |v: usize| KernelArg::I32(v as i32);
         let l = |v: usize| KernelArg::I64(v as i64);
         if splits == 1 {
-            let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch", g.batch)?], block: [THREADS, 1, 1], shared_bytes: 0 };
+            let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch", g.batch)?], block: [THREADS, 1, 1], shared_bytes: shared };
             let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 4), i(g.lda), at(b.arg(), g.offset_b, 4), i(g.ldb), at(c.arg(), g.offset_c, 4), i(g.ldc), l(g.stride_a), l(g.stride_b), l(g.stride_c), g.alpha.into(), g.beta.into(), i(1), i(g.k)];
             return kernel.launch(config, &[&args[..], &epi].concat());
         }
@@ -961,7 +1049,7 @@ impl Ops {
         let mn = g.m * g.n;
         let scratch = self.scratch(g.batch * splits * mn)?;
         let p = scratch.as_ref().expect("allocated");
-        let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch × splits", g.batch * splits)?], block: [THREADS, 1, 1], shared_bytes: 0 };
+        let config = LaunchConfig { grid: [grid_xy[0], grid_xy[1], u32_of("batch × splits", g.batch * splits)?], block: [THREADS, 1, 1], shared_bytes: shared };
         let args = [i(g.m), i(g.n), i(g.k), at(a.arg(), g.offset_a, 4), i(g.lda), at(b.arg(), g.offset_b, 4), i(g.ldb), p.arg(), i(g.n), l(g.stride_a), l(g.stride_b), l(mn), 1.0f32.into(), 0.0f32.into(), i(splits), i(chunk)];
         let plain = [KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0), KernelArg::I32(0)];
         kernel.launch(config, &[&args[..], &plain].concat())?;
@@ -1086,7 +1174,7 @@ impl Ops {
             return Err(Error::Config(format!("gemm_bf16: a RoPE epilogue needs a head size dividing {TILE} and a multiple of 8")));
         }
         // fused epilogues and bf16 outputs are written by the product itself: no split-K
-        let splits = if e.kind != 0 || c.is_bf16() { 1 } else { self.gemm_splits(g) };
+        let splits = if e.kind != 0 || c.is_bf16() { 1 } else { self.splits_tiled(g, (TILE, TILE), 2) };
         let rope_args = [u32_of("rope positions", e.rope.0).map(|v| KernelArg::I32(v as i32))?, KernelArg::I32(e.rope.1 as i32), KernelArg::I32(e.rope.2 as i32)];
         let flags = KernelArg::I32(i32::from(c.is_bf16()) | (i32::from(e.e2_bf16) << 1) | (i32::from(e.inputs_bf16) << 2));
         let epi = [flags, KernelArg::I32(e.kind), e.e0, e.e1, e.e2, e.p.into(), (1.0 / (1.0 - e.p)).into(), e.seed.into(), rope_args[0], rope_args[1], rope_args[2]];
@@ -1431,7 +1519,7 @@ impl Ops {
     /// The number of K splits of an FP8 product: [`Ops::gemm_splits`]' choice, with slices
     /// rounded to whole K tiles of 64.
     fn fp8_splits(&self, g: &Gemm) -> usize {
-        let splits = self.gemm_splits(g);
+        let splits = self.splits_tiled(g, (TILE, TILE), 2);
         g.k.div_ceil(g.k.div_ceil(splits).next_multiple_of(BK_FP8))
     }
 
