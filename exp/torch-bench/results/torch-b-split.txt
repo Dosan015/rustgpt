@@ -1,0 +1,35 @@
+GPU time per step: 95.07 ms
+  matmul                             62.52 ms   65.8%
+       20.303 ms  ampere_sgemm_128x64_tn
+       10.813 ms  ampere_sgemm_128x64_nn
+        9.176 ms  void cutlass::Kernel2<cutlass_80_simt_sgemm_256x128_8x4_nn_align1>(cutlass_80_simt_sgemm_256x128_8x4_nn_align1
+        8.415 ms  void cutlass::Kernel2<cutlass_80_simt_sgemm_128x64_8x5_nt_align1>(cutlass_80_simt_sgemm_128x64_8x5_nt_align1::
+        6.250 ms  void cutlass::Kernel2<cutlass_80_simt_sgemm_64x128_8x5_nt_align1>(cutlass_80_simt_sgemm_64x128_8x5_nt_align1::
+        5.603 ms  void cutlass::Kernel2<cutlass_80_simt_sgemm_128x256_8x4_nt_align1>(cutlass_80_simt_sgemm_128x256_8x4_nt_align1
+  softmax/attention (+loss)          12.75 ms   13.4%
+        8.510 ms  fmha_cutlassB_f32_aligned_64x64_k64_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::arch::Sm80, 
+        3.089 ms  fmha_cutlassF_f32_aligned_64x64_rf_sm80(PyTorchMemEffAttention::AttentionKernel<float, cutlass::arch::Sm80, tr
+        0.789 ms  triton_red_fused__log_softmax__log_softmax_backward_data_arange_eq_expand_nll_loss_backward_scalar_tensor_view
+        0.347 ms  triton_red_fused__log_softmax_prepare_softmax_online_6
+        0.010 ms  triton_red_fused__log_softmax_nll_loss_forward_view_7
+  norm+activation                    12.59 ms   13.2%
+        3.807 ms  triton_poi_fused__unsafe_view_mul_silu_silu_backward_view_4
+        2.347 ms  triton_poi_fused__unsafe_view_mul_silu_3
+        1.214 ms  triton_poi_fused__unsafe_view_add_cat_mul_slice_sub_transpose_view_1
+        1.055 ms  triton_per_fused_add_div_expand_mul_pow_sum_view_10
+        0.783 ms  triton_red_fused_add_mul_sum_view_9
+        0.775 ms  triton_per_fused__unsafe_view_add_mean_mul_pow_rsqrt_5
+  optimizer (+norm, clip, zero)       6.70 ms    7.1%
+        1.203 ms  void at::native::(anonymous namespace)::multi_tensor_apply_kernel<at::native::(anonymous namespace)::TensorLis
+        1.169 ms  void at::native::(anonymous namespace)::multi_tensor_apply_kernel<at::native::(anonymous namespace)::TensorLis
+        0.893 ms  void at::native::(anonymous namespace)::multi_tensor_apply_kernel<at::native::(anonymous namespace)::TensorLis
+        0.892 ms  void at::native::(anonymous namespace)::multi_tensor_apply_kernel<at::native::(anonymous namespace)::TensorLis
+        0.604 ms  void at::native::(anonymous namespace)::multi_tensor_apply_kernel<at::native::(anonymous namespace)::TensorLis
+        0.598 ms  void at::native::(anonymous namespace)::multi_tensor_apply_kernel<at::native::(anonymous namespace)::TensorLis
+  rest                                0.50 ms    0.5%
+        0.251 ms  Memset (Device)
+        0.213 ms  void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::func_wrapper_t<float, at::nativ
+        0.030 ms  void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_
+        0.003 ms  void at::native::lpnorm_cleanup<float, (at::native::NormType)2, float, true, float>(float const*, at::native::
+        0.002 ms  void at::native::(anonymous namespace)::CatArrayBatchedCopy_alignedK_contig<at::native::(anonymous namespace):
+        0.002 ms  void at::native::vectorized_elementwise_kernel<4, at::native::reciprocal_kernel_cuda(at::TensorIteratorBase&):

@@ -1,0 +1,28 @@
+GPU time per step: 104.31 ms
+  matmul                             84.37 ms   80.9%
+       17.922 ms  gemm_pipe_tn
+       17.600 ms  gemm_pipe_nn
+       15.227 ms  gemm_pipe256_nt
+       12.561 ms  gemm_pipe_nt
+       10.526 ms  gemm_pipe256_nn
+        7.362 ms  gemm_pipe64_tn
+  softmax/attention (+loss)          13.52 ms   13.0%
+        6.431 ms  softmax_backward
+        3.530 ms  causal_softmax
+        2.222 ms  permute_heads
+        0.808 ms  cross_entropy
+        0.531 ms  rope
+  norm+activation                     1.87 ms    1.8%
+        1.479 ms  rms_backward_rows_4
+        0.388 ms  rms_norm
+  optimizer (+norm, clip, zero)       3.39 ms    3.2%
+        1.850 ms  adamw
+        0.617 ms  sum_squares
+        0.501 ms  scale
+        0.418 ms  [CUDA memset]
+  rest                                1.16 ms    1.1%
+        0.802 ms  [CUDA memcpy Host-to-Device]
+        0.161 ms  [CUDA memcpy Device-to-Host]
+        0.118 ms  column_sum_tree
+        0.052 ms  embedding
+        0.030 ms  embedding_backward

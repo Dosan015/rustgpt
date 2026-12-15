@@ -1,0 +1,14 @@
+round=1 config=main-f32 RESULT precision=f32 params=46346752 median_ms=119.920 min_ms=118.996 tokens_per_s=68312 vram_gb=6.679 total_gb=47.7 loss=0.0028
+round=1 config=cur-f32 RESULT precision=f32 params=46346752 median_ms=104.773 min_ms=103.549 tokens_per_s=78188 vram_gb=6.682 total_gb=47.7 loss=0.0028
+round=1 config=torch-a RESULT mode=a params=46346752 median_ms=167.243 min_ms=166.194 tokens_per_s=48983 vram_gb=8.296 max_alloc_gb=7.616 loss=0.0029
+round=1 config=torch-b RESULT mode=b params=46346752 median_ms=98.584 min_ms=97.174 tokens_per_s=83097 vram_gb=4.767 max_alloc_gb=4.153 loss=0.0029
+round=1 config=main-bf16 RESULT precision=bf16 params=46346752 median_ms=26.198 min_ms=25.581 tokens_per_s=312696 vram_gb=3.198 total_gb=47.7 loss=0.0028
+round=1 config=cur-bf16 RESULT precision=bf16 params=46346752 median_ms=26.269 min_ms=25.838 tokens_per_s=311851 vram_gb=3.200 total_gb=47.7 loss=0.0028
+round=1 config=torch-c RESULT mode=c params=46346752 median_ms=29.671 min_ms=29.434 tokens_per_s=276097 vram_gb=3.204 max_alloc_gb=2.752 loss=0.0026
+round=2 config=main-f32 RESULT precision=f32 params=46346752 median_ms=121.999 min_ms=120.199 tokens_per_s=67148 vram_gb=6.679 total_gb=47.7 loss=0.0028
+round=2 config=cur-f32 RESULT precision=f32 params=46346752 median_ms=106.064 min_ms=105.133 tokens_per_s=77236 vram_gb=6.682 total_gb=47.7 loss=0.0028
+round=2 config=torch-a RESULT mode=a params=46346752 median_ms=168.086 min_ms=167.082 tokens_per_s=48737 vram_gb=8.296 max_alloc_gb=7.616 loss=0.0029
+round=2 config=torch-b RESULT mode=b params=46346752 median_ms=99.365 min_ms=97.646 tokens_per_s=82443 vram_gb=4.775 max_alloc_gb=4.156 loss=0.0028
+round=2 config=main-bf16 RESULT precision=bf16 params=46346752 median_ms=26.282 min_ms=25.860 tokens_per_s=311701 vram_gb=3.198 total_gb=47.7 loss=0.0028
+round=2 config=cur-bf16 RESULT precision=bf16 params=46346752 median_ms=26.356 min_ms=25.932 tokens_per_s=310824 vram_gb=3.200 total_gb=47.7 loss=0.0028
+round=2 config=torch-c RESULT mode=c params=46346752 median_ms=29.829 min_ms=29.564 tokens_per_s=274631 vram_gb=3.244 max_alloc_gb=2.751 loss=0.0027

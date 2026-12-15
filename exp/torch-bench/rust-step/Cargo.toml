@@ -1,0 +1,18 @@
+[package]
+name = "rust-step"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone: built against the crates two levels up (this branch, or a worktree of main).
+[workspace]
+
+[dependencies]
+rust-cuda = { path = "../../../crates/rust-cuda" }
+rust-gpt = { path = "../../../crates/rust-gpt" }
+rust-grad = { path = "../../../crates/rust-grad" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
