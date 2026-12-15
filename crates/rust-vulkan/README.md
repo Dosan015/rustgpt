@@ -1,0 +1,141 @@
+# rust-vulkan
+
+RustGPT ядроларын Vulkan драйвері бар кез келген GPU-да іске қосу, **тек std-мен** (SPEC §5g). Ол кіріктірілген GPU-ларда (Intel UHD/Iris Xe, AMD APU), дискретті карталарда, телефон GPU-ларында және Mesa-ның CPU-дағы іске асыруында (lavapipe) жұмыс істейді.
+
+Crate-тер де, `build.rs` да жоқ. Vulkan жүктегіші (`libvulkan.so.1`) мен shaderc (`libshaderc_shared.so.1`, GLSL → SPIR-V компиляторы) іске қосу кезінде `dlopen` арқылы жүктеледі. Сондықтан crate кез келген жерде жиналады, ал олар жоқ болса `Error::Unavailable` қайтарады.
+
+## Не керек
+
+| Не | Қайдан | Тексеру |
+|---|---|---|
+| Vulkan жүктегіші мен драйвер (Intel үшін Mesa ANV) | Fedora-да әдепкі бойынша бар; Ubuntu: `mesa-vulkan-drivers` | `cargo run -p rust-vulkan --release --example vk_info` |
+| shaderc, `libshaderc_shared.so.1` | Fedora: `libshaderc`; Ubuntu: `libshaderc1` | сол `vk_info` (кішкентай ядро компиляцияланады) |
+| Vulkan 1.2, `VK_KHR_push_descriptor`, `robustBufferAccess` | қазіргі Mesa, NVIDIA, AMD драйверлері | `vk_info`-дағы `unsupported` жолы |
+
+- Кітапханаларды іздеу реті: `RUST_VULKAN_LIBRARY` пен `RUST_VULKAN_SHADERC` (толық жол), содан кейін жүйедегі атаулар.
+- Құрылғыны жүктегіштің айнымалысымен таңдауға болады, мысалы тек lavapipe: `VK_LOADER_DRIVERS_SELECT='*lvp*'`.
+- Жаңа машинада тексеру: `RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan`.
+
+## v0.1.0 (V1) — негіз
+
+- `Device::list/new/best`, `DeviceInfo`. `best()` дискретті картаны, одан кейін кіріктірілгенін таңдайды, CPU-дағы іске асыруды ең соңында.
+- `Buffer<T>` (`f32`, `u32`, `i32`): GPU мен CPU екеуі де жете алатын жадыдағы буфер. Кіріктірілген GPU-да бұл CPU-дың өз RAM-ы, сондықтан `upload`/`download` жай көшіру.
+- `Device::compile(source, name, defines)` → `Kernel`: GLSL compute шейдерін shaderc компиляциялайды. Буферлер, push-константалар, жұмыс тобының өлшемі және shared жады SPIR-V-ден оқылады, әр `dispatch` соларға қарсы тексеріледі.
+- `Commands`: бір batch-тағы dispatch-тар (араларында барьер бар), `submit()` GPU уақытын қайтарады.
+- `Ops::gemm`: f32 матрицалық көбейту. Нәтиже `acc = a.mul_add(b, acc)` циклімен бит-бітімен бірдей.
+- Құрылғы `robustBufferAccess`-пен ашылады: ядро буферден тыс жаза алмайды.
+
+```rust
+use rust_vulkan::{Device, Gemm, Ops};
+let dev = Device::best()?;
+let ops = Ops::new(&dev)?;
+let a = dev.upload(&[1.0f32, 2.0, 3.0, 4.0])?;
+let b = dev.upload(&[5.0f32, 6.0, 7.0, 8.0])?;
+let c = dev.alloc::<f32>(4)?;
+let mut cmd = dev.commands()?;
+ops.gemm(&mut cmd, &Gemm::new(2, 2, 2), &a, &b, &c)?;
+cmd.submit()?;
+assert_eq!(c.download()?, [19.0, 22.0, 43.0, 50.0]);
+```
+
+## v0.2.0 (V2) — оқыту ядролары
+
+Llama моделін оқытуға керек ядролардың бәрі `Ops`-та, forward және backward (rust-cuda G2-нің API-іне ұқсас, бірақ әр амал `Commands` batch-ына жазылады):
+
+| Амал | CPU-мен салыстыру |
+|---|---|
+| `gemm` + `Gemm` (NN/NT/TN/TT, batch, strides, leading, offsets, `accumulate`) | бит-бітімен (`mul_add` циклі) |
+| `add`, `add_assign`, `axpy` (`y + α·x`, екі рет дөңгелектеу), `scale` | бит-бітімен |
+| `tokens` → `Tokens`, `embedding`, `embedding_backward` (`+=`) | бит-бітімен (`index_select`) |
+| `rope_tables`, `rope` (inverse = backward), `permute_heads` | бит-бітімен (rust-grad `Rope`, f32) |
+| `silu_mul`, `silu_mul_backward` | f64-пен 1e-6 (σ-дағы бөлу) |
+| `rms_norm`, `rms_norm_backward` (`dx` жазу/қосу, `dw +=`) | f64-пен 1e-6 / 1e-5 |
+| `causal_softmax`, `softmax_backward` | f64-пен 1e-6 / 1e-5 |
+| `cross_entropy` (logits орнына градиент, жол бойынша loss) | f64-пен 1e-6 |
+| `adamw` + `AdamWStep` | m, v бит-бітімен; параметр ≤ 1e-6·lr |
+| `sum_squares` (градиент нормасы үшін) | f64-пен 1e-6 |
+
+Неге бәрі бит-бітімен емес: Vulkan-да `+`, `−`, `×` дұрыс дөңгелектенеді, бірақ бөлу, `sqrt`, `log` бірнеше ulp қатемен есептеледі, ал Intel-де (Mesa ANV) `f64` жоқ. rust-grad жол қосындыларын `f64`-те жинайды, GPU `f32` ағашында. `exp` — rust-math-тың `exp_f32`-нің дәл көшірмесі (биттері бірдей, тек 2⁻¹²⁶-дан кіші нәтижелер нөлге айналуы мүмкін). Барлық қосынды тұрақты ретпен, сондықтан GPU нәтижесі әр іске қосуда бірдей.
+
+Маңызды: Mesa ANV GLSL-дің `fma`-сын көбейту + қосуға бөліп, кейін қайта біріктіреді, бірақ `precise` болса немесе сол көбейтінді шейдерде басқа жерде де болса біріктірмейді. Сондықтан `fma`-ға арқа сүйейтін дөңгелектеу түзетулері (Newton бойынша бөлу) жұмыс істемейді. `precise` тек `fma`-сыз өрнектерде қолданылады.
+
+## v0.3.0 (V3) — GPU-дағы Llama моделі
+
+`GpuModel::new(&device, &gpt)` CPU-дағы `rust_gpt::Gpt<f32>`-ты (тек Llama, pre-norm, expert-сіз) GPU-ға көшіреді. Параметрлер `Gpt::parameters()` ретімен тұрады, `copy_to(&gpt)` оларды CPU моделіне қайтарады, сондықтан checkpoint файлдары `rustgpt`-тікімен бірдей.
+
+- `forward_backward(ids, targets, batch, grad_scale, seed)`: forward, орташа cross-entropy және backward. Бүкіл қадам бір `Commands` batch-ына жазылып, бір рет жіберіледі. Градиенттер `+=` арқылы жиналады (градиент жинақтау тегін), `zero_grad()` нөлдейді.
+- `loss`, `logits`, `gradient_norm`, `scale_gradients`, `set_parameter`, `last_gpu_time`.
+- Dropout v0.4.0-де қосылды (`forward_backward`-тың `seed` аргументі).
+- Тексеру (`tests/model_test.rs`): logits, loss және әр параметрдің градиенті CPU-дағы f64 моделімен салыстырылады (logits < 1e-5, loss < 1e-5, градиенттер < 2e-4), тегіс және тегіс емес пішіндерде; қайталанған қадам бит-бітімен бірдей.
+
+Оқыту қадамының жылдамдығы (forward + backward, optimizer-сіз; `cargo run -p rust-vulkan --release --example vk_train_bench`, GPU мен CPU кезектесіп, CPU 2 ағын):
+
+| Модель | Параметр | GPU, токен/с | CPU, токен/с | GPU/CPU |
+|---|---|---|---|---|
+| 4L D128 T128 B16 V4096 | 1.9M | 25 644 | 3 276 | 7.8× |
+| 8L D256 T256 B8 V8192 | 10.6M | 6 828 | 909 | 7.5× |
+| L8: 12L D512 T512 B2 V8192 | 46.3M | 1 168 | 222 | 5.2× |
+
+L8-де GPU ≈ 360 GFLOP/с тиімді жұмыс істейді (6·N·токен/с + attention).
+
+## v0.4.0 (V4) — `rustgpt-vk train`
+
+```sh
+cargo run -p rust-vulkan --release --bin rustgpt-vk -- devices
+cargo run -p rust-vulkan --release --bin rustgpt-vk -- train --data FILE --arch llama --tokenizer byte-bpe --vocab-size 2048 --out DIR
+cargo run -p rust-vulkan --release --bin rustgpt-vk -- train --resume DIR --data FILE
+touch DIR/STOP     # келесі қадамнан кейін күйді сақтап тоқтайды
+```
+
+- Флагтар мен файлдар `rustgpt train`-дікі (`config.json`, `vocab.json`, `weights.bin`, `train_state.bin`, `--cache`). Генерацияны `rustgpt generate` жасайды. `--device N` — `devices` тізіміндегі нөмір (әдепкі: ең жақсысы).
+- Тек pre-norm Llama (`--arch llama`), MoE-сіз, AdamW. Muon/MoE жүгірісін `rustgpt` немесе `rustgpt-gpu` жалғастырады.
+- `train::train_resumable[_until]`: CPU trainer-дің циклі (сол батчтар, кесте, clipping), AdamW моменттері GPU-да. Сол құрылғыда resume бит-бітімен; `rustgpt`/`rustgpt-gpu` да жалғастыра алады (бит-бітімен емес).
+- Dropout (`Ops::dropout`) rust-cuda-ның маскасын береді (splitmix64 хэші, сол seed-тер мен орындар); CPU маскаларды басқаша алады.
+- Тексеру (`tests/train_test.rs`): dropout-сыз CPU trainer-мен loss/норма/салмақ 1e-4, үйренеді, resume және STOP бит-бітімен, күй айналымы, CLI end-to-end.
+
+Нақты оқыту (`data/small.txt`, dropout 0.1, CPU = `rustgpt train` 2 ағын):
+
+| Модель | Vulkan | CPU | GPU/CPU |
+|---|---|---|---|
+| 4L D256 T128 B16, byte-BPE 2048, 60 қадам | 9.0 с (≈ 14 500 токен/с) | 57.0 с | 6.3× |
+| L8: 12L D512 T512 B2×4, V8192, 46.3M | ≈ 1 095 токен/с | ≈ 222 токен/с | ≈ 4.9× |
+
+## Жылдамдық (Fedora, i3-1115G4, Intel UHD TGL GT2, 2026-12-15)
+
+`cargo run -p rust-vulkan --release --example vk_gemm_bench [-- --gpu-only]`, GFLOP/с:
+
+| M×K×N | GPU жалғыз | GPU (CPU-мен кезектесіп) | CPU 1 ағын | CPU 2 ағын |
+|---|---|---|---|---|
+| 512³ | 457 | 444 | 98 | 161 |
+| 1024³ | 489 | 351 | 72 | 144 |
+| 2048³ | 517 | 434 | 52 | 144 |
+| 2048×512×2048 | 521 | 491 | 65 | 152 |
+| 1000×700×300 | 268 | 266 | 94 | 172 |
+| 2048×512×65 | 152 | 150 | 72 | 149 |
+
+- CPU мен кіріктірілген GPU бір қуат шегін (12–28 Вт) бөліседі: CPU жұмыс істеп тұрғанда GPU баяулайды.
+- Тегіс емес пішіндер (m, n 64-ке, k 16-ға еселі емес) шекарасы тексерілетін ядроға түседі, ол баяуырақ.
+- v0.2.0: транспонирленген көбейтінділер де векторлы ядрода (4096×512 · 512×512): NN 524, NT (`dy·Wᵀ`) 506, TN (`xᵀ·dy`, k = 4096) 456 GFLOP/с. Шекарасы тексерілетін ядрода NT 340, TN 198 болатын.
+
+Басқа ядролар (тек GPU, L8-ге жақын пішіндер; өлшеу шуы ±50%-ға дейін, себебі қуат шегі):
+
+| Ядро | Пішін | мс | ГБ/с |
+|---|---|---|---|
+| `rms_norm` | 4096 × 512 | 0.95 | 17.6 |
+| `rms_norm_backward` | 4096 × 512 | 1.9–2.6 | 13–18 |
+| `silu_mul` | 2M | 1.4–1.7 | 15–18 |
+| `causal_softmax` | 128 × 256 × 256 | 2.8–5.8 | 12–24 |
+| `softmax_backward` | 128 × 256 × 256 | 2.3–3.3 | 31–44 |
+| `cross_entropy` | 4096 × 4096 | 5.3–6.1 | 22–25 |
+| `adamw` | 10M | 6.4 | 43.6 |
+| `add_assign` | 10M | 3.0 | 40.2 |
+
+Жолдық ядролардағы жұмыс тобы 256 болғанда RMSNorm пен softmax 2–3 есе баяу болды (барьерлер), сондықтан RMSNorm 32, оның backward-ы мен softmax 64, cross-entropy 256 ағын қолданады.
+- GPU нәтижесі CPU-дың (rust-math AVX2) нәтижесімен барлық пішінде 100% бит-бітімен бірдей.
+
+## Тесттер
+
+```sh
+RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan                                 # бар GPU-да (ops, model)
+VK_LOADER_DRIVERS_SELECT='*lvp*' RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan  # Mesa CPU-да
+```

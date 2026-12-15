@@ -14,7 +14,7 @@ the roadmap and the design rules. This file covers how to work here.
 RustGPT: a GPT written from scratch in Rust, **std only**. Never add ML or math crates
 (`ndarray`, `nalgebra`, `tch`, `burn`, `candle`, …) and never add any external dependency,
 including `criterion`. Cargo workspace layout: `crates/rust-math`, `crates/rust-grad` and
-`crates/rust-gpt`. Each crate has its own version. The work proceeds in milestones that the user defines. Implement
+`crates/rust-gpt` (plus `rust-llm`, `rust-cuda`, `rust-vulkan`). Each crate has its own version. The work proceeds in milestones that the user defines. Implement
 what the current milestone asks for and nothing from later milestones. For example,
 v0.1.0 deliberately had no arithmetic.
 
@@ -60,7 +60,9 @@ v0.1.0 deliberately had no arithmetic.
   4L D128 val 5.171 vs GPT-2 5.531. Model tests and the decoder/KV-cache tests run all three variants.
   Llama weights start from N(0, 0.02²), residual projections 0.02/√(2L) (`INIT_STD`, `residual_init_std`,
   `rust-grad` `Linear::normal`): with Xavier, 12 layers stayed at the unigram loss (L8 run 1, 380 steps at 8.2).
-  `scripts/train_l8.sh` (start/stop/log/status/install) trains L8 in daily sittings; `docs/guide` documents it.
+  `scripts/train_l8.sh` (start/stop/log/status/install) trains L8 in daily sittings; `docs/guide` documents it. Since 2026-12-15
+  `BACKEND=vk` (default) runs `rustgpt-vk` on the iGPU and `stop` uses the STOP file; `BACKEND=cpu` runs `rustgpt`. The CPU run
+  `models/l8-llama-50m` (step 500, val 5.476) was continued on the iGPU on 2026-12-15.
 - `rust-gpt` v0.8.0: `tokenizer::encode_parallel` (texts ≥ 8 MB split only where a new pre-tokenizer piece starts, so ids equal the
   single-threaded ones for any thread count; also piece counting and the character set) and `token_cache` (`--cache DIR|off`,
   default `<corpus>.cache`: trained tokenizer + u32 tokens keyed by a text hash; entries are validated and rebuilt if damaged,
@@ -282,6 +284,26 @@ v0.1.0 deliberately had no arithmetic.
   step 2591 (log val at 2499: Muon 3.860 vs AdamW 3.885). The rest not measured; models were on the server only.
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
+- `rust-vulkan` v0.1.0 (V1, SPEC §5g, 2026-12-15): Vulkan compute for GPUs without CUDA, first the Fedora laptop's Intel UHD (TGL GT2,
+  Mesa ANV). `libvulkan.so.1` + `libshaderc_shared.so.1` (GLSL → SPIR-V at run time, the NVRTC analogue; Fedora package `libshaderc`)
+  are `dlopen`ed. `Device::list/new/best`, `Buffer<T>` (f32/u32/i32, host-visible: on the iGPU plain copies), `Device::compile` →
+  `Kernel` (interface read from the SPIR-V by `spirv.rs`; every dispatch checked against it), `Commands` (barrier between dispatches,
+  `submit` waits, returns GPU timestamp time), `Ops::gemm` (64×64 tiles, 128 threads; equals the sequential `mul_add` loop bit for bit,
+  and rust-math's AVX2 gemm on every shape measured). Intel UHD: GPU alone ≈ 490–520 GFLOP/s, interleaved with the CPU 340–490 (shared
+  12–28 W budget); CPU 2 threads 140–170. Tests also pass on lavapipe (`VK_LOADER_DRIVERS_SELECT='*lvp*'`). V2–V4 (kernels, model,
+  `rustgpt-vk train`) are a proposal the user has not confirmed yet.
+- `rust-vulkan` v0.2.0 (V2, 2026-12-15, the user said "V2-ні бастайық"): training kernels on `Ops` (`Gemm` builder NN/NT/TN/TT + batch/strides/
+  leading/offsets/accumulate, add/axpy/scale, SwiGLU, `Tokens` + embedding, RMSNorm, `RopeTables` + rope, permute_heads, causal softmax,
+  cross-entropy, `AdamWStep` + adamw, sum_squares; no dropout). Bit-exact vs CPU: gemm, add/axpy/scale, embedding, rope, permute, AdamW
+  moments; the rest vs f64 to 1e-6…1e-5 (no f64 on Intel, inexact division/sqrt/log). Vectorised GEMM also transposed: NN 524, NT 506,
+  TN 456 GFLOP/s. `DeviceInfo::float64`.
+- `rust-vulkan` v0.3.0 (V3, 2026-12-15, user: "иә баста"): `GpuModel` (`src/model.rs`, rust-cuda's f32 dense Llama path without fused epilogues
+  or dropout; one `Commands` batch per step; `Ops::refill_tokens`). Matches the CPU f64 `Gpt` (logits/loss < 1e-5, gradients < 2e-4).
+  `vk_train_bench` (fwd + bwd, CPU 2 threads interleaved): 4L D128 7.8×, 8L D256 7.5×, L8 46.3M 1168 vs 222 tokens/s (5.2×).
+- `rust-vulkan` v0.4.0 (V4, 2026-12-15): `train` (rust-cuda's single-GPU loop, `GpuAdamW`; AdamW only, no MoE), `rustgpt-vk train [--resume]
+  [--device N] | devices` (`src/cli.rs`, STOP file), `Error::Gpt`, `Ops::dropout` (rust-cuda's splitmix64 mask in `uvec2` arithmetic, same
+  `site_seed`s and sites; `GpuModel::forward_backward(…, seed)`). `train_state.bin` unchanged: all three binaries continue each other's runs.
+  Fedora `train`: 4L D256 6.3× the CPU (9.0 vs 57.0 s), L8 46.3M ≈ 1095 tokens/s (CPU ≈ 222).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -300,6 +322,9 @@ cargo run -p rust-gpt --release --example tiny_gpt
 cargo run -p rust-gpt --release --bin rustgpt -- help   # train / generate / tokenize / benchmark
 cargo bench -p rust-math                     # std-only bench, prints timings (also -p rust-grad)
 RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda  # GPU machine; elsewhere the GPU tests skip
+RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan   # Fedora iGPU; add VK_LOADER_DRIVERS_SELECT='*lvp*' for Mesa's CPU device
+cargo run -p rust-vulkan --release --example vk_info      # also: vk_gemm_bench [-- --gpu-only] [M K N ...], vk_train_bench [-- --gpu-only]
+cargo run -p rust-vulkan --release --bin rustgpt-vk -- help   # iGPU training (Llama, AdamW), same files as rustgpt
 cargo run -p rust-cuda --release --example gpu_info
 cargo run -p rust-cuda --release --bin rustgpt-gpu -- help   # GPU training (Llama), same files as rustgpt
 cargo run -p rust-cuda --release --example parallel_bench -- 2 16 1   # GPUs, batch, micro-batches per GPU
@@ -315,7 +340,8 @@ The user works on two machines.
   inside proot is GNU ld, which cannot find `liblog`/`libunwind`. `.cargo/config.toml` sets
   the linker to Termux clang **for the `aarch64-linux-android` target only**. Coverage cannot
   be measured here: Termux `llvm-profdata` reads profraw v10, while rustc writes v11.
-- **Fedora, via `claude rc`.** The host target is `x86_64-unknown-linux-gnu`, so
+- **Fedora, via `claude rc`.** i3-1115G4 (2 cores, 4 threads), 8 GB RAM, Intel UHD Graphics (TGL GT2, no NVIDIA GPU): Vulkan through
+  Mesa ANV and lavapipe, `libshaderc` installed, no OpenCL/Level Zero; no passwordless `sudo`. The host target is `x86_64-unknown-linux-gnu`, so
   `.cargo/config.toml` has no effect there. Do not delete it. Rust ≥ 1.87 is needed
   (edition 2024, `is_multiple_of`; declared as `rust-version` in the workspace). If `cargo llvm-cov` is installed, use it to check SPEC's 100 % coverage goal.
 - **Brev GPU machine (rented, since 2026-12-09; on 2026-12-10 a 1 × L40S, 8 CPUs, CUDA 12.6 NVRTC preinstalled).** First an A10G 24 GB (sm_86, 4 CPUs, 16 GB RAM); since G6
@@ -334,7 +360,8 @@ The user works on two machines.
 - `unsafe` is allowed **only** in `crates/rust-math/src/simd.rs` (the user approved it on
   2026-12-02) and in the `pool` module of `crates/rust-math/src/parallel.rs` (approved
   2026-12-03, one block that erases a job's lifetime) and in the CUDA FFI layer of `crates/rust-cuda`
-  (approved 2026-12-09: the `extern "C"` declarations and one safe wrapper module; SPEC §5d). Every `unsafe` block carries a
+  (approved 2026-12-09: the `extern "C"` declarations and one safe wrapper module; SPEC §5d) and in the Vulkan FFI layer of
+  `crates/rust-vulkan` (approved 2026-12-15: `sys.rs` and `driver.rs`; SPEC §5g). Every `unsafe` block carries a
   `// SAFETY:` comment, and all bounds are checked with `assert!` in safe code before
   entering it. Diagnostic tools that need `unsafe` (e.g. a counting `GlobalAlloc`) live
   outside the repository.
@@ -497,6 +524,36 @@ The user works on two machines.
   reductions in fixed-order float trees; register pressure matters (`__launch_bounds__(256, 2)` made bf16 NN GEMM 20–25% faster).
 - Device errors are asynchronous: a kernel fault shows up at the next synchronising call and can make the
   context unusable for the rest of the process. Never write a test that faults on purpose.
+
+## Code conventions (rust-vulkan)
+
+- `unsafe` only in `src/sys.rs` (C structures, function tables, `dlopen`) and `src/driver.rs` (safe wrappers); the crate root has
+  `#![deny(unsafe_code)]`. Structure layouts come from the official `vulkan_core.h` (measured with gcc) and are pinned by `const`
+  size/offset assertions in `sys.rs`: add one for every new structure. `VkPhysicalDeviceLimits` is read by byte offset (`sys::limits`).
+- Soundness rules (documented at the top of `driver.rs`): handles live in owning types kept alive by `Rc`; mapped memory is touched only
+  by bounds-checked copies; the GPU runs only inside `Recorder::submit`, which waits; a recorder holds an `Rc` to every pipeline and
+  buffer it recorded; shader modules come only from shaderc output; pipelines get the binding count and push size from the module's
+  reflection, and dispatches must match them; devices are opened with `robustBufferAccess` (free on Intel: measured 2026-12-15).
+- Kernels are GLSL (`src/kernels/*.comp`, `#version 450`) compiled by shaderc at run time for Vulkan 1.2. Interface: storage buffers in
+  set 0 at bindings 0..n (one runtime array of 32-bit scalars/vectors each), at most one push block of 32-bit scalars. Anything else is
+  an `Error::Compile` from `spirv.rs`; extend the reader (and its unit tests) before using other layouts.
+- Every `Ops` method validates lengths, devices and dims before dispatching and gets a test in `tests/ops_test.rs`. Products accumulate
+  with `fma` in increasing k from zero and are checked bit for bit against the `mul_add` loop; keep that order when tuning (a split-K or
+  a different reduction order needs its own reference and a SPEC note).
+- GPU tests start with a `device()` helper that skips on `Error::Unavailable` unless `RUST_VULKAN_REQUIRED=1`. Run them on the iGPU and
+  on lavapipe (`VK_LOADER_DRIVERS_SELECT='*lvp*'`).
+- Exactness on Mesa ANV (measured 2026-12-15): `+ − ×` are correctly rounded; `/`, `sqrt`, `log` are not (a few ulp), and there is no
+  `shaderFloat64`. GLSL `fma` is split into mul + add and re-fused only when the product is used nowhere else and is not `precise`, so a
+  `precise` fma (or one whose product is CSE'd) is *not* fused: never build rounding corrections on `fma`, and never mark GEMM
+  accumulators `precise`. Mark CPU-exact expressions without fma `precise` (no contraction). `common.glsl`'s `exp_cpu` must stay an
+  operation-for-operation copy of `vmath::exp_f32`. Ops tests state per op whether bits or an f64 tolerance are checked; keep that split.
+- Kernel sources: `#version 450` + `common.glsl` + the kernel (`ops.rs::source`). `ops.comp` holds one kernel per `#if defined(NAME)`;
+  each must use all its bindings (unused ones are removed and the reflection rejects the gap). Per-row kernels take `WG` (power of two).
+- `src/model.rs` re-implements `rust_gpt::Gpt` (dense Llama) like rust-cuda's `model.rs`: when the Llama maths changes, change both;
+  `tests/model_test.rs` compares logits, loss and every gradient with the CPU f64 model. With `Gemm::accumulate` the fma chain starts from
+  C, so accumulated gradients are not `a + b` bit for bit; repeated steps after `zero_grad` are.
+- Benchmark the iGPU alone and interleaved with the CPU (`vk_gemm_bench [--gpu-only]`): they share one power budget, so a CPU run lowers the
+  GPU's clock (1024³: 489 alone, 351 interleaved).
 
 ## Code conventions (rust-gpt)
 

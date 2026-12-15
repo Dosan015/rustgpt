@@ -1,0 +1,82 @@
+// C = op(A) · op(B) (or C += …), row-major f32, for M % 64 == 0, N % 64 == 0, K % 16 == 0,
+// and leading dimensions, offsets and batch strides that are multiples of 4 (they are passed
+// in vec4 units). TA / TB (0 or 1, set by the host) say that A is stored k × m and B n × k.
+// Batch z is workgroup row z.
+//
+// A workgroup of 16 × 8 threads computes a 64 × 64 tile of C; each thread 8 rows × 4
+// adjacent columns (one vec4 per row). K is walked in steps of 16 through shared memory:
+// the A tile transposed (As[k][row]), the B tile as is. Every element is accumulated with
+// fma in increasing k, from zero (or from C when accumulating), so C equals the sequential
+// `acc = a.mul_add(b, acc)` loop bit for bit. Fastest of the shapes measured on an Intel UHD
+// (TGL GT2, 2026-12-15): 64×64 / 128 threads ≈ 510 GFLOP/s, 64×64 / 256 threads 375,
+// 128×64 / 256 threads 465, K steps of 32 350.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer BufA { vec4 a[]; };
+layout(std430, binding = 1) readonly buffer BufB { vec4 b[]; };
+layout(std430, binding = 2) buffer BufC { vec4 c[]; };
+layout(push_constant) uniform Dims {
+    uint M; uint N; uint K;
+    uint lda4; uint ldb4; uint ldc4;
+    uint oa4; uint ob4; uint oc4;
+    uint sa4; uint sb4; uint sc4;
+    uint accumulate;
+} p;
+
+#define RM 8
+#define TM 64
+#define TN 64
+#define TK 16
+#define THREADS 128
+
+shared vec4 As[TK][TM / 4];
+shared vec4 Bs[TK][TN / 4];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint row0 = gl_WorkGroupID.y * TM, col0 = gl_WorkGroupID.x * TN, z = gl_WorkGroupID.z;
+    uint abase = p.oa4 + z * p.sa4, bbase = p.ob4 + z * p.sb4, cbase = p.oc4 + z * p.sc4;
+    vec4 acc[RM];
+    for (uint i = 0u; i < RM; i++) acc[i] = p.accumulate != 0u ? c[cbase + (row0 + ty * RM + i) * p.ldc4 + col0 / 4u + tx] : vec4(0.0);
+    for (uint k0 = 0u; k0 < p.K; k0 += TK) {
+        for (uint i = tid; i < TM * TK / 4; i += THREADS) {
+#if TA
+            uint kk = i / (TM / 4), rq = i % (TM / 4);
+            As[kk][rq] = a[abase + (k0 + kk) * p.lda4 + row0 / 4u + rq];
+#else
+            uint r = i / (TK / 4), q = i % (TK / 4);
+            vec4 v = a[abase + (row0 + r) * p.lda4 + k0 / 4u + q];
+            As[q * 4u + 0u][r >> 2][r & 3u] = v.x;
+            As[q * 4u + 1u][r >> 2][r & 3u] = v.y;
+            As[q * 4u + 2u][r >> 2][r & 3u] = v.z;
+            As[q * 4u + 3u][r >> 2][r & 3u] = v.w;
+#endif
+        }
+        for (uint i = tid; i < TK * TN / 4; i += THREADS) {
+#if TB
+            uint cc = i / (TK / 4), q = i % (TK / 4);
+            vec4 v = b[bbase + (col0 + cc) * p.ldb4 + k0 / 4u + q];
+            Bs[q * 4u + 0u][cc >> 2][cc & 3u] = v.x;
+            Bs[q * 4u + 1u][cc >> 2][cc & 3u] = v.y;
+            Bs[q * 4u + 2u][cc >> 2][cc & 3u] = v.z;
+            Bs[q * 4u + 3u][cc >> 2][cc & 3u] = v.w;
+#else
+            uint kk = i / (TN / 4), cq = i % (TN / 4);
+            Bs[kk][cq] = b[bbase + (k0 + kk) * p.ldb4 + col0 / 4u + cq];
+#endif
+        }
+        barrier();
+        for (uint kk = 0u; kk < TK; kk++) {
+            vec4 bv = Bs[kk][tx];
+            for (uint j = 0u; j < RM / 4; j++) {
+                vec4 av = As[kk][ty * (RM / 4) + j];
+                acc[j * 4u + 0u] = fma(vec4(av.x), bv, acc[j * 4u + 0u]);
+                acc[j * 4u + 1u] = fma(vec4(av.y), bv, acc[j * 4u + 1u]);
+                acc[j * 4u + 2u] = fma(vec4(av.z), bv, acc[j * 4u + 2u]);
+                acc[j * 4u + 3u] = fma(vec4(av.w), bv, acc[j * 4u + 3u]);
+            }
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < RM; i++) c[cbase + (row0 + ty * RM + i) * p.ldc4 + col0 / 4u + tx] = acc[i];
+}

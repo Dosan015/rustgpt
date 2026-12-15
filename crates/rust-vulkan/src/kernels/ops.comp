@@ -1,0 +1,367 @@
+// The training kernels of ops.rs. Each is compiled on its own: the host defines one of the
+// names below (and ROW_REDUCE for the per-row kernels), after common.glsl. Every kernel
+// uses all its bindings, so the compiler keeps them (bindings must be 0, 1, … without gaps).
+//
+// Element-wise kernels run WG = 256 invocations per workgroup over a grid of at most 65 535
+// workgroups (GRID_STRIDE); per-row kernels one workgroup of WG (set by the host) per row, a
+// workgroup taking rows wg, wg + groups, …. Reductions are fixed trees, so every result is
+// reproducible.
+
+layout(local_size_x = WG) in;
+
+#if defined(AXPY)
+// y = y + alpha · x (two roundings, never fused).
+layout(std430, binding = 0) buffer Y { float y[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(push_constant) uniform P { uint n; float alpha; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        precise float t = p.alpha * x[i];
+        precise float s = y[i] + t;
+        y[i] = s;
+    }
+}
+
+#elif defined(DROPOUT)
+// y = x / (1 − p) or 0 where dropped(seed, p, i); y may be x (in place).
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; float p; float keep_scale; uint seed_lo; uint seed_hi; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        precise float v = x[i] * p.keep_scale;
+        y[i] = dropped(uvec2(p.seed_lo, p.seed_hi), p.p, i) ? 0.0 : v;
+    }
+}
+
+#elif defined(ADD)
+// y = a + b.
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        precise float s = a[i] + b[i];
+        y[i] = s;
+    }
+}
+
+#elif defined(SCALE)
+// y = alpha · y.
+layout(std430, binding = 0) buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; float alpha; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        precise float s = p.alpha * y[i];
+        y[i] = s;
+    }
+}
+
+#elif defined(SILU_MUL)
+// h = silu(g) · u, with silu(g) = g · σ(g) rounded first (as rust-grad's silu, then mul).
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer U { float u[]; };
+layout(std430, binding = 2) writeonly buffer H { float h[]; };
+layout(push_constant) uniform P { uint n; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        float x = g[i];
+        precise float a = x * sigmoid_cpu(x);
+        precise float r = a * u[i];
+        h[i] = r;
+    }
+}
+
+#elif defined(SILU_MUL_BACKWARD)
+// du = dh · silu(g), dg = (dh · u) · σ(g)·(1 + g·(1 − σ(g))).
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer U { float u[]; };
+layout(std430, binding = 2) readonly buffer DH { float dh[]; };
+layout(std430, binding = 3) writeonly buffer DG { float dg[]; };
+layout(std430, binding = 4) writeonly buffer DU { float du[]; };
+layout(push_constant) uniform P { uint n; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        float x = g[i], d = dh[i];
+        float s = sigmoid_cpu(x);
+        precise float a = x * s;
+        precise float dui = d * a;
+        precise float da = d * u[i];
+        precise float deriv = s * (1.0 + x * (1.0 - s));
+        precise float dgi = da * deriv;
+        du[i] = dui;
+        dg[i] = dgi;
+    }
+}
+
+#elif defined(EMBEDDING)
+// out[r] = table[ids[r]], rows of d.
+layout(std430, binding = 0) readonly buffer T { float table[]; };
+layout(std430, binding = 1) readonly buffer I { uint ids[]; };
+layout(std430, binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; uint d; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        uint r = i / p.d, j = i % p.d;
+        o[i] = table[ids[r] * p.d + j];
+    }
+}
+
+#elif defined(EMBEDDING_BACKWARD)
+// dtable[unique[u]] += Σ dout[positions[q]] for q in offsets[u]..offsets[u + 1], summed
+// from zero in ascending row order (as rust-grad's index_select backward), then added.
+layout(std430, binding = 0) readonly buffer D { float dout[]; };
+layout(std430, binding = 1) readonly buffer U { uint unique_ids[]; };
+layout(std430, binding = 2) readonly buffer F { uint offsets[]; };
+layout(std430, binding = 3) readonly buffer Q { uint positions[]; };
+layout(std430, binding = 4) buffer T { float dtable[]; };
+layout(push_constant) uniform P { uint n; uint d; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        uint u = i / p.d, j = i % p.d;
+        precise float s = 0.0;
+        for (uint q = offsets[u]; q < offsets[u + 1u]; q++) s = s + dout[positions[q] * p.d + j];
+        uint at = unique_ids[u] * p.d + j;
+        precise float t = dtable[at] + s;
+        dtable[at] = t;
+    }
+}
+
+#elif defined(RMS_NORM)
+// y = x · rstd · w per row, rstd = 1 / sqrt(Σx² / d + eps) (kept for the backward pass).
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) writeonly buffer R { float rstd[]; };
+layout(push_constant) uniform P { uint rows; uint d; float eps; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
+        uint base = row * p.d;
+        float s = 0.0;
+        for (uint j = t; j < p.d; j += WG) s += x[base + j] * x[base + j];
+        float r = 1.0 / sqrt(row_sum(s) / float(p.d) + p.eps);
+        for (uint j = t; j < p.d; j += WG) y[base + j] = x[base + j] * r * w[j];
+        if (t == 0u) rstd[row] = r;
+    }
+}
+
+#elif defined(RMS_NORM_BACKWARD)
+// dx = rstd · (dy·w − x̂ · mean(dy·w·x̂)), x̂ = x · rstd, written (ADD unset) or added.
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float w[]; };
+layout(std430, binding = 2) readonly buffer R { float rstd[]; };
+layout(std430, binding = 3) readonly buffer DY { float dy[]; };
+layout(std430, binding = 4) buffer DX { float dx[]; };
+layout(push_constant) uniform P { uint rows; uint d; uint add; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
+        uint base = row * p.d;
+        float r = rstd[row];
+        float s = 0.0;
+        for (uint j = t; j < p.d; j += WG) s += dy[base + j] * w[j] * (x[base + j] * r);
+        float along = row_sum(s) / float(p.d);
+        for (uint j = t; j < p.d; j += WG) {
+            float v = r * (dy[base + j] * w[j] - x[base + j] * r * along);
+            if (p.add != 0u) {
+                precise float sum = dx[base + j] + v;
+                v = sum;
+            }
+            dx[base + j] = v;
+        }
+    }
+}
+
+#elif defined(RMS_NORM_WEIGHT_PARTIAL)
+// partial[c][j] = Σ over rows 32c … 32c + 31 (in order) of dy · x · rstd.
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer R { float rstd[]; };
+layout(std430, binding = 2) readonly buffer DY { float dy[]; };
+layout(std430, binding = 3) writeonly buffer O { float partial[]; };
+layout(push_constant) uniform P { uint rows; uint d; uint n; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        uint c = i / p.d, j = i % p.d;
+        float s = 0.0;
+        for (uint row = c * 32u; row < min(p.rows, c * 32u + 32u); row++) s += dy[row * p.d + j] * (x[row * p.d + j] * rstd[row]);
+        partial[i] = s;
+    }
+}
+
+#elif defined(RMS_NORM_WEIGHT)
+// dw[j] += Σ over the chunks (in order) of partial[c][j].
+layout(std430, binding = 0) readonly buffer I { float partial[]; };
+layout(std430, binding = 1) buffer DW { float dw[]; };
+layout(push_constant) uniform P { uint chunks; uint d; } p;
+void main() {
+    GRID_STRIDE(j, p.d) {
+        float s = 0.0;
+        for (uint c = 0u; c < p.chunks; c++) s += partial[c * p.d + j];
+        dw[j] += s;
+    }
+}
+
+#elif defined(ROPE)
+// In place on rows of 2·half, row k of [b, t, h] at position offset + (k / h) % t:
+// a' = a·cos − b·sin, b' = b·cos + a·sin (sin negated when inverse), as rust-grad.
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer C { float cos_t[]; };
+layout(std430, binding = 2) readonly buffer S { float sin_t[]; };
+layout(push_constant) uniform P { uint n; uint t; uint h; uint half_; uint offset; uint inverse; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        uint j = i % p.half_, row = i / p.half_;
+        uint pos = p.offset + (row / p.h) % p.t;
+        float c = cos_t[pos * p.half_ + j], s = sin_t[pos * p.half_ + j];
+        if (p.inverse != 0u) s = -s;
+        uint at = row * 2u * p.half_ + j;
+        float a = x[at], b = x[at + p.half_];
+        precise float a2 = a * c - b * s;
+        precise float b2 = b * c + a * s;
+        x[at] = a2;
+        x[at + p.half_] = b2;
+    }
+}
+
+#elif defined(PERMUTE_HEADS)
+// [b, t, h, hd] → [b, h, t, hd] (to_heads) or back.
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; uint t; uint h; uint hd; uint to_heads; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        uint k = i % p.hd, r = i / p.hd;
+        uint hi = r % p.h, ti = (r / p.h) % p.t, bi = r / (p.h * p.t);
+        uint heads = ((bi * p.h + hi) * p.t + ti) * p.hd + k;
+        if (p.to_heads != 0u) y[heads] = x[i]; else y[i] = x[heads];
+    }
+}
+
+#elif defined(CAUSAL_SOFTMAX)
+// In place on rows of t (row k of [n, t, t] is query k % t): softmax of scale · s over the
+// columns ≤ k % t, the others 0. exp is the CPU's exp_f32.
+layout(std430, binding = 0) buffer S { float s[]; };
+layout(push_constant) uniform P { uint rows; uint t; float scale; } p;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
+        uint base = row * p.t, last = row % p.t;
+        float m = uintBitsToFloat(0xff800000u);
+        for (uint j = tid; j <= last; j += WG) {
+            precise float v = p.scale * s[base + j];
+            m = v > m ? v : m;
+        }
+        m = row_max(m);
+        float sum = 0.0;
+        for (uint j = tid; j <= last; j += WG) {
+            precise float v = p.scale * s[base + j];
+            precise float shifted = v - m;
+            float e = exp_cpu(shifted);
+            s[base + j] = e;
+            sum += e;
+        }
+        float inv = 1.0 / row_sum(sum);
+        for (uint j = tid; j < p.t; j += WG) {
+            precise float y = s[base + j] * inv;
+            s[base + j] = j <= last ? y : 0.0;
+        }
+    }
+}
+
+#elif defined(SOFTMAX_BACKWARD)
+// dp ← scale · p · (dp − Σ p·dp) per row.
+layout(std430, binding = 0) readonly buffer PB { float pr[]; };
+layout(std430, binding = 1) buffer D { float dp[]; };
+layout(push_constant) uniform P { uint rows; uint t; float scale; } p;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
+        uint base = row * p.t;
+        float s = 0.0;
+        for (uint j = tid; j < p.t; j += WG) s += pr[base + j] * dp[base + j];
+        float dot = row_sum(s);
+        for (uint j = tid; j < p.t; j += WG) dp[base + j] = p.scale * (pr[base + j] * (dp[base + j] - dot));
+    }
+}
+
+#elif defined(CROSS_ENTROPY)
+// Per row of v logits: loss = logsumexp − logit[target]; the logits are replaced by the
+// gradient (softmax − one_hot(target)) · grad_scale.
+layout(std430, binding = 0) buffer L { float logits[]; };
+layout(std430, binding = 1) readonly buffer T { uint targets[]; };
+layout(std430, binding = 2) writeonly buffer O { float losses[]; };
+layout(push_constant) uniform P { uint rows; uint v; float grad_scale; } p;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
+        uint base = row * p.v, target = targets[row];
+        float m = uintBitsToFloat(0xff800000u);
+        for (uint j = tid; j < p.v; j += WG) m = logits[base + j] > m ? logits[base + j] : m;
+        m = row_max(m);
+        float sum = 0.0;
+        for (uint j = tid; j < p.v; j += WG) {
+            precise float shifted = logits[base + j] - m;
+            sum += exp_cpu(shifted);
+        }
+        float total = row_sum(sum);
+        float picked = logits[base + target];
+        memoryBarrierBuffer();
+        barrier();
+        if (tid == 0u) losses[row] = m + log(total) - picked;
+        float inv = 1.0 / total;
+        for (uint j = tid; j < p.v; j += WG) {
+            precise float shifted = logits[base + j] - m;
+            float prob = exp_cpu(shifted) * inv;
+            logits[base + j] = (prob - (j == target ? 1.0 : 0.0)) * p.grad_scale;
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+}
+
+#elif defined(ADAMW)
+// One AdamW step as rust-grad (f32): m and v with the CPU's bits; the update uses the
+// GPU's division and sqrt (a few ulp).
+layout(std430, binding = 0) buffer PP { float param[]; };
+layout(std430, binding = 1) readonly buffer G { float grad[]; };
+layout(std430, binding = 2) buffer M { float m1[]; };
+layout(std430, binding = 3) buffer V { float m2[]; };
+layout(push_constant) uniform P {
+    uint n; float lr; float beta1; float beta2; float omb1; float omb2;
+    float eps; float c1; float c2; float decay;
+} p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        float g = grad[i];
+        precise float m = p.beta1 * m1[i] + p.omb1 * g;
+        precise float v = p.beta2 * m2[i] + p.omb2 * g * g;
+        float step = (m / p.c1) / (sqrt(v / p.c2) + p.eps);
+        precise float decayed = param[i] * p.decay;
+        precise float moved = decayed - step * p.lr;
+        m1[i] = m;
+        m2[i] = v;
+        param[i] = moved;
+    }
+}
+
+#elif defined(SUM_SQUARES)
+// partial[base + wg] = Σ x² over the chunks of 4096 elements that workgroup wg takes.
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer O { float partial[]; };
+layout(push_constant) uniform P { uint n; uint base; } p;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float total = 0.0;
+    for (uint chunk = gl_WorkGroupID.x; chunk * 16u * WG < p.n; chunk += gl_NumWorkGroups.x) {
+        float s = 0.0;
+        for (uint k = 0u; k < 16u; k++) {
+            uint i = (chunk * 16u + k) * WG + tid;
+            if (i < p.n) s += x[i] * x[i];
+        }
+        total += row_sum(s);
+    }
+    if (tid == 0u) partial[p.base + gl_WorkGroupID.x] = total;
+}
+#endif

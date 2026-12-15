@@ -1,6 +1,6 @@
 # RustGPT
 
-GPT архитектурасын Rust тілінде **нөлден** жазу жобасы. `unsafe` код тек `rust-math`-та (`simd.rs`-тегі NEON/AVX2 matmul ядролары және `parallel.rs`-тегі ағындар пулы) және `rust-cuda`-ның FFI қабатында бар. PyTorch, TensorFlow, Burn, Candle
+GPT архитектурасын Rust тілінде **нөлден** жазу жобасы. `unsafe` код тек `rust-math`-та (`simd.rs`-тегі NEON/AVX2 matmul ядролары және `parallel.rs`-тегі ағындар пулы) және `rust-cuda` мен `rust-vulkan`-ның FFI қабаттарында бар. PyTorch, TensorFlow, Burn, Candle
 сияқты дайын ML фреймворктары қолданылмайды: математика, autograd, attention,
 optimizer және tokenizer — бәрі өзіміз жазған код.
 
@@ -15,6 +15,7 @@ optimizer және tokenizer — бәрі өзіміз жазған код.
 | `crates/rust-gpt`  | tokenizer, dataset, attention, transformer, GPT, trainer, sampling, inference, checkpoint, `rustgpt` CLI | ✅ v0.15.0 (6–20-этаптар, `Decoder`, byte-level BPE, `--arch llama`, параллель кодтау, корпус кэші, `rustgpt eval`, `--optimizer muon`, MoE `--experts N`, `--expert-bias-rate`, `--pretokenizer words`, `eval --text`, `--tokenizer unigram`, `--case marker`, `--shared-expert`) |
 | `crates/rust-llm`  | ашық модельдерді (Qwen3, Llama, Qwen3.5) таза Rust-та іске қосу: safetensors, `.rglm` форматы, `rustllm` CLI | 🚧 v0.13.2 (L1 салмақтар, L2 tokenizer, L3 Qwen3, L4 ағындар + Q8/Q4, L5 `rustllm chat`, L7 LoRA, `rustllm eval`, аралас Q4/Q8, калибрленген Q4 (Qwen3.5 да), қысқартылған шығыс сөздігі, Llama архитектурасы, L6 Qwen3.5 гибриді) |
 | `crates/rust-cuda` | NVIDIA GPU-да оқыту: CUDA driver + NVRTC (`dlopen` арқылы, тек std), өз ядроларымыз, cuBLAS-сыз | 🚧 v0.19.0 (G1: `Device`, `DeviceBuffer`, NVRTC → `Kernel`, `Event`; G2: оқыту ядролары `Ops`, GEMM 13–17 TFLOP/с; G3: `GpuModel`, L8 forward+backward 28K токен/с; G4: `rustgpt-gpu train`, бит-бітімен `--resume`; G5: bf16 тензорлық ядролар, біріктірілген attention, GEMM epilogue-ларына біріктіру, L8 84–92K токен/с; G6: бірнеше GPU, `--device 0,1`, 2 × L40S 322–368K токен/с; G7: bf16 активациялар, cp.async GEMM; v0.9.0: бір qkv GEMM, bf16 g/u, `--grad-exchange bf16`, L8 1 GPU 267–294K, 2 GPU 472–553K токен/с; v0.10.0: `GpuMuon`, `--optimizer muon`; v0.11.0: FP8 GEMM ядролары; v0.12.0: FP8 f32 promotion, MoE GPU-да; v0.13.0: `--precision fp8`, 1×64 топтық масштаб; v0.14.0: MoE bf16 жолында; v0.15.0: топтық эксперт GEMM-і; v0.16.0: маршрут ығысулары; v0.17.0: `STOP` файлымен тоқтату; v0.18.0: cp.async f32 GEMM, L8 f32 қадамы 121 → 105 мс; v0.19.0: ортақ эксперт) |
+| `crates/rust-vulkan` | Vulkan арқылы кез келген GPU-да, ноутбуктың кіріктірілген GPU-ында да: Vulkan + shaderc (`dlopen` арқылы, тек std), GLSL ядролары | ✅ v0.4.0 (V1: `Device`, `Buffer`, shaderc → `Kernel` + SPIR-V рефлексиясы, `Commands`, `Ops::gemm` — CPU-мен бит-бітімен; Intel UHD ≈ 500 GFLOP/с, 2 ағынды CPU-дан 1.5–3.2×. V2: оқыту ядролары — `Gemm` (NN/NT/TN/TT, batch), embedding, RMSNorm, RoPE, SwiGLU, causal softmax, cross-entropy, AdamW, grad norm. V3: `GpuModel` — Llama forward/loss/backward GPU-да, CPU-дан 5–8× жылдам. V4: `rustgpt-vk train` — `rustgpt train`-мен бірдей флагтар мен файлдар, нақты оқыту CPU-дан 4.9–6.3×) |
 
 ## Жол картасы
 
@@ -66,6 +67,20 @@ cargo build --release -p rust-cuda
 - Linux x86_64, glibc ≥ 2.34.
 
 Бинарды басқа серверге көшіре салуға болады: CUDA кітапханалары іске қосылғанда `dlopen` арқылы жүктеледі. Жаңа машинада тексеру: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
+
+## rust-vulkan (кіріктірілген GPU)
+
+Толығырақ: [`crates/rust-vulkan/README.md`](crates/rust-vulkan/README.md). Негіз бен GEMM (V1), оқыту ядролары (V2) GPU-дағы Llama моделі (V3, `GpuModel`) және `rustgpt-vk train` (V4: `rustgpt train`-мен бірдей флагтар мен checkpoint, бит-бітімен resume, CPU-дан 4.9–6.3× жылдам) дайын.
+
+```sh
+cargo run -p rust-vulkan --release --example vk_info      # Vulkan құрылғылары, шектеулері
+cargo run -p rust-vulkan --release --example vk_gemm_bench # GPU мен CPU-дың GEMM жылдамдығы
+cargo run -p rust-vulkan --release --example vk_train_bench # оқыту қадамы: GPU мен CPU
+cargo run -p rust-vulkan --release --bin rustgpt-vk -- train --data FILE --arch llama --out DIR   # iGPU-да оқыту
+RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan
+```
+
+Керегі: Vulkan драйвері (Intel үшін Mesa) және shaderc (`libshaderc_shared.so.1`; Fedora-да `libshaderc` пакеті).
 
 ## Оқыту нұсқаулығы
 

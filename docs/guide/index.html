@@ -204,8 +204,9 @@ footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border
     <span class="chip">rust-gpt v0.9.0</span>
     <span class="chip">rust-math v0.21.0</span>
     <span class="chip">rust-cuda v0.9.0</span>
+    <span class="chip">rust-vulkan v0.4.0</span>
     <span class="chip">Termux (Android), Fedora және NVIDIA GPU</span>
-    <span class="chip">2026-12-09</span>
+    <span class="chip">2026-12-15</span>
   </div>
 </header>
 
@@ -505,6 +506,7 @@ scripts/train_l8.sh log      <span class="c"># логты тікелей көр�
 scripts/train_l8.sh status   <span class="c"># нешінші қадам, соңғы val, жүріп тұр ма</span>
 scripts/train_l8.sh stop     <span class="c"># тоқтату; келесі start сол жерден жалғастырады</span>
 scripts/train_l8.sh install  <span class="c"># әр кіргенде өзі басталсын (systemd --user)</span></pre></div>
+<p>Әдепкі бойынша скрипт ноутбуктың GPU-ында <code>rustgpt-vk</code>-пен оқытады (CPU-дан ≈ 5 есе жылдам, 10 800 қадам ≈ 23 сағ). CPU-да оқыту үшін: <code>BACKEND=cpu scripts/train_l8.sh start</code>. Екеуі бір checkpoint-ты қолданады, сондықтан бір жүгірісті CPU-да бастап, GPU-да жалғастыруға болады (және керісінше). GPU-да <code>stop</code> STOP файлын жасайды: ағымдағы қадамнан кейін күй сақталып, ештеңе жоғалмайды.</p>
 <p>Қысқа команда үшін <code>~/.bashrc</code>-ке: <code>alias train='$HOME/projects/vibe-coding/rustgpt/scripts/train_l8.sh'</code>. Сонда <code>train start</code>, <code>train status</code>.</p>
 <p>Баптаулар файлдың басында, оларды орта айнымалысымен де беруге болады (<code>MODEL=… STEPS=… scripts/train_l8.sh start</code>). Кесте бірінші іске қосылғанда бекітіледі: кейін өзгерту үшін жаңа <code>MODEL</code> қалтасымен басынан бастау керек. Скрипт Fedora-ға арналған (<code>flock</code>, <code>setsid</code>, <code>fuser</code>, <code>systemd</code> керек); телефонда <a href="#phone">төмендегі</a> жолды қолданыңыз.</p>
 </section>
@@ -582,6 +584,25 @@ forward+backward [B=16, T=128]:   3069.21 ms  (667 tokens/s)</span></pre></div>
 <tr><td>Телефон, 4 қабат, D=128, 1 ағын</td><td class="num">≈ 990</td><td class="num">≈ 1 400</td></tr>
 <tr><td>Телефон, 4 қабат, D=128, 4 ағын</td><td class="num">≈ 1 600</td><td class="num">≈ 1 400</td></tr>
 </table></div>
+
+<h3>Ноутбуктың кіріктірілген GPU-ы (Vulkan)</h3>
+<p>Fedora ноутбугында NVIDIA жоқ, бірақ процессорға кіріктірілген Intel UHD Graphics бар. <code>rust-vulkan</code> (SPEC §5g) оны Vulkan арқылы қолданады. Матрицалық көбейту (GEMM, кез келген транспонирлеу мен batch) және оқытуға керек ядролар (embedding, RMSNorm, RoPE, SwiGLU, softmax, cross-entropy, AdamW) дайын (V2). Llama моделінің forward, loss және backward өтімі толық GPU-да жүреді (V3, <code>GpuModel</code>): оқыту қадамы CPU-дан 5–8 есе жылдам, L8 өлшеміндегі модельде (46M) 1168 vs 222 токен/с. <code>rustgpt-vk train</code> (V4) <code>rustgpt train</code>-нің флагтары мен файлдарын қолданады: нақты оқыту CPU-дан 4.9–6.3 есе жылдам (4L D256: 9 с vs 57 с). Тек <code>--arch llama</code> және AdamW; генерацияны <code>rustgpt generate</code> жасайды, <code>touch DIR/STOP</code> күйді сақтап тоқтатады, <code>--resume</code> жалғастырады (<code>rustgpt</code> да жалғастыра алады). GEMM, RoPE, embedding нәтижелері CPU-мен бит-бітімен бірдей, қалғандары өте жақын (≈ 1e-6), себебі бұл GPU-да <code>f64</code> жоқ және бөлу дәл дөңгелектенбейді.</p>
+<div class="code"><pre>cargo run -p rust-vulkan --release --example vk_info                 <span class="c"># қандай Vulkan құрылғылары бар</span>
+cargo run -p rust-vulkan --release --example vk_gemm_bench              <span class="c"># GPU мен CPU-ды кезектестіріп өлшейді</span>
+cargo run -p rust-vulkan --release --example vk_gemm_bench -- --gpu-only   <span class="c"># тек GPU</span>
+cargo run -p rust-vulkan --release --example vk_train_bench             <span class="c"># оқыту қадамы: GPU мен CPU</span>
+cargo run -p rust-vulkan --release --bin rustgpt-vk -- devices
+cargo run -p rust-vulkan --release --bin rustgpt-vk -- train --data data/small.txt --arch llama \
+    --tokenizer byte-bpe --vocab-size 2048 --layers 4 --embd 256 --heads 4 --block 128 --out models/vk-test
+cargo run -p rust-vulkan --release --bin rustgpt-vk -- train --resume models/vk-test --data data/small.txt
+cargo run -p rust-gpt --release --bin rustgpt -- generate --model models/vk-test --prompt "Қазақстан"</pre></div>
+<div class="table-wrap"><table>
+<tr><th>GEMM (2026-12-15, GFLOP/с)</th><th class="num">GPU жалғыз</th><th class="num">GPU, CPU-мен кезектесіп</th><th class="num">CPU, 2 ағын</th></tr>
+<tr><td>1024 × 1024 × 1024</td><td class="num">489</td><td class="num">351</td><td class="num">144</td></tr>
+<tr><td>2048 × 2048 × 2048</td><td class="num">517</td><td class="num">434</td><td class="num">144</td></tr>
+<tr><td>2048 × 512 × 2048</td><td class="num">521</td><td class="num">491</td><td class="num">152</td></tr>
+</table></div>
+<div class="note why"><strong>Неге «жалғыз» және «кезектесіп» әртүрлі?</strong> Кіріктірілген GPU процессормен бір қуат шегін (12–28 Вт) бөліседі. CPU қызып жұмыс істеген соң GPU-дың жиілігі түседі. Сондықтан нақты оқытуда күтетін жылдамдық — «кезектесіп» бағаны. Ал оқыту қадамының тек 65%-ы көбейту болғандықтан, тек GEMM-ді көшіру ең көбі ≈ 1.8 есе береді.</div>
 
 <h3>Телефонда ұзақ оқыту</h3>
 <ul>

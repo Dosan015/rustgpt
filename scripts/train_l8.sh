@@ -11,6 +11,9 @@
 #   scripts/train_l8.sh install    start it automatically at every login (systemd --user)
 #   scripts/train_l8.sh uninstall  stop starting it automatically
 #
+# BACKEND=vk (default) trains on the laptop's GPU with rustgpt-vk (≈ 5× the CPU), BACKEND=cpu
+# with rustgpt. Both read and write the same checkpoint, so a run can switch between them.
+#
 # Settings below can be overridden from the environment (e.g. MODEL=... STEPS=...). The
 # schedule (STEPS, LR, BATCH, ACCUM, ...) is fixed when the run starts: changing it later has
 # no effect, since a resumed run uses the settings saved in train_state.bin.
@@ -23,6 +26,7 @@ DATA="${DATA:-data/kazakh_full.txt}"
 MODEL="${MODEL:-models/l8-llama-50m}"
 LOG="${LOG:-$MODEL.log}"
 THREADS="${THREADS:-2}"
+BACKEND="${BACKEND:-vk}"
 
 # model: 12 layers, D=512, 8 heads, T=512, 8K BPE ≈ 46M parameters (SPEC «L8 сынағы»)
 LAYERS="${LAYERS:-12}"
@@ -32,7 +36,7 @@ BLOCK="${BLOCK:-512}"
 VOCAB="${VOCAB:-8192}"
 DROPOUT="${DROPOUT:-0.1}"
 # one step = BATCH × ACCUM sequences = 8192 tokens; ≈ 2700 steps per epoch of ≈ 22M tokens,
-# 10800 steps ≈ 4 epochs ≈ 110 hours at ≈ 215 tokens/s
+# 10800 steps ≈ 4 epochs ≈ 110 hours at ≈ 215 tokens/s on the CPU, ≈ 23 hours at ≈ 1100 on the iGPU
 BATCH="${BATCH:-2}"
 ACCUM="${ACCUM:-8}"
 STEPS="${STEPS:-10800}"
@@ -44,7 +48,11 @@ SAVE_EVERY="${SAVE_EVERY:-25}"   # ≈ 15 minutes
 LOG_EVERY="${LOG_EVERY:-5}"
 SEED="${SEED:-1}"
 
-BIN="$ROOT/target/release/rustgpt"
+case "$BACKEND" in
+    vk) BIN="$ROOT/target/release/rustgpt-vk"; CRATE=rust-vulkan ;;
+    cpu) BIN="$ROOT/target/release/rustgpt"; CRATE=rust-gpt ;;
+    *) echo "BACKEND must be vk or cpu, got $BACKEND" >&2; exit 2 ;;
+esac
 LOCK="$MODEL.lock"
 UNIT="rustgpt-l8.service"
 UNIT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$UNIT"
@@ -117,7 +125,14 @@ start() {
 
 stop() {
     if ! running; then echo "training is not running"; exit 0; fi
-    # rustgpt holds the lock (inherited descriptor): stop the process that has it open
+    # rustgpt-vk checks STOP after every step: it saves the state and exits (nothing lost)
+    if [[ "$BACKEND" == vk && -d "$MODEL" ]]; then
+        touch "$MODEL/STOP"
+        for _ in $(seq 60); do running || break; sleep 1; done
+        if ! running; then rm -f "$MODEL/STOP"; echo "stopped. Continue with: $0 start"; return; fi
+        rm -f "$MODEL/STOP"
+    fi
+    # otherwise (rustgpt, which has no STOP file) stop the process that holds the lock
     local pids
     pids=$(fuser "$LOCK" 2>/dev/null || true)
     kill -TERM $pids 2>/dev/null || true
@@ -146,14 +161,15 @@ run() {
     fi
     [[ -f "$DATA" ]] || { say "corpus $DATA not found"; exit 1; }
     # no external crates: the build works offline; it is a no-op when nothing changed
-    cargo build --offline --release -q -p rust-gpt --bin rustgpt
+    cargo build --offline --release -q -p "$CRATE" --bin "$(basename "$BIN")"
+    rm -f "$MODEL/STOP"   # a stale request from an earlier stop would end the run at once
 
     local args
     if [[ -f "$MODEL/train_state.bin" ]]; then
-        say "continuing $MODEL"
+        say "continuing $MODEL ($BACKEND)"
         args=(train --resume "$MODEL" --data "$DATA" --log "$LOG_EVERY")
     else
-        say "starting $MODEL: $LAYERS layers, D=$EMBD, T=$BLOCK, vocab $VOCAB, $STEPS steps of $BATCH x $ACCUM sequences"
+        say "starting $MODEL ($BACKEND): $LAYERS layers, D=$EMBD, T=$BLOCK, vocab $VOCAB, $STEPS steps of $BATCH x $ACCUM sequences"
         args=(train --data "$DATA" --out "$MODEL" --arch llama --tokenizer bpe --vocab-size "$VOCAB"
             --layers "$LAYERS" --embd "$EMBD" --heads "$HEADS" --block "$BLOCK" --dropout "$DROPOUT"
             --batch "$BATCH" --grad-accum "$ACCUM" --steps "$STEPS" --lr "$LR" --min-lr "$MIN_LR"
@@ -161,8 +177,9 @@ run() {
             --log "$LOG_EVERY" --seed "$SEED")
     fi
     local code=0
-    "$BIN" "${args[@]}" --threads "$THREADS" 2>&1 | tee -a "$LOG" || code=$?
-    say "rustgpt stopped (exit code $code)"
+    [[ "$BACKEND" == cpu ]] && args+=(--threads "$THREADS")
+    "$BIN" "${args[@]}" 2>&1 | tee -a "$LOG" || code=$?
+    say "$(basename "$BIN") stopped (exit code $code)"
     exit "$code"
 }
 

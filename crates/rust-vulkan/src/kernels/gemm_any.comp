@@ -1,0 +1,99 @@
+// C = op(A) · op(B) (or C += …), f32, any shape, layout, offsets and batch strides: the
+// general case of gemm.comp. TA / TB (0 or 1, set by the host) say that A is stored k × m
+// and B n × k. Batch z is workgroup row z.
+//
+// The same 64 × 64 tiles, 16 × 8 threads and 8 × 4 elements per thread, with scalar loads
+// whose order follows the memory layout (consecutive threads read consecutive addresses),
+// bounds checks, and a K loop that stops at K: every element is the sequential fma chain
+// over k = 0, 1, …, K-1 from zero (or from C), exactly as in gemm.comp. A thread's columns
+// are tx, tx + 16, tx + 32, tx + 48, so reads of the B tile do not collide in shared banks.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer BufA { float a[]; };
+layout(std430, binding = 1) readonly buffer BufB { float b[]; };
+layout(std430, binding = 2) buffer BufC { float c[]; };
+layout(push_constant) uniform Dims {
+    uint M; uint N; uint K;
+    uint lda; uint ldb; uint ldc;
+    uint oa; uint ob; uint oc;
+    uint sa; uint sb; uint sc;
+    uint accumulate;
+} p;
+
+#define RM 8
+#define RN 4
+#define TM 64
+#define TN 64
+#define TK 16
+#define THREADS 128
+
+shared float As[TK][TM];
+shared float Bs[TK][TN];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint row0 = gl_WorkGroupID.y * TM, col0 = gl_WorkGroupID.x * TN, z = gl_WorkGroupID.z;
+    uint abase = p.oa + z * p.sa, bbase = p.ob + z * p.sb, cbase = p.oc + z * p.sc;
+    float acc[RM][RN];
+    for (uint i = 0u; i < RM; i++) {
+        uint r = row0 + ty * RM + i;
+        for (uint j = 0u; j < RN; j++) {
+            uint col = col0 + tx + 16u * j;
+            acc[i][j] = (p.accumulate != 0u && r < p.M && col < p.N) ? c[cbase + r * p.ldc + col] : 0.0;
+        }
+    }
+    for (uint k0 = 0u; k0 < p.K; k0 += TK) {
+        uint kn = min(uint(TK), p.K - k0);
+        for (uint i = tid; i < TM * TK; i += THREADS) {
+#if TA
+            uint r = i % TM, kk = i / TM;
+#else
+            uint r = i / TK, kk = i % TK;
+#endif
+            uint gr = row0 + r, gk = k0 + kk;
+            float v = 0.0;
+            if (gr < p.M && gk < p.K) {
+#if TA
+                v = a[abase + gk * p.lda + gr];
+#else
+                v = a[abase + gr * p.lda + gk];
+#endif
+            }
+            As[kk][r] = v;
+        }
+        for (uint i = tid; i < TK * TN; i += THREADS) {
+#if TB
+            uint cc = i / TK, kk = i % TK;
+#else
+            uint kk = i / TN, cc = i % TN;
+#endif
+            uint gk = k0 + kk, gc = col0 + cc;
+            float v = 0.0;
+            if (gk < p.K && gc < p.N) {
+#if TB
+                v = b[bbase + gc * p.ldb + gk];
+#else
+                v = b[bbase + gk * p.ldb + gc];
+#endif
+            }
+            Bs[kk][cc] = v;
+        }
+        barrier();
+        for (uint kk = 0u; kk < kn; kk++) {
+            float bv[RN];
+            for (uint j = 0u; j < RN; j++) bv[j] = Bs[kk][tx + 16u * j];
+            for (uint i = 0u; i < RM; i++) {
+                float av = As[kk][ty * RM + i];
+                for (uint j = 0u; j < RN; j++) acc[i][j] = fma(av, bv[j], acc[i][j]);
+            }
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < RM; i++) {
+        uint r = row0 + ty * RM + i;
+        for (uint j = 0u; j < RN; j++) {
+            uint col = col0 + tx + 16u * j;
+            if (r < p.M && col < p.N) c[cbase + r * p.ldc + col] = acc[i][j];
+        }
+    }
+}
