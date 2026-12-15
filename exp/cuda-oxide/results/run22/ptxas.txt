@@ -1,0 +1,12 @@
+Function properties for gemm_pipe128p_nt
+    112 bytes stack frame, 256 bytes spill stores, 360 bytes spill loads
+Used 255 registers, used 1 barriers, 112 bytes cumulative stack size, 49152 bytes smem, 552 bytes cmem[0]
+Function properties for gemm_pipe128p_nn
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+Used 252 registers, used 1 barriers, 49152 bytes smem, 552 bytes cmem[0]
+Function properties for gemm_pipe128t_nt
+    16 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads
+Used 255 registers, used 1 barriers, 16 bytes cumulative stack size, 49152 bytes smem, 516 bytes cmem[0]
+Function properties for gemm_pipe128t_nn
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+Used 248 registers, used 1 barriers, 49152 bytes smem, 516 bytes cmem[0]

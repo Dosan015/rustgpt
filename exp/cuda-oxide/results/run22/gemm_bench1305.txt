@@ -1,0 +1,24 @@
+wave square 4096       4096×4 pipe  25.93 TFLOP/s (split1
+wave x·Wqkvo  NN       8192×5 pipe  24.33 TFLOP/s (split1
+wave x·Wup    NN       8192×1 pipe  26.82 TFLOP/s (split1
+wave h·Wdown  NN       8192×5 pipe  25.46 TFLOP/s (split1
+wave x·Whead  NN       8192×8 pipe  28.11 TFLOP/s (split1
+wave dy·Wᵀ    NT       8192×5 pipe  24.58 TFLOP/s (split1
+wave dlogits·Wᵀ NT     8192×5 pipe  23.93 TFLOP/s (split11)
+wave xᵀ·dy    TN        512×1 pipe  27.83 TFLOP/s (split19)
+wave xᵀ·dlogits TN      512×8 pipe  29.06 TFLOP/s (split11)
+wave q·kᵀ   batch NT    512×5 pipe  15.83 TFLOP/s (split1
+wave p·v    batch NN    512×6 pipe  12.16 TFLOP/s (split1
+wave pᵀ·dy  batch TN    512×6 pipe  13.63 TFLOP/s (split1
+pers square 4096       4096×4 pipe  26.31 TFLOP/s (split1
+pers x·Wqkvo  NN       8192×5 pipe  24.32 TFLOP/s (split1
+pers x·Wup    NN       8192×1 pipe  26.34 TFLOP/s (split1
+pers h·Wdown  NN       8192×5 pipe  25.47 TFLOP/s (split1
+pers x·Whead  NN       8192×8 pipe  28.02 TFLOP/s (split1
+pers dy·Wᵀ    NT       8192×5 pipe  24.59 TFLOP/s (split1
+pers dlogits·Wᵀ NT     8192×5 pipe  23.93 TFLOP/s (split11)
+pers xᵀ·dy    TN        512×1 pipe  29.76 TFLOP/s (split19)
+pers xᵀ·dlogits TN      512×8 pipe  29.08 TFLOP/s (split11)
+pers q·kᵀ   batch NT    512×5 pipe  13.41 TFLOP/s (split1
+pers p·v    batch NN    512×6 pipe  11.98 TFLOP/s (split1
+pers pᵀ·dy  batch TN    512×6 pipe  14.32 TFLOP/s (split1

@@ -1,0 +1,2 @@
+SMS=100  8192x1376 x512   nn tiles   704 (4.96 per SM)  128   0.4303  128t   0.4950 (+15.0%)  pers-idx   0.6016 (+39.8%)  pers-sm   0.6830 (+58.7%)  same bits [true, true, true]
+SMS=100 27264x256  x512   nn tiles   426 (3.00 per SM)  128   0.2634  128t   0.3314 (+25.8%)  pers-idx   0.4349 (+65.1%)  pers-sm   0.4372 (+66.0%)  same bits [true, true, true]

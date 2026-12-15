@@ -1,0 +1,7 @@
+ 8192x1376 x512   nt tiles   704 (4.96 per SM)  128   0.4779  128t   0.5162 ( +8.0%)  pers-idx   0.4702 ( -1.6%)  pers-sm   0.4750 ( -0.6%)  same bits [true, true, true]
+27264x256  x512   nt tiles   426 (3.00 per SM)  128   0.2974  128t   0.3490 (+17.4%)  pers-idx   0.2985 ( +0.4%)  pers-sm   0.2983 ( +0.3%)  same bits [true, true, true]
+45440x256  x512   nt tiles   710 (5.00 per SM)  128   0.4845  128t   0.5301 ( +9.4%)  pers-idx   0.4868 ( +0.5%)  pers-sm   0.4842 ( -0.1%)  same bits [true, true, true]
+54528x256  x512   nt tiles   852 (6.00 per SM)  128   0.5754  128t   0.5315 ( -7.6%)  pers-idx   0.5559 ( -3.4%)  pers-sm   0.5498 ( -4.5%)  same bits [true, true, true]
+ 8192x512  x1376  nt tiles   256 (1.80 per SM)  128   0.5146  128t   0.4557 (-11.4%)  pers-idx   0.4726 ( -8.1%)  pers-sm   0.4752 ( -7.6%)  same bits [true, true, true]
+ 8192x8192 x512   nt tiles  4096 (28.85 per SM)  128   2.6749  128t   2.5205 ( -5.8%)  pers-idx   2.5581 ( -4.4%)  pers-sm   2.6028 ( -2.7%)  same bits [true, true, true]
+ 4096x4096 x4096  nt tiles  1024 (7.21 per SM)  128   5.7831  128t   5.1489 (-11.0%)  pers-idx   5.3737 ( -7.1%)  pers-sm   5.3917 ( -6.8%)  same bits [true, true, true]

@@ -1,0 +1,17 @@
+# 2026-12-15, 1 × L40S (142 SMs). Persistent 128t (experiment.diff: gemm_pipe128p_*, ops.rs RULE=pers|pers2).
+# 1305 MHz locked unless "free". Probe: pers_probe.rs.txt (interleaved, median of 9 rounds × 20 launches).
+# pers-idx = mode 0 (block b: tiles b, b + grid, …); pers-sm = mode 1 (owners per (smid, slot)).
+# First version (thread 0 scanned the 284 owner flags one by one after its tiles), NN:
+ 8192x1376 x512   128 0.4302  128t 0.4950 (+15.1%)  pers-idx 0.4420 (+2.7%)  pers-sm 0.4786 (+11.2%)
+27264x256  x512   128 0.2633  128t 0.3314 (+25.9%)  pers-idx 0.2753 (+4.5%)  pers-sm 0.3135 (+19.0%)
+# Scan by the whole block in one pass (__ldcg + atomicMin, then one atomicCAS), NN:
+ 8192x1376 x512   128 0.4302  128t 0.4950 (+15.1%)  pers-idx 0.4469 (+3.9%)  pers-sm 0.4384 (+1.9%)
+27264x256  x512   128 0.2633  128t 0.3315 (+25.9%)  pers-idx 0.2775 (+5.4%)  pers-sm 0.2699 (+2.5%)
+# Every output bit equals gemm_pipe's (same bits [true, true, true] in every line, NN and NT).
+# fallback.txt: SMS=100 (owners only for SMs 0–99, blocks on SMs 100–141 must take free owners by
+# scanning): still bit-identical, slower (as expected).
+# Model (model.txt, model_bench f32, ms):
+#   L8 free: wave 111.0 111.1 111.2 | pers 113.6 113.7 113.6 ;  wave 110.9 111.0 111.5 | pers2 112.4 112.4 113.2
+#   sozkz free: wave 261.8 262.1 | pers 268.3 268.7 ;  wave 262.3 263.1 | pers2 264.4 264.8
+#   L8 1305: wave 141.4 141.3 | pers 146.6 146.6 ;  wave 141.3 141.3 | pers2 143.0 143.0
+# pers = persistent for every product on 128×128 tiles; pers2 = only NT/TN/TT with K per split ≥ 256.
