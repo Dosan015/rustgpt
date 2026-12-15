@@ -902,6 +902,22 @@ sozkz50 пішіні (8 қабат, D 576, 9 head, T 1024, BPE 16K, 49.6M ток
 
 V2–V4 пайдаланушымен бекітілді (2026-12-15).
 
+### Телефонның GPU-ы: Adreno 512 (2026-12-15, commit-ке дейін, нұсқа көтерілмеген)
+- Телефон: Snapdragon 660 (`sdm660`), **Adreno 512**, Qualcomm драйвері **Vulkan 1.1.87**, subgroup 32, жұмыс тобы ≤ 512, push 128 Б, `float64` жоқ, Vulkan арқылы жады 1859 МБ (unified). Termux-тың Khronos loader-і тек lavapipe-ті көреді; Adreno тек Android loader-і арқылы: `RUST_VULKAN_LIBRARY=/system/lib64/libvulkan.so`. shaderc: `pkg install shaderc` (Termux).
+- **Өзгеріс:** `rust-vulkan` енді Vulkan 1.1 сұрайды (`sys::API_1_1`, shaderc нысаны SPIR-V 1.3; бұрын 1.2 / SPIR-V 1.5). 1.2-ге тән функция қолданылмаған; рефлексия SPIR-V 1.3-те де `StorageBuffer` класын көреді. `tests/device_test.rs` `info_is_sane` ≥ (1, 1). Жаңа мысал `examples/vk_bandwidth.rs` (GPU-дың grid-stride `uvec4` оқуы vs CPU 1 және T ағын, бір процесте кезектесіп, қосындылар тексеріледі).
+- **Оқу жылдамдығы (телефон, 256–512 МБ):** GPU 1024+ топпен 8.1–9.1 ГБ/с (256 топпен 3.1–6.9), CPU 1 ағын 2.7–4.9, 4 ағын 4.4–6.3, 8 ағын 5.5. Генерация жадқа тіреледі, сондықтан чатқа шек ≈ 1.4–1.6× (өлшенбеген: Q8/Q4 GEMV шейдері әлі жоқ).
+- **Тесттер Adreno-да** (`RUST_VULKAN_REQUIRED=1 RUST_VULKAN_LIBRARY=/system/lib64/libvulkan.so cargo test -p rust-vulkan -- --test-threads=1`; Android драйвері қатар `vkCreateInstance`-те `VK_ERROR_INITIALIZATION_FAILED` береді): device 12/12, model 7/7, train 7/7, ops 12/15. Құлағандары бит-бітімен GEMM тесттері (`gemm_matches_the_fma_loop_bit_for_bit`, `chained_products_in_one_batch`, `gemm_with_batches_offsets_leading_dimensions_and_accumulation`): нәтиже fma циклінен бірнеше ulp (62.7043 vs 62.70432). Себебі анықталмаған (болжам: Adreno `fma`-ны біріктірмейді). Шешім пайдаланушыда: бит тексерісін тек Intel/lavapipe-ке қалдыру немесе себебін іздеу.
+- **Ашық: Fedora-да тексеру (Claude Fedora-ға қосылғанда өзі жүргізеді, нәтижені осында жазады):**
+  ```sh
+  RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan                                   # Intel UHD (ANV), SPIR-V 1.3-пен
+  VK_LOADER_DRIVERS_SELECT='*lvp*' RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan  # lavapipe
+  cargo clippy --all-targets -- -D warnings
+  cargo doc --no-deps
+  cargo run -p rust-vulkan --release --example vk_bandwidth                          # Intel UHD vs CPU оқу жылдамдығы
+  cargo run -p rust-vulkan --release --example vk_gemm_bench -- --gpu-only           # SPIR-V 1.3 жылдамдықты өзгертпегенін (1024³ ≈ 489)
+  ```
+  Күтілетіні: барлық тест өтеді (бит-бітімен GEMM да), clippy/doc таза, GEMM жылдамдығы бұрынғыдай. Өтсе: `rust-vulkan` v0.5.0, README мен осы бөлімді жаңарту; өтпесе — себебін тауып, 1.1-ге көшуді түзету.
+
 ### V4 нәтижесі ✅ (rust-vulkan v0.4.0, 2026-12-15)
 - `train::{train_resumable, train_resumable_until, evaluate, GpuAdamW, dropout_count}`: rust-cuda-ның бір GPU-лық циклінің көшірмесі (сол `Rng` батчтары, warm-up + cosine, f32-ге дөңгелектелген clipping, AdamW моменттері GPU-да). `train_state.bin` форматы өзгермеді: `rustgpt`, `rustgpt-gpu`, `rustgpt-vk` бір-бірінің жүгірісін жалғастыра алады (бит-бітімен тек сақтаған құрылғыда). Muon мен MoE жоқ (`Error::Config`).
 - **Dropout қосылды** (`Ops::dropout`): rust-cuda-ның маскасы (`splitmix64(seed ^ splitmix64(i))`-тің жоғарғы 24 биті < p), u64 арифметикасы `uvec2`-мен (shaderInt64 міндетті емес), сол `site_seed` және сол орындар (embedding, attention ықтималдықтары, екі residual тармақ). Маска host-тағы splitmix64-пен бит-бітімен тексерілді; градиент сол маскалармен орталық айырымға 2%-ға дейін сәйкес. `GpuModel::forward_backward` енді `seed` алады.
@@ -909,7 +925,7 @@ V2–V4 пайдаланушымен бекітілді (2026-12-15).
 - Нақты `train` (Fedora, Intel UHD, `data/small.txt`, CPU 2 ағын, dropout 0.1): 4L D256 T128 B16, byte-BPE 2048, 60 қадам — Vulkan 9.0 с (≈ 14 500 токен/с), CPU 57.0 с (6.3×), loss бірдей деңгейде (val 6.957 vs 6.948, маскалар әртүрлі). L8 (12L D512 T512 B2×4, V8192, 46.3M) — ≈ 1 095 токен/с (CPU ≈ 222, ≈ 4.9×): 4 эпоха (88M токен) ≈ 22 сағ (CPU-да ≈ 110 сағ; экстраполяция).
 
 ### V1 нәтижесі ✅ (rust-vulkan v0.1.0)
-- `Device::list/new/best` (дискретті > кіріктірілген > виртуал > басқа > CPU), `DeviceInfo` (subgroup, жұмыс тобы, shared, push, буфер шегі, unified memory, timestamp периоды, `unsupported` себебі). Талаптар: Vulkan 1.2, compute кезегі, `VK_KHR_push_descriptor`, `robustBufferAccess`, host-visible coherent жады.
+- `Device::list/new/best` (дискретті > кіріктірілген > виртуал > басқа > CPU), `DeviceInfo` (subgroup, жұмыс тобы, shared, push, буфер шегі, unified memory, timestamp периоды, `unsupported` себебі). Талаптар: Vulkan 1.2 (2026-12-15-тен 1.1, Adreno 512 үшін), compute кезегі, `VK_KHR_push_descriptor`, `robustBufferAccess`, host-visible coherent жады.
 - `Buffer<T>` (`f32`/`u32`/`i32`; бос емес, `maxStorageBufferRange`-тен аспайды), `Device::compile(source, name, defines)`, `Commands::dispatch/submit` (dispatch-тар арасында толық барьер; жазылған буферлер мен ядролар batch орындалғанша тірі), `Device::run`.
 - `Ops::gemm`: 64×64 тайл, 16×8 ағын, әр ағынға 8×4 элемент; m, n % 64 == 0 және k % 16 == 0 болса vec4 ядросы, әйтпесе шекарасы тексерілетін ядро (сол биттер).
 - `examples/vk_gemm_bench` (Intel UHD, GPU timestamp, GFLOP/с): тек GPU (`--gpu-only`) 256³ 406, 1024³ 489, 2048³ 517, 2048×512×2048 521; тегіс емес 1000×700×300 268, 2048×512×65 152. CPU-мен кезектескенде GPU 340–490-ға түседі (CPU мен GPU бір қуат шегін бөліседі), сонда 2 ағынды CPU-дан 1.5–3.2× жылдам. Барлық пішінде нәтиже CPU-мен 100% бірдей бит.

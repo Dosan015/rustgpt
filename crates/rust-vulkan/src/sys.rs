@@ -24,8 +24,8 @@ type Alloc = *const c_void; // `const VkAllocationCallbacks*`, always null
 pub(crate) const SUCCESS: VkResult = 0;
 pub(crate) const INCOMPLETE: VkResult = 5;
 
-/// The Vulkan version this crate asks for: 1.2 (SPIR-V 1.5).
-pub(crate) const API_1_2: u32 = (1 << 22) | (2 << 12);
+/// The Vulkan version this crate asks for: 1.1 (SPIR-V 1.3), the newest the phone's Adreno 512 driver offers.
+pub(crate) const API_1_1: u32 = (1 << 22) | (1 << 12);
 
 /// `VkStructureType` values.
 pub(crate) mod stype {

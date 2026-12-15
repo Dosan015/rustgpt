@@ -191,7 +191,7 @@ impl Device {
     }
 
     /// Compiles a GLSL compute shader (`#version 450`, entry point `main`) with shaderc
-    /// for Vulkan 1.2, after defining the macros `defines` (`#define name value`). `name`
+    /// for Vulkan 1.1, after defining the macros `defines` (`#define name value`). `name`
     /// labels errors.
     ///
     /// The shader's interface must be: storage buffers `binding = 0, 1, …` in set 0, each a

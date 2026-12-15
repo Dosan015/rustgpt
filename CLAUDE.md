@@ -304,6 +304,10 @@ v0.1.0 deliberately had no arithmetic.
   [--device N] | devices` (`src/cli.rs`, STOP file), `Error::Gpt`, `Ops::dropout` (rust-cuda's splitmix64 mask in `uvec2` arithmetic, same
   `site_seed`s and sites; `GpuModel::forward_backward(…, seed)`). `train_state.bin` unchanged: all three binaries continue each other's runs.
   Fedora `train`: 4L D256 6.3× the CPU (9.0 vs 57.0 s), L8 46.3M ≈ 1095 tokens/s (CPU ≈ 222).
+- **Open, on Fedora (2026-12-15):** `rust-vulkan` now asks for Vulkan 1.1 / SPIR-V 1.3 so the phone's Adreno 512 runs it
+  (`RUST_VULKAN_LIBRARY=/system/lib64/libvulkan.so`, `--test-threads=1`; 3 bit-exact GEMM tests fail there by a few ulp), plus
+  `examples/vk_bandwidth` (phone: GPU 8.1–9.1 vs CPU 4.4–6.3 GB/s). Not yet checked on Fedora: when connected there, run the
+  commands in SPEC §5g "Телефонның GPU-ы" yourself, record the results there, and then bump `rust-vulkan` to v0.5.0.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

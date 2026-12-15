@@ -89,7 +89,7 @@ impl Instance {
             application_version: 0,
             engine_name: c"rustgpt".as_ptr(),
             engine_version: 0,
-            api_version: API_1_2,
+            api_version: API_1_1,
         };
         let info = InstanceCreateInfo {
             s_type: stype::INSTANCE_CREATE_INFO,
@@ -238,8 +238,8 @@ impl Physical {
     /// Why this device cannot be used, if it cannot.
     pub(crate) fn missing(&self) -> Option<String> {
         let v = self.properties.api_version;
-        if (v >> 22, (v >> 12) & 0x3ff) < (1, 2) {
-            return Some(format!("Vulkan {}.{} (1.2 needed)", v >> 22, (v >> 12) & 0x3ff));
+        if (v >> 22, (v >> 12) & 0x3ff) < (1, 1) {
+            return Some(format!("Vulkan {}.{} (1.1 needed)", v >> 22, (v >> 12) & 0x3ff));
         }
         if self.compute_family().is_none() {
             return Some("no compute queue".into());
@@ -498,7 +498,7 @@ pub(crate) struct Spirv {
     pub(crate) reflection: Reflection,
 }
 
-/// Compiles a GLSL compute shader (entry point `main`) for Vulkan 1.2 with shaderc.
+/// Compiles a GLSL compute shader (entry point `main`) for Vulkan 1.1 with shaderc.
 pub(crate) fn compile_glsl(source: &str, name: &str, defines: &[(&str, &str)]) -> Result<Spirv> {
     let sc = sys::shaderc()?;
     let file = CString::new(name).map_err(|_| Error::Config("kernel name contains NUL".into()))?;
@@ -517,7 +517,7 @@ pub(crate) fn compile_glsl(source: &str, name: &str, defines: &[(&str, &str)]) -
     // read during the call.
     unsafe {
         (sc.options_set_optimization)(options, SHADERC_OPTIMIZE_PERFORMANCE);
-        (sc.options_set_target_env)(options, SHADERC_TARGET_VULKAN, API_1_2);
+        (sc.options_set_target_env)(options, SHADERC_TARGET_VULKAN, API_1_1);
         for (k, v) in defines {
             (sc.options_add_macro)(options, k.as_ptr().cast(), k.len(), v.as_ptr().cast(), v.len());
         }

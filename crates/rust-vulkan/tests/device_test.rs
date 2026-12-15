@@ -64,7 +64,7 @@ fn info_is_sane() {
     assert_eq!(&list[info.index], info);
     assert!(info.is_supported());
     assert!(!info.name.is_empty());
-    assert!(info.api_version >= (1, 2, 0), "{:?}", info.api_version);
+    assert!(info.api_version >= (1, 1, 0), "{:?}", info.api_version);
     assert!(info.subgroup_size >= 1);
     assert!(info.max_workgroup_invocations >= 128);
     assert!(info.max_workgroup_size[0] >= 128);
