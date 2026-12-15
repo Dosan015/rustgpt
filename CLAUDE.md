@@ -244,12 +244,37 @@ v0.1.0 deliberately had no arithmetic.
   tokens), unigram + case 1.539: case markers do not help the tiny model.
 - `rust-cuda` v0.17.0 (2026-12-11): `rustgpt-gpu train` checks `<out>/STOP` after every step but the last; if present it saves
   `train_state.bin`, removes STOP and exits (`train::{train_resumable_until, train_data_parallel_until}`, `cli::STOP_FILE`).
-  GPU tests `an_early_stop_saves_the_state_and_resumes_bit_identically` and the CLI test are not yet run on a GPU.
+  GPU tests `an_early_stop_saves_the_state_and_resumes_bit_identically` and the CLI test pass (1 × L40S, 2026-12-15).
 - `rust-cuda` v0.18.0 (2026-12-15): f32 products on the cp.async kernel `kernels/gemm_pipe.cu` (float4 stores, NT/TT keep B in the NN
   column layout) behind `Ops::f32_plan`: 64×64 tiles below ¼ of the SMs, 256×128 (one block per SM) for one wave of ¾–all SMs, else
   128×128. `gemm.cu` stays the fallback (`Ops::set_f32_pipeline(false)`; same bits for the same K splits). L40S L8 f32 step 121.0 →
   105.4 ms; bf16 unchanged. The f32 kernels hit the 350 W power cap: compare tiles at a locked clock (`nvidia-smi -lgc`). Experiment log:
   `exp/cuda-oxide/BENCH.md` on branch `exp/cuda-oxide` (also the PyTorch comparison: tuned PyTorch bf16 23.8 vs rustgpt 26.0 ms).
+  Merged into `main` (`00daf84`, pushed 2026-12-15); test (606 passed) / clippy / doc clean with `RUST_CUDA_REQUIRED=1` on 1 × L40S.
+  Experiments (`exp/cuda-oxide/`, `exp/torch-bench/`, `exp/arith/`) live only on branch `exp/cuda-oxide`.
+- Kernel work on the GPU GEMMs is closed (user, 2026-12-15: "Persistent бағыты жабылды. Kernel-ге енді тиіспе."): stages 11–16 of
+  `exp/cuda-oxide` (persistent kernels, next-tile prefetch, 128-thread tiles) were measured and not adopted. Do not change kernels
+  unless the user asks again.
+- rustgpt vs PyTorch on the same L8 model (2026-12-15, 1 × L40S, `exp/torch-bench/`, summary at the top of `exp/cuda-oxide/BENCH.md`):
+  `bench.py` is an exact PyTorch replica (46 346 752 parameters; rustgpt weights loaded from `rust-step dump`: loss equal to 3e-9,
+  grad norm 7e-9). Linear weights are `[in, out]` in rustgpt (transpose for `nn.Linear`); RoPE pairs (i, i + hd/2), theta 1e4; RMSNorm
+  eps 1e-5. Full step (fwd+bwd, clip 1.0, AdamW, zero_grad), ms: f32 rustgpt main 121.0, current 105.4; PyTorch eager 167.7,
+  compile+SDPA 99.0 (f32 attention: rustgpt has no flash on the f32 path, 32.6 vs 11.6 ms). bf16 rustgpt 26.0; PyTorch autocast 29.9,
+  + fused AdamW 26.2, + max-autotune **23.8 (PyTorch 9% faster)**. PyTorch's AdamW default is foreach (not fused). Its gain: GEMM +
+  elementwise 1.6 ms (Triton templates with fused epilogues), flash 0.9 ms (FA2 one-kernel backward); optimizer equal. rustgpt bf16
+  step: GEMM 16.0 ms (63%), flash+CE 3.2, optimizer 2.9, rms backward 1.8. bf16 quality equal to f32 (1000 steps, val 0.903 / 0.912 /
+  PyTorch 0.904). PyTorch lives in `~/torch-bench/venv` (made with `uv venv`; `python3 -m venv` has no ensurepip here), never in the repo.
+- Profiling on this machine: `nsys` is `/opt/nvidia/nsight-systems/2026.5.2/bin/nsys` and needs `NSYS_TMPDIR=~/torch-bench/nsystmp`
+  (it cannot write /tmp); CUDA graphs need `--cuda-graph-trace=node`. `ncu` is blocked by the dcgm-exporter pod (do not touch it).
+  Screenshots: no Playwright/Chromium here, use `firefox --headless --screenshot FILE URL`.
+- Arithmetic from scratch (2026-12-15, `exp/arith/`, README.md + index.html report from `gen_report.py`, `run.sh` reproduces):
+  char Llama 4L D256 hd64, 3.22M params, all a+b with a, b ≤ 999 minus 2000 held-out pairs, `rustgpt-gpu` + `arith-eval` (greedy
+  exact match on the CPU decoder). bf16: 4000 steps 14 s → 98.30%, 16000 steps 56 s → 99.40%, reversed answers 91.25% (no zero
+  padding, so reversing does not align digits). f32 1.6× slower: 95.65%, 99.35%, reversed 6.80% (stuck on a plateau until ≈ 3250
+  steps). Errors are mostly short operands (rare under uniform pairs). One seed each.
+- Time estimates given to the user (2026-12-15, extrapolated, not measured): ≈ 87 TFLOP/s effective (6·N·tokens/s at L8's 315K tok/s),
+  20 tokens/param: 125M ≈ 6 h, 350M ≈ 2 days, 1B ≈ 16 days on 1 L40S bf16; 2 GPUs ≈ 1.8×. The limit is Kazakh data (≈ 50–64M
+  tokens of wiki; sozkz50's val stalls after ≈ 6 epochs), not the GPU. rustgpt-gpu is untested above ≈ 50M parameters.
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
@@ -290,7 +315,11 @@ The user works on two machines.
   (edition 2024, `is_multiple_of`; declared as `rust-version` in the workspace). If `cargo llvm-cov` is installed, use it to check SPEC's 100 % coverage goal.
 - **Brev GPU machine (rented, since 2026-12-09; on 2026-12-10 a 1 × L40S, 8 CPUs, CUDA 12.6 NVRTC preinstalled).** First an A10G 24 GB (sm_86, 4 CPUs, 16 GB RAM); since G6
   **2 × NVIDIA L40S 48 GB** (sm_89, PCIe host bridge, no P2P), 24 CPUs, 141 GB RAM, driver 595, Ubuntu 22.04, Rust 1.100.
-  NVRTC is not preinstalled: `sudo apt install cuda-nvrtc-13-2` (also `cuda-nsight-systems-13-2` for `nsys`). For GPU training
+  NVRTC is not preinstalled: `sudo apt install cuda-nvrtc-13-2` (also `cuda-nsight-systems-13-2` for `nsys`).
+  2026-12-15: 1 × L40S, 128 CPUs, 503 GB RAM, Ubuntu 24.04, driver 620 (CUDA 13.5). `cuda-keyring` was installed but its
+  apt list was missing: restore `/etc/apt/sources.list.d/cuda-ubuntu2404-x86_64.list` (`deb [signed-by=/usr/share/keyrings/cuda-archive-keyring.gpg]
+  https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/ /`), `apt install cuda-nvrtc-13-5`, then add
+  `/usr/local/cuda-13.5/targets/x86_64-linux/lib` to `/etc/ld.so.conf.d/` and run `ldconfig` (no `/usr/local/cuda` link). For GPU training
   (SPEC §5d). The machine can be replaced: check `nvidia-smi`, `data/` and `models/` (empty on the L40S machine) first. On the A10G `data/` was
   rebuilt from `kkwiki-20261201` with `scripts/kkwiki_extract.py` (212M chars, not the same file as Fedora's 96.5M-char
   `kazakh_full.txt`: compare losses only within one corpus); rebuild it the same way on a new machine.
