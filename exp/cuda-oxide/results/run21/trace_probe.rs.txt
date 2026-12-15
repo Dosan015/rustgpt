@@ -1,0 +1,40 @@
+// temporary (not committed): per-block SM id and start/end times (%globaltimer) of a traced copy
+// of gemm_pipe.cu (TRACED=path); VARIANT=gemm_pipe|gemm_pipe128t|gemm_pipe256, args MxNxK, writes CSV to stdout
+use rust_cuda::{Device, KernelArg, LaunchConfig, Result};
+fn main() -> Result<()> {
+    let body = std::fs::read_to_string(std::env::var("TRACED").unwrap()).unwrap();
+    let src = format!("{}\n{}", include_str!("../src/kernels/common.cu"), body);
+    let dev = Device::new(0)?;
+    let module = dev.compile(&src, "traced.cu", &[])?;
+    let variant = std::env::var("VARIANT").unwrap();
+    let (tm, tn, th, sh) = match variant.as_str() { "gemm_pipe" => (128, 128, 256u32, 0u32), "gemm_pipe128t" => (128, 128, 128, 0), _ => (256, 128, 256, 3 * 1536 * 16) };
+    let kern = module.kernel(&format!("{variant}_nn"))?;
+    if sh > 0 { kern.set_max_dynamic_shared(sh)?; }
+    let v: Vec<usize> = std::env::args().nth(1).unwrap().split('x').map(|x| x.parse().unwrap()).collect();
+    let (m, n, k) = (v[0], v[1], v[2]);
+    let mut seed = 1u64;
+    let mut random = |n: usize| -> Vec<f32> { (0..n).map(|_| { seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0 }).collect() };
+    let rnd = std::env::var("RANDOM").is_ok();
+    let a = dev.upload(&if rnd { random(m * k) } else { vec![0.5f32; m * k] })?;
+    let b = dev.upload(&if rnd { random(k * n) } else { vec![0.25f32; k * n] })?;
+    let c = dev.alloc::<f32>(m * n)?;
+    let blocks = m.div_ceil(tm) * n.div_ceil(tn);
+    let trace = dev.alloc::<u64>(3 * blocks)?;
+    let i = |v: usize| KernelArg::I32(v as i32);
+    let l = |v: usize| KernelArg::I64(v as i64);
+    let null = KernelArg::Ptr(0);
+    let args = [i(m), i(n), i(k), a.arg(), i(k), b.arg(), i(n), c.arg(), i(n), l(0), l(0), l(0), 1.0f32.into(), 0.0f32.into(), i(1), i(k), KernelArg::I32(0), null, null, null, 0.0f32.into(), 1.0f32.into(), 0u64.into(), KernelArg::I32(0), KernelArg::I32(0), KernelArg::I32(0), trace.arg()];
+    let launch = || kern.launch(LaunchConfig { grid: [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1], block: [th, 1, 1], shared_bytes: sh }, &args);
+    let runs: usize = std::env::var("RUNS").map(|r| r.parse().unwrap()).unwrap_or(1);
+    for _ in 0..20 { launch()?; }
+    let (s0, e0) = (dev.event()?, dev.event()?);
+    s0.record()?; for _ in 0..20 { launch()?; } e0.record()?;
+    eprintln!("{variant} {m}x{n}x{k} random {rnd}: 20 back-to-back launches {:.4} ms each", e0.elapsed_ms(&s0)? / 20.0);
+    for r in 0..runs {
+        launch()?;
+        let t = trace.download()?;
+        let base = (0..blocks).map(|b| t[3 * b + 1]).min().unwrap();
+        for b in 0..blocks { println!("{r},{b},{},{},{}", t[3 * b], t[3 * b + 1] - base, t[3 * b + 2] - base); }
+    }
+    Ok(())
+}

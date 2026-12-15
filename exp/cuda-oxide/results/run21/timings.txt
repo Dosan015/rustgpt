@@ -1,0 +1,46 @@
+# 2026-12-15, 1 × L40S (142 SMs), SM clock locked at 1305 MHz (sudo nvidia-smi -lgc 1305,1305; reset with -rgc).
+# k512_probe.rs.txt: splits 1, random ±1, NN, 20 launches per measurement, 9 interleaved rounds, median, ms.
+# 128 = gemm_pipe (128×128, 256 threads), 128t = 128×128 with 128 threads (16×8 per thread),
+# 256 = gemm_pipe256 (256×128). Both 128 kernels: 2 blocks per SM (284 slots). waves = blocks128 / 284.
+ 8192x1376 x512   blocks128   704 waves  2.48  128 0.4303  128t 0.4951 (+15.0%)  256 0.5223 (+21.4%)
+ 8192x1280 x512   blocks128   640 waves  2.25  128 0.4298  128t 0.4894 (+13.9%)  256 0.5222 (+21.5%)
+ 8192x1408 x512   blocks128   704 waves  2.48  128 0.4305  128t 0.4951 (+15.0%)  256 0.5226 (+21.4%)
+ 8192x1536 x512   blocks128   768 waves  2.70  128 0.5127  128t 0.4965 ( -3.2%)  256 0.5235 ( +2.1%)
+ 8192x2048 x512   blocks128  1024 waves  3.61  128 0.6808  128t 0.6594 ( -3.1%)  256 0.6975 ( +2.4%)
+ 8192x4096 x512   blocks128  2048 waves  7.21  128 1.2685  128t 1.2403 ( -2.2%)  256 1.3851 ( +9.2%)
+ 8192x8192 x512   blocks128  4096 waves 14.42  128 2.4449  128t 2.3992 ( -1.9%)  256 2.5915 ( +6.0%)
+ 8192x1376 x1024  blocks128   704 waves  2.48  128 0.8444  128t 0.9617 (+13.9%)  256 1.0160 (+20.3%)
+ 8192x1376 x2048  blocks128   704 waves  2.48  128 1.6751  128t 1.6363 ( -2.3%)  256 2.0042 (+19.7%)
+ 8192x1376 x4096  blocks128   704 waves  2.48  128 3.3328  128t 3.2183 ( -3.4%)  256 3.9809 (+19.4%)
+ 8192x1408 x2048  blocks128   704 waves  2.48  128 1.6751  128t 1.6225 ( -3.1%)  256 2.0045 (+19.7%)
+# exactly k blocks of 128 per SM on average (m = 9088·k, n = 256)
+ 9088x256  x512   142 0.50  128 0.0967  128t 0.1002 ( +3.6%)  256 0.1742
+18176x256  x512   284 1.00  128 0.1757  128t 0.1686 ( -4.1%)  256 0.1774
+27264x256  x512   426 1.50  128 0.2634  128t 0.3316 (+25.9%)  256 0.3499
+36352x256  x512   568 2.00  128 0.3484  128t 0.3377 ( -3.1%)  256 0.3547
+45440x256  x512   710 2.50  128 0.4346  128t 0.5085 (+17.0%)  256 0.5292
+54528x256  x512   852 3.00  128 0.5169  128t 0.5041 ( -2.5%)  256 0.5297
+ 9088x256  x2048  142 0.50  128 0.3629  128t 0.3629 ( +0.0%)  256 0.6670
+18176x256  x2048  284 1.00  128 0.6768  128t 0.6406 ( -5.4%)  256 0.6711
+27264x256  x2048  426 1.50  128 1.0198  128t 1.2800 (+25.5%)  256 1.3395
+36352x256  x2048  568 2.00  128 1.3417  128t 1.2757 ( -4.9%)  256 1.3388
+45440x256  x2048  710 2.50  128 1.6771  128t 1.8399 ( +9.7%)  256 2.0037
+54528x256  x2048  852 3.00  128 2.0033  128t 1.9081 ( -4.8%)  256 2.0048
+# a barrier after the epilogue changes nothing (128t+sync, 128+sync), same probe:
+ 8192x1376x512  128t 0.4952  128t+sync 0.4950  128+sync 0.4303;  27264x256x512 128t 0.3315 128t+sync 0.3315
+ 45440x256x512  128t 0.5086  128t+sync 0.5081;  54528x256x512 128t 0.5031 128t+sync 0.5023
+
+# Tracing (trace_probe.rs.txt, traced-*.cu.txt: thread 0 writes %smid and %globaltimer per block).
+# The instrumentation itself changes 8192x1376x512 for 128t (20 back-to-back launches, ms):
+#   untraced 0.4949-0.4952 | extra kernel parameter only 0.4947 | smid + start time stored at block start 0.4949
+#   barrier + start/end times 0.4107-0.4136 | end time only (no barrier) 0.4075 | smid only at the end 0.4076
+# 128 (gemm_pipe) 0.4310-0.4373 in every variant. Only the "start" variant keeps 128t in the slow regime.
+# Blocks per SM, 8192x1376x512 (704 blocks; balanced = 5 on 136 SMs, 4 on 6), 3 launches each, identical:
+#   128, start-only trace:  {4: 6, 5: 136}, last block starts at 295 us
+#   128t, start-only trace: {4: 31, 5: 86, 6: 25}, last block starts at 328 us  (slow: 0.4949 ms)
+#   128t, full trace:       {4: 6, 5: 136}, span 408 us                         (fast: 0.41 ms)
+# 27264x256x512 (426 blocks, 3 per SM if balanced), full trace, analyse.py:
+#   128:  blocks per SM {3: 142}; span 265.7 us; first-round pair end gap median 38.9 us (30.9-44.1)
+#   128t: blocks per SM {2: 2, 3: 138, 4: 2}; span 317.7 us, median SM finish 248.8 us;
+#         pair end gap median 6.4 us (0.0-22.8); the SMs with 4 blocks finish at 312-318 us
+# 8192x1376x512, full trace: pair end gap 128 median 43.5 us (33.5-49.0), 128t 7.6 us (0.0-21.6)
