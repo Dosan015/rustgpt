@@ -16,5 +16,12 @@ $E model-plain test.txt 64 > eval-plain.txt
 head -2000 train.txt > train-sample.txt && $E model-plain train-sample.txt 64 > eval-plain-train.txt
 $E model-plain16k test.txt 64 > eval-plain16k.txt
 $E model-rev test-rev.txt 64 reversed > eval-rev.txt
+for v in plain:4000:train.txt:test.txt: plain16k:16000:train.txt:test.txt: rev:4000:train-rev.txt:test-rev.txt:reversed; do
+  IFS=: read k n data test rev <<X
+$v
+X
+  $G train --data $data $C --precision f32 --steps $n --eval-interval $([ $n = 16000 ] && echo 1000 || echo 250) --out model-$k-f32 > train-$k-f32.log 2>&1
+  $E model-$k-f32 $test 64 $rev > eval-$k-f32.txt
+done
 cp train-*.log eval-*.txt "$HERE/results/"
 python3 "$HERE/gen_report.py"

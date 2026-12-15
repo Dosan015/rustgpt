@@ -33,12 +33,28 @@ def read_eval(name):
     return d, errors
 
 
-logs = {k: read_log(log) for k, _, log, _ in RUNS}
-evals = {k: read_eval(ev) for k, _, _, ev in RUNS}
+F32 = [  # the same runs with --precision f32 (the cp.async f32 GEMM of rust-cuda v0.18.0)
+    ("plain-f32", "Қалыпты, 4000 қадам, f32", "train-plain-f32.log", "eval-plain-f32.txt"),
+    ("plain16k-f32", "Қалыпты, 16 000 қадам, f32", "train-plain16k-f32.log", "eval-plain16k-f32.txt"),
+    ("rev-f32", "Жауабы кері, 4000 қадам, f32", "train-rev-f32.log", "eval-rev-f32.txt"),
+]
+ALL = [(k, l + ", bf16", g, e) for k, l, g, e in RUNS] + F32
+logs = {k: read_log(log) for k, _, log, _ in ALL}
+evals = {k: read_eval(ev) for k, _, _, ev in ALL}
 train_sample = read_eval("eval-plain-train.txt")[0]["total"]
 base = logs["plain"]
 lines = 998000
 floor = 2 * math.log(1000) / (base["chars"] / lines)  # a and b uniform over 1000 values; the sum is determined
+
+r = lambda k: evals[k][0]["total"][2]
+PRECISION = (f"\n**bf16 пен f32.** Салмақтары, дерегі және seed-і бірдей, тек `--precision` әртүрлі. "
+             f"f32 жолында жаңартылған cp.async f32 GEMM (`rust-cuda` v0.18.0) жұмыс істейді, attention біріктірілмеген. "
+             f"f32 {logs['plain-f32']['secs'] / logs['plain']['secs']:.1f}× баяу ({logs['plain']['secs']:.1f} с → {logs['plain-f32']['secs']:.1f} с; "
+             f"16 000 қадам {logs['plain16k']['secs']:.1f} → {logs['plain16k-f32']['secs']:.1f} с). L8-дегі 4× айырмадан аз, себебі модель кішкентай. "
+             f"Дәлдік: 4000 қадам {r('plain'):.2f}% / {r('plain-f32'):.2f}%, 16 000 қадам {r('plain16k'):.2f}% / {r('plain16k-f32'):.2f}%. "
+             f"Кері нұсқа f32-де 4000 қадамда {r('rev-f32'):.2f}%. Оның val loss-ы 1.56-да ұзақ тоқтап тұрды да, тек ≈ 3250-қадамнан кейін түсе бастады (1.448). "
+             f"bf16-да бұл секіріс ≈ 2000-қадамда болды. Болжамым, өлшенбеді: бұл f32 қатесі емес, себебі f32 жолы тестте CPU моделімен салыстырылады және қалыпты нұсқалар f32-де де жақсы үйренеді. "
+             f"Мүмкін, ең бастағы дөңгелектеу айырмасы плато мен секірістің уақытын жылжытады, ал 4000 қадам шектің дәл шетінде. Әр нұсқа бір seed-пен ғана жүргізілді.\n")
 
 # ---------- README.md ----------
 md = []
@@ -57,9 +73,10 @@ md.append(f"- Llama архитектурасы: RoPE, RMSNorm, SwiGLU. 4 қаб�
           f"- GPU: {base['gpu']}, bf16. Жылдамдық ≈ {base['tps'] / 1e6:.2f}M токен/с.\n")
 md.append("## Нәтиже: жасырын 2000 тест мысалында, greedy, толық сәйкестік\n")
 md.append("| нұсқа | оқыту уақыты | соңғы val loss | тест дәлдігі | қате саны |\n|---|---|---|---|---|")
-for k, label, _, _ in RUNS:
+for k, label, _, _ in ALL:
     t = evals[k][0]["total"]
     md.append(f"| {label} | {logs[k]['secs']:.1f} с | {logs[k]['final_val']:.4f} | **{t[2]:.2f}%** | {t[1] - t[0]} / {t[1]} |")
+md.append(PRECISION)
 md.append(f"\nСалыстыру үшін, 4000 қадамдық модель оқыту деректерінің алғашқы 2000 мысалында {train_sample[2]:.2f}% көрсетті "
           f"(тестте {evals['plain'][0]['total'][2]:.2f}%). Тест пен оқыту дәлдігі бірдей, яғни модель жаттап алмай, алгоритмді үйренген.\n")
 md.append(f"Loss-тың теориялық төменгі шегі ≈ {floor:.3f} nat/таңба. Себебі `a` мен `b` кездейсоқ (әрқайсысы ln 1000 nat), ал қосынды толық анықталған. "
@@ -111,7 +128,7 @@ def table(title, prefix, keys, names):
     return f"<h3>{title}</h3><table><thead><tr><th></th>{head}</tr></thead><tbody>{rows}</tbody></table>"
 main_rows = "".join(
     f"<tr><th scope='row'>{html.escape(l)}</th><td>{logs[k]['secs']:.1f} с</td><td>{logs[k]['final_val']:.4f}</td>"
-    f"<td><b>{evals[k][0]['total'][2]:.2f}%</b></td><td>{evals[k][0]['total'][1] - evals[k][0]['total'][0]}</td></tr>" for k, l, _, _ in RUNS)
+    f"<td><b>{evals[k][0]['total'][2]:.2f}%</b></td><td>{evals[k][0]['total'][1] - evals[k][0]['total'][0]}</td></tr>" for k, l, _, _ in ALL)
 loss_rows = "".join(f"<tr><th scope='row'>{s}</th>" + "".join(
     f"<td>{dict(logs[k]['val']).get(s, ''):{'.4f' if s in dict(logs[k]['val']) else ''}}</td>" for k, _, _, _ in RUNS) + "</tr>"
     for s in sorted({s for k in logs for s, _ in logs[k]["val"]}))
@@ -124,7 +141,7 @@ for key, value in {
     "LENGTH": table("Жауаптың ұзындығына қарай", "length", (2, 3, 4), ["2 цифр", "3 цифр", "4 цифр"]),
     "DIGIT": table("Цифр позициясына қарай", "digit", range(4), ["бірлік", "ондық", "жүздік", "мыңдық"]),
     "LOSS_ROWS": loss_rows, "LOSS_HEAD": "".join(f"<th scope='col'>{html.escape(l)}</th>" for _, l, _, _ in RUNS),
-    "ERRORS": errors, "TRAIN_SAMPLE": f"{train_sample[2]:.2f}", "TEST_PLAIN": f"{evals['plain'][0]['total'][2]:.2f}",
+    "ERRORS": errors, "PRECISION": html.escape(PRECISION.strip()).replace("**", ""), "TRAIN_SAMPLE": f"{train_sample[2]:.2f}", "TEST_PLAIN": f"{evals['plain'][0]['total'][2]:.2f}",
     "PARAMS": f"{base['params']:,}".replace(",", " "), "GPU": html.escape(base["gpu"]),
 }.items():
     page = page.replace("{{" + key + "}}", value)
