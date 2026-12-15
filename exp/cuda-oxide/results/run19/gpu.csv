@@ -1,0 +1,2 @@
+name, driver_version, clocks.max.sm [MHz], power.limit [W]
+NVIDIA L40S, 620.70.06, 2520 MHz, 350.00 W

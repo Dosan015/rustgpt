@@ -1,0 +1,32 @@
+# 2026-12-15, 1 × L40S (142 SMs, power limit 350 W default = max). Clocks locked with
+# `sudo nvidia-smi -lgc F,F`, reset with `sudo nvidia-smi -rgc` afterwards (verified: boost again).
+# run.sh / model.sh: the probe (a temporary example, not committed: raw gemm_pipe_* vs gemm_pipe256_*
+# launches, splits 1, 9 rounds × reps, median) and model_bench with a temporary RULE=none|all|wave
+# switch in Ops::f32_plan (not committed), with nvidia-smi sampling every 50 ms (busy = power > 150 W).
+# Event reason 0x4 = SW Power Cap. "SW power capping" = growth of nvidia-smi's counter (it also grew
+# with locked clocks, while the sampled reasons showed no cap and the clock stayed fixed).
+
+## free clocks, 8192³
+[free] NN gemm_pipe 32.4749  NT 40.5625 | SM clock median 1350 MHz (1320–1545), mean 296 W max 358 W, 0x4 in 20/20 samples
+[free] NN gemm_pipe256 28.2250  NT 29.9824 | median 1815 MHz (1620–2520), mean 244 W max 360 W, 0x4 in 21/29
+[free] interleaved NN gemm_pipe 30.1164 gemm_pipe256 32.2784 | NT 35.7939 34.6519 | median 1620 MHz (1320–2520), 0x4 in 54/59
+
+## locked 1305 MHz, 8192³ (every sample 1305 MHz, no cap reason)
+alone (2 runs each): gemm_pipe NN 38.1844 38.1863 NT 41.4260 41.4254 (mean 271/251 W, max 331/330 W)
+                     gemm_pipe256 NN 39.6433 39.6438 NT 40.5929 40.5925 (mean 234/234 W, max 286/291 W)
+interleaved pipe,pipe256: NN 38.1851 39.6468 NT 41.4260 40.5970
+interleaved pipe256,pipe: NN 39.6468 38.1836 NT 40.5986 41.4276
+→ order effect gone (< 0.02%); per clock 256×128 NN 3.8% slower, NT 2.0% faster, ≈ 10% less power
+  (energy per 8192³ NN ≈ 38.2 ms × 261 W = 10.0 J vs 39.6 ms × 234 W = 9.3 J, from sampled means)
+
+## locked 1800 MHz
+alone gemm_pipe 8192³: NN 33.1393 NT 41.4977 | median 1380 MHz (1290–1800): still capped (0x4 20/21), max 354 W
+alone gemm_pipe256:    NN 29.0424 NT 30.7357 | median 1800 MHz (1635–1800), 0x4 14/31
+interleaved: NN 30.8900 32.9280 NT 36.4387 35.9128 | median 1545 MHz
+L8 model_bench (no cap samples): none 118.5  all 123.7  wave 118.4 ms
+
+## L8 model_bench, forward + backward ms (mean clock/power over busy samples, startup included)
+@1305 none 141.2 141.2 | all 149.4 149.4 | wave 141.3 141.3 (wave = 141.2–141.3 in model1305.txt)
+@free none 113.4 (2175 MHz, 281 W, capped 100%) 113.5 (2255 MHz, 246 W, 80%)
+@free all  114.1 (2338 MHz, 246 W, 78%) 114.1 (2340 MHz, 249 W, 76%)
+@free wave 111.8 (2293 MHz, 251 W, 75%) 111.8 (2310 MHz, 242 W, 74%)

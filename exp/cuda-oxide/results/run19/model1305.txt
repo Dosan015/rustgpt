@@ -1,0 +1,12 @@
+L8 none forward + backward 141.2 ms → 58021 tokens/s (loss 9.121), GPU memory used 8.3 GB
+L8 all forward + backward 149.4 ms → 54826 tokens/s (loss 9.121), GPU memory used 8.3 GB
+L8 wave forward + backward 141.3 ms → 57996 tokens/s (loss 9.121), GPU memory used 8.3 GB
+L8 none forward + backward 141.2 ms → 58019 tokens/s (loss 9.121), GPU memory used 8.3 GB
+L8 all forward + backward 149.4 ms → 54833 tokens/s (loss 9.121), GPU memory used 8.3 GB
+L8 wave forward + backward 141.2 ms → 57997 tokens/s (loss 9.121), GPU memory used 8.3 GB
+sozkz none forward + backward 323.7 ms → 50617 tokens/s (loss 9.813), GPU memory used 17.8 GB
+sozkz all forward + backward 352.1 ms → 46530 tokens/s (loss 9.813), GPU memory used 17.8 GB
+sozkz wave forward + backward 323.6 ms → 50624 tokens/s (loss 9.813), GPU memory used 17.8 GB
+sozkz none forward + backward 323.6 ms → 50627 tokens/s (loss 9.813), GPU memory used 17.8 GB
+sozkz all forward + backward 352.1 ms → 46529 tokens/s (loss 9.813), GPU memory used 17.8 GB
+sozkz wave forward + backward 323.6 ms → 50624 tokens/s (loss 9.813), GPU memory used 17.8 GB
