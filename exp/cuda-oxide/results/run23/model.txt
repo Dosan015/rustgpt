@@ -1,0 +1,8 @@
+1305 L8 wave forward + backward 141.4 ms
+1305 L8 pers forward + backward 147.5 ms
+1305 L8 wave forward + backward 141.3 ms
+1305 L8 pers forward + backward 147.5 ms
+free L8 wave forward + backward 111.1 ms
+free L8 pers forward + backward 113.9 ms
+free L8 wave forward + backward 111.2 ms
+free L8 pers forward + backward 114.4 ms
