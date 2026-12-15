@@ -1,0 +1,38 @@
+# 2026-12-15, 1 × L40S (142 SMs). Raw kernel launches (splits 1, random ±1, median of 9 rounds,
+# reps 5, 8192: 2), all variants of one line interleaved in one process unless noted.
+# gemm_pipe = committed 128×128 (2 blocks/SM); rNxM = TM×TN, 256 threads, 1 block/SM, 72 KiB dynamic smem.
+# Bits of every variant equal gemm_pipe's.
+# ptxas (nvcc 13.5, sm_89): gemm_pipe_nn 128 regs 16 B spill; r256x128_nn 250 regs 0 spill, _nt 255 regs 8 B;
+# r128x256_nn 236 regs, _nt 255 regs 16 B spill; r128x128 (launch_bounds 256,1) 167 regs.
+interleaved gemm_pipe, r128x128, r128x256, r256x128 (run 1 / run 2):
+N 1024 NN 0.0963/0.0969  0.0920/0.0925  0.1871/0.1875  0.1767/0.1772
+N 1024 NT 0.1113/0.1114  0.1006/0.1007  0.1865/0.1866  0.1811/0.1812
+N 2048 NN 0.4580/0.4297  0.4573/0.4289  0.4397/0.4362  0.4182/0.4082
+N 2048 NT 0.4772/0.4762  0.4636/0.4623  0.4421/0.4445  0.4144/0.4169
+N 4096 NN 3.4145/3.4256  3.5755/3.5671  3.7371/3.7590  3.4312/3.4415
+N 4096 NT 3.9027/3.9162  4.1193/4.1312  3.8489/3.8986  3.6447/3.6690
+N 8192 NN 30.4653/30.4912 34.1255/35.3525 31.7156/32.1140 27.3457/27.5996
+N 8192 NT 35.1723/35.4412 38.5673/38.7012 33.3436/33.6550 30.3224/30.6133
+interleaved gemm_pipe vs gemm_pipe256 (same SASS as r256x128):
+8192x8192x512 NN 1.7066 1.7971 | NT 1.8676 1.7176
+8192x8192x1024 NN 3.4854 3.6569 | NT 3.8921 3.8947
+8192x8192x2048 NN 6.7836 7.2949 | NT 7.7489 7.8856
+8192x8192x4096 NN 15.0753 16.2929 | NT 16.9721 17.7599
+4096x4096x512 NN 0.4465 0.4286 | NT 0.5024 0.4435
+4096x4096x1024 NN 0.8514 0.8245 | NT 0.9599 0.8756
+4096x4096x2048 NN 1.7575 1.7754 | NT 1.9863 1.8502
+4096x4096x4096 NN 3.5628 3.5603 | NT 4.0002 3.7840
+8192x512x512 NN 0.1097 0.1084 | NT 0.1308 0.1127
+8192x1376x512 NN 0.2983 0.3270 | NT 0.3323 0.3286
+8192³ NN 30.39 32.49 / 30.63 32.65 | NT 35.10 34.80 / 35.40 34.87
+2048³ NN 0.4289 0.3904 / 0.4247 0.4121 | NT 0.4818 0.4033 / 0.4781 0.4241
+order effect, 8192³ NN, r256x128 from rect.cu (same SASS):
+alone 28.77; after gemm_pipe 32.56; gemm_pipe,r128x256,r256x128 → 28.06; gemm_pipe,r128x128,r256x128 → 31.53; r128x128,r256x128 → 31.83
+one variant per process (3 runs each), ms: gemm_pipe | gemm_pipe256
+8192³ NN 33.46 33.75 33.79 | 29.08 29.37 29.65   NT 38.96 38.86 38.97 | 30.79 31.23 31.09
+4096³ NN 3.650 3.642 3.696 | 3.240 3.210 3.235   NT 4.277 4.350 4.303 | 3.651 3.636 3.651
+8192²×512 NN 1.691 1.684 1.687 | 1.620 1.616 1.624   NT 2.052 2.023 1.975 | 1.710 1.736 1.710
+model_bench f32 (alternating processes), forward + backward ms:
+L8 (16×512, 12 layers, D 512): 256×128 for every product with ≥ ¾·SMs of its tiles 114.2 114.3 114.1 | without 113.8 113.8 113.5
+L8: without 113.3 113.7 113.3 | one wave only (¾·SMs ≤ tiles ≤ SMs) 111.7 111.8 111.8
+sozkz50 (16×1024, 8 layers, D 576, V 16384): without 263.2 264.2 | one wave 263.2 263.9 | every ≥ ¾·SMs 269.7 269.8

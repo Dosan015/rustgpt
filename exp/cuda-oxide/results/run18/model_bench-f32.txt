@@ -1,0 +1,4 @@
+STAGED=1 forward + backward 126.0 ms → 65020 tokens/s (loss 9.121), GPU memory used 8.3 GB
+STAGED=0 forward + backward 111.2 ms → 73681 tokens/s (loss 9.121), GPU memory used 8.3 GB
+STAGED=1 forward + backward 126.5 ms → 64768 tokens/s (loss 9.121), GPU memory used 8.3 GB
+STAGED=0 forward + backward 111.4 ms → 73563 tokens/s (loss 9.121), GPU memory used 8.3 GB

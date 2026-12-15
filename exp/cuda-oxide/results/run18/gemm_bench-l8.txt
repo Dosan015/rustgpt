@@ -1,0 +1,13 @@
+NVIDIA L40S (142 SMs); bf16 error: max |bf16 − f32| / max |f32| on uniform ±1 inputs
+square 4096       4096×4096 ×4096  ×1   f32 staged  35.82 (split 1 ) pipe  37.02 (split 1 )  split 1  bf16 118.08  cp 194.29 (same bits: true)  cp→bf16 207.01 TFLOP/s  err 2.2e-3
+x·Wqkvo  NN       8192×512  ×512   ×1   f32 staged  30.17 (split 1 ) pipe  39.40 (split 1 )  split 1  bf16 106.67  cp 152.11 (same bits: true)  cp→bf16 150.60 TFLOP/s  err 2.1e-3
+x·Wup    NN       8192×1376 ×512   ×1   f32 staged  31.62 (split 1 ) pipe  42.76 (split 1 )  split 1  bf16 101.94  cp 169.70 (same bits: true)  cp→bf16 173.50 TFLOP/s  err 2.1e-3
+h·Wdown  NN       8192×512  ×1376  ×1   f32 staged  31.88 (split 1 ) pipe  40.89 (split 1 )  split 1  bf16 120.37  cp 181.48 (same bits: true)  cp→bf16 181.32 TFLOP/s  err 2.2e-3
+x·Whead  NN       8192×8192 ×512   ×1   f32 staged  34.90 (split 1 ) pipe  37.15 (split 1 )  split 1  bf16 100.92  cp 158.89 (same bits: true)  cp→bf16 177.46 TFLOP/s  err 1.9e-3
+dy·Wᵀ    NT       8192×512  ×1376  ×1   f32 staged  31.24 (split 1 ) pipe  37.63 (split 1 )  split 1  bf16 134.65  cp 183.01 (same bits: true)  cp→bf16 179.94 TFLOP/s  err 2.1e-3
+dlogits·Wᵀ NT     8192×512  ×8192  ×1   f32 staged  27.91 (split 11) pipe  31.04 (split 11)  split 1  bf16 117.15  cp 158.04 (same bits: true)  cp→bf16 169.55 TFLOP/s  err 2.0e-3
+xᵀ·dy    TN        512×1376 ×8192  ×1   f32 staged  32.27 (split 19) pipe  38.25 (split 19)  split 6  bf16 124.22  cp 173.29 (same bits: true)  cp→bf16  63.49 TFLOP/s  err 2.1e-3
+xᵀ·dlogits TN      512×8192 ×8192  ×1   f32 staged  31.49 (split 11) pipe  35.37 (split 11)  split 1  bf16 116.42  cp 148.15 (same bits: true)  cp→bf16 172.57 TFLOP/s  err 2.1e-3
+q·kᵀ   batch NT    512×512  ×64    ×128 f32 staged  15.16 (split 1 ) pipe  15.54 (split 1 )  split 1  bf16  15.70  cp  18.95 (same bits: true)  cp→bf16  68.70 TFLOP/s  err 2.1e-3
+p·v    batch NN    512×64   ×512   ×128 f32 staged   7.96 (split 1 ) pipe  15.72 (split 1 )  split 1  bf16  16.33  cp  81.38 (same bits: true)  cp→bf16  81.28 TFLOP/s  err 2.0e-3
+pᵀ·dy  batch TN    512×64   ×512   ×128 f32 staged  17.26 (split 1 ) pipe  17.16 (split 1 )  split 1  bf16  17.95  cp  83.42 (same bits: true)  cp→bf16  84.03 TFLOP/s  err 2.1e-3
