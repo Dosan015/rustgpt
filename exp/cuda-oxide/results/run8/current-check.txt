@@ -1,0 +1,1 @@
+check: N=512 frobenius relative error vs CPU f64 = 2.894e-7
