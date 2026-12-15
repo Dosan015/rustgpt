@@ -1,0 +1,12 @@
+# oxide-pipe with STAGES = 4 vs 3: two separate builds, run back to back (2026-12-15), copied from the console
+impl	N	reps	kernel_ms	h2d_ms	d2h_ms	gflops	split_k
+pipe-stages4	512	20	0.0358	0.4028	0.2012	7504.5	2
+pipe-stages4	1024	20	0.0837	1.3490	0.6716	25664.3	4
+pipe-stages4	2048	20	0.4434	5.1210	2.5452	38744.4	1
+pipe-stages4	4096	20	4.0854	20.2030	10.0152	33641.2	1
+pipe-stages4	8192	20	36.0067	80.5084	39.9646	30536.3	1
+pipe-stages3	512	20	0.0375	0.4013	0.1976	7156.4	2
+pipe-stages3	1024	20	0.0856	1.3472	0.6706	25094.5	4
+pipe-stages3	2048	20	0.4615	5.1148	2.5437	37229.4	1
+pipe-stages3	4096	20	4.2137	20.1896	10.0162	32616.8	1
+pipe-stages3	8192	20	36.8967	80.4631	39.9581	29799.7	1
