@@ -1,0 +1,14 @@
+[package]
+name = "arith-eval"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone: uses the workspace's rust-gpt (std only).
+[workspace]
+
+[dependencies]
+rust-gpt = { path = "../../../crates/rust-gpt" }
+
+[profile.release]
+opt-level = 3

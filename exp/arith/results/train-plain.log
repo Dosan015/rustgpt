@@ -1,0 +1,37 @@
+tokenizer and tokens built and cached
+corpus: 12249834 chars → 12249834 tokens (vocab 13), model: 3220224 parameters, GPU: NVIDIA L40S
+products: bf16 tensor cores, attention: fused, optimizer: AdamW
+step     0  loss 2.5907  lr 5.00e-6  |g| 3.084  463342 tok/s
+step   249  loss 1.6760  val 1.6598  lr 1.00e-3  |g| 1.206  1160916 tok/s
+step   250  loss 1.6653  lr 1.00e-3  |g| 0.896  1158289 tok/s
+step   499  loss 1.6032  val 1.5926  lr 9.86e-4  |g| 1.167  1167370 tok/s
+step   500  loss 1.5776  lr 9.86e-4  |g| 0.625  1173471 tok/s
+step   749  loss 1.5313  val 1.5336  lr 9.54e-4  |g| 0.705  1161321 tok/s
+step   750  loss 1.5323  lr 9.54e-4  |g| 0.837  1158329 tok/s
+step   999  loss 1.3254  val 1.3033  lr 9.05e-4  |g| 2.180  1148163 tok/s
+step  1000  loss 1.3143  lr 9.05e-4  |g| 0.926  1162669 tok/s
+step  1249  loss 1.2487  val 1.2771  lr 8.41e-4  |g| 0.375  1162926 tok/s
+step  1250  loss 1.2679  lr 8.41e-4  |g| 0.447  1167730 tok/s
+step  1499  loss 1.2468  val 1.2586  lr 7.65e-4  |g| 0.329  1170907 tok/s
+step  1500  loss 1.2743  lr 7.64e-4  |g| 0.376  1159811 tok/s
+step  1749  loss 1.2518  val 1.2406  lr 6.79e-4  |g| 0.372  1170899 tok/s
+step  1750  loss 1.2392  lr 6.78e-4  |g| 0.359  1167943 tok/s
+step  1999  loss 1.2354  val 1.2362  lr 5.88e-4  |g| 0.303  1172042 tok/s
+step  2000  loss 1.2307  lr 5.87e-4  |g| 0.221  1169788 tok/s
+step  2249  loss 1.2133  val 1.2291  lr 4.95e-4  |g| 0.280  1172242 tok/s
+step  2250  loss 1.2324  lr 4.94e-4  |g| 0.340  1170624 tok/s
+step  2499  loss 1.2285  val 1.2315  lr 4.04e-4  |g| 0.344  1164806 tok/s
+step  2500  loss 1.2403  lr 4.04e-4  |g| 0.328  1163039 tok/s
+step  2749  loss 1.2191  val 1.2270  lr 3.20e-4  |g| 0.169  1169669 tok/s
+step  2750  loss 1.2354  lr 3.20e-4  |g| 0.266  1168840 tok/s
+step  2999  loss 1.2225  val 1.2233  lr 2.45e-4  |g| 0.390  1171485 tok/s
+step  3000  loss 1.2237  lr 2.45e-4  |g| 0.201  1172551 tok/s
+step  3249  loss 1.2125  val 1.2188  lr 1.84e-4  |g| 0.162  1172118 tok/s
+step  3250  loss 1.2036  lr 1.84e-4  |g| 0.217  1165826 tok/s
+step  3499  loss 1.2208  val 1.2223  lr 1.38e-4  |g| 0.463  1172700 tok/s
+step  3500  loss 1.2207  lr 1.38e-4  |g| 0.212  1172551 tok/s
+step  3749  loss 1.2217  val 1.2208  lr 1.10e-4  |g| 0.124  1172991 tok/s
+step  3750  loss 1.2233  lr 1.10e-4  |g| 0.169  1170915 tok/s
+step  3999  loss 1.2296  val 1.2177  lr 1.00e-4  |g| 0.157  1162105 tok/s
+done in 14.1s: final loss 1.2296, val 1.2177; saved to model-plain
+rc 0

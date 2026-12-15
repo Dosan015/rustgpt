@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="kk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Нөлден арифметика: rustgpt қосуды үйренеді</title>
+<style>
+  :root {
+    --surface-1: #ffffff; --surface-2: #f6f6f4; --border: #e2e2de;
+    --text-primary: #191919; --text-secondary: #666666; --grid: #ececea;
+    --series-1: #257de0; --series-2: #f47230; --series-3: #00b894;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --surface-1: #191919; --surface-2: #222222; --border: #383838;
+      --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #2c2c2c;
+      --series-1: #338ced; --series-2: #e76624; --series-3: #00a888;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--surface-1); color: var(--text-primary);
+         font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  h2 { font-size: 19px; margin: 36px 0 10px; }
+  h3 { font-size: 15px; margin: 22px 0 8px; color: var(--text-secondary); font-weight: 600; }
+  p, li { color: var(--text-primary); }
+  .lead { color: var(--text-secondary); margin: 0 0 22px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+  .tile { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+  .tlabel { font-size: 13px; color: var(--text-secondary); }
+  .tvalue { font-size: 30px; font-weight: 650; font-variant-numeric: tabular-nums; margin: 2px 0; }
+  .tnote { font-size: 13px; color: var(--text-secondary); }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; font-size: 14px; }
+  th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { color: var(--text-secondary); font-weight: 600; }
+  .n { color: var(--text-secondary); font-size: 12px; }
+  .chart { position: relative; background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 12px 8px 4px; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--text-secondary); padding: 0 10px 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+  .tip { position: absolute; pointer-events: none; background: var(--surface-2); border: 1px solid var(--border);
+         border-radius: 8px; padding: 8px 10px; font-size: 13px; display: none; white-space: nowrap;
+         box-shadow: 0 2px 10px rgba(0,0,0,.12); }
+  .tip b { font-variant-numeric: tabular-nums; }
+  .tip i { width: 10px; height: 3px; border-radius: 2px; display: inline-block; margin-right: 6px; vertical-align: middle; }
+  details { margin-top: 10px; }
+  summary { cursor: pointer; color: var(--text-secondary); font-size: 14px; }
+  code { font-size: 13px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+  svg text { fill: var(--text-secondary); font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Нөлден арифметика: rustgpt қосуды үйренеді</h1>
+<p class="lead">Кішкентай Llama-GPT кездейсоқ салмақтардан бастап <code>a+b=</code> көріп, қосындыны таңбалап жазуды үйренді (0 ≤ a, b ≤ 999).
+Оқыту <code>rustgpt-gpu</code>-мен (NVIDIA L40S, bf16), бағалау <code>rust-gpt</code> декодерімен жасалды. Тек Rust std қолданылды, PyTorch жоқ.
+Тест — оқытуға мүлде кірмеген 2000 жұп. Дәлдік greedy декодтау кезіндегі толық сәйкестік бойынша есептелді.</p>
+
+<div class="tiles"><div class="tile"><div class="tlabel">Тест дәлдігі, 16 000 қадам</div><div class="tvalue">99.4%</div><div class="tnote">56 с оқыту</div></div><div class="tile"><div class="tlabel">Тест дәлдігі, 4000 қадам</div><div class="tvalue">98.3%</div><div class="tnote">14 с оқыту</div></div><div class="tile"><div class="tlabel">Параметр</div><div class="tvalue">3.22M</div><div class="tnote">4 қабат, D 256</div></div><div class="tile"><div class="tlabel">Жылдамдық</div><div class="tvalue">1.17M</div><div class="tnote">токен/с, L40S</div></div></div>
+
+<h2>Үш нұсқа</h2>
+<table>
+<thead><tr><th>нұсқа</th><th>оқыту уақыты</th><th>соңғы val loss</th><th>тест дәлдігі</th><th>қате / 2000</th></tr></thead>
+<tbody><tr><th scope='row'>Қалыпты, 4000 қадам</th><td>14.1 с</td><td>1.2177</td><td><b>98.30%</b></td><td>34</td></tr><tr><th scope='row'>Қалыпты, 16 000 қадам</th><td>55.8 с</td><td>1.2149</td><td><b>99.40%</b></td><td>12</td></tr><tr><th scope='row'>Жауабы кері, 4000 қадам</th><td>14.2 с</td><td>1.2295</td><td><b>91.25%</b></td><td>175</td></tr></tbody>
+</table>
+<p>4000 қадамдық модельдің дәлдігі оқыту деректерінің 2000 мысалында 98.25%, тестте 98.30%. Екеуі бірдей, яғни модель жаттап алмай, ережені үйренген.</p>
+
+<h2>Validation loss</h2>
+<div class="chart" id="chart">
+  <div class="legend" id="legend"></div>
+  <svg id="svg" width="100%" height="360" role="img" aria-label="Validation loss қадамға қарай, үш нұсқа"></svg>
+  <div class="tip" id="tip"></div>
+</div>
+<p class="n">Үзік сызық — теориялық шек 1.126 nat/таңба. Ол былай есептелді: a мен b кездейсоқ, әрқайсысы ln 1000 nat, ал қосынды толық анықталған. Сондықтан шек = 2·ln 1000 бөлінген жолдағы таңбалардың орташа санына (12.27).
+16 000 қадамдық нұсқаның cosine кестесі ұзынырақ, сондықтан оның 4000-қадамдағы нүктесі басқа нұсқалармен тікелей салыстырылмайды.</p>
+<details><summary>Кесте ретінде</summary>
+<table><thead><tr><th>қадам</th><th scope='col'>Қалыпты, 4000 қадам</th><th scope='col'>Қалыпты, 16 000 қадам</th><th scope='col'>Жауабы кері, 4000 қадам</th></tr></thead><tbody><tr><th scope='row'>250</th><td>1.6598</td><td></td><td>1.7242</td></tr><tr><th scope='row'>500</th><td>1.5926</td><td></td><td>1.6204</td></tr><tr><th scope='row'>750</th><td>1.5336</td><td></td><td>1.5680</td></tr><tr><th scope='row'>1000</th><td>1.3033</td><td>1.2735</td><td>1.5606</td></tr><tr><th scope='row'>1250</th><td>1.2771</td><td></td><td>1.4816</td></tr><tr><th scope='row'>1500</th><td>1.2586</td><td></td><td>1.4368</td></tr><tr><th scope='row'>1750</th><td>1.2406</td><td></td><td>1.4097</td></tr><tr><th scope='row'>2000</th><td>1.2362</td><td>1.2501</td><td>1.3605</td></tr><tr><th scope='row'>2250</th><td>1.2291</td><td></td><td>1.2543</td></tr><tr><th scope='row'>2500</th><td>1.2315</td><td></td><td>1.2395</td></tr><tr><th scope='row'>2750</th><td>1.2270</td><td></td><td>1.2366</td></tr><tr><th scope='row'>3000</th><td>1.2233</td><td>1.2414</td><td>1.2344</td></tr><tr><th scope='row'>3250</th><td>1.2188</td><td></td><td>1.2301</td></tr><tr><th scope='row'>3500</th><td>1.2223</td><td></td><td>1.2353</td></tr><tr><th scope='row'>3750</th><td>1.2208</td><td></td><td>1.2331</td></tr><tr><th scope='row'>4000</th><td>1.2177</td><td>1.2304</td><td>1.2295</td></tr><tr><th scope='row'>5000</th><td></td><td>1.2243</td><td></td></tr><tr><th scope='row'>6000</th><td></td><td>1.2216</td><td></td></tr><tr><th scope='row'>7000</th><td></td><td>1.2218</td><td></td></tr><tr><th scope='row'>8000</th><td></td><td>1.2190</td><td></td></tr><tr><th scope='row'>9000</th><td></td><td>1.2151</td><td></td></tr><tr><th scope='row'>10000</th><td></td><td>1.2259</td><td></td></tr><tr><th scope='row'>11000</th><td></td><td>1.2211</td><td></td></tr><tr><th scope='row'>12000</th><td></td><td>1.2232</td><td></td></tr><tr><th scope='row'>13000</th><td></td><td>1.2198</td><td></td></tr><tr><th scope='row'>14000</th><td></td><td>1.2241</td><td></td></tr><tr><th scope='row'>15000</th><td></td><td>1.2170</td><td></td></tr><tr><th scope='row'>16000</th><td></td><td>1.2149</td><td></td></tr></tbody></table>
+</details>
+
+<h2>Дәлдіктің бөлінісі</h2>
+<h3>Тасымал санына қарай</h3><table><thead><tr><th></th><th scope='col'>Қалыпты, 4000 қадам</th><th scope='col'>Қалыпты, 16 000 қадам</th><th scope='col'>Жауабы кері, 4000 қадам</th></tr></thead><tbody><tr><th scope='row'>0</th><td>92.35%<span class='n'> 326/353</span></td><td>97.17%<span class='n'> 343/353</span></td><td>80.45%<span class='n'> 284/353</span></td></tr><tr><th scope='row'>1</th><td>99.31%<span class='n'> 724/729</span></td><td>99.73%<span class='n'> 727/729</span></td><td>90.53%<span class='n'> 660/729</span></td></tr><tr><th scope='row'>2</th><td>99.85%<span class='n'> 670/671</span></td><td>100.00%<span class='n'> 671/671</span></td><td>95.08%<span class='n'> 638/671</span></td></tr><tr><th scope='row'>3</th><td>99.60%<span class='n'> 246/247</span></td><td>100.00%<span class='n'> 247/247</span></td><td>98.38%<span class='n'> 243/247</span></td></tr></tbody></table>
+<h3>Жауаптың ұзындығына қарай</h3><table><thead><tr><th></th><th scope='col'>Қалыпты, 4000 қадам</th><th scope='col'>Қалыпты, 16 000 қадам</th><th scope='col'>Жауабы кері, 4000 қадам</th></tr></thead><tbody><tr><th scope='row'>2 цифр</th><td>6.67%<span class='n'> 1/15</span></td><td>40.00%<span class='n'> 6/15</span></td><td>13.33%<span class='n'> 2/15</span></td></tr><tr><th scope='row'>3 цифр</th><td>98.15%<span class='n'> 957/975</span></td><td>99.69%<span class='n'> 972/975</span></td><td>84.31%<span class='n'> 822/975</span></td></tr><tr><th scope='row'>4 цифр</th><td>99.80%<span class='n'> 1008/1010</span></td><td>100.00%<span class='n'> 1010/1010</span></td><td>99.11%<span class='n'> 1001/1010</span></td></tr></tbody></table>
+<h3>Цифр позициясына қарай</h3><table><thead><tr><th></th><th scope='col'>Қалыпты, 4000 қадам</th><th scope='col'>Қалыпты, 16 000 қадам</th><th scope='col'>Жауабы кері, 4000 қадам</th></tr></thead><tbody><tr><th scope='row'>бірлік</th><td>99.45%<span class='n'> 1989/2000</span></td><td>99.60%<span class='n'> 1992/2000</span></td><td>100.00%<span class='n'> 2000/2000</span></td></tr><tr><th scope='row'>ондық</th><td>98.75%<span class='n'> 1975/2000</span></td><td>99.55%<span class='n'> 1991/2000</span></td><td>91.25%<span class='n'> 1825/2000</span></td></tr><tr><th scope='row'>жүздік</th><td>99.95%<span class='n'> 1984/1985</span></td><td>100.00%<span class='n'> 1985/1985</span></td><td>98.19%<span class='n'> 1949/1985</span></td></tr><tr><th scope='row'>мыңдық</th><td>99.90%<span class='n'> 1009/1010</span></td><td>100.00%<span class='n'> 1010/1010</span></td><td>99.80%<span class='n'> 1008/1010</span></td></tr></tbody></table>
+
+<h2>Қателердің мысалдары</h2>
+<ul><li><b>Қалыпты, 4000 қадам:</b> <code>34+55=89 (model 95)</code>, <code>654+35=689 (model 699)</code>, <code>360+1=361 (model 311)</code>, <code>278+1=279 (model 289)</code>, <code>68+11=79 (model 77)</code>, <code>929+0=929 (model 919)</code></li><li><b>Қалыпты, 16 000 қадам:</b> <code>34+55=89 (model 85)</code>, <code>360+1=361 (model 351)</code>, <code>411+7=418 (model 428)</code>, <code>11+60=71 (model 73)</code>, <code>74+9=83 (model 103)</code>, <code>882+6=888 (model 898)</code></li><li><b>Жауабы кері, 4000 қадам:</b> <code>556+97=653 (model 693)</code>, <code>311+79=390 (model 350)</code>, <code>704+39=743 (model 753)</code>, <code>271+36=307 (model 317)</code>, <code>772+65=837 (model 797)</code>, <code>34+55=89 (model 69)</code></li></ul>
+
+<h2>Қорытынды</h2>
+<ul>
+<li>3 220 224 параметрлі модель бір минутқа жетпей жасырын мысалдардың 99%-тен астамын дұрыс қосты.</li>
+<li>Ең нашар нәтиже тасымалсыз мысалдарда. Олардың көбі қысқа сандар (<code>360+1</code>, <code>34+55</code>), ал біркелкі таралған жұптарда қысқа сандар сирек кездеседі. Қате көбіне бір цифрдың ауысуы.</li>
+<li>Кері жазылған жауап көмектеспеді. Бірлік цифры 100% дұрыс, бірақ ондық цифр нашарлады. Болжам, өлшенбеді: сандар нөлмен толтырылмағандықтан, операндтардың цифрлары тураланбайды.</li>
+<li>Тек бір seed жүргізілді, сондықтан ≈ 1%-тік айырма шу болуы мүмкін.</li>
+</ul>
+<p class="n">Қайта жасау: <code>exp/arith/run.sh ~/arith</code>. Шикі нәтижелер <code>exp/arith/results/</code> ішінде.</p>
+</main>
+<script>
+const SERIES = [{"key": "plain", "label": "\u049a\u0430\u043b\u044b\u043f\u0442\u044b, 4000 \u049b\u0430\u0434\u0430\u043c", "short": "4000 \u049b\u0430\u0434\u0430\u043c", "points": [[250, 1.6598], [500, 1.5926], [750, 1.5336], [1000, 1.3033], [1250, 1.2771], [1500, 1.2586], [1750, 1.2406], [2000, 1.2362], [2250, 1.2291], [2500, 1.2315], [2750, 1.227], [3000, 1.2233], [3250, 1.2188], [3500, 1.2223], [3750, 1.2208], [4000, 1.2177]]}, {"key": "plain16k", "label": "\u049a\u0430\u043b\u044b\u043f\u0442\u044b, 16 000 \u049b\u0430\u0434\u0430\u043c", "short": "16 000 \u049b\u0430\u0434\u0430\u043c", "points": [[1000, 1.2735], [2000, 1.2501], [3000, 1.2414], [4000, 1.2304], [5000, 1.2243], [6000, 1.2216], [7000, 1.2218], [8000, 1.219], [9000, 1.2151], [10000, 1.2259], [11000, 1.2211], [12000, 1.2232], [13000, 1.2198], [14000, 1.2241], [15000, 1.217], [16000, 1.2149]]}, {"key": "rev", "label": "\u0416\u0430\u0443\u0430\u0431\u044b \u043a\u0435\u0440\u0456, 4000 \u049b\u0430\u0434\u0430\u043c", "short": "\u043a\u0435\u0440\u0456", "points": [[250, 1.7242], [500, 1.6204], [750, 1.568], [1000, 1.5606], [1250, 1.4816], [1500, 1.4368], [1750, 1.4097], [2000, 1.3605], [2250, 1.2543], [2500, 1.2395], [2750, 1.2366], [3000, 1.2344], [3250, 1.2301], [3500, 1.2353], [3750, 1.2331], [4000, 1.2295]]}];
+const FLOOR = 1.1256;
+const svg = document.getElementById("svg"), tip = document.getElementById("tip"), chart = document.getElementById("chart");
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const colorVar = i => `--series-${i + 1}`;
+document.getElementById("legend").innerHTML = SERIES.map((s, i) => `<span><i style="background:var(${colorVar(i)})"></i>${s.label}</span>`).join("");
+const NS = "http://www.w3.org/2000/svg";
+const el = (tag, attrs, parent = svg) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); parent.appendChild(e); return e; };
+function draw() {
+  svg.innerHTML = "";
+  const W = svg.clientWidth, H = 360, m = { l: 48, r: 130, t: 10, b: 50 };
+  const xMax = Math.max(...SERIES.flatMap(s => s.points.map(p => p[0])));
+  const all = SERIES.flatMap(s => s.points.map(p => p[1]));
+  const yMin = Math.floor((Math.min(FLOOR, ...all) - 0.02) * 20) / 20, yMax = Math.ceil(Math.max(...all) * 10) / 10;
+  const x = v => m.l + (v / xMax) * (W - m.l - m.r), y = v => m.t + (1 - (v - yMin) / (yMax - yMin)) * (H - m.t - m.b);
+  for (let v = yMin; v <= yMax + 1e-9; v += 0.1) {
+    el("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: css("--grid") });
+    el("text", { x: m.l - 8, y: y(v) + 4, "text-anchor": "end" }).textContent = v.toFixed(1);
+  }
+  for (let s = 0; s <= xMax; s += 2000) el("text", { x: x(s), y: H - 28, "text-anchor": "middle" }).textContent = s.toLocaleString("kk");
+  el("text", { x: (m.l + W - m.r) / 2, y: H - 6, "text-anchor": "middle" }).textContent = "қадам";
+  el("line", { x1: m.l, x2: W - m.r, y1: y(FLOOR), y2: y(FLOOR), stroke: css("--text-secondary"), "stroke-dasharray": "4 4" });
+  el("text", { x: m.l + 8, y: y(FLOOR) - 6 }).textContent = `теориялық шек ${FLOOR.toFixed(3)}`;
+  const ends = [];
+  SERIES.forEach((s, i) => {
+    const c = css(colorVar(i));
+    el("path", { d: s.points.map((p, j) => `${j ? "L" : "M"}${x(p[0])},${y(p[1])}`).join(""), fill: "none", stroke: c, "stroke-width": 2, "stroke-linejoin": "round" });
+    const last = s.points[s.points.length - 1];
+    el("circle", { cx: x(last[0]), cy: y(last[1]), r: 4, fill: c, stroke: css("--surface-1"), "stroke-width": 2 });
+    ends.push({ i, x: x(last[0]), y: y(last[1]), v: last[1] });
+  });
+  // direct labels at the line ends, nudged apart (18 px)
+  ends.sort((a, b) => a.y - b.y);
+  for (let k = 1; k < ends.length; k++) for (let j = 0; j < k; j++) if (Math.abs(ends[k].x - ends[j].x) < 60 && ends[k].y - ends[j].y < 18) ends[k].y = ends[j].y + 18;
+  ends.forEach(e => { el("text", { x: e.x + 8, y: e.y + 4, style: `fill:${css("--text-primary")}` }).textContent = `${SERIES[e.i].short} ${e.v.toFixed(3)}`; });
+  const cross = el("line", { y1: m.t, y2: H - m.b, stroke: css("--text-secondary"), "stroke-width": 1, visibility: "hidden" });
+  const hit = el("rect", { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: "transparent" });
+  const steps = [...new Set(SERIES.flatMap(s => s.points.map(p => p[0])))].sort((a, b) => a - b);
+  hit.addEventListener("mousemove", ev => {
+    const r = svg.getBoundingClientRect(), px = ev.clientX - r.left;
+    const step = steps.reduce((b, s) => Math.abs(x(s) - px) < Math.abs(x(b) - px) ? s : b, steps[0]);
+    cross.setAttribute("x1", x(step)); cross.setAttribute("x2", x(step)); cross.setAttribute("visibility", "visible");
+    const rows = SERIES.map((s, i) => { const p = s.points.find(q => q[0] === step); return p ? `<div><i style="background:var(${colorVar(i)})"></i>${s.label}: <b>${p[1].toFixed(4)}</b></div>` : ""; }).join("");
+    tip.innerHTML = `<div style="color:var(--text-secondary)">қадам ${step.toLocaleString("kk")}</div>${rows}`;
+    tip.style.display = "block";
+    const cr = chart.getBoundingClientRect(), left = ev.clientX - cr.left + 14;
+    tip.style.left = Math.min(left, cr.width - tip.offsetWidth - 8) + "px"; tip.style.top = (ev.clientY - cr.top + 10) + "px";
+  });
+  hit.addEventListener("mouseleave", () => { tip.style.display = "none"; cross.setAttribute("visibility", "hidden"); });
+}
+draw();
+addEventListener("resize", draw);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", draw);
+</script>
+</body>
+</html>
