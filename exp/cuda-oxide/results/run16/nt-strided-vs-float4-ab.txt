@@ -1,0 +1,28 @@
+== nt_strided
+NT 8192x512x8192       split 11 staged  25.41 pipe  25.60 TFLOP/s, median ratio 1.007 (min 0.958 max 1.037)
+NT 8192x2048x8192      split  1 staged  29.35 pipe  28.51 TFLOP/s, median ratio 0.961 (min 0.886 max 1.013)
+NT 4096x4096x4096      split  1 staged  31.44 pipe  30.78 TFLOP/s, median ratio 0.982 (min 0.943 max 0.986)
+dy·Wᵀ    NT       8192×512  ×1376  ×1   f32 staged  31.32 (split 1 ) pipe  32.00 (split 1 )  s
+dlogits·Wᵀ NT     8192×512  ×8192  ×1   f32 staged  28.01 (split 11) pipe  26.89 (split 11)  s
+q·kᵀ   batch NT    512×512  ×64    ×128 f32 staged  15.45 (split 1 ) pipe  14.89 (split 1 )  s
+== nt_v4b
+NT 8192x512x8192       split 11 staged  24.81 pipe  25.57 TFLOP/s, median ratio 1.031 (min 1.021 max 1.047)
+NT 8192x2048x8192      split  1 staged  28.24 pipe  28.45 TFLOP/s, median ratio 0.986 (min 0.972 max 1.035)
+NT 4096x4096x4096      split  1 staged  30.81 pipe  31.15 TFLOP/s, median ratio 1.013 (min 0.973 max 1.027)
+dy·Wᵀ    NT       8192×512  ×1376  ×1   f32 staged  31.47 (split 1 ) pipe  32.62 (split 1 )  s
+dlogits·Wᵀ NT     8192×512  ×8192  ×1   f32 staged  27.90 (split 11) pipe  27.26 (split 11)  s
+q·kᵀ   batch NT    512×512  ×64    ×128 f32 staged  15.36 (split 1 ) pipe  14.68 (split 1 )  s
+== nt_strided
+NT 8192x512x8192       split 11 staged  24.98 pipe  25.00 TFLOP/s, median ratio 1.008 (min 0.992 max 1.038)
+NT 8192x2048x8192      split  1 staged  28.70 pipe  27.64 TFLOP/s, median ratio 0.963 (min 0.927 max 1.015)
+NT 4096x4096x4096      split  1 staged  31.24 pipe  30.62 TFLOP/s, median ratio 0.976 (min 0.949 max 0.993)
+dy·Wᵀ    NT       8192×512  ×1376  ×1   f32 staged  31.47 (split 1 ) pipe  32.20 (split 1 )  s
+dlogits·Wᵀ NT     8192×512  ×8192  ×1   f32 staged  27.88 (split 11) pipe  26.68 (split 11)  s
+q·kᵀ   batch NT    512×512  ×64    ×128 f32 staged  15.40 (split 1 ) pipe  14.90 (split 1 )  s
+== nt_v4b
+NT 8192x512x8192       split 11 staged  25.16 pipe  25.94 TFLOP/s, median ratio 1.032 (min 1.014 max 1.040)
+NT 8192x2048x8192      split  1 staged  28.05 pipe  27.86 TFLOP/s, median ratio 1.004 (min 0.953 max 1.031)
+NT 4096x4096x4096      split  1 staged  30.25 pipe  30.67 TFLOP/s, median ratio 1.013 (min 0.969 max 1.027)
+dy·Wᵀ    NT       8192×512  ×1376  ×1   f32 staged  31.55 (split 1 ) pipe  32.76 (split 1 )  s
+dlogits·Wᵀ NT     8192×512  ×8192  ×1   f32 staged  27.82 (split 11) pipe  27.39 (split 11)  s
+q·kᵀ   batch NT    512×512  ×64    ×128 f32 staged  15.43 (split 1 ) pipe  14.63 (split 1 )  s

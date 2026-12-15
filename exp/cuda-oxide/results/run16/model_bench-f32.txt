@@ -1,0 +1,4 @@
+STAGED=1 f32: forward + backward 126.9 ms → 64551 tokens/s (loss 9.121), GPU memory used 8.3 GB
+STAGED=0 f32: forward + backward 122.7 ms → 66770 tokens/s (loss 9.121), GPU memory used 8.3 GB
+STAGED=1 f32: forward + backward 126.8 ms → 64598 tokens/s (loss 9.121), GPU memory used 8.3 GB
+STAGED=0 f32: forward + backward 122.7 ms → 66762 tokens/s (loss 9.121), GPU memory used 8.3 GB
