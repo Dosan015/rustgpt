@@ -1,0 +1,15 @@
+[package]
+name = "current-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Times rustgpt's current f32 GEMM (rust-cuda Ops::gemm, NVRTC CUDA C) the same way as oxide-matmul"
+
+# Standalone so the rustgpt workspace stays unchanged; rust-cuda is used as it is.
+[workspace]
+
+[dependencies]
+rust-cuda = { path = "../../../crates/rust-cuda" }
+
+[profile.release]
+opt-level = 3

@@ -1,0 +1,10 @@
+kernel	m×k · k×n	frobenius_rel	max_rel	result
+oxide-naive	64×64 · 64×64	1.480e-7	3.158e-7	ok
+oxide-tiled	64×64 · 64×64	1.480e-7	3.158e-7	ok
+oxide-naive	256×256 · 256×256	2.890e-7	8.237e-7	ok
+oxide-tiled	256×256 · 256×256	2.890e-7	8.237e-7	ok
+oxide-naive	512×512 · 512×512	4.052e-7	9.417e-7	ok
+oxide-tiled	512×512 · 512×512	4.052e-7	9.417e-7	ok
+oxide-naive	128×256 · 256×64	2.852e-7	5.249e-7	ok
+oxide-tiled	128×256 · 256×64	2.852e-7	5.249e-7	ok
+PASSED

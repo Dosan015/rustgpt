@@ -1,0 +1,2 @@
+name, driver_version, clocks.current.sm [MHz], clocks.max.sm [MHz], temperature.gpu, power.draw [W]
+NVIDIA L40S, 620.70.06, 2310 MHz, 2520 MHz, 34.79, 59.63 W
