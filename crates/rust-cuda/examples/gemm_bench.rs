@@ -1,6 +1,7 @@
 //! GEMM speed on the shapes of a 50M Llama step (L8: 8192 tokens, D = 512, FFN 1376,
 //! vocabulary 8192, 8 heads of 64; `sozkz`: 16384 tokens, D = 576, FFN 1536, vocabulary
-//! 16384, 9 heads) and a square reference: f32, bf16 staged from f32 operands, and bf16
+//! 16384, 9 heads) and a square reference: f32 (`gemm.cu`'s staged kernel, then the
+//! cp.async kernels of `gemm_pipe.cu`, the default), bf16 staged from f32 operands, and bf16
 //! operands through cp.async (`Ops::gemm_bf16`, f32 and bf16 C).
 //!
 //! ```sh
@@ -58,6 +59,10 @@ fn main() -> Result<()> {
             }
             Ok(g.flops() / (best as f64 * 1e-3) / 1e12)
         };
+        ops.set_f32_pipeline(false);
+        let staged_rate = time(&g, &mut c)?;
+        let staged_splits = ops.gemm_splits(&g);
+        ops.set_f32_pipeline(true);
         let f32_rate = time(&g, &mut c)?;
         let exact = c.download()?;
         let tc = g.bf16();
@@ -96,8 +101,8 @@ fn main() -> Result<()> {
         let same = c.download()? == approx;
         let cp16_rate = time_cp(&mut Output::Bf16(&mut cb))?;
         println!(
-            "{name:<16} {:>5}×{:<5}×{:<5} ×{:<3} split {:<2} f32 {f32_rate:>6.2}  bf16 {bf16_rate:>6.2}  cp {cp_rate:>6.2} (same bits: {same})  cp→bf16 {cp16_rate:>6.2} TFLOP/s  err {err:.1e}",
-            g.m, g.n, g.k, g.batch, ops.gemm_splits(&tc)
+            "{name:<16} {:>5}×{:<5}×{:<5} ×{:<3} f32 staged {staged_rate:>6.2} (split {staged_splits:<2}) pipe {f32_rate:>6.2} (split {:<2})  split {:<2} bf16 {bf16_rate:>6.2}  cp {cp_rate:>6.2} (same bits: {same})  cp→bf16 {cp16_rate:>6.2} TFLOP/s  err {err:.1e}",
+            g.m, g.n, g.k, g.batch, ops.gemm_splits(&g), ops.gemm_splits(&tc)
         );
     }
     Ok(())

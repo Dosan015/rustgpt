@@ -38,6 +38,8 @@ fn main() -> Result<()> {
     let mut gpu = GpuModel::new(&dev, &gpt)?;
     gpu.set_bf16(bf16)?;
     gpu.set_fp8(fp8)?;
+    // STAGED=1: f32 products on gemm.cu's register-staged kernel instead of the cp.async ones
+    gpu.ops().set_f32_pipeline(std::env::var("STAGED").as_deref() != Ok("1"));
     let ids: Vec<usize> = (0..b * t).map(|i| (i * 7919) % vocab).collect();
     let targets: Vec<usize> = (0..b * t).map(|i| (i * 104_729 + 1) % vocab).collect();
     gpu.forward_backward(&ids, &targets, b, 1.0, 0)?; // warm-up and allocation
