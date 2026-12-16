@@ -10,7 +10,7 @@ use rust_llm::checkpoint::Checkpoint;
 use rust_llm::convert::{convert, Options, Target};
 use rust_llm::qwen3::Qwen3;
 use rust_llm::rglm::Rglm;
-use rust_vulkan::{Device, Error, GpuDecoder, Ops};
+use rust_vulkan::{Device, Error, GpuDecoder, GpuQwen3, Ops};
 
 fn ops() -> Option<Ops> {
     let required = std::env::var("RUST_VULKAN_REQUIRED").as_deref() == Ok("1");
@@ -166,7 +166,8 @@ fn matches_the_cpu_model_token_by_token() {
     for kind in [Kind::Qwen3Tied, Kind::Qwen3, Kind::Llama] {
         let dir = TempDir::new(&format!("match{}", kind as u8));
         let cpu = model(&dir, kind, Target::Q8);
-        let mut gpu = GpuDecoder::new(&ops, &cpu, 64).unwrap();
+        let weights = GpuQwen3::from_model(&ops, &cpu).unwrap();
+        let mut gpu = GpuDecoder::new(&weights, 64).unwrap();
         // loading compiles every kernel the decoder dispatches, so its tokens compile none
         let compiled = ops.compiled();
         let mut cache = cpu.new_cache();
@@ -183,7 +184,8 @@ fn truncate_clear_and_a_limited_output_vocabulary() {
     let mut cpu = model(&dir, Kind::Qwen3Tied, Target::Q8);
     let ids: Vec<u32> = (0..VOCAB as u32).filter(|i| i % 3 != 1).collect();
     cpu.set_output_vocab(Some(&ids)).unwrap();
-    let mut gpu = GpuDecoder::new(&ops, &cpu, 32).unwrap();
+    let weights = GpuQwen3::from_model(&ops, &cpu).unwrap();
+    let mut gpu = GpuDecoder::new(&weights, 32).unwrap();
     let mut cache = cpu.new_cache();
     let toks = tokens(20);
     compare(&mut gpu, &cpu, &mut cache, &toks[..12]);
@@ -203,12 +205,14 @@ fn rejects_what_it_does_not_support() {
     let Some(ops) = ops() else { return };
     let dir = TempDir::new("reject");
     let cpu = model(&dir, Kind::Qwen3Tied, Target::BF16);
-    assert!(matches!(GpuDecoder::new(&ops, &cpu, 8), Err(Error::Config(_))), "bf16 weights");
+    assert!(matches!(GpuQwen3::from_model(&ops, &cpu), Err(Error::Config(_))), "bf16 weights");
+    assert!(matches!(GpuQwen3::load(&ops, &Rglm::open(dir.0.join("model.rglm")).unwrap(), None), Err(Error::Config(_))), "bf16 weights in the file");
     let cpu = model(&dir, Kind::Qwen3Tied, Target::Q8);
+    let weights = GpuQwen3::from_model(&ops, &cpu).unwrap();
     for context in [0, 257] {
-        assert!(matches!(GpuDecoder::new(&ops, &cpu, context), Err(Error::Config(_))), "context {context}");
+        assert!(matches!(GpuDecoder::new(&weights, context), Err(Error::Config(_))), "context {context}");
     }
-    let mut gpu = GpuDecoder::new(&ops, &cpu, 2).unwrap();
+    let mut gpu = GpuDecoder::new(&weights, 2).unwrap();
     assert_eq!(gpu.context(), 2);
     assert!(matches!(gpu.forward(VOCAB as u32), Err(Error::Config(_))));
     assert!(gpu.is_empty(), "a failed call changes nothing");
@@ -216,4 +220,32 @@ fn rejects_what_it_does_not_support() {
     gpu.forward(2).unwrap();
     assert!(matches!(gpu.forward(3), Err(Error::Config(_))), "the cache is full");
     assert_eq!(gpu.len(), 2);
+}
+
+#[test]
+fn loading_from_the_file_gives_the_bits_of_the_loaded_model() {
+    let Some(ops) = ops() else { return };
+    let ids: Vec<u32> = (0..VOCAB as u32).filter(|i| i % 3 != 1).rev().collect(); // unsorted on purpose
+    for kind in [Kind::Qwen3Tied, Kind::Qwen3, Kind::Llama] {
+        let dir = TempDir::new(&format!("load{}", kind as u8));
+        let mut cpu = model(&dir, kind, Target::Q8);
+        let file = Rglm::open(dir.0.join("model.rglm")).unwrap();
+        for vocab in [None, Some(&ids[..])] {
+            cpu.set_output_vocab(vocab).unwrap();
+            let (copied, loaded) = (GpuQwen3::from_model(&ops, &cpu).unwrap(), GpuQwen3::load(&ops, &file, vocab).unwrap());
+            assert_eq!(loaded.config(), cpu.config());
+            assert_eq!(loaded.device_bytes(), copied.device_bytes());
+            let (mut a, mut b) = (GpuDecoder::new(&copied, 16).unwrap(), GpuDecoder::new(&loaded, 16).unwrap());
+            for tok in tokens(6) {
+                let (x, y) = (a.forward(tok).unwrap(), b.forward(tok).unwrap());
+                assert!(x.iter().zip(&y).all(|(p, q)| p.to_bits() == q.to_bits()), "kind {} vocab {}", kind as u8, vocab.is_some());
+            }
+        }
+    }
+    // an empty or out-of-range output vocabulary, and a file without the model
+    let dir = TempDir::new("load-errors");
+    model(&dir, Kind::Qwen3, Target::Q8);
+    let file = Rglm::open(dir.0.join("model.rglm")).unwrap();
+    assert!(matches!(GpuQwen3::load(&ops, &file, Some(&[])), Err(Error::Config(_))));
+    assert!(matches!(GpuQwen3::load(&ops, &file, Some(&[VOCAB as u32])), Err(Error::Config(_))));
 }

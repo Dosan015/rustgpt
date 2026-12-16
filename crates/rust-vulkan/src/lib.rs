@@ -78,7 +78,7 @@ pub mod train;
 mod sys;
 
 pub use buffer::Buffer;
-pub use decode::GpuDecoder;
+pub use decode::{GpuDecoder, GpuQwen3};
 pub use device::{Device, DeviceInfo, DeviceKind};
 pub use driver::DeviceCopy;
 pub use error::{Error, Result};

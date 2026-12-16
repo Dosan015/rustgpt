@@ -347,6 +347,12 @@ v0.1.0 deliberately had no arithmetic.
   dispatch; `Ops::new` only checks shaderc), `Ops::compile_all`/`compiled`. `GpuModel::new` and the benchmarks call `compile_all` (no compile inside a
   timing); `GpuDecoder::new` compiles its six (`Ops::compile_decoder`, keep it in step with the ops `decode.rs` dispatches: `decode_test` checks that
   tokens compile nothing). `generate`'s "loaded in" now includes `Backend::engine`. Fedora 1.7B `rustllm-vk generate` wall 20.1 → 12.6–12.9 s.
+- `rust-vulkan` v0.10.0 (D3a, 2026-12-16, user: "CPU көшірмесінсіз жүктеуді баста") / `rust-llm` v0.16.0: weights in `GpuQwen3<'o>` (`load(ops, file, vocab)`
+  reads one tensor at a time from the `.rglm`, Q8 bytes packed part by part by `Ops::q8_weights_from_bytes`; only the embedding table stays on the host;
+  `from_model` copies a loaded `Qwen3`, same bits), `GpuDecoder::new(&GpuQwen3, context)` holds only the cache and scratch. rust-llm: `session::Model`
+  (`config`, `engine(context)`; `Qwen3` implements it), `Backend::load(file, adapter, vocab) -> Box<dyn Model>`, `session::load_qwen3`,
+  `ChatSession::with_engine(&Qwen3Config, …)`, `qwen3::{read_matrix, read_vector}`, `Qwen3Config::from_rglm`. Phone: 1.7B Q8 now runs on Adreno
+  (peak RSS 2.64 GB; 1.65 vs CPU 4.14 tokens/s). Build rust-llm's tests with `-j1` on the phone (`-j2` links ran out of memory).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

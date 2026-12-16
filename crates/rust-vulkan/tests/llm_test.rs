@@ -12,12 +12,14 @@
 #[path = "../../rust-llm/tests/common/mod.rs"]
 mod common;
 
+use std::path::Path;
+
 use common::{random_qwen3, TempDir};
 use rust_llm::cli::{chat_with, run_with, ChatArgs, Command};
 use rust_llm::convert::Target;
-use rust_llm::qwen3::Qwen3;
+use rust_llm::qwen3::{Qwen3, Qwen3Config};
 use rust_llm::rglm::Rglm;
-use rust_llm::session::{Backend, CpuEngine, Engine};
+use rust_llm::session::{load_qwen3, Backend, CpuEngine, Engine, Model};
 use rust_vulkan::llm::{self, Gpu, Invocation};
 use rust_vulkan::Error;
 
@@ -52,9 +54,22 @@ impl Engine for Sequential<'_> {
     }
 }
 
+/// A CPU model whose engines are [`Sequential`].
+struct OneByOneModel(Qwen3);
+
+impl Model for OneByOneModel {
+    fn config(&self) -> &Qwen3Config {
+        self.0.config()
+    }
+
+    fn engine(&self, _context: usize) -> rust_llm::Result<Box<dyn Engine + '_>> {
+        Ok(Box::new(Sequential(CpuEngine::new(&self.0))))
+    }
+}
+
 impl Backend for OneByOne {
-    fn engine<'a>(&'a self, model: &'a Qwen3, _context: usize) -> rust_llm::Result<Box<dyn Engine + 'a>> {
-        Ok(Box::new(Sequential(CpuEngine::new(model))))
+    fn load<'a>(&'a self, file: &Rglm, adapter: Option<&Path>, vocab: Option<&Path>) -> rust_llm::Result<Box<dyn Model + 'a>> {
+        Ok(Box::new(OneByOneModel(load_qwen3(file, adapter, vocab)?)))
     }
 
     fn describe(&self) -> String {
@@ -128,9 +143,11 @@ fn the_gpu_engine_follows_the_cpu_engine() {
     let Some(gpu) = gpu() else { return };
     let dir = TempDir::new("vk-engine");
     let m = random_qwen3(&dir, "m.rglm", Target::Q8, false);
-    let model = Qwen3::load(&Rglm::open(&m).unwrap()).unwrap();
-    let mut engine = gpu.engine(&model, 16).unwrap();
-    let mut cpu = OneByOne.engine(&model, 16).unwrap();
+    let file = Rglm::open(&m).unwrap();
+    let (on_gpu, on_cpu) = (gpu.load(&file, None, None).unwrap(), OneByOne.load(&file, None, None).unwrap());
+    assert_eq!(on_gpu.config(), on_cpu.config());
+    let mut engine = on_gpu.engine(16).unwrap();
+    let mut cpu = on_cpu.engine(16).unwrap();
     let close = |g: &[f32], c: &[f32]| {
         let scale = c.iter().fold(0f32, |m, v| m.max(v.abs()));
         let err = g.iter().zip(c).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
@@ -147,7 +164,9 @@ fn the_gpu_engine_follows_the_cpu_engine() {
     assert!(config(engine.forward(&[1; 14])));
     assert_eq!(engine.truncate(100), 3);
     assert!(config(engine.forward(&[264])));
-    assert!(config(gpu.engine(&model, 257).map(|_| Vec::new())), "longer than max_position_embeddings");
+    assert!(config(on_gpu.engine(257).map(|_| Vec::new())), "longer than max_position_embeddings");
+    assert!(matches!(gpu.load(&file, Some(Path::new("a")), None).map(|_| ()), Err(rust_llm::Error::Config(m)) if m.contains("adapter")));
+    assert!(matches!(gpu.load(&file, None, Some(&m.with_extension("nope"))).map(|_| ()), Err(rust_llm::Error::Io(_))), "a missing vocabulary file");
     // a model the decoder cannot run is reported by the commands
     let bf16 = random_qwen3(&dir, "bf16.rglm", Target::BF16, false);
     let cmd = format!("generate --model {} --prompt hello --tokens 2", bf16.display());

@@ -313,10 +313,26 @@ impl rust_llm::session::Engine for Counted<'_> {
     }
 }
 
+/// The CPU model, counting through its backend.
+struct CountedModel<'a> {
+    model: rust_llm::qwen3::Qwen3,
+    backend: &'a Counting,
+}
+
+impl rust_llm::session::Model for CountedModel<'_> {
+    fn config(&self) -> &rust_llm::qwen3::Qwen3Config {
+        self.model.config()
+    }
+
+    fn engine(&self, context: usize) -> rust_llm::Result<Box<dyn rust_llm::session::Engine + '_>> {
+        self.backend.contexts.borrow_mut().push(context);
+        Ok(Box::new(Counted { inner: rust_llm::session::CpuEngine::new(&self.model), tokens: &self.backend.tokens }))
+    }
+}
+
 impl rust_llm::session::Backend for Counting {
-    fn engine<'a>(&'a self, model: &'a rust_llm::qwen3::Qwen3, context: usize) -> rust_llm::Result<Box<dyn rust_llm::session::Engine + 'a>> {
-        self.contexts.borrow_mut().push(context);
-        Ok(Box::new(Counted { inner: rust_llm::session::CpuEngine::new(model), tokens: &self.tokens }))
+    fn load<'a>(&'a self, file: &Rglm, adapter: Option<&std::path::Path>, vocab: Option<&std::path::Path>) -> rust_llm::Result<Box<dyn rust_llm::session::Model + 'a>> {
+        Ok(Box::new(CountedModel { model: rust_llm::session::load_qwen3(file, adapter, vocab)?, backend: self }))
     }
 
     fn describe(&self) -> String {

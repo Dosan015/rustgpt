@@ -1,11 +1,12 @@
 //! A Qwen3/Llama decoder on the device for generation: one token per call, every layer
 //! recorded into one [`Commands`] batch, as `rust_llm::qwen3::Qwen3::forward`.
 
-use rust_llm::qwen3::{Matrix, Qwen3};
+use rust_llm::qwen3::{read_matrix, read_vector, Architecture, Matrix, Qwen3, Qwen3Config};
+use rust_llm::rglm::{Rglm, StoredDType};
 
 use crate::error::{Error, Result};
 use crate::kernel::{Commands, Kernel, KernelArg};
-use crate::ops::{source, Ops, Q8Vector, Q8Weights, RopeTables};
+use crate::ops::{source, Ops, Q8Vector, Q8Weights, RopeTables, Q8_BLOCK};
 use crate::Buffer;
 
 const DECODE: &str = include_str!("kernels/decode.comp");
@@ -15,7 +16,7 @@ const GROUP: usize = 64;
 /// Most workgroups of one attention dispatch (they stride over the work).
 const MAX_GROUPS: usize = 1024;
 
-/// One layer's weights on the device, and its part of the KV cache.
+/// One layer's weights on the device.
 struct Layer {
     input_norm: Buffer<f32>,
     post_norm: Buffer<f32>,
@@ -27,9 +28,6 @@ struct Layer {
     gate: Q8Weights,
     up: Q8Weights,
     down: Q8Weights,
-    /// `[context, kv_heads · head_dim]`.
-    keys: Buffer<f32>,
-    values: Buffer<f32>,
 }
 
 /// The intermediate vectors of one token.
@@ -66,35 +64,46 @@ struct Kernels {
     values: Kernel,
 }
 
-/// A Qwen3 or Llama model on the device for generation, with its KV cache: [`GpuDecoder::forward`]
-/// runs one token and returns its logits, as `Qwen3::forward` with a one-token slice.
+impl Kernels {
+    /// Compiles them, and the [`Ops`] kernels a decoder dispatches, so that loading a model
+    /// pays for them rather than its first token.
+    fn new(ops: &Ops) -> Result<Self> {
+        let compile = |name: &str, row: bool| {
+            let mut defines = vec![(name, "1"), ("WG", "64u")];
+            if row {
+                defines.push(("ROW_REDUCE", "1"));
+            }
+            ops.device().compile(&source(DECODE), &format!("decode.comp ({name})"), &defines)
+        };
+        ops.compile_decoder()?;
+        Ok(Self { store: compile("KV_STORE", false)?, scores: compile("ATTN_SCORES", false)?, softmax: compile("ATTN_SOFTMAX", true)?, values: compile("ATTN_VALUES", false)? })
+    }
+}
+
+/// A Qwen3 or Llama model's weights on the device, for [`GpuDecoder`]s.
 ///
-/// Every layer matrix and the output table must be `Q8_0` (a `--dtype q8` file); the
-/// embedding table may be of any type (its row is read on the host). The products give the
-/// CPU's bits for the same quantised inputs ([`Ops::q8_matvec`]); RMSNorm, the activation
-/// quantisation, the softmax and SiLU use the device's division, square root and `exp`, so
-/// the logits agree with the CPU's to about 1e-4 relative, not bit for bit. LoRA adapters
-/// and Qwen3.5 are not supported. The KV cache is `f32`, allocated for `context` positions
-/// up front: `2 · layers · context · kv_heads · head_dim · 4` bytes.
-pub struct GpuDecoder<'m> {
-    model: &'m Qwen3,
-    ops: &'m Ops,
+/// Every layer matrix and the output table must be `Q8_0` (a `--dtype q8` file). The
+/// embedding table stays on the host (one row is read per token) in its stored type; with
+/// tied embeddings the device holds the output table as well. [`GpuQwen3::load`] reads the
+/// weights from an `.rglm` file one tensor at a time, so the host never holds more than the
+/// embedding table and one matrix; [`GpuQwen3::from_model`] copies a loaded CPU model.
+/// LoRA adapters, Qwen3.5 and partial rotary embeddings are not supported.
+pub struct GpuQwen3<'o> {
+    ops: &'o Ops,
+    config: Qwen3Config,
     kernels: Kernels,
     layers: Vec<Layer>,
     norm: Buffer<f32>,
     head: Q8Weights,
     /// The token ids of the head's rows when the output vocabulary is limited.
     head_ids: Option<Vec<u32>>,
-    rope: RopeTables,
-    s: Scratch,
-    embedding: Vec<f32>,
-    context: usize,
-    len: usize,
+    embedding: Matrix,
+    inv_freq: Vec<f64>,
 }
 
-impl std::fmt::Debug for GpuDecoder<'_> {
+impl std::fmt::Debug for GpuQwen3<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "GpuDecoder({} layers, {}/{} positions, {:?})", self.layers.len(), self.len, self.context, self.ops.device())
+        write!(f, "GpuQwen3({} layers, {:?})", self.layers.len(), self.ops.device())
     }
 }
 
@@ -102,38 +111,137 @@ impl std::fmt::Debug for GpuDecoder<'_> {
 fn q8(ops: &Ops, what: &str, m: &Matrix) -> Result<Q8Weights> {
     match m {
         Matrix::Q8(m) => ops.q8_weights(m.quants(), m.scales(), m.rows(), m.cols()),
-        _ => Err(Error::Config(format!("GpuDecoder: {what} is not Q8_0 (convert the model with --dtype q8)"))),
+        _ => Err(not_q8(what)),
     }
 }
 
-fn u32_of(what: &str, v: usize) -> Result<u32> {
-    u32::try_from(v).map_err(|_| Error::Config(format!("GpuDecoder: {what} {v} exceeds u32")))
+fn not_q8(what: &str) -> Error {
+    Error::Config(format!("GpuDecoder: {what} is not Q8_0 (convert the model with --dtype q8)"))
 }
 
-impl<'m> GpuDecoder<'m> {
-    /// Uploads `model`'s weights to `ops`'s device and allocates a KV cache for `context`
-    /// positions.
+/// The rows `ids` of a row-major table with `width` values per row.
+fn select_rows<T: Copy>(table: &[T], width: usize, ids: &[u32]) -> Vec<T> {
+    ids.iter().flat_map(|&i| &table[i as usize * width..(i as usize + 1) * width]).copied().collect()
+}
+
+/// The `Q8_0` matrix `name` of `file` (`rows × cols`) on the device, only the rows `ids` if
+/// given: read as bytes and tiled part by part, without an `i8` copy of the whole matrix.
+fn q8_from_file(ops: &Ops, file: &Rglm, name: &str, rows: usize, cols: usize, ids: Option<&[u32]>) -> Result<Q8Weights> {
+    let t = file.get(name).ok_or_else(|| rust_llm::Error::Config(format!("missing tensor {name}")))?;
+    if t.shape != [rows, cols] {
+        return Err(rust_llm::Error::Format(format!("tensor {name} has shape {:?}, expected [{rows}, {cols}]", t.shape)).into());
+    }
+    if t.dtype != StoredDType::Q8 {
+        return Err(not_q8(name));
+    }
+    let bytes = file.read_bytes(name)?;
+    let (q, s) = bytes.split_at(rows * cols);
+    let scales: Vec<f32> = s.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    match ids {
+        None => ops.q8_weights_from_bytes(q, &scales, rows, cols),
+        Some(ids) => ops.q8_weights_from_bytes(&select_rows(q, cols, ids), &select_rows(&scales, cols / Q8_BLOCK, ids), ids.len(), cols),
+    }
+}
+
+/// The checks shared by both constructors.
+fn check_config(c: &Qwen3Config) -> Result<()> {
+    if c.architecture == Architecture::Qwen35 || c.delta_net.is_some() {
+        return Err(Error::Config("GpuDecoder: Qwen3.5 hybrid models are not supported".into()));
+    }
+    if c.rotary_dim != c.head_dim {
+        return Err(Error::Config("GpuDecoder: partial rotary embeddings are not supported".into()));
+    }
+    Ok(())
+}
+
+/// Sorted, deduplicated output ids, checked against the vocabulary as `Qwen3::set_output_vocab`.
+fn output_ids(ids: &[u32], vocab: usize) -> Result<Vec<u32>> {
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return Err(Error::Config("the output vocabulary is empty".into()));
+    }
+    if let Some(&bad) = sorted.last().filter(|&&id| id as usize >= vocab) {
+        return Err(Error::Config(format!("token id {bad} is outside the vocabulary ({vocab})")));
+    }
+    Ok(sorted)
+}
+
+impl<'o> GpuQwen3<'o> {
+    /// Loads the model of an `.rglm` file onto `ops`'s device, one tensor at a time, with
+    /// the output vocabulary limited to `vocab` if given (as `Qwen3::set_output_vocab`).
     ///
     /// # Errors
-    /// [`Error::Config`] if the model is a Qwen3.5 hybrid, has a LoRA adapter, a partial
-    /// rotary dimension, or a layer matrix or output table that is not `Q8_0`, or if
-    /// `context` is 0 or exceeds `max_position_embeddings`; [`Error::Compile`] or
+    /// [`Error::Config`] if the model is a Qwen3.5 hybrid, has partial rotary embeddings or a
+    /// layer matrix or output table that is not `Q8_0`, or `vocab` is empty or has an id
+    /// outside the vocabulary; [`Error::Llm`] for a missing `config.json` or tensor, a
+    /// tensor of the wrong shape, a corrupt file or a read error; [`Error::Compile`] or
     /// [`Error::Vulkan`] from compiling the kernels or allocating memory.
-    pub fn new(ops: &'m Ops, model: &'m Qwen3, context: usize) -> Result<Self> {
+    pub fn load(ops: &'o Ops, file: &Rglm, vocab: Option<&[u32]>) -> Result<Self> {
+        let config = Qwen3Config::from_rglm(file)?;
+        let c = &config;
+        check_config(c)?;
+        let ids = vocab.map(|v| output_ids(v, c.vocab_size)).transpose()?;
+        let (d, hd, ff) = (c.hidden_size, c.head_dim, c.intermediate_size);
+        let prefix = c.tensor_prefix();
+        let dev = ops.device();
+        let vector = |name: &str, len: usize| -> Result<Buffer<f32>> { dev.upload(&read_vector(file, name, len)?) };
+        let mut layers = Vec::with_capacity(c.num_layers);
+        for i in 0..c.num_layers {
+            let p = |s: &str| format!("{prefix}layers.{i}.{s}");
+            let matrix = |s: &str, rows: usize, cols: usize| q8_from_file(ops, file, &p(s), rows, cols, None);
+            layers.push(Layer {
+                input_norm: vector(&p("input_layernorm.weight"), d)?,
+                post_norm: vector(&p("post_attention_layernorm.weight"), d)?,
+                qk_norm: match c.architecture {
+                    Architecture::Llama => None,
+                    _ => Some((vector(&p("self_attn.q_norm.weight"), hd)?, vector(&p("self_attn.k_norm.weight"), hd)?)),
+                },
+                q: matrix("self_attn.q_proj.weight", c.num_heads * hd, d)?,
+                k: matrix("self_attn.k_proj.weight", c.num_kv_heads * hd, d)?,
+                v: matrix("self_attn.v_proj.weight", c.num_kv_heads * hd, d)?,
+                o: matrix("self_attn.o_proj.weight", d, c.num_heads * hd)?,
+                gate: matrix("mlp.gate_proj.weight", ff, d)?,
+                up: matrix("mlp.up_proj.weight", ff, d)?,
+                down: matrix("mlp.down_proj.weight", d, ff)?,
+            });
+        }
+        let embedding = read_matrix(file, &format!("{prefix}embed_tokens.weight"), c.vocab_size, d)?;
+        let head = if c.tie_word_embeddings {
+            match (&embedding, &ids) {
+                (Matrix::Q8(m), None) => ops.q8_weights(m.quants(), m.scales(), m.rows(), d)?,
+                (Matrix::Q8(m), Some(ids)) => ops.q8_weights(&select_rows(m.quants(), d, ids), &select_rows(m.scales(), d / Q8_BLOCK, ids), ids.len(), d)?,
+                _ => return Err(not_q8("the output table")),
+            }
+        } else {
+            q8_from_file(ops, file, "lm_head.weight", c.vocab_size, d, ids.as_deref())?
+        };
+        Ok(Self {
+            ops,
+            kernels: Kernels::new(ops)?,
+            layers,
+            norm: vector(&format!("{prefix}norm.weight"), d)?,
+            head,
+            head_ids: ids,
+            embedding,
+            inv_freq: config.inv_freq(),
+            config,
+        })
+    }
+
+    /// Copies a CPU model's weights to `ops`'s device (its output vocabulary too). The host
+    /// then holds the model twice: prefer [`GpuQwen3::load`].
+    ///
+    /// # Errors
+    /// [`Error::Config`] if the model has a LoRA adapter, or as [`GpuQwen3::load`].
+    pub fn from_model(ops: &'o Ops, model: &Qwen3) -> Result<Self> {
         let c = model.config();
         if model.has_adapter() {
             return Err(Error::Config("GpuDecoder: LoRA adapters are not supported".into()));
         }
-        if context == 0 || context > c.max_position_embeddings {
-            return Err(Error::Config(format!("GpuDecoder: a context of {context} positions (the model allows {})", c.max_position_embeddings)));
-        }
-        if c.rotary_dim != c.head_dim {
-            return Err(Error::Config("GpuDecoder: partial rotary embeddings are not supported".into()));
-        }
-        let (d, hd, nh, nkv, ff) = (c.hidden_size, c.head_dim, c.num_heads, c.num_kv_heads, c.intermediate_size);
+        check_config(c)?;
         let dev = ops.device();
-        let width = nkv * hd;
-        let cache_len = context.checked_mul(width).ok_or_else(|| Error::Config("GpuDecoder: the KV cache is too large".into()))?;
         let mut layers = Vec::with_capacity(c.num_layers);
         for i in 0..c.num_layers {
             let a = model.attention_layer(i).ok_or_else(|| Error::Config(format!("GpuDecoder: layer {i} is not a softmax-attention layer of a Qwen3 or Llama model")))?;
@@ -152,17 +260,90 @@ impl<'m> GpuDecoder<'m> {
                 gate: q8(ops, &name("gate"), a.gate)?,
                 up: q8(ops, &name("up"), a.up)?,
                 down: q8(ops, &name("down"), a.down)?,
-                keys: dev.alloc(cache_len)?,
-                values: dev.alloc(cache_len)?,
             });
         }
         let (head, ids) = model.output_head();
-        let head = q8(ops, "the output table", head)?;
+        Ok(Self {
+            ops,
+            config: c.clone(),
+            kernels: Kernels::new(ops)?,
+            layers,
+            norm: dev.upload(model.final_norm())?,
+            head: q8(ops, "the output table", head)?,
+            head_ids: ids.map(<[u32]>::to_vec),
+            embedding: model.embedding().clone(),
+            inv_freq: model.inv_freq().to_vec(),
+        })
+    }
+
+    /// The model's configuration.
+    pub fn config(&self) -> &Qwen3Config {
+        &self.config
+    }
+
+    /// The kernels' device.
+    pub fn ops(&self) -> &'o Ops {
+        self.ops
+    }
+
+    /// Device memory of the weights, in bytes.
+    pub fn device_bytes(&self) -> usize {
+        let norms = |l: &Layer| 4 * (l.input_norm.len() + l.post_norm.len() + l.qk_norm.as_ref().map_or(0, |(q, k)| q.len() + k.len()));
+        let layers: usize = self.layers.iter().map(|l| norms(l) + [&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down].iter().map(|m| m.bytes()).sum::<usize>()).sum();
+        layers + 4 * self.norm.len() + self.head.bytes()
+    }
+}
+
+/// A [`GpuQwen3`] with its KV cache: [`GpuDecoder::forward`] runs one token and returns its
+/// logits, as `Qwen3::forward` with a one-token slice.
+///
+/// The products give the CPU's bits for the same quantised inputs ([`Ops::q8_matvec`]);
+/// RMSNorm, the activation quantisation, the softmax and SiLU use the device's division,
+/// square root and `exp`, so the logits agree with the CPU's to about 1e-4 relative, not bit
+/// for bit. The KV cache is `f32`, allocated for `context` positions up front:
+/// `2 · layers · context · kv_heads · head_dim · 4` bytes.
+pub struct GpuDecoder<'m> {
+    model: &'m GpuQwen3<'m>,
+    /// Keys and values per layer, `[context, kv_heads · head_dim]` each.
+    cache: Vec<(Buffer<f32>, Buffer<f32>)>,
+    rope: RopeTables,
+    s: Scratch,
+    embedding: Vec<f32>,
+    context: usize,
+    len: usize,
+}
+
+impl std::fmt::Debug for GpuDecoder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GpuDecoder({} layers, {}/{} positions, {:?})", self.cache.len(), self.len, self.context, self.model.ops.device())
+    }
+}
+
+fn u32_of(what: &str, v: usize) -> Result<u32> {
+    u32::try_from(v).map_err(|_| Error::Config(format!("GpuDecoder: {what} {v} exceeds u32")))
+}
+
+impl<'m> GpuDecoder<'m> {
+    /// A decoder for `model` with a KV cache for `context` positions.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `context` is 0 or exceeds `max_position_embeddings`;
+    /// [`Error::Vulkan`] from allocating memory.
+    pub fn new(model: &'m GpuQwen3<'m>, context: usize) -> Result<Self> {
+        let (c, ops) = (&model.config, model.ops);
+        if context == 0 || context > c.max_position_embeddings {
+            return Err(Error::Config(format!("GpuDecoder: a context of {context} positions (the model allows {})", c.max_position_embeddings)));
+        }
+        let (d, hd, nh, nkv, ff) = (c.hidden_size, c.head_dim, c.num_heads, c.num_kv_heads, c.intermediate_size);
+        let dev = ops.device();
+        let width = nkv * hd;
+        let cache_len = context.checked_mul(width).ok_or_else(|| Error::Config("GpuDecoder: the KV cache is too large".into()))?;
+        let cache = (0..c.num_layers).map(|_| Ok((dev.alloc(cache_len)?, dev.alloc(cache_len)?))).collect::<Result<Vec<_>>>()?;
         // the CPU's angles: (p · inv_freq) in f64, then sin/cos rounded to f32
         let half = hd / 2;
         let (mut cos, mut sin) = (Vec::with_capacity(context * half), Vec::with_capacity(context * half));
         for p in 0..context {
-            for &f in model.inv_freq() {
+            for &f in &model.inv_freq {
                 let (s, co) = (p as f64 * f).sin_cos();
                 cos.push(co as f32);
                 sin.push(s as f32);
@@ -181,7 +362,7 @@ impl<'m> GpuDecoder<'m> {
             gate: alloc(ff)?,
             up: alloc(ff)?,
             act: alloc(ff)?,
-            logits: alloc(head.rows())?,
+            logits: alloc(model.head.rows())?,
             scores: alloc(nh.checked_mul(context).ok_or_else(|| Error::Config("GpuDecoder: the context is too large".into()))?)?,
             inv: alloc(nh)?,
             rstd: alloc(1)?,
@@ -191,29 +372,7 @@ impl<'m> GpuDecoder<'m> {
             xa: ops.q8_vector(nh * hd)?,
             xf: ops.q8_vector(ff)?,
         };
-        let compile = |name: &str, row: bool| {
-            let mut defines = vec![(name, "1"), ("WG", "64u")];
-            if row {
-                defines.push(("ROW_REDUCE", "1"));
-            }
-            dev.compile(&source(DECODE), &format!("decode.comp ({name})"), &defines)
-        };
-        ops.compile_decoder()?;
-        let kernels = Kernels { store: compile("KV_STORE", false)?, scores: compile("ATTN_SCORES", false)?, softmax: compile("ATTN_SOFTMAX", true)?, values: compile("ATTN_VALUES", false)? };
-        Ok(Self {
-            model,
-            ops,
-            kernels,
-            layers,
-            norm: dev.upload(model.final_norm())?,
-            head,
-            head_ids: ids.map(<[u32]>::to_vec),
-            rope,
-            s,
-            embedding: vec![0.0; d],
-            context,
-            len: 0,
-        })
+        Ok(Self { model, cache, rope, s, embedding: vec![0.0; d], context, len: 0 })
     }
 
     /// Tokens processed so far (the next token's position).
@@ -250,24 +409,24 @@ impl<'m> GpuDecoder<'m> {
     /// [`Error::Config`] if `token` is outside the embedding table or the KV cache is full;
     /// [`Error::Vulkan`] if the device fails. Nothing is changed on error.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
-        let c = self.model.config();
+        let (m, c) = (self.model, &self.model.config);
         if self.len == self.context {
             return Err(Error::Config(format!("GpuDecoder: the KV cache is full ({} positions)", self.context)));
         }
-        self.model.embedding().row(token as usize, &mut self.embedding).map_err(|e| Error::Config(format!("GpuDecoder: token {token}: {e}")))?;
+        m.embedding.row(token as usize, &mut self.embedding).map_err(|e| Error::Config(format!("GpuDecoder: token {token}: {e}")))?;
         self.s.x.copy_from_host(&self.embedding)?;
-        let mut cmd = self.ops.device().commands()?;
-        for layer in &self.layers {
-            self.record_layer(&mut cmd, layer)?;
+        let mut cmd = m.ops.device().commands()?;
+        for (layer, cache) in m.layers.iter().zip(&self.cache) {
+            self.record_layer(&mut cmd, layer, cache)?;
         }
-        let (ops, s) = (self.ops, &self.s);
-        ops.rms_norm(&mut cmd, &s.x, &self.norm, &s.h, &s.rstd, c.rms_norm_eps)?;
+        let (ops, s) = (m.ops, &self.s);
+        ops.rms_norm(&mut cmd, &s.x, &m.norm, &s.h, &s.rstd, c.rms_norm_eps)?;
         ops.q8_quantize(&mut cmd, &s.h, &s.xd)?;
-        ops.q8_matvec(&mut cmd, &self.head, &s.xd, &s.logits)?;
+        ops.q8_matvec(&mut cmd, &m.head, &s.xd, &s.logits)?;
         cmd.submit()?;
         let kept = s.logits.download()?;
         self.len += 1;
-        Ok(match &self.head_ids {
+        Ok(match &m.head_ids {
             None => kept,
             Some(ids) => {
                 let mut logits = vec![f32::NEG_INFINITY; c.vocab_size];
@@ -280,9 +439,9 @@ impl<'m> GpuDecoder<'m> {
     }
 
     /// Records one layer for the token at position `self.len`.
-    fn record_layer(&self, cmd: &mut Commands, l: &Layer) -> Result<()> {
-        let c = self.model.config();
-        let (ops, s, eps) = (self.ops, &self.s, c.rms_norm_eps);
+    fn record_layer(&self, cmd: &mut Commands, l: &Layer, (keys, values): &(Buffer<f32>, Buffer<f32>)) -> Result<()> {
+        let c = &self.model.config;
+        let (ops, s, eps) = (self.model.ops, &self.s, c.rms_norm_eps);
         let (hd, nh, nkv) = (c.head_dim, c.num_heads, c.num_kv_heads);
         let width = nkv * hd;
         let (pos, visible) = (self.len, self.len + 1);
@@ -298,18 +457,18 @@ impl<'m> GpuDecoder<'m> {
         }
         ops.rope(cmd, &s.q, &self.rope, [1, 1, nh, hd], pos, false)?;
         ops.rope(cmd, &s.k, &self.rope, [1, 1, nkv, hd], pos, false)?;
-        let k = &self.kernels;
+        let k = &self.model.kernels;
         let groups = |n: usize| [n.div_ceil(GROUP).clamp(1, MAX_GROUPS) as u32, 1, 1];
         let (n, offset, ctx) = (u32_of("width", width)?, u32_of("offset", pos * width)?, u32_of("context", self.context)?);
-        cmd.dispatch(&k.store, groups(width), &[s.k.arg(), s.v.arg(), l.keys.arg(), l.values.arg(), n.into(), offset.into()])?;
+        cmd.dispatch(&k.store, groups(width), &[s.k.arg(), s.v.arg(), keys.arg(), values.arg(), n.into(), offset.into()])?;
         let dims = [u32_of("heads", nh)?, u32_of("group", nh / nkv)?, u32_of("head_dim", hd)?, n, u32_of("positions", visible)?, ctx];
         let scale = 1.0 / (hd as f32).sqrt();
-        let mut args = vec![s.q.arg(), l.keys.arg(), s.scores.arg()];
+        let mut args = vec![s.q.arg(), keys.arg(), s.scores.arg()];
         args.extend(dims.map(KernelArg::from));
         args.push(scale.into());
         cmd.dispatch(&k.scores, groups(nh * visible), &args)?;
         cmd.dispatch(&k.softmax, [nh.min(MAX_GROUPS) as u32, 1, 1], &[s.scores.arg(), s.inv.arg(), dims[0].into(), dims[4].into(), ctx.into()])?;
-        let mut args = vec![s.scores.arg(), l.values.arg(), s.inv.arg(), s.attn.arg()];
+        let mut args = vec![s.scores.arg(), values.arg(), s.inv.arg(), s.attn.arg()];
         args.extend(dims.map(KernelArg::from));
         cmd.dispatch(&k.values, groups(nh * hd), &args)?;
         ops.q8_quantize(cmd, &s.attn, &s.xa)?;
@@ -324,6 +483,17 @@ impl<'m> GpuDecoder<'m> {
         ops.q8_quantize(cmd, &s.act, &s.xf)?;
         ops.q8_matvec(cmd, &l.down, &s.xf, &s.proj)?;
         ops.add_assign(cmd, &s.x, &s.proj)
+    }
+}
+
+/// `rustllm-vk` loads this model: its engines are [`GpuDecoder`]s.
+impl rust_llm::session::Model for GpuQwen3<'_> {
+    fn config(&self) -> &Qwen3Config {
+        &self.config
+    }
+
+    fn engine(&self, context: usize) -> rust_llm::Result<Box<dyn rust_llm::session::Engine + '_>> {
+        Ok(Box::new(GpuDecoder::new(self, context).map_err(to_llm)?))
     }
 }
 

@@ -174,6 +174,24 @@ cmd.submit()?;
 - Бір көбейтіндіге бөлек submit баяу (Fedora-да токенге 75–86 мс, CPU 55 мс): пайда бүкіл токен бір `Commands` batch-ында жүргенде ғана.
 - Тесттер: Adreno 512 мен lavapipe-те 48/48. `vk_q8_gemv`-тің `Ops` бағаны 64/4ft-пен бірдей жылдамдықта.
 
+## v0.10.0 — CPU көшірмесінсіз жүктеу (`GpuQwen3`)
+
+Модельдің салмақтары енді `GpuQwen3`-те, KV кэш пен уақытша буферлер `GpuDecoder`-де. `GpuQwen3::load` `.rglm` файлын тензор-тензорлап оқып, бірден GPU-ға жүктейді. Host-та тек ендіру кестесі қалады (әр токенге бір жолы оқылады). Бұрын `GpuDecoder` толық CPU `Qwen3`-ті қарызға алатын, сондықтан модель жадта екі рет тұратын.
+
+```rust
+use rust_llm::rglm::Rglm;
+use rust_vulkan::{Device, GpuDecoder, GpuQwen3, Ops};
+let ops = Ops::new(&Device::best()?)?;
+let model = GpuQwen3::load(&ops, &Rglm::open("models/qwen3-1.7b-q8.rglm")?, None)?;  // None: толық шығыс сөздігі
+let mut gpu = GpuDecoder::new(&model, 2048)?;
+let logits = gpu.forward(9707)?;
+```
+
+- Q8 матрицалар файлдан байт күйінде оқылып, бөлік-бөлігімен tile етіледі, бүкіл матрицаның `i8` көшірмесі жасалмайды. Host-тағы ең үлкен уақытша жад — бір матрица (1.7B-де шығыс кестесі, 311 MB) мен бір бөлік.
+- `GpuQwen3::from_model(&ops, &qwen3)` бұрынғы жол (жүктелген CPU модельден), тесттер мен салыстыру үшін. Екеуі бит-бітімен бірдей логит береді (`loading_from_the_file_gives_the_bits_of_the_loaded_model`: Qwen3 байланған/бөлек, Llama, шығыс сөздігімен және онсыз).
+- `rustllm-vk` модельді `GpuQwen3::load` арқылы жүктейді (rust-llm v0.16.0: `Backend::load`). `vk_decode_bench` GPU-ны да файлдан жүктейді және GPU-дағы көлемін шығарады.
+- Телефон (Adreno 512, 1.7B Q8, 24 токен): енді жүреді. Процестің ең үлкен RSS-і 2.64 GB (бұрын ≈ 3.9 GB керек еді, сыймайтын). 1.65 токен/с, CPU 4 ағынмен 4.14 токен/с: Adreno-ның Q8 GEMV-і CPU-дан баяу (v0.5.2-дегі өлшемге сай). Мәтін басы `rustllm`-нікімен бірдей.
+
 ## v0.9.0 — kernel-дер алғаш қолданылғанда компиляцияланады
 
 `Ops::new` енді ештеңе компиляцияламайды (тек shaderc-тің барын тексереді). Әр kernel өзінің бірінші dispatch-ында shaderc-пен компиляцияланады, компиляция қатесін сол шақыру қайтарады. Бұрын барлық 29 kernel `Ops::new`-да компиляцияланатын: Intel UHD-де 4.6 с, ал декодерге олардың алтауы ғана керек.
@@ -211,7 +229,8 @@ use rust_llm::{qwen3::Qwen3, rglm::Rglm};
 use rust_vulkan::{Device, GpuDecoder, Ops};
 let model = Qwen3::load(&Rglm::open("models/qwen3-1.7b-q8.rglm")?)?;
 let ops = Ops::new(&Device::best()?)?;
-let mut gpu = GpuDecoder::new(&ops, &model, 2048)?;   // KV cache: 2048 позиция
+let weights = rust_vulkan::GpuQwen3::from_model(&ops, &model)?;   // v0.10.0-ден: GpuQwen3::load
+let mut gpu = GpuDecoder::new(&weights, 2048)?;   // KV cache: 2048 позиция
 let logits = gpu.forward(9707)?;                       // келесі токеннің логиттері
 ```
 

@@ -159,6 +159,15 @@ pub struct Qwen3Config {
 }
 
 impl Qwen3Config {
+    /// The configuration stored in an `.rglm` file (its `config.json`).
+    ///
+    /// # Errors
+    /// [`Error::Config`] if the file has no `config.json`; otherwise as [`Qwen3Config::from_json`].
+    pub fn from_rglm(file: &Rglm) -> Result<Self> {
+        let text = file.meta("config.json").ok_or_else(|| Error::Config(format!("{} does not contain config.json", file.path().display())))?;
+        Self::from_json(text)
+    }
+
     /// Parses and validates a Hugging Face `config.json`.
     ///
     /// # Errors
@@ -853,6 +862,47 @@ impl std::fmt::Debug for Qwen3 {
     }
 }
 
+/// Reads the `rows × cols` matrix `name` of an `.rglm` file, in its stored type (as
+/// [`Qwen3::load`] does for every matrix; another engine can load one at a time with it).
+///
+/// # Errors
+/// [`Error::Config`] if the tensor is missing; [`Error::Format`] if it has another shape or
+/// is corrupt; [`Error::Io`] if reading fails.
+pub fn read_matrix(file: &Rglm, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
+    let t = file.get(name).ok_or_else(|| Error::Config(format!("missing tensor {name}")))?;
+    if t.shape != [rows, cols] {
+        return Err(Error::Format(format!("tensor {name} has shape {:?}, expected [{rows}, {cols}]", t.shape)));
+    }
+    let bytes = file.read_bytes(name)?;
+    Ok(match t.dtype {
+        StoredDType::BF16 => Matrix::Bf16 { data: bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect(), rows, cols },
+        StoredDType::F32 => Matrix::F32 { data: bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(), rows, cols },
+        StoredDType::Q8 => {
+            let (q, s) = bytes.split_at(rows * cols);
+            let quants = q.iter().map(|&b| b as i8).collect();
+            let scales = s.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            Matrix::Q8(Q8Matrix::from_parts(quants, scales, rows, cols).map_err(|e| Error::Format(format!("tensor {name}: {e}")))?)
+        }
+        StoredDType::Q4 => {
+            let (p, s) = bytes.split_at(rows * cols / 2);
+            let scales = s.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            Matrix::Q4(Q4Matrix::from_parts(p.to_vec(), scales, rows, cols).map_err(|e| Error::Format(format!("tensor {name}: {e}")))?)
+        }
+    })
+}
+
+/// Reads the vector `name` of `len` values of an `.rglm` file as `f32`.
+///
+/// # Errors
+/// As [`read_matrix`].
+pub fn read_vector(file: &Rglm, name: &str, len: usize) -> Result<Vec<f32>> {
+    let t = file.get(name).ok_or_else(|| Error::Config(format!("missing tensor {name}")))?;
+    if t.shape != [len] {
+        return Err(Error::Format(format!("tensor {name} has shape {:?}, expected [{len}]", t.shape)));
+    }
+    file.read_f32(name)
+}
+
 impl Qwen3 {
     /// Loads a model from an `.rglm` file holding its `config.json` and weights. With
     /// tied embeddings, `lm_head.weight` is not read even if the file has it.
@@ -863,38 +913,10 @@ impl Qwen3 {
     /// * [`Error::Format`] if a tensor has the wrong shape or is corrupt.
     /// * [`Error::Io`] if reading fails.
     pub fn load(file: &Rglm) -> Result<Self> {
-        let text = file.meta("config.json").ok_or_else(|| Error::Config(format!("{} does not contain config.json", file.path().display())))?;
-        let config = Qwen3Config::from_json(text)?;
+        let config = Qwen3Config::from_rglm(file)?;
         let c = &config;
-        let matrix = |name: &str, rows: usize, cols: usize| -> Result<Matrix> {
-            let t = file.get(name).ok_or_else(|| Error::Config(format!("missing tensor {name}")))?;
-            if t.shape != [rows, cols] {
-                return Err(Error::Format(format!("tensor {name} has shape {:?}, expected [{rows}, {cols}]", t.shape)));
-            }
-            let bytes = file.read_bytes(name)?;
-            Ok(match t.dtype {
-                StoredDType::BF16 => Matrix::Bf16 { data: bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect(), rows, cols },
-                StoredDType::F32 => Matrix::F32 { data: bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(), rows, cols },
-                StoredDType::Q8 => {
-                    let (q, s) = bytes.split_at(rows * cols);
-                    let quants = q.iter().map(|&b| b as i8).collect();
-                    let scales = s.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-                    Matrix::Q8(Q8Matrix::from_parts(quants, scales, rows, cols).map_err(|e| Error::Format(format!("tensor {name}: {e}")))?)
-                }
-                StoredDType::Q4 => {
-                    let (p, s) = bytes.split_at(rows * cols / 2);
-                    let scales = s.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-                    Matrix::Q4(Q4Matrix::from_parts(p.to_vec(), scales, rows, cols).map_err(|e| Error::Format(format!("tensor {name}: {e}")))?)
-                }
-            })
-        };
-        let vector = |name: &str, len: usize| -> Result<Vec<f32>> {
-            let t = file.get(name).ok_or_else(|| Error::Config(format!("missing tensor {name}")))?;
-            if t.shape != [len] {
-                return Err(Error::Format(format!("tensor {name} has shape {:?}, expected [{len}]", t.shape)));
-            }
-            file.read_f32(name)
-        };
+        let matrix = |name: &str, rows: usize, cols: usize| read_matrix(file, name, rows, cols);
+        let vector = |name: &str, len: usize| read_vector(file, name, len);
         // Qwen3.5 stores RMSNorm weights as offsets from 1.
         let qwen35 = c.architecture == Architecture::Qwen35;
         let norm = |name: &str, len: usize| -> Result<Vec<f32>> {

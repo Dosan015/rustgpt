@@ -13,7 +13,7 @@ use std::time::Instant;
 use rust_llm::qwen3::Qwen3;
 use rust_llm::rglm::Rglm;
 use rust_math::parallel;
-use rust_vulkan::{Device, GpuDecoder, Ops};
+use rust_vulkan::{Device, GpuDecoder, GpuQwen3, Ops};
 
 fn argmax(v: &[f32]) -> u32 {
     v.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32
@@ -43,8 +43,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{dev:?}");
     let ops = Ops::new(&dev)?;
     let t = Instant::now();
-    let mut gpu = GpuDecoder::new(&ops, &model, tokens + 1)?;
-    println!("uploaded in {:.1} s", t.elapsed().as_secs_f64());
+    let weights = GpuQwen3::load(&ops, &Rglm::open(&path)?, None)?;
+    let mut gpu = GpuDecoder::new(&weights, tokens + 1)?;
+    println!("uploaded in {:.1} s ({:.2} GB on the device)", t.elapsed().as_secs_f64(), weights.device_bytes() as f64 / 1e9);
     let mut cache = model.new_cache();
 
     let (mut gpu_s, mut cpu_s) = (Vec::new(), Vec::new());

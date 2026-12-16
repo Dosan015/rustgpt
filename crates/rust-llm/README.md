@@ -7,6 +7,10 @@
 - `examples/kk_eval_test.jsonl`: 141 сұрақ (алғашқы 41-і `kk_eval.jsonl`), тек өлшеу үшін. `examples/kk_eval_dev.jsonl`: 48 сұрақ, оқыту үшін.
 - Qwen3-1.7B Q8 (телефон): test **51/141**; есеп 18/19, тіл 1/14, мәдениет 0/8; қазақша 122/122.
 
+## v0.16.0 — backend модельді өзі жүктейді
+
+`session::Backend::load(file, adapter, vocab)` енді `Box<dyn Model>`-ді қайтарады. `Model`-де `config()` пен `engine(context)` бар. Бұрын backend `Qwen3`-ті алатын, сондықтан GPU-ға модельдің CPU көшірмесі де керек болатын. `Qwen3` өзі `Model`-ді жүзеге асырады. `session::load_qwen3` — CPU-дың жүктеуі (адаптер мен шығыс сөздігі). `ChatSession::with_engine` енді `&Qwen3Config` алады. Басқа қозғалтқыштарға арналған `qwen3::read_matrix`, `qwen3::read_vector` және `Qwen3Config::from_rglm` функциялары қосылды. `rustllm`-нің шығысы өзгерген жоқ.
+
 ## v0.15.1 — жүктеу уақыты
 
 `generate`-тің «loaded in» уақытына енді `Backend::engine` те кіреді (rust-vulkan-да салмақтар GPU-ға көшіріледі және kernel-дер компиляцияланады). `chat`-та бұл бұрыннан солай. CPU-да айырма жоқ.

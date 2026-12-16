@@ -974,6 +974,20 @@ impl Ops {
     /// As [`Ops::q8_weights`].
     pub fn q8_weights_with_limit(&self, quants: &[i8], scales: &[f32], rows: usize, cols: usize, limit: u64) -> Result<Q8Weights> {
         check_q8("q8 weights", quants.len(), scales, rows, cols)?;
+        self.upload_q8(&|first, n| words(&quants[first * cols..(first + n) * cols]), scales, rows, cols, limit)
+    }
+
+    /// [`Ops::q8_weights`] with the quants as stored bytes (two's complement), e.g. as read
+    /// from a file: they are packed part by part, without a copy of the whole matrix.
+    pub(crate) fn q8_weights_from_bytes(&self, quants: &[u8], scales: &[f32], rows: usize, cols: usize) -> Result<Q8Weights> {
+        check_q8("q8 weights", quants.len(), scales, rows, cols)?;
+        let pack = |first: usize, n: usize| quants[first * cols..(first + n) * cols].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        self.upload_q8(&pack, scales, rows, cols, self.device.info().max_buffer_bytes)
+    }
+
+    /// Tiles and uploads checked `Q8_0` parts; `words(first, n)` gives rows `first .. first + n`
+    /// of the quants as `u32` words.
+    fn upload_q8(&self, words: &dyn Fn(usize, usize) -> Vec<u32>, scales: &[f32], rows: usize, cols: usize, limit: u64) -> Result<Q8Weights> {
         let blocks = cols / Q8_BLOCK;
         // bytes of the quants of one group of Q8_ROWS rows in the tiled order (scales are 8× fewer)
         let group_bytes = (blocks.div_ceil(4) as u64) * (Q8_ROWS * 2 * 4 * 16) as u64;
@@ -983,12 +997,10 @@ impl Ops {
             return Err(Error::Config(format!("q8 weights: 4 rows of {cols} columns do not fit into a buffer of {limit} bytes")));
         }
         u32_of("q8 rows", rows)?;
-        let words = words(quants);
-        let (row_words, row_blocks) = (cols / 4, blocks);
         let mut parts = Vec::with_capacity(rows.div_ceil(per_part));
         for first in (0..rows).step_by(per_part) {
             let n = per_part.min(rows - first);
-            let (q, s) = tile_q8(&words[first * row_words..(first + n) * row_words], &scales[first * row_blocks..(first + n) * row_blocks], n, blocks);
+            let (q, s) = tile_q8(&words(first, n), &scales[first * blocks..(first + n) * blocks], n, blocks);
             parts.push(Q8Part { quants: self.device.upload(&q)?, scales: self.device.upload(&s)?, first, rows: n });
         }
         Ok(Q8Weights { parts, rows, cols })

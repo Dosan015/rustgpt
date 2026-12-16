@@ -12,13 +12,13 @@ use crate::mix::{mix, Selection};
 use crate::rglm::{is_rglm, Rglm};
 use crate::finetune::data::parse_examples;
 use crate::finetune::trainer::{state_path, Event, SavedRun, TrainOptions, Trainer};
-use crate::finetune::{Adapter, Base, LoraSpec};
+use crate::finetune::{Base, LoraSpec};
 use crate::generation::GenerationConfig;
 use crate::qwen3::{LoraTarget, Qwen3};
 use crate::session::{Backend, ChatOptions, ChatSession, Cpu, Finish};
 use crate::tokenizer::chat::{ChatTemplate, Message, Role};
 use crate::tokenizer::{AddedTokens, Tokenizer};
-use crate::vocab::{choose, Limit, OutputVocab, TokenCounts};
+use crate::vocab::{choose, Limit, TokenCounts};
 use rust_gpt::sampling::Sampler;
 use rust_gpt::tokenizer::Utf8Stream;
 use rust_math::Rng;
@@ -1042,7 +1042,8 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write, backend: &dyn Backend) -> Res
     let start = std::time::Instant::now();
     let file = Rglm::open(&a.model)?;
     let tok = Tokenizer::from_model_path(&a.model)?;
-    let model = load_model(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
+    // a GPU backend copies the weights to the device here
+    let model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
     if tok.len() > model.config().vocab_size {
         return Err(Error::Config(format!(
             "the tokenizer has {} tokens but the model only {} embeddings",
@@ -1061,9 +1062,8 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write, backend: &dyn Backend) -> Res
         return Err(Error::Config("the prompt is empty".into()));
     }
     let stops = generation_config(&file)?.stop_tokens(&tok);
-    // a GPU backend copies the weights here: part of loading
     let start = std::time::Instant::now();
-    let mut engine = backend.engine(&model, ids.len() + a.tokens)?;
+    let mut engine = model.engine(ids.len() + a.tokens)?;
     let loaded = loaded + start.elapsed();
     let start = std::time::Instant::now();
     let mut logits = engine.forward(&ids)?;
@@ -1098,15 +1098,7 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write, backend: &dyn Backend) -> Res
 
 /// Loads a model, with an adapter and an output vocabulary if they are given.
 fn load_model(file: &Rglm, adapter: Option<&Path>, vocab: Option<&Path>) -> Result<Qwen3> {
-    let mut model = Qwen3::load(file)?;
-    if let Some(path) = adapter {
-        let adapter = Adapter::load(path, model.config())?;
-        model.set_adapter(&adapter)?;
-    }
-    if let Some(path) = vocab {
-        model.set_output_vocab(Some(&OutputVocab::load_ids(path)?))?;
-    }
-    Ok(model)
+    crate::session::load_qwen3(file, adapter, vocab)
 }
 
 fn finetune(a: &FinetuneArgs, out: &mut dyn Write) -> Result<()> {
@@ -1266,7 +1258,7 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
     };
     let config = generation_config(&file)?;
     let tok = Tokenizer::from_model_path(&a.model)?;
-    let model = load_model(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
+    let model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
     let (sampler, repetition_penalty) = a.sampling(&config);
     let options = ChatOptions {
         template,
@@ -1281,8 +1273,8 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
         stops: config.stop_tokens(&tok),
         seed: a.seed,
     };
-    let engine = backend.engine(&model, a.context)?;
-    let mut session = ChatSession::with_engine(&model, &tok, options, engine)?;
+    let engine = model.engine(a.context)?;
+    let mut session = ChatSession::with_engine(model.config(), &tok, options, engine)?;
     eprintln!(
         "[loaded in {:.1?}; {}; {template:?} template; temperature {}, top-k {}, top-p {}, repeat penalty {repetition_penalty}, presence penalty {}; /help]",
         start.elapsed(),

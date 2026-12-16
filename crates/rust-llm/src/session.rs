@@ -1,7 +1,9 @@
 //! A conversation with a model: the message history, the KV cache that is reused between
-//! turns, and the generation loop. [`Engine`] and [`Backend`] let another crate (rust-vulkan's
-//! GPU decoder) run the model for `generate` and `chat`; [`Cpu`] is this crate's own.
+//! turns, and the generation loop. [`Backend`], [`Model`] and [`Engine`] let another crate
+//! (rust-vulkan's GPU decoder) load and run the model for `generate` and `chat`; [`Cpu`] is
+//! this crate's own.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rust_gpt::sampling::Sampler;
@@ -9,7 +11,10 @@ use rust_gpt::tokenizer::Utf8Stream;
 use rust_math::Rng;
 
 use crate::generation::{penalize_presence, penalize_repetition};
-use crate::qwen3::{KvCache, Qwen3};
+use crate::finetune::Adapter;
+use crate::qwen3::{KvCache, Qwen3, Qwen3Config};
+use crate::rglm::Rglm;
+use crate::vocab::OutputVocab;
 use crate::tokenizer::chat::{ChatTemplate, Message, Role};
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
@@ -52,25 +57,66 @@ impl Engine for CpuEngine<'_> {
     }
 }
 
-/// Makes [`Engine`]s for the commands that generate (`rustllm generate | chat`).
-pub trait Backend {
-    /// An engine for `model` with room for `context` tokens.
+/// A loaded model that makes [`Engine`]s.
+pub trait Model {
+    /// The model's configuration.
+    fn config(&self) -> &Qwen3Config;
+
+    /// An engine with an empty cache that has room for `context` tokens.
     ///
     /// # Errors
-    /// [`Error::Config`] if the backend cannot run this model or context.
-    fn engine<'a>(&'a self, model: &'a Qwen3, context: usize) -> Result<Box<dyn Engine + 'a>>;
+    /// [`Error::Config`] if the context is not supported; the backend's errors (memory).
+    fn engine(&self, context: usize) -> Result<Box<dyn Engine + '_>>;
+}
+
+/// The CPU model: [`CpuEngine`]s (`context` only bounds what callers feed).
+impl Model for Qwen3 {
+    fn config(&self) -> &Qwen3Config {
+        Qwen3::config(self)
+    }
+
+    fn engine(&self, _context: usize) -> Result<Box<dyn Engine + '_>> {
+        Ok(Box::new(CpuEngine::new(self)))
+    }
+}
+
+/// Loads models for the commands that generate (`rustllm generate | chat`).
+pub trait Backend {
+    /// Loads the model of `file`, with a LoRA adapter file and an output vocabulary file
+    /// ([`OutputVocab::load_ids`]) if given.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if the backend cannot run this model or option; file errors.
+    fn load<'a>(&'a self, file: &Rglm, adapter: Option<&Path>, vocab: Option<&Path>) -> Result<Box<dyn Model + 'a>>;
 
     /// Names the backend for the status line, e.g. `2 threads`.
     fn describe(&self) -> String;
 }
 
-/// The CPU backend ([`CpuEngine`]; `context` only bounds what callers feed).
+/// Loads a [`Qwen3`] for the CPU, with a LoRA adapter and an output vocabulary if given.
+///
+/// # Errors
+/// Errors of [`Qwen3::load`], [`Adapter::load`], [`OutputVocab::load_ids`],
+/// [`Qwen3::set_adapter`] and [`Qwen3::set_output_vocab`].
+pub fn load_qwen3(file: &Rglm, adapter: Option<&Path>, vocab: Option<&Path>) -> Result<Qwen3> {
+    let mut model = Qwen3::load(file)?;
+    if let Some(path) = adapter {
+        let adapter = Adapter::load(path, model.config())?;
+        model.set_adapter(&adapter)?;
+    }
+    if let Some(path) = vocab {
+        model.set_output_vocab(Some(&OutputVocab::load_ids(path)?))?;
+    }
+    Ok(model)
+}
+
+/// The CPU backend: [`load_qwen3`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Cpu;
 
 impl Backend for Cpu {
-    fn engine<'a>(&'a self, model: &'a Qwen3, _context: usize) -> Result<Box<dyn Engine + 'a>> {
-        Ok(Box::new(CpuEngine::new(model)))
+    fn load<'a>(&'a self, file: &Rglm, adapter: Option<&Path>, vocab: Option<&Path>) -> Result<Box<dyn Model + 'a>> {
+        Ok(Box::new(load_qwen3(file, adapter, vocab)?))
     }
 
     fn describe(&self) -> String {
@@ -141,7 +187,7 @@ pub struct Reply {
 
 /// A conversation.
 pub struct ChatSession<'a> {
-    model: &'a Qwen3,
+    config: Qwen3Config,
     tok: &'a Tokenizer,
     options: ChatOptions,
     messages: Vec<Message>,
@@ -160,16 +206,16 @@ impl<'a> ChatSession<'a> {
     /// penalty that is not finite, `max_reply = 0`,
     /// `context ≤ max_reply`, or a context longer than the model supports.
     pub fn new(model: &'a Qwen3, tok: &'a Tokenizer, options: ChatOptions) -> Result<Self> {
-        Self::with_engine(model, tok, options, Box::new(CpuEngine::new(model)))
+        Self::with_engine(model.config(), tok, options, Box::new(CpuEngine::new(model)))
     }
 
-    /// Starts a conversation that runs `model` on `engine`, whose cache must be empty and hold
-    /// `options.context` tokens.
+    /// Starts a conversation that runs a model with configuration `config` on `engine`, whose
+    /// cache must be empty and hold `options.context` tokens.
     ///
     /// # Errors
     /// As [`ChatSession::new`].
-    pub fn with_engine(model: &'a Qwen3, tok: &'a Tokenizer, options: ChatOptions, engine: Box<dyn Engine + 'a>) -> Result<Self> {
-        let c = model.config();
+    pub fn with_engine(config: &Qwen3Config, tok: &'a Tokenizer, options: ChatOptions, engine: Box<dyn Engine + 'a>) -> Result<Self> {
+        let c = config;
         if tok.len() > c.vocab_size {
             return Err(Error::Config(format!("the tokenizer has {} tokens but the model only {} embeddings", tok.len(), c.vocab_size)));
         }
@@ -190,7 +236,7 @@ impl<'a> ChatSession<'a> {
             return Err(Error::Config(format!("the model supports a context of at most {} tokens", c.max_position_embeddings)));
         }
         let rng = Rng::new(options.seed);
-        let mut session = Self { model, tok, options, messages: Vec::new(), engine, cached: Vec::new(), rng };
+        let mut session = Self { tok, options, messages: Vec::new(), engine, cached: Vec::new(), rng, config: c.clone() };
         session.clear();
         Ok(session)
     }
@@ -240,7 +286,7 @@ impl<'a> ChatSession<'a> {
         // Such a model saves its state after each call with several tokens: the history
         // and the generation prompt go in separately, so the next turn, whose prompt
         // renders this reply differently, can return to the end of the history.
-        let history = if self.model.config().delta_net.is_some() {
+        let history = if self.config.delta_net.is_some() {
             let h = self.options.template.encode(self.tok, &messages, false, self.options.think);
             if ids.starts_with(&h) { h.len() } else { common }
         } else {

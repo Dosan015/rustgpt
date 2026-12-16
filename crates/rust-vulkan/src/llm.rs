@@ -4,13 +4,15 @@
 //! model's forward pass runs on the device ([`Gpu`] is a `rust_llm::session::Backend`).
 
 use std::io::Write;
+use std::path::Path;
 
 use rust_llm::cli::Command;
-use rust_llm::qwen3::Qwen3;
-use rust_llm::session::{Backend, Engine};
+use rust_llm::rglm::Rglm;
+use rust_llm::session::{Backend, Model};
+use rust_llm::vocab::OutputVocab;
 
 use crate::decode::to_llm;
-use crate::{Device, Error, GpuDecoder, Ops, Result};
+use crate::{Device, Error, GpuQwen3, Ops, Result};
 
 /// Help text (the options are `rustllm`'s: `rustllm help`).
 pub const USAGE: &str = "\
@@ -26,8 +28,9 @@ USAGE:
 discrete GPU before an integrated one before a CPU implementation). The model must be a
 Qwen3 or Llama model whose layer matrices and output head are Q8 (`rustllm convert --dtype
 q8`); Qwen3.5, Q4 and mixed files and LoRA adapters (--adapter) run only with `rustllm`.
---vocab works. The model is loaded twice: once in memory as by `rustllm`, once on the
-device, so it needs about twice the file's size.
+--vocab works. The weights are read one tensor at a time and copied to the device; the
+host keeps only the embedding table (one row is read per token), so memory is about the
+file's size on the device plus the embedding table on the host.
 
 The prompt goes through token by token, with the Q8 products `rustllm` uses for generated
 tokens; the logits equal that path's up to rounding (≈ 3e-7 of the largest; an activation
@@ -123,8 +126,12 @@ impl Gpu {
 }
 
 impl Backend for Gpu {
-    fn engine<'a>(&'a self, model: &'a Qwen3, context: usize) -> rust_llm::Result<Box<dyn Engine + 'a>> {
-        Ok(Box::new(GpuDecoder::new(&self.ops, model, context).map_err(to_llm)?))
+    fn load<'a>(&'a self, file: &Rglm, adapter: Option<&Path>, vocab: Option<&Path>) -> rust_llm::Result<Box<dyn Model + 'a>> {
+        if adapter.is_some() {
+            return Err(rust_llm::Error::Config("LoRA adapters run only on the CPU: use rustllm for --adapter".into()));
+        }
+        let ids = vocab.map(OutputVocab::load_ids).transpose()?;
+        Ok(Box::new(GpuQwen3::load(&self.ops, file, ids.as_deref()).map_err(to_llm)?))
     }
 
     fn describe(&self) -> String {
