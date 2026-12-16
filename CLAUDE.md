@@ -20,7 +20,7 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.21.0 is done (v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.22.0 is done (v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
@@ -317,7 +317,21 @@ v0.1.0 deliberately had no arithmetic.
   batches too: a lone product after a pause > `pool::SPIN` starts without the sleeping workers (the first version measured 4 threads as ≈ 1). Fedora (2026-12-16, Intel UHD): tiled 64/4 reaches 45–50 GB/s on
   14 MB matrices (read 70); one token's products GPU 37 ms vs CPU 2 threads 70 / 4 threads 55 ms (1.5–1.9×), but one submit per product
   costs 75–86 ms: a gain needs the whole token in one `Commands` batch. The table's first shape runs before the iGPU clocks up.
-  **Open:** the user decides on `Ops::q8_matvec` + a GPU decoder for rust-llm.
+- `rust-vulkan` v0.6.0 (2026-12-16, user: "Ops::q8_matvec-тен баста"): `Ops::q8_weights` → `Q8Weights` (tiled on the host), `Ops::q8_vector` → `Q8Vector::upload`,
+  `Ops::q8_matvec(cmd, w, x, out)` (`src/kernels/q8.comp` = the example's 64/4ft kernel), bits equal `Q8Matrix::matvec_rows` on every device (exact float
+  block sums, `precise` terms; independent of `fused_fma`). Phone: Adreno 48/48, lavapipe 48/48, clippy/doc clean; `vk_q8_gemv` has an `Ops` column.
+  **Open:** Fedora run of the tests and the `Ops` column (on Adreno the tiled order is slower for the 32768-row head).
+- Fma rounding (user, 2026-12-16: "1-жолды қалдырамыз"): keep per-device references (`Device::fused_fma`); no fma emulation, no unfused GEMM.
+- `rust-vulkan` v0.7.0 (D1, 2026-12-16, user: "GPU декодерді баста") / `rust-llm` v0.14.0 / `rust-math` v0.22.0: `GpuDecoder<'m>` (`src/decode.rs`,
+  `kernels/decode.comp`: KV_STORE, ATTN_SCORES with rust-llm's 8-lane `dot` bits, ATTN_SOFTMAX, ATTN_VALUES): Qwen3/Llama, Q8 layer matrices and head,
+  one token per `forward`, every layer in one `Commands` batch (≈ 24 dispatches per layer), f32 KV cache for `context` positions, embedding row read on
+  the host, limited output vocabulary supported; no Q4, LoRA, Qwen3.5 or prefill. `Ops::q8_quantize` (`quantize_q8` on the device; its divisions are the
+  device's). rust-llm exposes read-only weights (`Qwen3::attention_layer` → `AttentionLayer`, `embedding`, `final_norm`, `output_head`, `inv_freq`,
+  `has_adapter`, `Matrix::row`); rust-math `Q8Matrix::quants`/`scales`. rust-vulkan now depends on rust-llm (never the reverse). `tests/decode_test.rs`:
+  logits vs CPU `Qwen3::forward` ≈ 3e-7 per step, at most a tenth of the steps up to 3e-2 (an activation quant at a rounding boundary moves by one:
+  RMSNorm is f64 on the CPU, f32 on the GPU); Adreno and lavapipe pass. `examples/vk_decode_bench` (GPU vs CPU tokens/s, interleaved). The CPU model
+  stays loaded next to the device copy (≈ 2 × the file): 1.7B Q8 was not run on the phone (2.7 GB free). **Open:** Fedora run of `vk_decode_bench`;
+  next steps (user's decision): a CLI (`--gpu`), Q4, fewer dispatches/barriers, reusing the command buffer, GEMM prefill.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

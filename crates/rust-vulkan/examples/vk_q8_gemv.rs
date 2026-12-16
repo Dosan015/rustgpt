@@ -10,6 +10,8 @@
 //! CPU's row-major order or reordered ([`tile_rows`]) so that the threads of a subgroup read
 //! neighbouring `uvec4`s. A fixed grid of workgroups strides over the rows.
 //!
+//! "Ops" is the library's [`Ops::q8_matvec`] (the 64/4ft kernel), checked the same way.
+//!
 //! "read" is a plain streaming read of the same quants (the bandwidth ceiling). The GPU only
 //! reaches its clock under sustained work (Adreno 512: 16 MB alone 4.6 GB/s, 256 MB 10.6), so
 //! kernel times come from batches of [`REPEAT`] products; "wall" is the host's
@@ -21,7 +23,7 @@
 
 use rust_math::parallel;
 use rust_math::quant::{quantize_q8, Q8Matrix, BLOCK};
-use rust_vulkan::{Buffer, Device, Kernel, KernelArg};
+use rust_vulkan::{Buffer, Device, Kernel, KernelArg, Ops};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -203,6 +205,7 @@ fn cpu_batch(m: &Q8Matrix, q: &[i8], s: &[f32], out: &mut [f32], threads: usize)
 /// Best times in seconds.
 struct Timing {
     gpu: Vec<f64>,
+    ops: f64,
     wall: Vec<f64>,
     stream: f64,
     cpu1: f64,
@@ -226,10 +229,11 @@ struct Gpu {
     dev: Device,
     kernels: Vec<Kernel>,
     stream: Kernel,
+    ops: Ops,
 }
 
 fn bench(gpu: &Gpu, rows: usize, cols: usize, threads: usize, gpu_only: bool, rnd: &mut Rand) -> rust_vulkan::Result<Timing> {
-    let Gpu { dev, kernels, stream } = gpu;
+    let Gpu { dev, kernels, stream, ops } = gpu;
     assert!(cols.is_multiple_of(BLOCK), "COLS must be a multiple of {BLOCK}");
     let blocks = cols / BLOCK;
     let values: Vec<f32> = (0..rows * cols).map(|_| rnd.next()).collect();
@@ -251,6 +255,9 @@ fn bench(gpu: &Gpu, rows: usize, cols: usize, threads: usize, gpu_only: bool, rn
     }
     drop(wwords);
     let (gx, gxs) = (dev.upload(&words(&xq))?, dev.upload(&xs)?);
+    let ow = ops.q8_weights(&wq, &ws, rows, cols)?;
+    let mut ox = ops.q8_vector(cols)?;
+    ox.upload(&xq, &xs)?;
     let mut go = dev.alloc::<f32>(rows)?;
     let m = Q8Matrix::from_parts(wq, ws, rows, cols).expect("valid parts");
     let mut expected = vec![0.0f32; rows];
@@ -260,7 +267,7 @@ fn bench(gpu: &Gpu, rows: usize, cols: usize, threads: usize, gpu_only: bool, rn
     let dims = [KernelArg::from(rows as u32), KernelArg::from(blocks as u32)];
 
     let n = VARIANTS.len();
-    let mut t = Timing { gpu: vec![f64::INFINITY; n], wall: vec![f64::INFINITY; n], stream: f64::INFINITY, cpu1: f64::INFINITY, cpu_t: f64::INFINITY };
+    let mut t = Timing { gpu: vec![f64::INFINITY; n], ops: f64::INFINITY, wall: vec![f64::INFINITY; n], stream: f64::INFINITY, cpu1: f64::INFINITY, cpu_t: f64::INFINITY };
     for _round in 0..7 {
         for (i, (&(wg, r, tile, float), k)) in VARIANTS.iter().zip(kernels).enumerate() {
             go.zero()?;
@@ -275,6 +282,17 @@ fn bench(gpu: &Gpu, rows: usize, cols: usize, threads: usize, gpu_only: bool, rn
             assert!(same, "WG {wg} ROWS {r} TILE {tile} FLOAT {float}: the GPU result differs from the CPU's bits at {rows}×{cols}");
             t.gpu[i] = t.gpu[i].min(batch(dev, k, groups, &args)?);
         }
+        go.zero()?;
+        let mut c = dev.commands()?;
+        ops.q8_matvec(&mut c, &ow, &ox, &go)?;
+        c.submit()?;
+        go.copy_to_host(&mut out)?;
+        assert!(out.iter().zip(&expected).all(|(a, b)| a.to_bits() == b.to_bits()), "Ops::q8_matvec differs from the CPU's bits at {rows}×{cols}");
+        let mut c = dev.commands()?;
+        for _ in 0..REPEAT {
+            ops.q8_matvec(&mut c, &ow, &ox, &go)?;
+        }
+        t.ops = t.ops.min(c.submit()?.as_secs_f64() / REPEAT as f64);
         let args = [plain.0.arg(), plain.1.arg(), gx.arg(), gxs.arg(), go.arg(), dims[0], dims[1]];
         t.stream = t.stream.min(batch(dev, stream, [STREAM.1, 1, 1], &args)?);
         if !gpu_only {
@@ -317,14 +335,14 @@ fn main() -> rust_vulkan::Result<()> {
         })
         .collect::<rust_vulkan::Result<Vec<_>>>()?;
     let stream = compile("q8_stream".into(), &[("WG", STREAM.0.to_string()), ("ROWS", "1".into()), ("TILE", "0".into()), ("FLOAT", "0".into()), ("STREAM", "1".into())])?;
-    let gpu = Gpu { dev: dev.clone(), kernels, stream };
+    let gpu = Gpu { dev: dev.clone(), kernels, stream, ops: Ops::new(&dev)? };
 
     println!("µs per product (GPU, WG/ROWS, i/f = integer/float products, t = tiled weights); every GPU result has the CPU's bits; GB/s of quants + scales");
     print!("{:>16} {:>6} |", "shape", "MB");
     for &(wg, r, tile, float) in &VARIANTS {
         print!(" {:>8}", format!("{wg}/{r}{}{}", if float { "f" } else { "i" }, if tile { "t" } else { "" }));
     }
-    println!(" | {:>5} {:>5} {:>7} | {:>7} {:>7} {:>5}", "GB/s", "read", "wall", "CPU 1", format!("CPU {threads}"), "GB/s");
+    println!(" {:>8} | {:>5} {:>5} {:>7} | {:>7} {:>7} {:>5}", "Ops", "GB/s", "read", "wall", "CPU 1", format!("CPU {threads}"), "GB/s");
 
     let mut rnd = Rand(0x9e37_79b9_7f4a_7c15);
     let (mut token_gpu, mut token_wall, mut token_cpu) = (0.0, 0.0, 0.0);
@@ -336,7 +354,7 @@ fn main() -> rust_vulkan::Result<()> {
         for g in &t.gpu {
             print!(" {:>8.1}", g * 1e6);
         }
-        print!(" | {:>5.1} {:>5.1} {:>7.1} |", bytes / best / 1e9, (rows * cols) as f64 / t.stream / 1e9, t.wall[bi] * 1e6);
+        print!(" {:>8.1} | {:>5.1} {:>5.1} {:>7.1} |", t.ops * 1e6, bytes / best / 1e9, (rows * cols) as f64 / t.stream / 1e9, t.wall[bi] * 1e6);
         if gpu_only {
             println!();
         } else {

@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "rust-llm"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "rust-gpt",
  "rust-grad",
@@ -37,13 +37,14 @@ dependencies = [
 
 [[package]]
 name = "rust-math"
-version = "0.21.0"
+version = "0.22.0"
 
 [[package]]
 name = "rust-vulkan"
-version = "0.5.2"
+version = "0.7.0"
 dependencies = [
  "rust-gpt",
  "rust-grad",
+ "rust-llm",
  "rust-math",
 ]

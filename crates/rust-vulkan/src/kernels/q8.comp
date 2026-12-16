@@ -1,0 +1,100 @@
+// Q8_0 matrix × Q8_0 vector (one generated token through a quantised layer), giving
+// rust_math::quant::Q8Matrix::matvec_rows's bits: each block's integer sum is exact, its term
+// `sum · (s_w · s_x)` is multiplied, then added (no FMA) to lane `k mod 4` in increasing `k`,
+// and the row is `(l0 + l1) + (l2 + l3)`. Each of a row's four lanes is one invocation's
+// ordered chain; an invocation keeps the lanes of Q8_ROWS rows so that it unpacks each block
+// of `x` once for all of them. The weights are in Ops::q8_weights's tiled order (the
+// invocations of a subgroup read neighbouring uvec4s). A fixed grid strides over the rows.
+//
+// Tuned on Adreno 512 and Intel UHD (examples/vk_q8_gemv, 2026-12-16): 64 invocations,
+// 4 rows per lane group, float block sums, tiled weights.
+//
+// With Q8_QUANTIZE: rust_math::quant::quantize_q8 of a vector, one invocation per block.
+layout(local_size_x = WG) in;
+
+#if defined(Q8_QUANTIZE)
+layout(std430, binding = 0) readonly buffer Bv { float v[]; };
+layout(std430, binding = 1) writeonly buffer Bq { uint q[]; };   // 8 words of 4 quants per block
+layout(std430, binding = 2) writeonly buffer Bs { float s[]; };
+layout(push_constant) uniform P { uint blocks; } p;
+void main() {
+    GRID_STRIDE(b, p.blocks) {
+        float m = 0.0;
+        for (uint j = 0u; j < 32u; j++) m = max(m, abs(v[32u * b + j]));
+        // scale = max / 127, q = round(v / scale) (half away from zero), clamped to ±127;
+        // the divisions are the GPU's (exact on some devices, a few ulp on others)
+        precise float scale = m / 127.0;
+        precise float inv = scale == 0.0 ? 0.0 : 1.0 / scale;
+        for (uint w = 0u; w < 8u; w++) {
+            uint word = 0u;
+            for (uint j = 0u; j < 4u; j++) {
+                precise float y = v[32u * b + 4u * w + j] * inv;
+                float t = trunc(y);
+                precise float f = y - t; // exact
+                if (abs(f) >= 0.5) t += sign(y);
+                int qi = int(clamp(t, -127.0, 127.0));
+                word |= (uint(qi) & 0xffu) << (8u * j);
+            }
+            q[8u * b + w] = word;
+        }
+        s[b] = scale;
+    }
+}
+#else
+layout(std430, binding = 0) readonly buffer Bq { uvec4 q[]; };   // weight quants, 2 per block, tiled
+layout(std430, binding = 1) readonly buffer Bs { float s[]; };   // weight scales, tiled
+layout(std430, binding = 2) readonly buffer Bx { uvec4 x[]; };   // vector quants, 2 per block
+layout(std430, binding = 3) readonly buffer Bt { float xs[]; };  // vector scales
+layout(std430, binding = 4) writeonly buffer Bo { float o[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; } p;
+
+// The four signed bytes of a word.
+ivec4 bytes4(uint a) {
+    return ivec4(int(a << 24), int(a << 16), int(a << 8), int(a)) >> 24;
+}
+
+// Products of i8 values and their sums over a block are integers below 2^24, so float
+// arithmetic (fused or not, in any order) gives the exact integer sum.
+float dot16(uvec4 a, vec4 b0, vec4 b1, vec4 b2, vec4 b3) {
+    return dot(vec4(bytes4(a.x)), b0) + dot(vec4(bytes4(a.y)), b1) + dot(vec4(bytes4(a.z)), b2) + dot(vec4(bytes4(a.w)), b3);
+}
+
+// Invocation t keeps lane t mod 4 of the Q8_ROWS rows of lane group t / 4.
+const uint RPW = WG / 4u * Q8_ROWS;
+shared float lanes[WG * Q8_ROWS];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint l = t % 4u;
+    uint groups = (p.rows + Q8_ROWS - 1u) / Q8_ROWS;
+    for (uint r0 = gl_WorkGroupID.x * RPW; r0 < p.rows; r0 += gl_NumWorkGroups.x * RPW) {
+        uint g = r0 / Q8_ROWS + t / 4u;
+        uint first = g * Q8_ROWS;
+        precise float acc[Q8_ROWS];
+        for (uint r = 0u; r < Q8_ROWS; r++) acc[r] = 0.0;
+        if (first < p.rows) {
+            uint n = min(Q8_ROWS, p.rows - first);
+            for (uint k = l; k < p.blocks; k += 4u) {
+                uvec4 x0 = x[2u * k], x1 = x[2u * k + 1u];
+                vec4 v0 = vec4(bytes4(x0.x)), v1 = vec4(bytes4(x0.y)), v2 = vec4(bytes4(x0.z)), v3 = vec4(bytes4(x0.w));
+                vec4 v4 = vec4(bytes4(x1.x)), v5 = vec4(bytes4(x1.y)), v6 = vec4(bytes4(x1.z)), v7 = vec4(bytes4(x1.w));
+                float sx = xs[k];
+                for (uint r = 0u; r < n; r++) {
+                    uint i = (k / 4u) * Q8_ROWS + r;
+                    uint h0 = ((2u * i) * groups + g) * 4u + l, h1 = ((2u * i + 1u) * groups + g) * 4u + l;
+                    precise float scale = s[(i * groups + g) * 4u + l] * sx;
+                    precise float term = (dot16(q[h0], v0, v1, v2, v3) + dot16(q[h1], v4, v5, v6, v7)) * scale;
+                    acc[r] = acc[r] + term;
+                }
+            }
+        }
+        for (uint r = 0u; r < Q8_ROWS; r++) lanes[(t / 4u * Q8_ROWS + r) * 4u + l] = acc[r];
+        barrier();
+        for (uint i = t; i < RPW && r0 + i < p.rows; i += WG) {
+            precise float res = (lanes[4u * i] + lanes[4u * i + 1u]) + (lanes[4u * i + 2u] + lanes[4u * i + 3u]);
+            o[r0 + i] = res;
+        }
+        barrier();
+    }
+}
+#endif

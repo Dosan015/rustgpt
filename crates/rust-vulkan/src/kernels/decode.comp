@@ -1,0 +1,95 @@
+// One-token attention of the GPU decoder (decode.rs), one kernel per `#if defined(NAME)`,
+// as rust_llm::qwen3's attention for one query at position `len − 1`:
+// scores = (q · k_p) · scale with rust-llm's eight-lane `dot` (same bits), w = exp(s − max),
+// out = (Σ_p w_p · v_p) · (1 / Σ w) with the sum over p in increasing order.
+layout(local_size_x = WG) in;
+
+#if defined(KV_STORE)
+// keys[offset + i] = k[i], values[offset + i] = v[i].
+layout(std430, binding = 0) readonly buffer K { float k[]; };
+layout(std430, binding = 1) readonly buffer V { float v[]; };
+layout(std430, binding = 2) writeonly buffer KS { float keys[]; };
+layout(std430, binding = 3) writeonly buffer VS { float values[]; };
+layout(push_constant) uniform P { uint n; uint offset; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        keys[p.offset + i] = k[i];
+        values[p.offset + i] = v[i];
+    }
+}
+
+#elif defined(ATTN_SCORES)
+// scores[h · ctx + pos] for heads h and positions pos < len.
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer KS { float keys[]; };
+layout(std430, binding = 2) writeonly buffer S { float scores[]; };
+layout(push_constant) uniform P { uint heads; uint group; uint hd; uint width; uint len; uint ctx; float scale; } p;
+void main() {
+    GRID_STRIDE(i, p.heads * p.len) {
+        uint h = i / p.len, pos = i % p.len;
+        uint qb = h * p.hd, kb = pos * p.width + (h / p.group) * p.hd;
+        precise float acc[8];
+        for (uint j = 0u; j < 8u; j++) acc[j] = 0.0;
+        uint full = p.hd / 8u * 8u;
+        for (uint j = 0u; j < full; j += 8u) {
+            for (uint l = 0u; l < 8u; l++) {
+                precise float m = q[qb + j + l] * keys[kb + j + l];
+                acc[l] = acc[l] + m;
+            }
+        }
+        precise float tail = 0.0;
+        for (uint j = full; j < p.hd; j++) {
+            precise float m = q[qb + j] * keys[kb + j];
+            tail = tail + m;
+        }
+        precise float r = (((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]))) + tail;
+        precise float sc = r * p.scale;
+        scores[h * p.ctx + pos] = sc;
+    }
+}
+
+#elif defined(ATTN_SOFTMAX)
+// Per head (one workgroup each): scores ← exp(s − max), inv[h] = 1 / Σ.
+layout(std430, binding = 0) buffer S { float scores[]; };
+layout(std430, binding = 1) writeonly buffer I { float inv[]; };
+layout(push_constant) uniform P { uint heads; uint len; uint ctx; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint h = gl_WorkGroupID.x; h < p.heads; h += gl_NumWorkGroups.x) {
+        uint base = h * p.ctx;
+        float m = -3.402823466e38;
+        for (uint j = t; j < p.len; j += WG) m = max(m, scores[base + j]);
+        m = row_max(m);
+        float s = 0.0;
+        for (uint j = t; j < p.len; j += WG) {
+            precise float d = scores[base + j] - m;
+            float e = exp_cpu(d);
+            scores[base + j] = e;
+            s += e;
+        }
+        s = row_sum(s);
+        if (t == 0u) inv[h] = 1.0 / s;
+    }
+}
+
+#elif defined(ATTN_VALUES)
+// out[h · hd + i] = (Σ_p w[h][p] · values[p][kv head of h][i]) · inv[h].
+layout(std430, binding = 0) readonly buffer S { float scores[]; };
+layout(std430, binding = 1) readonly buffer VS { float values[]; };
+layout(std430, binding = 2) readonly buffer I { float inv[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint heads; uint group; uint hd; uint width; uint len; uint ctx; } p;
+void main() {
+    GRID_STRIDE(i, p.heads * p.hd) {
+        uint h = i / p.hd, c = i % p.hd;
+        uint vb = (h / p.group) * p.hd + c;
+        precise float acc = 0.0;
+        for (uint pos = 0u; pos < p.len; pos++) {
+            precise float m = scores[h * p.ctx + pos] * values[pos * p.width + vb];
+            acc = acc + m;
+        }
+        precise float r = acc * inv[h];
+        o[i] = r;
+    }
+}
+#endif

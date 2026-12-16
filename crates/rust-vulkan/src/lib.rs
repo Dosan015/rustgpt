@@ -62,6 +62,7 @@
 #![deny(unsafe_code)]
 
 mod buffer;
+mod decode;
 pub mod cli;
 mod device;
 #[allow(unsafe_code)]
@@ -76,9 +77,10 @@ pub mod train;
 mod sys;
 
 pub use buffer::Buffer;
+pub use decode::GpuDecoder;
 pub use device::{Device, DeviceInfo, DeviceKind};
 pub use driver::DeviceCopy;
 pub use error::{Error, Result};
 pub use kernel::{Commands, Kernel, KernelArg, Scalar};
 pub use model::GpuModel;
-pub use ops::{AdamWStep, Gemm, Ops, RopeTables, Tokens, GEMM_TILE};
+pub use ops::{AdamWStep, Gemm, Ops, Q8Vector, Q8Weights, RopeTables, Tokens, GEMM_TILE, Q8_BLOCK};

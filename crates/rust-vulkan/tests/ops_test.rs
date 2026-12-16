@@ -6,8 +6,9 @@
 use rust_grad::nn::{causal_mask, Rope};
 use rust_grad::optim::{AdamW, Optimizer};
 use rust_grad::Var;
+use rust_math::quant::{quantize_q8, Q8Matrix};
 use rust_math::Tensor;
-use rust_vulkan::{AdamWStep, Buffer, Device, Error, Gemm, Ops};
+use rust_vulkan::{AdamWStep, Buffer, Device, Error, Gemm, Ops, Q8Weights, Q8_BLOCK};
 
 fn ops() -> Option<Ops> {
     let required = std::env::var("RUST_VULKAN_REQUIRED").as_deref() == Ok("1");
@@ -566,4 +567,135 @@ fn dropout_gives_rust_cudas_masks_bit_for_bit() {
         assert!(matches!(ops.dropout(&mut cmd, &gx, &y, p, 1), Err(Error::Config(_))));
     }
     assert!(matches!(ops.dropout(&mut cmd, &gx, &dev.alloc::<f32>(3).unwrap(), 0.1, 1), Err(Error::Config(_))));
+}
+
+// ------------------------------------------------------------------ Q8_0 matrix × vector
+
+/// A `Q8_0` matrix and its parts; every fifth block is zero (scale 0).
+fn q8_matrix(rows: usize, cols: usize, seed: u64) -> (Vec<i8>, Vec<f32>, Q8Matrix) {
+    let mut v = values(rows * cols, seed);
+    for (b, block) in v.chunks_mut(Q8_BLOCK).enumerate() {
+        if b % 5 == 2 {
+            block.fill(0.0);
+        }
+    }
+    let (mut q, mut s) = (Vec::new(), Vec::new());
+    quantize_q8(&v, &mut q, &mut s).unwrap();
+    let m = Q8Matrix::from_parts(q.clone(), s.clone(), rows, cols).unwrap();
+    (q, s, m)
+}
+
+fn q8_vector(cols: usize, seed: u64) -> (Vec<i8>, Vec<f32>) {
+    let (mut q, mut s) = (Vec::new(), Vec::new());
+    quantize_q8(&values(cols, seed), &mut q, &mut s).unwrap();
+    (q, s)
+}
+
+#[test]
+fn q8_matvec_gives_the_bits_of_rust_math() {
+    let Some(ops) = ops() else { return };
+    // ragged row groups and lane blocks (blocks % 4 != 0), one row, and more rows than one
+    // pass of the fixed grid (256 workgroups × 64 rows)
+    for (rows, cols) in [(1, 32), (3, 64), (5, 96), (7, 160), (64, 128), (65, 224), (130, 2048), (1000, 288), (16_421, 32)] {
+        let (q, s, m) = q8_matrix(rows, cols, rows as u64 + 7);
+        let w = ops.q8_weights(&q, &s, rows, cols).unwrap();
+        assert_eq!((w.rows(), w.cols()), (rows, cols));
+        let mut x = ops.q8_vector(cols).unwrap();
+        let out = up(&ops, &vec![7.0; rows]); // overwritten
+        for seed in [1, 2] {
+            let (xq, xs) = q8_vector(cols, seed);
+            x.upload(&xq, &xs).unwrap();
+            run(&ops, |cmd| ops.q8_matvec(cmd, &w, &x, &out));
+            let mut want = vec![0.0; rows];
+            m.matvec_rows(0, &xq, &xs, &mut want).unwrap();
+            assert_bits(&out.download().unwrap(), &want, &format!("{rows} × {cols}, vector {seed}"));
+        }
+    }
+}
+
+#[test]
+fn q8_products_chain_in_one_batch() {
+    let Some(ops) = ops() else { return };
+    let (q1, s1, m1) = q8_matrix(96, 64, 1);
+    let (q2, s2, m2) = q8_matrix(40, 64, 2);
+    let (w1, w2) = (ops.q8_weights(&q1, &s1, 96, 64).unwrap(), ops.q8_weights(&q2, &s2, 40, 64).unwrap());
+    let (xq, xs) = q8_vector(64, 3);
+    let mut x = ops.q8_vector(64).unwrap();
+    x.upload(&xq, &xs).unwrap();
+    let (o1, o2) = (ops.device().alloc::<f32>(96).unwrap(), ops.device().alloc::<f32>(40).unwrap());
+    run(&ops, |cmd| {
+        ops.q8_matvec(cmd, &w1, &x, &o1)?;
+        ops.q8_matvec(cmd, &w2, &x, &o2)
+    });
+    let (mut e1, mut e2) = (vec![0.0; 96], vec![0.0; 40]);
+    m1.matvec_rows(0, &xq, &xs, &mut e1).unwrap();
+    m2.matvec_rows(0, &xq, &xs, &mut e2).unwrap();
+    assert_bits(&o1.download().unwrap(), &e1, "first");
+    assert_bits(&o2.download().unwrap(), &e2, "second");
+}
+
+#[test]
+fn q8_checks_its_arguments() {
+    let Some(ops) = ops() else { return };
+    let bad = |r: rust_vulkan::Result<Q8Weights>| assert!(matches!(r, Err(Error::Config(_))), "{r:?}");
+    let (q, s, _) = q8_matrix(4, 64, 1);
+    bad(ops.q8_weights(&q, &s, 0, 64));
+    bad(ops.q8_weights(&q, &s, 4, 0));
+    bad(ops.q8_weights(&q[..4 * 48], &s[..6], 4, 48));
+    bad(ops.q8_weights(&q[1..], &s, 4, 64));
+    bad(ops.q8_weights(&q, &s[1..], 4, 64));
+    bad(ops.q8_weights(&q, &s, 2, 64));
+    for scale in [-1.0, f32::NAN, f32::INFINITY] {
+        let mut s2 = s.clone();
+        s2[3] = scale;
+        bad(ops.q8_weights(&q, &s2, 4, 64));
+    }
+    for cols in [0, 16, 33] {
+        assert!(matches!(ops.q8_vector(cols), Err(Error::Config(_))));
+    }
+    let mut x = ops.q8_vector(64).unwrap();
+    let (xq, xs) = q8_vector(64, 1);
+    assert!(matches!(x.upload(&xq[..32], &xs), Err(Error::Config(_))));
+    assert!(matches!(x.upload(&xq, &xs[..1]), Err(Error::Config(_))));
+    assert!(matches!(x.upload(&xq, &[1.0, f32::NAN]), Err(Error::Config(_))));
+    x.upload(&xq, &xs).unwrap();
+    assert_eq!(x.cols(), 64);
+    let w = ops.q8_weights(&q, &s, 4, 64).unwrap();
+    let dev = ops.device();
+    let mut cmd = dev.commands().unwrap();
+    assert!(matches!(ops.q8_matvec(&mut cmd, &w, &x, &dev.alloc::<f32>(5).unwrap()), Err(Error::Config(_))));
+    assert!(matches!(ops.q8_matvec(&mut cmd, &w, &ops.q8_vector(32).unwrap(), &dev.alloc::<f32>(4).unwrap()), Err(Error::Config(_))));
+}
+
+#[test]
+fn q8_quantize_matches_rust_math_up_to_the_devices_division() {
+    let Some(ops) = ops() else { return };
+    let cols = 4096;
+    let mut v = values(cols, 11);
+    v[64..96].fill(0.0); // a zero block
+    v[100] = 127.0; // its block's quants are exact integers…
+    for (j, x) in v[96..128].iter_mut().enumerate().skip(5) {
+        *x = j as f32 - 16.5; // …and halves: ties away from zero
+    }
+    let (mut want_q, mut want_s) = (Vec::new(), Vec::new());
+    quantize_q8(&v, &mut want_q, &mut want_s).unwrap();
+    let x = ops.q8_vector(cols).unwrap();
+    run(&ops, |cmd| ops.q8_quantize(cmd, &up(&ops, &v), &x));
+    let (q, s) = x.download().unwrap();
+    for (b, (&got, &want)) in s.iter().zip(&want_s).enumerate() {
+        let ulps = (got.to_bits() as i64 - want.to_bits() as i64).abs();
+        assert!(ulps <= 2, "scale of block {b}: {got} vs {want}");
+    }
+    assert_eq!(&s[2..4], &want_s[2..4], "zero and exact blocks");
+    for (i, (&got, &want)) in q.iter().zip(&want_q).enumerate() {
+        if got != want {
+            // only a value within a few ulp of a rounding boundary may move, by one
+            let y = v[i] / want_s[i / Q8_BLOCK];
+            let frac = (y - y.trunc()).abs();
+            assert!((got as i32 - want as i32).abs() == 1 && (frac - 0.5).abs() < 1e-5, "quant {i}: {got} vs {want} (v / scale = {y})");
+        }
+    }
+    assert_eq!(&q[64..128], &want_q[64..128]);
+    let mut cmd = ops.device().commands().unwrap();
+    assert!(matches!(ops.q8_quantize(&mut cmd, &up(&ops, &v[..64]), &x), Err(Error::Config(_))));
 }

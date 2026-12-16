@@ -477,6 +477,19 @@ impl Matrix {
         })
     }
 
+    /// Writes row `r` as `f32` into `out` (the embedding of token `r`), exactly as the
+    /// forward pass reads it.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `r` is outside the matrix or `out` is not `cols` long.
+    pub fn row(&self, r: usize, out: &mut [f32]) -> Result<()> {
+        if r >= self.rows() || out.len() != self.cols() {
+            return Err(Error::Config(format!("row {r} into {} values: the matrix is {} × {}", out.len(), self.rows(), self.cols())));
+        }
+        self.row_into(r, out);
+        Ok(())
+    }
+
     /// Row `r` times `x`, with the same arithmetic as converting the row and using [`dot`].
     fn row_dot(&self, r: usize, x: &[f32]) -> f32 {
         match self {
@@ -613,6 +626,32 @@ pub(crate) struct Layer {
     pub(crate) down: Matrix,
     /// LoRA corrections, indexed by [`LoraTarget`].
     pub(crate) lora: [Option<LoraDelta>; 7],
+}
+
+/// The weights of one softmax-attention layer (Qwen3, Llama), read-only, for other engines
+/// such as a GPU decoder ([`Qwen3::attention_layer`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AttentionLayer<'a> {
+    /// RMSNorm weight before the attention.
+    pub input_norm: &'a [f32],
+    /// RMSNorm weight before the feed-forward block.
+    pub post_norm: &'a [f32],
+    /// Per-head query and key RMSNorm weights (Qwen3), `head_dim` each.
+    pub qk_norm: Option<(&'a [f32], &'a [f32])>,
+    /// `[heads · head_dim, d]`.
+    pub q: &'a Matrix,
+    /// `[kv_heads · head_dim, d]`.
+    pub k: &'a Matrix,
+    /// `[kv_heads · head_dim, d]`.
+    pub v: &'a Matrix,
+    /// `[d, heads · head_dim]`.
+    pub o: &'a Matrix,
+    /// `[intermediate, d]`.
+    pub gate: &'a Matrix,
+    /// `[intermediate, d]`.
+    pub up: &'a Matrix,
+    /// `[d, intermediate]`.
+    pub down: &'a Matrix,
 }
 
 /// The matrices of a layer that LoRA can adapt.
@@ -972,6 +1011,60 @@ impl Qwen3 {
     /// The configuration.
     pub fn config(&self) -> &Qwen3Config {
         &self.config
+    }
+
+    /// The weights of layer `i` if it is a softmax-attention layer of a Qwen3 or Llama model
+    /// (`None` for Qwen3.5, whose attention is gated, for DeltaNet layers and past the last
+    /// layer). LoRA corrections are not included: see [`Qwen3::has_adapter`].
+    pub fn attention_layer(&self, i: usize) -> Option<AttentionLayer<'_>> {
+        if self.config.architecture == Architecture::Qwen35 {
+            return None;
+        }
+        let layer = self.layers.get(i)?;
+        let Mixer::Attention(a) = &layer.mixer else { return None };
+        Some(AttentionLayer {
+            input_norm: &layer.input_norm,
+            post_norm: &layer.post_norm,
+            qk_norm: a.qk_norm.as_ref().map(|(q, k)| (q.as_slice(), k.as_slice())),
+            q: &a.q,
+            k: &a.k,
+            v: &a.v,
+            o: &a.o,
+            gate: &layer.gate,
+            up: &layer.up,
+            down: &layer.down,
+        })
+    }
+
+    /// The input embedding table `[vocab, d]`.
+    pub fn embedding(&self) -> &Matrix {
+        &self.embed
+    }
+
+    /// The final RMSNorm weight.
+    pub fn final_norm(&self) -> &[f32] {
+        &self.norm
+    }
+
+    /// The output table the forward pass multiplies and, when the output vocabulary is
+    /// limited ([`Qwen3::set_output_vocab`]), the token ids of its rows (the other logits are
+    /// `−∞`). Without a limit it is `lm_head`, or the embedding table when tied.
+    pub fn output_head(&self) -> (&Matrix, Option<&[u32]>) {
+        match &self.output {
+            Some((ids, head)) => (head, Some(ids)),
+            None => (self.lm_head.as_ref().unwrap_or(&self.embed), None),
+        }
+    }
+
+    /// RoPE inverse frequencies (`rotary_dim / 2`, with any scaling applied): position `p`
+    /// rotates pair `i` by `p · inv_freq[i]`, computed in `f64`.
+    pub fn inv_freq(&self) -> &[f64] {
+        &self.inv_freq
+    }
+
+    /// Whether a LoRA adapter is applied ([`Qwen3::set_adapter`]).
+    pub fn has_adapter(&self) -> bool {
+        self.layers.iter().any(|l| l.lora.iter().any(Option::is_some))
     }
 
     /// An empty cache for this model.

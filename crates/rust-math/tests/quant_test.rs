@@ -303,3 +303,13 @@ fn selects_rows() {
     assert_eq!(q8.select_rows(&[0, 5]), Err(oob.clone()));
     assert_eq!(q4.select_rows(&[5]), Err(oob));
 }
+
+#[test]
+fn matrix_parts_are_readable() {
+    let v = random(3 * 64, 9, 1.0);
+    let (mut q, mut s) = (Vec::new(), Vec::new());
+    quantize_q8(&v, &mut q, &mut s).unwrap();
+    let m = Q8Matrix::from_parts(q.clone(), s.clone(), 3, 64).unwrap();
+    assert_eq!(m.quants(), q.as_slice());
+    assert_eq!(m.scales(), s.as_slice());
+}

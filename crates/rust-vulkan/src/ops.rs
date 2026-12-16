@@ -8,6 +8,16 @@ const COMMON: &str = include_str!("kernels/common.glsl");
 const GEMM: &str = include_str!("kernels/gemm.comp");
 const GEMM_ANY: &str = include_str!("kernels/gemm_any.comp");
 const OPS: &str = include_str!("kernels/ops.comp");
+const Q8: &str = include_str!("kernels/q8.comp");
+
+/// Values per `Q8_0` block (rust-math's `quant::BLOCK`).
+pub const Q8_BLOCK: usize = rust_math::quant::BLOCK;
+/// Invocations per workgroup of [`Ops::q8_matvec`].
+const Q8_GROUP: usize = 64;
+/// Rows each group of four invocations of [`Ops::q8_matvec`] computes.
+const Q8_ROWS: usize = 4;
+/// Most workgroups of one [`Ops::q8_matvec`] (they stride over the rows).
+const Q8_MAX_GROUPS: usize = 256;
 
 /// Rows and columns of C that one workgroup of the GEMM kernels computes.
 pub const GEMM_TILE: usize = 64;
@@ -232,6 +242,126 @@ impl Tokens {
     }
 }
 
+/// A `Q8_0` matrix on the device for [`Ops::q8_matvec`]: `rows × cols` signed byte quants
+/// and one scale per block of [`Q8_BLOCK`] values of a row, as rust-math's `Q8Matrix`,
+/// reordered for the kernel (see [`Ops::q8_weights`]).
+pub struct Q8Weights {
+    quants: Buffer<u32>,
+    scales: Buffer<f32>,
+    rows: usize,
+    cols: usize,
+}
+
+impl Q8Weights {
+    /// Rows.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Columns.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Device memory of the quants and scales, in bytes (with the padding of the tiled
+    /// order: up to 3 blocks per row and 3 rows).
+    pub fn bytes(&self) -> usize {
+        4 * (self.quants.len() + self.scales.len())
+    }
+}
+
+impl std::fmt::Debug for Q8Weights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Q8Weights[{} × {}]", self.rows, self.cols)
+    }
+}
+
+/// A `Q8_0` vector on the device for [`Ops::q8_matvec`]: `cols` quants and `cols / Q8_BLOCK`
+/// scales, set with [`Q8Vector::upload`] (zero until then).
+pub struct Q8Vector {
+    quants: Buffer<u32>,
+    scales: Buffer<f32>,
+    cols: usize,
+}
+
+impl Q8Vector {
+    /// Length.
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Downloads the vector's quants and scales (e.g. after [`Ops::q8_quantize`]).
+    ///
+    /// # Errors
+    /// [`Error::Vulkan`] if the device was lost.
+    pub fn download(&self) -> Result<(Vec<i8>, Vec<f32>)> {
+        let quants = self.quants.download()?.iter().flat_map(|w| w.to_le_bytes().map(|b| b as i8)).collect();
+        Ok((quants, self.scales.download()?))
+    }
+
+    /// Copies a quantised vector (as rust-math's `quantize_q8` gives it) to the device.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `quants` is not `cols` long, `scales` not `cols / Q8_BLOCK`, or
+    /// a scale is negative or not finite; [`Error::Vulkan`] if the device was lost.
+    pub fn upload(&mut self, quants: &[i8], scales: &[f32]) -> Result<()> {
+        check_q8("q8 vector", quants.len(), scales, 1, self.cols)?;
+        self.quants.copy_from_host(&words(quants))?;
+        self.scales.copy_from_host(scales)
+    }
+}
+
+impl std::fmt::Debug for Q8Vector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Q8Vector[{}]", self.cols)
+    }
+}
+
+/// Checks `Q8_0` parts as `rust_math::quant::Q8Matrix::from_parts` does.
+fn check_q8(what: &str, quants: usize, scales: &[f32], rows: usize, cols: usize) -> Result<()> {
+    let bad = |msg: String| Err(Error::Config(format!("{what}: {msg}")));
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(Q8_BLOCK) {
+        return bad(format!("{rows} × {cols}: rows must be positive and columns a positive multiple of {Q8_BLOCK}"));
+    }
+    let Some(n) = rows.checked_mul(cols) else { return bad("matrix too large".into()) };
+    if quants != n || scales.len() != n / Q8_BLOCK {
+        return bad(format!("{quants} quants and {} scales, expected {n} and {}", scales.len(), n / Q8_BLOCK));
+    }
+    if let Some(s) = scales.iter().find(|s| !(s.is_finite() && **s >= 0.0)) {
+        return bad(format!("invalid scale {s}"));
+    }
+    Ok(())
+}
+
+/// Little-endian `u32` words of `i8` quants (4 per word).
+fn words(q: &[i8]) -> Vec<u32> {
+    q.chunks_exact(4).map(|c| u32::from_le_bytes([c[0] as u8, c[1] as u8, c[2] as u8, c[3] as u8])).collect()
+}
+
+/// The kernel's order of row-major `Q8_0` quants (as `u32` words, 8 per block) and scales:
+/// rows in groups `g` of [`Q8_ROWS`] (row `g · Q8_ROWS + r`), blocks `k = 4i + l`. Half `h`
+/// (16 bytes) of block `k` of that row goes to uvec4 `(((i · Q8_ROWS + r) · 2 + h) · G + g) · 4 + l`,
+/// its scale to `((i · Q8_ROWS + r) · G + g) · 4 + l`, with `G = ⌈rows / Q8_ROWS⌉`; the
+/// padding is zero. So the four lane invocations of consecutive row groups read
+/// consecutive uvec4s.
+fn tile_q8(words: &[u32], scales: &[f32], rows: usize, blocks: usize) -> (Vec<u32>, Vec<f32>) {
+    let (groups, steps) = (rows.div_ceil(Q8_ROWS), blocks.div_ceil(4));
+    let (mut q, mut s) = (vec![0u32; steps * Q8_ROWS * 2 * groups * 4 * 4], vec![0.0f32; steps * Q8_ROWS * groups * 4]);
+    for row in 0..rows {
+        let (g, r) = (row / Q8_ROWS, row % Q8_ROWS);
+        for k in 0..blocks {
+            let (i, l) = (k / 4, k % 4);
+            for h in 0..2 {
+                let dst = ((((i * Q8_ROWS + r) * 2 + h) * groups + g) * 4 + l) * 4;
+                let src = ((row * blocks + k) * 2 + h) * 4;
+                q[dst..dst + 4].copy_from_slice(&words[src..src + 4]);
+            }
+            s[((i * Q8_ROWS + r) * groups + g) * 4 + l] = scales[row * blocks + k];
+        }
+    }
+    (q, s)
+}
+
 /// The compiled kernels of one device. Every operation is recorded into a [`Commands`]
 /// batch and runs on [`Commands::submit`], except [`Ops::sum_squares`], which submits its
 /// own batch.
@@ -269,10 +399,12 @@ pub struct Ops {
     cross_entropy: Kernel,
     adamw: Kernel,
     sum_squares: Kernel,
+    q8_matvec: Kernel,
+    q8_quantize: Kernel,
 }
 
 /// `#version`, then common.glsl, then the kernel.
-fn source(body: &str) -> String {
+pub(crate) fn source(body: &str) -> String {
     format!("#version 450\n{COMMON}\n{body}")
 }
 
@@ -337,6 +469,8 @@ impl Ops {
             cross_entropy: row("CROSS_ENTROPY", "256")?,
             adamw: op("ADAMW")?,
             sum_squares: device.compile(&source(OPS), "ops.comp (SUM_SQUARES)", &[("SUM_SQUARES", "1"), ("ROW_REDUCE", "1")])?,
+            q8_matvec: device.compile(&source(Q8), "q8.comp", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_ROWS", &format!("{Q8_ROWS}u"))])?,
+            q8_quantize: device.compile(&source(Q8), "q8.comp (Q8_QUANTIZE)", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_QUANTIZE", "1")])?,
         })
     }
 
@@ -736,6 +870,76 @@ impl Ops {
         }
         cmd.submit()?;
         Ok(partial.download()?.iter().map(|&v| f64::from(v)).sum())
+    }
+}
+
+impl Ops {
+    /// Copies a row-major `Q8_0` matrix (`rows · cols` quants and `rows · cols / Q8_BLOCK`
+    /// scales, as rust-math's `quantize_q8` and `Q8Matrix` hold them) to the device, in the
+    /// order [`Ops::q8_matvec`] reads (groups of 4 rows, blocks interleaved by `k mod 4`).
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `rows` is 0, `cols` is not a positive multiple of [`Q8_BLOCK`], a
+    /// length is wrong, a scale is negative or not finite, or the matrix needs more than
+    /// 2³² uvec4s; [`Error::Vulkan`] if the device runs out of memory.
+    pub fn q8_weights(&self, quants: &[i8], scales: &[f32], rows: usize, cols: usize) -> Result<Q8Weights> {
+        check_q8("q8 weights", quants.len(), scales, rows, cols)?;
+        let blocks = cols / Q8_BLOCK;
+        // largest uvec4 index the kernel computes, with the padding
+        let uvec4s = blocks.div_ceil(4).checked_mul(Q8_ROWS * 2 * rows.div_ceil(Q8_ROWS) * 4);
+        if uvec4s.is_none_or(|n| u32::try_from(n).is_err()) {
+            return Err(Error::Config(format!("q8 weights: {rows} × {cols} exceeds the kernel's 32-bit indices")));
+        }
+        let (q, s) = tile_q8(&words(quants), scales, rows, blocks);
+        Ok(Q8Weights { quants: self.device.upload(&q)?, scales: self.device.upload(&s)?, rows, cols })
+    }
+
+    /// A zero `Q8_0` vector of `cols` values on the device, for [`Q8Vector::upload`].
+    ///
+    /// # Errors
+    /// [`Error::Config`] unless `cols` is a positive multiple of [`Q8_BLOCK`];
+    /// [`Error::Vulkan`] if the device runs out of memory.
+    pub fn q8_vector(&self, cols: usize) -> Result<Q8Vector> {
+        if cols == 0 || !cols.is_multiple_of(Q8_BLOCK) {
+            return Err(Error::Config(format!("q8 vector: {cols} values are not a positive multiple of {Q8_BLOCK}")));
+        }
+        Ok(Q8Vector { quants: self.device.alloc(cols / 4)?, scales: self.device.alloc(cols / Q8_BLOCK)?, cols })
+    }
+
+    /// Records the quantisation of `x` into `out` as rust-math's `quantize_q8`: per block of
+    /// [`Q8_BLOCK`], `scale = max|v| / 127` and `q = round(v / scale)` (half away from zero,
+    /// clamped to ±127; a zero block gets scale 0). The two divisions are the device's:
+    /// where they are not correctly rounded (Intel, Adreno: a few ulp) a scale can differ
+    /// from the CPU's in the last bits and a value within a few ulp of a rounding boundary
+    /// can get the neighbouring quant. Values must be finite (not checked).
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `x` is not `out.cols()` long or a buffer belongs to another device.
+    pub fn q8_quantize(&self, cmd: &mut Commands, x: &Buffer<f32>, out: &Q8Vector) -> Result<()> {
+        if x.len() != out.cols {
+            return Err(Error::Config(format!("q8_quantize: {} values into a vector of {}", x.len(), out.cols)));
+        }
+        let blocks = out.cols / Q8_BLOCK;
+        let groups = [blocks.div_ceil(Q8_GROUP).min(MAX_GROUPS) as u32, 1, 1];
+        cmd.dispatch(&self.q8_quantize, groups, &[x.arg(), out.quants.arg(), out.scales.arg(), u32_of("q8 blocks", blocks)?.into()])
+    }
+
+    /// Records `out = W · x` for a `Q8_0` matrix and vector: `out[i]` has the bits of
+    /// rust-math's `Q8Matrix::matvec_rows` (and so of its NEON, AVX2 and portable kernels) on
+    /// every device: each block's sum of `i8` products is exact, its term `sum · (s_w · s_x)`
+    /// is added without FMA to lane `k mod 4` in increasing block `k`, and the row is
+    /// `(l0 + l1) + (l2 + l3)`.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `x` is not `w.cols()` long, `out` not `w.rows()`, or a buffer
+    /// belongs to another device.
+    pub fn q8_matvec(&self, cmd: &mut Commands, w: &Q8Weights, x: &Q8Vector, out: &Buffer<f32>) -> Result<()> {
+        if x.cols != w.cols || out.len() != w.rows {
+            return Err(Error::Config(format!("q8_matvec: {} × {} matrix, vector of {}, output of {}", w.rows, w.cols, x.cols, out.len())));
+        }
+        let groups = [w.rows.div_ceil(Q8_GROUP / 4 * Q8_ROWS).min(Q8_MAX_GROUPS) as u32, 1, 1];
+        let args = [w.quants.arg(), w.scales.arg(), x.quants.arg(), x.scales.arg(), out.arg(), u32_of("q8 rows", w.rows)?.into(), u32_of("q8 blocks", w.cols / Q8_BLOCK)?.into()];
+        cmd.dispatch(&self.q8_matvec, groups, &args)
     }
 }
 

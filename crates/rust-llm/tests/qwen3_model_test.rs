@@ -207,3 +207,35 @@ fn matrix_and_dot() {
     let a: Vec<f32> = (0..19).map(|i| i as f32).collect();
     assert_eq!(dot(&a, &a), (0..19).map(|i| (i * i) as f32).sum::<f32>(), "remainder lanes");
 }
+
+#[test]
+fn weights_are_readable_for_other_engines() {
+    let dir = TempDir::new("qwen3-accessors");
+    let mut m = tiny(&dir, Target::Q8);
+    let c = m.config().clone();
+    let a = m.attention_layer(0).unwrap();
+    assert_eq!((a.q.rows(), a.q.cols()), (c.num_heads * c.head_dim, c.hidden_size));
+    assert_eq!((a.down.rows(), a.down.cols()), (c.hidden_size, c.intermediate_size));
+    assert_eq!(a.input_norm.len(), c.hidden_size);
+    let (qn, kn) = a.qk_norm.unwrap();
+    assert_eq!((qn.len(), kn.len()), (c.head_dim, c.head_dim));
+    assert!(m.attention_layer(c.num_layers).is_none());
+    assert_eq!(m.final_norm().len(), c.hidden_size);
+    assert_eq!(m.inv_freq().len(), c.rotary_dim / 2);
+    assert!(!m.has_adapter());
+    // the output table: lm_head or the tied embedding, then the selected rows
+    let (head, ids) = m.output_head();
+    assert_eq!((head.rows(), head.cols(), ids), (c.vocab_size, c.hidden_size, None));
+    m.set_output_vocab(Some(&[5, 2, 9])).unwrap();
+    let (head, ids) = m.output_head();
+    assert_eq!((head.rows(), ids), (3, Some(&[2u32, 5, 9][..])));
+    // an embedding row as the forward pass reads it
+    let e = m.embedding();
+    let mut row = vec![0.0; c.hidden_size];
+    e.row(3, &mut row).unwrap();
+    // (16 columns are not a multiple of 32, so even a q8 file keeps them as f32)
+    let Matrix::F32 { data, cols, .. } = e else { panic!("the tiny embedding stays f32") };
+    assert_eq!(row, data[3 * cols..4 * cols]);
+    assert!(matches!(e.row(c.vocab_size, &mut row), Err(Error::Config(_))));
+    assert!(matches!(e.row(0, &mut row[1..]), Err(Error::Config(_))));
+}

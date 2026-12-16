@@ -151,6 +151,49 @@ cargo run -p rust-vulkan --release --example vk_q8_gemv [-- --gpu-only] [-- --th
 
 Телефонда ядро оқу шегінің ≈ 30%-ына жетеді, CPU 4 ағын одан ≈ 1.5× жылдам. Өлшенгендер: көп жолды топтау (`ROWS` 4: 1-мен салыстырғанда −25%), float көбейту (−8%), tile реті (±5%); пайдасыздары: x-ті int массиві етіп беру (жүктеу саны артып, баяу), x байттарын бір рет ашу (компилятор өзі жасайды), `ROWS` 8 (регистрлер жетпейді), тұрақты/толық grid айырмасы жоқ. Fedora-ның Intel UHD-ында әлі өлшенбеген.
 
+## v0.6.0 — `Ops::q8_matvec`
+
+Q8 GEMV ядросы (бенчмарктағы 64/4ft нұсқасы) енді API-де. Нәтиже rust-math-тың `Q8Matrix::matvec_rows`-імен (оның NEON, AVX2 және portable ядроларымен) әр құрылғыда бит-бітімен бірдей.
+
+```rust
+use rust_math::quant::quantize_q8;
+use rust_vulkan::{Device, Ops};
+let ops = Ops::new(&Device::best()?)?;
+let w = ops.q8_weights(&quants, &scales, rows, cols)?;   // бір рет: GPU ретіне қайта реттеп жүктейді
+let mut x = ops.q8_vector(cols)?;
+let (mut xq, mut xs) = (Vec::new(), Vec::new());
+quantize_q8(&activations, &mut xq, &mut xs)?;
+x.upload(&xq, &xs)?;
+let out = ops.device().alloc::<f32>(rows)?;
+let mut cmd = ops.device().commands()?;
+ops.q8_matvec(&mut cmd, &w, &x, &out)?;                  // басқа ops-пен бір batch-қа
+cmd.submit()?;
+```
+
+- Тексерістер `Q8Matrix::from_parts`-тағыдай: бағандар 32-нің еселігі, ұзындықтар, масштабтар ақырлы және ≥ 0.
+- Бір көбейтіндіге бөлек submit баяу (Fedora-да токенге 75–86 мс, CPU 55 мс): пайда бүкіл токен бір `Commands` batch-ында жүргенде ғана.
+- Тесттер: Adreno 512 мен lavapipe-те 48/48. `vk_q8_gemv`-тің `Ops` бағаны 64/4ft-пен бірдей жылдамдықта.
+
+## v0.7.0 — `GpuDecoder`: Qwen3/Llama генерациясы GPU-да (D1)
+
+rust-llm-дің `Qwen3`-ін (Qwen3 және Llama, `--dtype q8` файлы) GPU-ға жүктеп, бір токенді бүкіл қабаттарымен **бір `Commands` batch-ында** өткізеді. Нәтижесі `Qwen3::forward`-тың логиттерімен бірдей.
+
+```rust
+use rust_llm::{qwen3::Qwen3, rglm::Rglm};
+use rust_vulkan::{Device, GpuDecoder, Ops};
+let model = Qwen3::load(&Rglm::open("models/qwen3-1.7b-q8.rglm")?)?;
+let ops = Ops::new(&Device::best()?)?;
+let mut gpu = GpuDecoder::new(&ops, &model, 2048)?;   // KV cache: 2048 позиция
+let logits = gpu.forward(9707)?;                       // келесі токеннің логиттері
+```
+
+- Бір токеннің жолы: RMSNorm → `Ops::q8_quantize` → `q8_matvec` (q, k, v) → q/k нормалары (Qwen3) → RoPE → KV cache → attention (`kernels/decode.comp`: scores, softmax, мәндер) → o → residual → FFN (gate, up, SwiGLU, down) → … → соңғы норма → шығыс кестесі. Ендіру жолы host-та оқылады.
+- `Ops::q8_quantize`: rust-math-тың `quantize_q8`-і GPU-да. Бөлу амалы құрылғының өзінікі, сондықтан масштаб соңғы биттерде, ал шекарадағы квант ±1-ге ажырауы мүмкін.
+- Дәлдік: көбейтінділер мен attention scores CPU-дың биттерін береді. RMSNorm (CPU-да f64), softmax, SiLU және квантизация құрылғының бөлуі мен `exp`-ін қолданады. Тесттерде логиттер CPU-дан ≈ 3e-7 (ең үлкен логитке қатысты) ауытқиды. Кейде бір активация кванты шекарада көршісіне ауысады (lavapipe-те 40 токеннің біреуінде), сонда сол қадамда айырма 7e-3-ке дейін жетеді.
+- Шектеулер (D1): тек Q8 (Q4 жоқ), LoRA жоқ, Qwen3.5 жоқ, бір уақытта бір токен (prompt та токендеп өтеді), KV cache f32 және алдын ала бөлінеді (`2 · қабат · context · kv_heads · head_dim · 4` байт). CPU үлгісі де жадта тұрады (≈ 2 × файл).
+- Тесттер (`tests/decode_test.rs`): Qwen3 (байланған және бөлек lm_head), Llama (Llama 3 RoPE масштабы), 40 токен, қысқартылған шығыс сөздігі, `truncate`/`clear`, қателер. Adreno 512 мен lavapipe-те өтеді.
+- Бенчмарк: `cargo run -p rust-vulkan --release --example vk_decode_bench -- models/qwen3-1.7b-q8.rglm [--tokens 64] [--threads 4] [--gpu-only]`. GPU мен CPU әр токенде кезектесіп өлшенеді, логит қатесі мен greedy токендердің сәйкестігі де шығады. Fedora-да әлі өлшенбеген.
+
 ## Жылдамдық (Fedora, i3-1115G4, Intel UHD TGL GT2, 2026-12-15)
 
 `cargo run -p rust-vulkan --release --example vk_gemm_bench [-- --gpu-only]`, GFLOP/с:

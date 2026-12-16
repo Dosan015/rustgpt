@@ -7,6 +7,10 @@
 - `examples/kk_eval_test.jsonl`: 141 сұрақ (алғашқы 41-і `kk_eval.jsonl`), тек өлшеу үшін. `examples/kk_eval_dev.jsonl`: 48 сұрақ, оқыту үшін.
 - Qwen3-1.7B Q8 (телефон): test **51/141**; есеп 18/19, тіл 1/14, мәдениет 0/8; қазақша 122/122.
 
+## v0.14.0 — салмақтарды басқа қозғалтқыштарға беру
+
+`Qwen3`-тің салмақтарын тек оқуға арналған API, мысалы rust-vulkan-ның GPU декодері (`GpuDecoder`) үшін: `attention_layer(i)` (`AttentionLayer`: нормалар, q/k нормалары, q/k/v/o, gate/up/down), `embedding()`, `final_norm()`, `output_head()` (шығыс кестесі және қысқартылған сөздіктің id-лері), `inv_freq()`, `has_adapter()`, `Matrix::row` (тексерілетін ендіру жолы). Есептеу өзгерген жоқ.
+
 ## v0.13.2 — `\p{N}` кестесі
 
 `is_number` енді `char::is_numeric` емес, UCD 16.0.0-ден жасалған `NUMBERS` кестесін қолданады. `char::is_numeric` Rust toolchain-нің Unicode нұсқасына тәуелді: Rust 1.100-де Unicode 17, ал онда 16.0.0-де бос тұрған 336 code point сан болып шықты. Енді токенизатор компиляторға тәуелді емес, `numbers.txt`-пен әр code point бойынша дәл сәйкес келеді.

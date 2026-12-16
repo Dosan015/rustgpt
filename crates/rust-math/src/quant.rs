@@ -147,6 +147,16 @@ impl Q8Matrix {
         self.cols
     }
 
+    /// The quants, row-major (`rows · cols`).
+    pub fn quants(&self) -> &[i8] {
+        &self.quants
+    }
+
+    /// The block scales, row-major (`rows · cols / BLOCK`).
+    pub fn scales(&self) -> &[f32] {
+        &self.scales
+    }
+
     fn row_quants(&self, r: usize) -> &[i8] {
         &self.quants[r * self.cols..(r + 1) * self.cols]
     }
