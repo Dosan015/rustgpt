@@ -310,6 +310,11 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-vulkan` v0.5.1 (2026-12-15): Adreno 512 rounds GLSL `fma` twice (`a·b` then `+ c`; `examples/vk_float_probe`), so its GEMM equals
   the `a * b + acc` loop, not `mul_add`. `Device::fused_fma()` measures it once (cached); GEMM tests pick the matching reference. Phone:
   Adreno 45/45, lavapipe 45/45, clippy/doc clean. **Open:** run the tests, clippy and doc on Fedora (ANV should report `fused_fma` true).
+- `rust-vulkan` v0.5.2 (2026-12-16): `examples/vk_q8_gemv` (Q8_0 GEMV, Qwen3-1.7B shapes, vs `Q8Matrix::matvec_rows` 1/T threads; GPU bits equal
+  the CPU's, checked every run: per-lane ordered chains, no FMA; float block sums are exact too). Adreno 512: best 3.5–3.7 GB/s vs streaming
+  read 10.4–12.5; one 1.7B token's products GPU 450 ms vs CPU 4 threads 294–296 ms: no gain on the phone. Time GPU kernels in batches (Adreno
+  clocks up only under sustained work; it throttles 647 → 266 MHz, so compare variants within one run). Time CPU products in back-to-back
+  batches too: a lone product after a pause > `pool::SPIN` starts without the sleeping workers (the first version measured 4 threads as ≈ 1). **Open:** measure on Fedora's Intel UHD.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
