@@ -69,6 +69,7 @@ mod device;
 mod driver;
 mod error;
 mod kernel;
+pub mod llm;
 mod model;
 mod ops;
 mod spirv;

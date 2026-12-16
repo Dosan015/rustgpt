@@ -174,6 +174,24 @@ cmd.submit()?;
 - Бір көбейтіндіге бөлек submit баяу (Fedora-да токенге 75–86 мс, CPU 55 мс): пайда бүкіл токен бір `Commands` batch-ында жүргенде ғана.
 - Тесттер: Adreno 512 мен lavapipe-те 48/48. `vk_q8_gemv`-тің `Ops` бағаны 64/4ft-пен бірдей жылдамдықта.
 
+## v0.8.0 — `rustllm-vk`: generate мен chat GPU-да (D2)
+
+`rustllm generate | chat`-тің GPU нұсқасы. Флагтары мен модель файлдары `rustllm`-дікімен бірдей, тек модельдің forward-ы GPU-да жүреді (`GpuDecoder`). Токенизатор, іріктеу (sampling), айыппұлдар, чат шаблоны мен кэшті қайта пайдалану rust-llm-дің өз кодында қалады.
+
+```sh
+cargo run -p rust-vulkan --release --bin rustllm-vk -- devices
+cargo run -p rust-vulkan --release --bin rustllm-vk -- generate --model models/qwen3-1.7b-q8.rglm --prompt "Қазақстанның астанасы" --tokens 64
+cargo run -p rust-vulkan --release --bin rustllm-vk -- chat --model models/qwen3-1.7b-q8.rglm --temperature 0.7 [--device N] [--vocab V.json]
+```
+
+- `rust_vulkan::llm`: `parse` (`--device N`, `devices`, қалғаны `rust_llm::cli::parse`; `--adapter` мен басқа командалар қабылданбайды), `Gpu` (`rust_llm::session::Backend`), `run`. `GpuDecoder` енді `rust_llm::session::Engine`-ді де жүзеге асырады: бірнеше токенді бірінен соң бірін өткізеді.
+- Модель: Qwen3 немесе Llama, қабат матрицалары мен шығыс кестесі Q8 (`rustllm convert --dtype q8`). Q4, аралас файлдар, Qwen3.5 және LoRA тек `rustllm`-де. Жад: модель екі рет жүктеледі (≈ 2 × файл).
+- Prompt токен-токендеп өтеді: GPU `rustllm`-дің генерация жолымен (Q8 активациялары) логиттер деңгейінде ≈ 2e-7 дәлдікпен сәйкес. `rustllm` prompt-ты бір batch-пен f32 GEMM арқылы өткізеді, бұл логиттерді ≈ 2e-2-ге жылжытады (шағын модельде өлшенді). Сондықтан жауаптар `rustllm`-нікінен тең дерлік токендерде ажырауы мүмкін, екеуі де модельдің дұрыс шығысы.
+- Тесттер (`tests/llm_test.rs`): парсинг; `generate` (greedy және seed-пен іріктеу) мен екі айналымды `chat` (кэшті қайта пайдалану, `/clear`) GPU-да және бір-бірлеп жүретін CPU backend-інде бірдей мәтін береді; engine-нің бірнеше токені, `truncate`, қателер (сыймайтын токендер, кестеден тыс токен, ұзын контекст, bf16 модель). Adreno 512 мен lavapipe-те 3/3.
+- **Үлкен матрицалар бөлінеді:** бір storage buffer `maxStorageBufferRange`-тен (lavapipe мен Adreno-да 128 MiB) аспауы керек, ал Qwen3-1.7B-нің шығыс кестесі (151 936 × 2048 Q8) 311 MB. `Q8Weights` енді жолдар бөлігінен тұрады (әрқайсысы өз буферінде, tile ретімен), `q8_matvec` әр бөлікке бір dispatch жібереді (`row0` ығысуымен). Нәтиже бит-бітімен бірдей (`q8_weights_split_into_parts_give_the_same_bits`; `Ops::q8_weights_with_limit`, `Q8Weights::parts`).
+- Телефонда: `RUST_VULKAN_LIBRARY=/system/lib64/libvulkan.so` болмаса Termux loader-і тек lavapipe-ті көреді (CPU-дағы Vulkan, жылдамдыққа мағынасы жоқ). Adreno-ның Vulkan жады 1859 MB, ал 1.7B Q8-тің GPU көшірмесі ≈ 1.95 GB (+ CPU көшірмесі): `--vocab`-пен (шығыс кестесі кішірейеді) де шекарада.
+- Ашық: нақты модельде (1.7B Q8) жылдамдық Fedora-да өлшенбеген.
+
 ## v0.7.0 — `GpuDecoder`: Qwen3/Llama генерациясы GPU-да (D1)
 
 rust-llm-дің `Qwen3`-ін (Qwen3 және Llama, `--dtype q8` файлы) GPU-ға жүктеп, бір токенді бүкіл қабаттарымен **бір `Commands` batch-ында** өткізеді. Нәтижесі `Qwen3::forward`-тың логиттерімен бірдей.

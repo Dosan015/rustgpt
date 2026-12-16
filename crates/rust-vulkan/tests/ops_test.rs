@@ -614,6 +614,30 @@ fn q8_matvec_gives_the_bits_of_rust_math() {
 }
 
 #[test]
+fn q8_weights_split_into_parts_give_the_same_bits() {
+    let Some(ops) = ops() else { return };
+    // 288 columns: 9 blocks, 3 steps of 4 → 1536 bytes per group of 4 rows
+    let (rows, cols) = (1000, 288);
+    let (q, s, m) = q8_matrix(rows, cols, 11);
+    let (xq, xs) = q8_vector(cols, 4);
+    let mut x = ops.q8_vector(cols).unwrap();
+    x.upload(&xq, &xs).unwrap();
+    let mut want = vec![0.0; rows];
+    m.matvec_rows(0, &xq, &xs, &mut want).unwrap();
+    // 1 part; 20 rows per part (50 parts); 4 rows per part, the last part 4 rows; just below 8 rows
+    for (limit, parts) in [(u64::MAX, 1), (1536 * 5, 50), (1536, 250), (1536 * 2 - 1, 250)] {
+        let w = ops.q8_weights_with_limit(&q, &s, rows, cols, limit).unwrap();
+        assert_eq!((w.parts(), w.rows()), (parts, rows), "limit {limit}");
+        let out = up(&ops, &vec![7.0; rows]);
+        run(&ops, |cmd| ops.q8_matvec(cmd, &w, &x, &out));
+        assert_bits(&out.download().unwrap(), &want, &format!("limit {limit}"));
+    }
+    // a part of 4 rows that would not fit
+    let r = ops.q8_weights_with_limit(&q, &s, rows, cols, 1535);
+    assert!(matches!(r, Err(Error::Config(ref m)) if m.contains("do not fit")), "{r:?}");
+}
+
+#[test]
 fn q8_products_chain_in_one_batch() {
     let Some(ops) = ops() else { return };
     let (q1, s1, m1) = q8_matrix(96, 64, 1);

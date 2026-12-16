@@ -1,0 +1,156 @@
+//! `rustllm-vk` (stage D2): argument parsing, and `generate`/`chat` on the GPU backend against
+//! the same commands on the CPU, on rust-llm's tiny random Q8 model and test tokenizer
+//! (shared with rust-llm's tests through `#[path]`). Skips the device tests without Vulkan or
+//! shaderc unless `RUST_VULKAN_REQUIRED=1`.
+//!
+//! The GPU runs a prompt token by token, as the CPU runs generated tokens: Q8 products on
+//! quantised activations. The CPU's batched prompt (`Qwen3::forward` on several tokens) uses
+//! f32 GEMMs on dequantised weights instead, which moves the logits by ≈ 2e-2 of the largest
+//! (measured on this model), so the commands are compared with a CPU backend that also feeds
+//! one token at a time ([`OneByOne`]).
+
+#[path = "../../rust-llm/tests/common/mod.rs"]
+mod common;
+
+use common::{random_qwen3, TempDir};
+use rust_llm::cli::{chat_with, run_with, ChatArgs, Command};
+use rust_llm::convert::Target;
+use rust_llm::qwen3::Qwen3;
+use rust_llm::rglm::Rglm;
+use rust_llm::session::{Backend, CpuEngine, Engine};
+use rust_vulkan::llm::{self, Gpu, Invocation};
+use rust_vulkan::Error;
+
+fn gpu() -> Option<Gpu> {
+    let required = std::env::var("RUST_VULKAN_REQUIRED").as_deref() == Ok("1");
+    match Gpu::new(None) {
+        Ok(g) => Some(g),
+        Err(Error::Unavailable(msg)) if !required => {
+            eprintln!("skipped: {msg}");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// The CPU engine, fed one token at a time.
+struct OneByOne;
+
+struct Sequential<'a>(CpuEngine<'a>);
+
+impl Engine for Sequential<'_> {
+    fn forward(&mut self, tokens: &[u32]) -> rust_llm::Result<Vec<f32>> {
+        let mut logits = Vec::new();
+        for &t in tokens {
+            logits = self.0.forward(&[t])?;
+        }
+        Ok(logits)
+    }
+
+    fn truncate(&mut self, len: usize) -> usize {
+        self.0.truncate(len)
+    }
+}
+
+impl Backend for OneByOne {
+    fn engine<'a>(&'a self, model: &'a Qwen3, _context: usize) -> rust_llm::Result<Box<dyn Engine + 'a>> {
+        Ok(Box::new(Sequential(CpuEngine::new(model))))
+    }
+
+    fn describe(&self) -> String {
+        "CPU, one token at a time".into()
+    }
+}
+
+fn args(s: &str) -> Vec<String> {
+    s.split_whitespace().map(String::from).collect()
+}
+
+fn config_error(s: &str) -> String {
+    match llm::parse(&args(s)) {
+        Err(Error::Llm(rust_llm::Error::Config(m))) => m,
+        other => panic!("{s}: expected a config error, got {other:?}"),
+    }
+}
+
+#[test]
+fn parses_the_command_line() {
+    let inv = llm::parse(&args("generate --model m.rglm --prompt hi --device 1 --tokens 5")).unwrap();
+    assert_eq!(inv.device, Some(1));
+    assert!(!inv.list_devices);
+    assert_eq!(inv.command, rust_llm::cli::parse(&args("generate --model m.rglm --prompt hi --tokens 5")).unwrap());
+    let inv = llm::parse(&args("chat --model m --vocab v.json")).unwrap();
+    assert!(matches!(inv, Invocation { command: Command::Chat(_), device: None, list_devices: false }));
+    assert!(llm::parse(&args("devices")).unwrap().list_devices);
+    assert_eq!(llm::parse(&args("help")).unwrap().command, Command::Help);
+    assert_eq!(llm::parse(&[]).unwrap().command, Command::Help);
+    assert!(config_error("devices --device 0").contains("no options"));
+    assert!(config_error("chat --model m --device").contains("needs a value"));
+    assert!(config_error("chat --model m --device x").contains("device number"));
+    assert!(config_error("chat --model m --device 0 --device 1").contains("twice"));
+    assert!(config_error("help --device 0").contains("needs a command"));
+    assert!(config_error("perplexity --model m --file f").contains("only generates and chats"));
+    assert!(config_error("generate --model m --prompt p --adapter a").contains("adapter"));
+    assert!(config_error("chat --model m --adapter a").contains("adapter"));
+    assert!(config_error("chat --model m --fast").contains("unknown flag"));
+    let mut out = Vec::new();
+    llm::run(llm::parse(&args("help")).unwrap(), &mut out).unwrap();
+    assert!(String::from_utf8(out).unwrap().starts_with("rustllm-vk"));
+}
+
+#[test]
+fn generate_and_chat_match_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let dir = TempDir::new("vk-llm");
+    for tied in [true, false] {
+        let m = random_qwen3(&dir, if tied { "tied.rglm" } else { "untied.rglm" }, Target::Q8, tied);
+        // the logits agree to rounding (≈ 2e-7 here), so greedy and seeded sampling pick the
+        // same tokens (no near ties in these runs)
+        for extra in ["", "--temperature 1 --seed 3"] {
+            let cmd = format!("generate --model {} --prompt hello --tokens 12 {extra}", m.display());
+            let (mut on_gpu, mut on_cpu) = (Vec::new(), Vec::new());
+            run_with(rust_llm::cli::parse(&args(&cmd)).unwrap(), &mut on_gpu, &gpu).unwrap();
+            run_with(rust_llm::cli::parse(&args(&cmd)).unwrap(), &mut on_cpu, &OneByOne).unwrap();
+            assert_eq!(String::from_utf8(on_gpu).unwrap(), String::from_utf8(on_cpu).unwrap(), "tied {tied} {extra}");
+        }
+        // a chat of two turns (the second reuses the cache) and /clear, sampled with a seed
+        let a = ChatArgs { tokens: 6, context: 120, ..ChatArgs::new(&m) };
+        let input = b"hello\nhi there\n/clear\nhello\n";
+        let (mut on_gpu, mut on_cpu) = (Vec::new(), Vec::new());
+        chat_with(&a, &mut &input[..], &mut on_gpu, &gpu).unwrap();
+        chat_with(&a, &mut &input[..], &mut on_cpu, &OneByOne).unwrap();
+        assert_eq!(String::from_utf8(on_gpu).unwrap(), String::from_utf8(on_cpu).unwrap(), "tied {tied}");
+    }
+}
+
+#[test]
+fn the_gpu_engine_follows_the_cpu_engine() {
+    let Some(gpu) = gpu() else { return };
+    let dir = TempDir::new("vk-engine");
+    let m = random_qwen3(&dir, "m.rglm", Target::Q8, false);
+    let model = Qwen3::load(&Rglm::open(&m).unwrap()).unwrap();
+    let mut engine = gpu.engine(&model, 16).unwrap();
+    let mut cpu = OneByOne.engine(&model, 16).unwrap();
+    let close = |g: &[f32], c: &[f32]| {
+        let scale = c.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let err = g.iter().zip(c).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(err <= 1e-5 * scale, "{err} vs {scale}");
+    };
+    // several tokens at once give the logits of the last
+    close(&engine.forward(&[1, 2, 3, 4, 5]).unwrap(), &cpu.forward(&[1, 2, 3, 4, 5]).unwrap());
+    assert_eq!((engine.truncate(9), cpu.truncate(9)), (5, 5));
+    assert_eq!((engine.truncate(2), cpu.truncate(2)), (2, 2));
+    close(&engine.forward(&[7]).unwrap(), &cpu.forward(&[7]).unwrap());
+    // errors: nothing to run, more than fits (the cache is unchanged), a token outside the table
+    let config = |r: rust_llm::Result<Vec<f32>>| matches!(r, Err(rust_llm::Error::Config(_)));
+    assert!(config(engine.forward(&[])));
+    assert!(config(engine.forward(&[1; 14])));
+    assert_eq!(engine.truncate(100), 3);
+    assert!(config(engine.forward(&[264])));
+    assert!(config(gpu.engine(&model, 257).map(|_| Vec::new())), "longer than max_position_embeddings");
+    // a model the decoder cannot run is reported by the commands
+    let bf16 = random_qwen3(&dir, "bf16.rglm", Target::BF16, false);
+    let cmd = format!("generate --model {} --prompt hello --tokens 2", bf16.display());
+    let r = run_with(rust_llm::cli::parse(&args(&cmd)).unwrap(), &mut Vec::new(), &gpu);
+    assert!(matches!(&r, Err(rust_llm::Error::Config(m)) if m.contains("Q8")), "{r:?}");
+}

@@ -7,6 +7,10 @@
 - `examples/kk_eval_test.jsonl`: 141 сұрақ (алғашқы 41-і `kk_eval.jsonl`), тек өлшеу үшін. `examples/kk_eval_dev.jsonl`: 48 сұрақ, оқыту үшін.
 - Qwen3-1.7B Q8 (телефон): test **51/141**; есеп 18/19, тіл 1/14, мәдениет 0/8; қазақша 122/122.
 
+## v0.15.0 — `Engine` және `Backend`
+
+`session::Engine` (`forward(tokens)`, `truncate(len)`) модельді KV cache-імен бірге жүргізеді. `CpuEngine` — `Qwen3::forward` пен `KvCache`. `session::Backend` `generate` пен `chat` үшін engine жасайды, мысалы rust-vulkan-ның `rustllm-vk`-сы GPU декодерін береді. `Cpu` — әдепкі backend. Жаңа функциялар: `ChatSession::with_engine`, `cli::run_with`, `cli::chat_with`. `rustllm`-нің шығысы өзгерген жоқ: күй жолындағы «N threads» енді `Backend::describe`-тен алынады.
+
 ## v0.14.0 — салмақтарды басқа қозғалтқыштарға беру
 
 `Qwen3`-тің салмақтарын тек оқуға арналған API, мысалы rust-vulkan-ның GPU декодері (`GpuDecoder`) үшін: `attention_layer(i)` (`AttentionLayer`: нормалар, q/k нормалары, q/k/v/o, gate/up/down), `embedding()`, `final_norm()`, `output_head()` (шығыс кестесі және қысқартылған сөздіктің id-лері), `inv_freq()`, `has_adapter()`, `Matrix::row` (тексерілетін ендіру жолы). Есептеу өзгерген жоқ.

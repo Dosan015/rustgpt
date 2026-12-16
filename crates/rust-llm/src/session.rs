@@ -1,5 +1,6 @@
 //! A conversation with a model: the message history, the KV cache that is reused between
-//! turns, and the generation loop.
+//! turns, and the generation loop. [`Engine`] and [`Backend`] let another crate (rust-vulkan's
+//! GPU decoder) run the model for `generate` and `chat`; [`Cpu`] is this crate's own.
 
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,70 @@ use crate::qwen3::{KvCache, Qwen3};
 use crate::tokenizer::chat::{ChatTemplate, Message, Role};
 use crate::tokenizer::Tokenizer;
 use crate::{Error, Result};
+
+/// Runs a model token by token over its own KV cache: the CPU's [`KvCache`] ([`CpuEngine`]) or
+/// another device's.
+pub trait Engine {
+    /// Runs `tokens` (at least one) after the cached ones and returns the logits of the last
+    /// (`vocab_size` values; `−∞` outside a limited output vocabulary).
+    ///
+    /// # Errors
+    /// Errors of the model: a token outside the embedding table, a full cache, a device failure.
+    fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>>;
+
+    /// Keeps at most the first `len` cached tokens and returns how many it kept (fewer if the
+    /// cache cannot go back exactly there, as [`KvCache::truncate`]).
+    fn truncate(&mut self, len: usize) -> usize;
+}
+
+/// The CPU engine: [`Qwen3::forward`] on a [`KvCache`].
+pub struct CpuEngine<'m> {
+    model: &'m Qwen3,
+    cache: KvCache,
+}
+
+impl<'m> CpuEngine<'m> {
+    /// An engine with an empty cache.
+    pub fn new(model: &'m Qwen3) -> Self {
+        Self { model, cache: model.new_cache() }
+    }
+}
+
+impl Engine for CpuEngine<'_> {
+    fn forward(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.model.forward(tokens, &mut self.cache)
+    }
+
+    fn truncate(&mut self, len: usize) -> usize {
+        self.cache.truncate(len)
+    }
+}
+
+/// Makes [`Engine`]s for the commands that generate (`rustllm generate | chat`).
+pub trait Backend {
+    /// An engine for `model` with room for `context` tokens.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if the backend cannot run this model or context.
+    fn engine<'a>(&'a self, model: &'a Qwen3, context: usize) -> Result<Box<dyn Engine + 'a>>;
+
+    /// Names the backend for the status line, e.g. `2 threads`.
+    fn describe(&self) -> String;
+}
+
+/// The CPU backend ([`CpuEngine`]; `context` only bounds what callers feed).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Cpu;
+
+impl Backend for Cpu {
+    fn engine<'a>(&'a self, model: &'a Qwen3, _context: usize) -> Result<Box<dyn Engine + 'a>> {
+        Ok(Box::new(CpuEngine::new(model)))
+    }
+
+    fn describe(&self) -> String {
+        format!("{} threads", rust_math::parallel::effective_threads())
+    }
+}
 
 /// How a [`ChatSession`] generates.
 #[derive(Debug, Clone, PartialEq)]
@@ -80,14 +145,14 @@ pub struct ChatSession<'a> {
     tok: &'a Tokenizer,
     options: ChatOptions,
     messages: Vec<Message>,
-    cache: KvCache,
-    /// The tokens in `cache`.
+    engine: Box<dyn Engine + 'a>,
+    /// The tokens in `engine`'s cache.
     cached: Vec<u32>,
     rng: Rng,
 }
 
 impl<'a> ChatSession<'a> {
-    /// Starts a conversation.
+    /// Starts a conversation on the CPU ([`CpuEngine`]).
     ///
     /// # Errors
     /// [`Error::Config`] if the tokenizer has more tokens than the model, or the options
@@ -95,6 +160,15 @@ impl<'a> ChatSession<'a> {
     /// penalty that is not finite, `max_reply = 0`,
     /// `context ≤ max_reply`, or a context longer than the model supports.
     pub fn new(model: &'a Qwen3, tok: &'a Tokenizer, options: ChatOptions) -> Result<Self> {
+        Self::with_engine(model, tok, options, Box::new(CpuEngine::new(model)))
+    }
+
+    /// Starts a conversation that runs `model` on `engine`, whose cache must be empty and hold
+    /// `options.context` tokens.
+    ///
+    /// # Errors
+    /// As [`ChatSession::new`].
+    pub fn with_engine(model: &'a Qwen3, tok: &'a Tokenizer, options: ChatOptions, engine: Box<dyn Engine + 'a>) -> Result<Self> {
         let c = model.config();
         if tok.len() > c.vocab_size {
             return Err(Error::Config(format!("the tokenizer has {} tokens but the model only {} embeddings", tok.len(), c.vocab_size)));
@@ -116,7 +190,7 @@ impl<'a> ChatSession<'a> {
             return Err(Error::Config(format!("the model supports a context of at most {} tokens", c.max_position_embeddings)));
         }
         let rng = Rng::new(options.seed);
-        let mut session = Self { model, tok, options, messages: Vec::new(), cache: model.new_cache(), cached: Vec::new(), rng };
+        let mut session = Self { model, tok, options, messages: Vec::new(), engine, cached: Vec::new(), rng };
         session.clear();
         Ok(session)
     }
@@ -160,7 +234,7 @@ impl<'a> ChatSession<'a> {
         // At least the last token is processed again: its logits are needed.
         let common = ids.iter().zip(&self.cached).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
         // A model with DeltaNet layers may go back further (to a saved state).
-        let common = self.cache.truncate(common);
+        let common = self.engine.truncate(common);
         self.cached.truncate(common);
         let start = Instant::now();
         // Such a model saves its state after each call with several tokens: the history
@@ -226,7 +300,7 @@ impl<'a> ChatSession<'a> {
 
     /// Runs `tokens` through the model, keeping `cached` in step with the cache.
     fn feed(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        let logits = self.model.forward(tokens, &mut self.cache)?;
+        let logits = self.engine.forward(tokens)?;
         self.cached.extend_from_slice(tokens);
         Ok(logits)
     }

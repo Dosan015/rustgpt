@@ -26,6 +26,8 @@ pub enum Error {
     Config(String),
     /// An error from `rust-gpt` (data, tokenizer, checkpoint files, I/O).
     Gpt(rust_gpt::Error),
+    /// An error from `rust-llm` (model files, tokenizer, options of `rustllm-vk`).
+    Llm(rust_llm::Error),
 }
 
 /// `Result<T, rust_vulkan::Error>`.
@@ -39,6 +41,7 @@ impl fmt::Display for Error {
             Self::Compile { log } => write!(f, "kernel compilation failed:\n{log}"),
             Self::Config(msg) => write!(f, "invalid argument: {msg}"),
             Self::Gpt(e) => write!(f, "{e}"),
+            Self::Llm(e) => write!(f, "{e}"),
         }
     }
 }
@@ -48,6 +51,12 @@ impl std::error::Error for Error {}
 impl From<rust_gpt::Error> for Error {
     fn from(e: rust_gpt::Error) -> Self {
         Self::Gpt(e)
+    }
+}
+
+impl From<rust_llm::Error> for Error {
+    fn from(e: rust_llm::Error) -> Self {
+        Self::Llm(e)
     }
 }
 

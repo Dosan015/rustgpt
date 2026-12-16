@@ -290,6 +290,63 @@ fn generate_end_to_end() {
     assert!(matches!(&r, Err(Error::Config(e)) if e.contains("embeddings")), "{r:?}");
 }
 
+/// A backend that counts the tokens its engines run and records the contexts asked for.
+#[derive(Default)]
+struct Counting {
+    tokens: std::cell::Cell<usize>,
+    contexts: std::cell::RefCell<Vec<usize>>,
+}
+
+struct Counted<'a> {
+    inner: rust_llm::session::CpuEngine<'a>,
+    tokens: &'a std::cell::Cell<usize>,
+}
+
+impl rust_llm::session::Engine for Counted<'_> {
+    fn forward(&mut self, tokens: &[u32]) -> rust_llm::Result<Vec<f32>> {
+        self.tokens.set(self.tokens.get() + tokens.len());
+        self.inner.forward(tokens)
+    }
+
+    fn truncate(&mut self, len: usize) -> usize {
+        self.inner.truncate(len)
+    }
+}
+
+impl rust_llm::session::Backend for Counting {
+    fn engine<'a>(&'a self, model: &'a rust_llm::qwen3::Qwen3, context: usize) -> rust_llm::Result<Box<dyn rust_llm::session::Engine + 'a>> {
+        self.contexts.borrow_mut().push(context);
+        Ok(Box::new(Counted { inner: rust_llm::session::CpuEngine::new(model), tokens: &self.tokens }))
+    }
+
+    fn describe(&self) -> String {
+        "counting".into()
+    }
+}
+
+#[test]
+fn generate_and_chat_run_on_the_given_backend() {
+    use rust_llm::cli::{chat, chat_with, run_with, ChatArgs};
+    let dir = TempDir::new("cli-backend");
+    let m = tiny_model(&dir, &common::Spec::new().json());
+    // "hello" is two tokens (hell + o); the last of 8 produced tokens is not fed back
+    let cmd = format!("generate --model {} --prompt hello --tokens 8", m.display());
+    let backend = Counting::default();
+    let mut out = Vec::new();
+    run_with(parse(&args(&cmd)).unwrap(), &mut out, &backend).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), generate(&cmd).unwrap(), "the same text as on the CPU");
+    assert_eq!((backend.tokens.get(), backend.contexts.borrow().clone()), (2 + 7, vec![2 + 8]));
+    // chat: the session runs on the backend's engine, with --context
+    let a = ChatArgs { tokens: 4, context: 60, ..ChatArgs::new(&m) };
+    let backend = Counting::default();
+    let (mut on_backend, mut on_cpu) = (Vec::new(), Vec::new());
+    chat_with(&a, &mut &b"hi\nhello\n"[..], &mut on_backend, &backend).unwrap();
+    chat(&a, &mut &b"hi\nhello\n"[..], &mut on_cpu).unwrap();
+    assert_eq!(on_backend, on_cpu);
+    assert!(backend.tokens.get() > 8, "{}", backend.tokens.get());
+    assert_eq!(*backend.contexts.borrow(), vec![60]);
+}
+
 #[test]
 fn perplexity_command() {
     let Command::Perplexity { context, max_tokens, threads, .. } = parse(&args("perplexity --model m --file f")).unwrap() else { panic!() };

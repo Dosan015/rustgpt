@@ -332,6 +332,14 @@ v0.1.0 deliberately had no arithmetic.
   RMSNorm is f64 on the CPU, f32 on the GPU); Adreno and lavapipe pass. `examples/vk_decode_bench` (GPU vs CPU tokens/s, interleaved). The CPU model
   stays loaded next to the device copy (≈ 2 × the file): 1.7B Q8 was not run on the phone (2.7 GB free). **Open:** Fedora run of `vk_decode_bench`;
   next steps (user's decision): a CLI (`--gpu`), Q4, fewer dispatches/barriers, reusing the command buffer, GEMM prefill.
+- `rust-vulkan` v0.8.0 (D2, 2026-12-16, user: "D2 CLI-ды баста") / `rust-llm` v0.15.0: `rustllm-vk generate | chat [--device N] | devices` (`src/llm.rs`,
+  `src/bin/rustllm-vk.rs`; rustllm's flags, `--adapter` refused). rust-llm `session::{Engine, CpuEngine, Backend, Cpu}`, `ChatSession::with_engine`,
+  `cli::{run_with, chat_with}`; `rustllm` output unchanged. `impl Engine for GpuDecoder` (tokens one by one; device errors → `rust_llm::Error::Io`,
+  argument errors → `Config`), `Error::Llm`. The CPU's batched prompt (f32 GEMM on dequantised weights) differs from its own token-by-token Q8 path
+  by ≈ 2e-2 of the logits; the GPU equals the token-by-token path (≈ 2e-7), so `tests/llm_test.rs` compares against a one-by-one CPU backend.
+  Adreno and lavapipe 3/3. `Q8Weights` is split into row parts of ≤ `max_buffer_bytes` (128 MiB on lavapipe/Adreno; the 1.7B head is 311 MB),
+  `q8_matvec` dispatches each with a `row0` offset, same bits (`Ops::q8_weights_with_limit`). **Open:** Fedora run with 1.7B Q8 (on the phone the
+  Adreno heap is 1859 MB, the GPU copy ≈ 1.95 GB; without `RUST_VULKAN_LIBRARY` the device is lavapipe).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -353,6 +361,7 @@ RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda  # GPU machine; elsewhere the GPU t
 RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan   # Fedora iGPU; add VK_LOADER_DRIVERS_SELECT='*lvp*' for Mesa's CPU device
 cargo run -p rust-vulkan --release --example vk_info      # also: vk_gemm_bench [-- --gpu-only] [M K N ...], vk_train_bench [-- --gpu-only]
 cargo run -p rust-vulkan --release --bin rustgpt-vk -- help   # iGPU training (Llama, AdamW), same files as rustgpt
+cargo run -p rust-vulkan --release --bin rustllm-vk -- help   # rustllm generate/chat on a Vulkan GPU (Qwen3/Llama Q8)
 cargo run -p rust-cuda --release --example gpu_info
 cargo run -p rust-cuda --release --bin rustgpt-gpu -- help   # GPU training (Llama), same files as rustgpt
 cargo run -p rust-cuda --release --example parallel_bench -- 2 16 1   # GPUs, batch, micro-batches per GPU

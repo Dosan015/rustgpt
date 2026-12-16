@@ -1,0 +1,159 @@
+//! The `rustllm-vk` command line (stage D2): `rustllm generate` and `rustllm chat` with the
+//! model on a Vulkan GPU ([`GpuDecoder`]). Options and model files are those of `rustllm`
+//! (`rust_llm::cli`); tokenization, sampling and the chat loop are rust-llm's own, only the
+//! model's forward pass runs on the device ([`Gpu`] is a `rust_llm::session::Backend`).
+
+use std::io::Write;
+
+use rust_llm::cli::Command;
+use rust_llm::qwen3::Qwen3;
+use rust_llm::session::{Backend, Engine};
+
+use crate::decode::to_llm;
+use crate::{Device, Error, GpuDecoder, Ops, Result};
+
+/// Help text (the options are `rustllm`'s: `rustllm help`).
+pub const USAGE: &str = "\
+rustllm-vk — runs Qwen3 and Llama models on a Vulkan GPU (integrated GPUs too)
+
+USAGE:
+  rustllm-vk generate --model FILE.rglm --prompt TEXT [options]   options as `rustllm generate`
+  rustllm-vk chat --model FILE.rglm [options]                     options as `rustllm chat`
+  rustllm-vk devices                                              list the Vulkan devices
+  rustllm-vk help
+
+--device N picks the device by its number in `rustllm-vk devices` (default: the best one, a
+discrete GPU before an integrated one before a CPU implementation). The model must be a
+Qwen3 or Llama model whose layer matrices and output head are Q8 (`rustllm convert --dtype
+q8`); Qwen3.5, Q4 and mixed files and LoRA adapters (--adapter) run only with `rustllm`.
+--vocab works. The model is loaded twice: once in memory as by `rustllm`, once on the
+device, so it needs about twice the file's size.
+
+The prompt goes through token by token, with the Q8 products `rustllm` uses for generated
+tokens; the logits equal that path's up to rounding (≈ 3e-7 of the largest; an activation
+that rounds to the neighbouring quant moves a step by up to ≈ 1e-2). `rustllm` runs a
+prompt in one batch of f32 products instead, which moves its logits by ≈ 1e-2, so
+replies can differ from `rustllm`'s after a near tie: both are the model's.";
+
+/// A parsed `rustllm-vk` command line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invocation {
+    /// `Command::Generate`, `Command::Chat` or `Command::Help`.
+    pub command: Command,
+    /// The device number (`None`: [`Device::best`]).
+    pub device: Option<usize>,
+    /// `rustllm-vk devices`: list the devices instead.
+    pub list_devices: bool,
+}
+
+/// Parses arguments (without the program name): `--device N` anywhere, the `devices`
+/// command, the rest as `rust_llm::cli::parse`.
+///
+/// # Errors
+/// [`Error::Llm`] (`rust_llm::Error::Config`) for anything `rust_llm::cli::parse` rejects, a
+/// bad or repeated `--device`, a command other than `generate`, `chat`, `devices` and
+/// `help`, or an `--adapter`.
+pub fn parse(args: &[String]) -> Result<Invocation> {
+    let config = |msg: String| Error::Llm(rust_llm::Error::Config(msg));
+    if args.first().map(String::as_str) == Some("devices") {
+        if args.len() > 1 {
+            return Err(config("devices takes no options".into()));
+        }
+        return Ok(Invocation { command: Command::Help, device: None, list_devices: true });
+    }
+    let mut device = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--device" {
+            let v = it.next().ok_or_else(|| config("--device needs a value".into()))?;
+            let n = v.parse::<usize>().map_err(|_| config(format!("invalid value {v:?} for --device: give a device number from `rustllm-vk devices`")))?;
+            if device.replace(n).is_some() {
+                return Err(config("--device given twice".into()));
+            }
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    let command = rust_llm::cli::parse(&rest)?;
+    let adapter = match &command {
+        Command::Generate(a) => a.adapter.is_some(),
+        Command::Chat(a) => a.adapter.is_some(),
+        Command::Help if device.is_none() => false,
+        Command::Help => return Err(config("--device needs a command".into())),
+        _ => return Err(config("rustllm-vk only generates and chats; use rustllm for the other commands".into())),
+    };
+    if adapter {
+        return Err(config("LoRA adapters run only on the CPU: use rustllm for --adapter".into()));
+    }
+    Ok(Invocation { command, device, list_devices: false })
+}
+
+/// The Vulkan backend: a [`GpuDecoder`] on one device for every engine.
+pub struct Gpu {
+    ops: Ops,
+    label: String,
+}
+
+impl std::fmt::Debug for Gpu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gpu").field("device", &self.label).finish_non_exhaustive()
+    }
+}
+
+impl Gpu {
+    /// Opens device `device` (`None`: [`Device::best`]) and compiles the kernels.
+    ///
+    /// # Errors
+    /// [`Error::Unavailable`] without Vulkan, shaderc or a usable device; [`Error::Vulkan`] and
+    /// [`Error::Compile`] from the device.
+    pub fn new(device: Option<usize>) -> Result<Self> {
+        let dev = match device {
+            Some(n) => Device::new(n)?,
+            None => Device::best()?,
+        };
+        let label = format!("{} (Vulkan)", dev.info().name);
+        Ok(Self { ops: Ops::new(&dev)?, label })
+    }
+
+    /// The device's kernels.
+    pub fn ops(&self) -> &Ops {
+        &self.ops
+    }
+}
+
+impl Backend for Gpu {
+    fn engine<'a>(&'a self, model: &'a Qwen3, context: usize) -> rust_llm::Result<Box<dyn Engine + 'a>> {
+        Ok(Box::new(GpuDecoder::new(&self.ops, model, context).map_err(to_llm)?))
+    }
+
+    fn describe(&self) -> String {
+        self.label.clone()
+    }
+}
+
+/// Runs a parsed command, writing the text to `out` (status lines go to standard error).
+///
+/// # Errors
+/// [`Error::Unavailable`], [`Error::Vulkan`], [`Error::Compile`] when the device cannot be
+/// opened; [`Error::Llm`] for everything `rustllm` reports (files, options, a model the
+/// device cannot run, device failures during the run).
+pub fn run(invocation: Invocation, out: &mut dyn Write) -> Result<()> {
+    if invocation.list_devices {
+        for d in Device::list()? {
+            let status = d.unsupported.as_deref().map_or(String::new(), |why| format!(" — unsupported: {why}"));
+            writeln!(out, "{}: {} ({:?}){status}", d.index, d.name, d.kind)?;
+        }
+        return Ok(());
+    }
+    match invocation.command {
+        command @ (Command::Generate(_) | Command::Chat(_)) => {
+            let gpu = Gpu::new(invocation.device)?;
+            Ok(rust_llm::cli::run_with(command, out, &gpu)?)
+        }
+        _ => {
+            writeln!(out, "{USAGE}")?;
+            Ok(())
+        }
+    }
+}

@@ -46,7 +46,7 @@ layout(std430, binding = 1) readonly buffer Bs { float s[]; };   // weight scale
 layout(std430, binding = 2) readonly buffer Bx { uvec4 x[]; };   // vector quants, 2 per block
 layout(std430, binding = 3) readonly buffer Bt { float xs[]; };  // vector scales
 layout(std430, binding = 4) writeonly buffer Bo { float o[]; };
-layout(push_constant) uniform P { uint rows; uint blocks; } p;
+layout(push_constant) uniform P { uint rows; uint blocks; uint row0; } p;   // row0: first output row
 
 // The four signed bytes of a word.
 ivec4 bytes4(uint a) {
@@ -92,7 +92,7 @@ void main() {
         barrier();
         for (uint i = t; i < RPW && r0 + i < p.rows; i += WG) {
             precise float res = (lanes[4u * i] + lanes[4u * i + 1u]) + (lanes[4u * i + 2u] + lanes[4u * i + 3u]);
-            o[r0 + i] = res;
+            o[p.row0 + r0 + i] = res;
         }
         barrier();
     }

@@ -15,7 +15,7 @@ use crate::finetune::trainer::{state_path, Event, SavedRun, TrainOptions, Traine
 use crate::finetune::{Adapter, Base, LoraSpec};
 use crate::generation::GenerationConfig;
 use crate::qwen3::{LoraTarget, Qwen3};
-use crate::session::{ChatOptions, ChatSession, Finish};
+use crate::session::{Backend, ChatOptions, ChatSession, Cpu, Finish};
 use crate::tokenizer::chat::{ChatTemplate, Message, Role};
 use crate::tokenizer::{AddedTokens, Tokenizer};
 use crate::vocab::{choose, Limit, OutputVocab, TokenCounts};
@@ -830,6 +830,14 @@ pub fn parse(args: &[String]) -> Result<Command> {
 /// Errors from opening, validating or converting files; [`Error::Io`] if writing to
 /// `out` fails.
 pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
+    run_with(cmd, out, &Cpu)
+}
+
+/// [`run`] with `generate` and `chat` on `backend` (every other command runs on the CPU).
+///
+/// # Errors
+/// As [`run`], and the backend's errors.
+pub fn run_with(cmd: Command, out: &mut dyn Write, backend: &dyn Backend) -> Result<()> {
     match cmd {
         Command::Help => write!(out, "{USAGE}")?,
         Command::Calibrate { model, file, output, context, max_tokens, threads } => {
@@ -918,8 +926,8 @@ pub fn run(cmd: Command, out: &mut dyn Write) -> Result<()> {
             )?;
         }
         Command::Inspect { path, tensors } => inspect(&path, tensors, out)?,
-        Command::Generate(a) => generate(&a, out)?,
-        Command::Chat(a) => chat(&a, &mut std::io::stdin().lock(), out)?,
+        Command::Generate(a) => generate(&a, out, backend)?,
+        Command::Chat(a) => chat_with(&a, &mut std::io::stdin().lock(), out, backend)?,
         Command::Finetune(a) => finetune(&a, out)?,
         Command::Eval(a) => eval(&a, out)?,
         Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab } => {
@@ -1029,7 +1037,7 @@ fn detect_template(path: &Path) -> Result<ChatTemplate> {
     Ok(ChatTemplate::default())
 }
 
-fn generate(a: &GenerateArgs, out: &mut dyn Write) -> Result<()> {
+fn generate(a: &GenerateArgs, out: &mut dyn Write, backend: &dyn Backend) -> Result<()> {
     rust_math::parallel::set_num_threads(a.threads);
     let start = std::time::Instant::now();
     let file = Rglm::open(&a.model)?;
@@ -1053,9 +1061,9 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write) -> Result<()> {
         return Err(Error::Config("the prompt is empty".into()));
     }
     let stops = generation_config(&file)?.stop_tokens(&tok);
-    let mut cache = model.new_cache();
+    let mut engine = backend.engine(&model, ids.len() + a.tokens)?;
     let start = std::time::Instant::now();
-    let mut logits = model.forward(&ids, &mut cache)?;
+    let mut logits = engine.forward(&ids)?;
     let prefill = start.elapsed();
     let mut rng = Rng::new(a.seed);
     let mut stream = Utf8Stream::new();
@@ -1071,14 +1079,14 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write) -> Result<()> {
         out.flush()?;
         produced += 1;
         if produced < a.tokens {
-            logits = model.forward(&[next], &mut cache)?;
+            logits = engine.forward(&[next])?;
         }
     }
     writeln!(out, "{}", stream.finish())?;
     let took = start.elapsed().as_secs_f64();
     eprintln!(
-        "[{} threads; loaded in {loaded:.1?}; prompt {} tokens in {prefill:.2?}; {produced} tokens in {took:.2}s, {:.2} tokens/s]",
-        rust_math::parallel::effective_threads(),
+        "[{}; loaded in {loaded:.1?}; prompt {} tokens in {prefill:.2?}; {produced} tokens in {took:.2}s, {:.2} tokens/s]",
+        backend.describe(),
         ids.len(),
         produced as f64 / took.max(1e-9)
     );
@@ -1238,6 +1246,14 @@ A line ending in \\ continues on the next line.
 /// # Errors
 /// Errors from opening the model and from the options; [`Error::Io`] from `input` or `out`.
 pub fn chat(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write) -> Result<()> {
+    chat_with(a, input, out, &Cpu)
+}
+
+/// [`chat`] on `backend`.
+///
+/// # Errors
+/// As [`chat`], and the backend's errors.
+pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, backend: &dyn Backend) -> Result<()> {
     rust_math::parallel::set_num_threads(a.threads);
     let start = std::time::Instant::now();
     let file = Rglm::open(&a.model)?;
@@ -1262,11 +1278,12 @@ pub fn chat(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write) -> Resul
         stops: config.stop_tokens(&tok),
         seed: a.seed,
     };
-    let mut session = ChatSession::new(&model, &tok, options)?;
+    let engine = backend.engine(&model, a.context)?;
+    let mut session = ChatSession::with_engine(&model, &tok, options, engine)?;
     eprintln!(
-        "[loaded in {:.1?}; {} threads; {template:?} template; temperature {}, top-k {}, top-p {}, repeat penalty {repetition_penalty}, presence penalty {}; /help]",
+        "[loaded in {:.1?}; {}; {template:?} template; temperature {}, top-k {}, top-p {}, repeat penalty {repetition_penalty}, presence penalty {}; /help]",
         start.elapsed(),
-        rust_math::parallel::effective_threads(),
+        backend.describe(),
         sampler.temperature,
         sampler.top_k.unwrap_or(0),
         sampler.top_p.unwrap_or(1.0),

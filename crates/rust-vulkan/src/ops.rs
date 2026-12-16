@@ -244,12 +244,20 @@ impl Tokens {
 
 /// A `Q8_0` matrix on the device for [`Ops::q8_matvec`]: `rows × cols` signed byte quants
 /// and one scale per block of [`Q8_BLOCK`] values of a row, as rust-math's `Q8Matrix`,
-/// reordered for the kernel (see [`Ops::q8_weights`]).
+/// reordered for the kernel (see [`Ops::q8_weights`]). A matrix larger than one storage
+/// buffer is held as several parts of consecutive rows.
 pub struct Q8Weights {
-    quants: Buffer<u32>,
-    scales: Buffer<f32>,
+    parts: Vec<Q8Part>,
     rows: usize,
     cols: usize,
+}
+
+/// Rows `first .. first + rows` of a [`Q8Weights`], tiled on their own.
+struct Q8Part {
+    quants: Buffer<u32>,
+    scales: Buffer<f32>,
+    first: usize,
+    rows: usize,
 }
 
 impl Q8Weights {
@@ -264,15 +272,20 @@ impl Q8Weights {
     }
 
     /// Device memory of the quants and scales, in bytes (with the padding of the tiled
-    /// order: up to 3 blocks per row and 3 rows).
+    /// order: up to 3 blocks per row and 3 rows per part).
     pub fn bytes(&self) -> usize {
-        4 * (self.quants.len() + self.scales.len())
+        self.parts.iter().map(|p| 4 * (p.quants.len() + p.scales.len())).sum()
+    }
+
+    /// How many buffers (parts of consecutive rows) hold the matrix.
+    pub fn parts(&self) -> usize {
+        self.parts.len()
     }
 }
 
 impl std::fmt::Debug for Q8Weights {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Q8Weights[{} × {}]", self.rows, self.cols)
+        write!(f, "Q8Weights[{} × {} in {} parts]", self.rows, self.cols, self.parts.len())
     }
 }
 
@@ -878,20 +891,44 @@ impl Ops {
     /// scales, as rust-math's `quantize_q8` and `Q8Matrix` hold them) to the device, in the
     /// order [`Ops::q8_matvec`] reads (groups of 4 rows, blocks interleaved by `k mod 4`).
     ///
+    /// A matrix larger than the device's largest storage buffer
+    /// ([`DeviceInfo::max_buffer_bytes`](crate::DeviceInfo::max_buffer_bytes), 128 MiB on
+    /// lavapipe and Adreno) is split into parts of consecutive rows; the results have the same
+    /// bits (each row is computed on its own).
+    ///
     /// # Errors
     /// [`Error::Config`] if `rows` is 0, `cols` is not a positive multiple of [`Q8_BLOCK`], a
-    /// length is wrong, a scale is negative or not finite, or the matrix needs more than
-    /// 2³² uvec4s; [`Error::Vulkan`] if the device runs out of memory.
+    /// length is wrong, a scale is negative or not finite, or one group of 4 rows does not fit
+    /// into a buffer; [`Error::Vulkan`] if the device runs out of memory.
     pub fn q8_weights(&self, quants: &[i8], scales: &[f32], rows: usize, cols: usize) -> Result<Q8Weights> {
+        self.q8_weights_with_limit(quants, scales, rows, cols, self.device.info().max_buffer_bytes)
+    }
+
+    /// [`Ops::q8_weights`] with parts of at most `limit` bytes (also capped by the device's
+    /// largest buffer and the kernel's 32-bit indices), e.g. to test the split on small matrices.
+    ///
+    /// # Errors
+    /// As [`Ops::q8_weights`].
+    pub fn q8_weights_with_limit(&self, quants: &[i8], scales: &[f32], rows: usize, cols: usize, limit: u64) -> Result<Q8Weights> {
         check_q8("q8 weights", quants.len(), scales, rows, cols)?;
         let blocks = cols / Q8_BLOCK;
-        // largest uvec4 index the kernel computes, with the padding
-        let uvec4s = blocks.div_ceil(4).checked_mul(Q8_ROWS * 2 * rows.div_ceil(Q8_ROWS) * 4);
-        if uvec4s.is_none_or(|n| u32::try_from(n).is_err()) {
-            return Err(Error::Config(format!("q8 weights: {rows} × {cols} exceeds the kernel's 32-bit indices")));
+        // bytes of the quants of one group of Q8_ROWS rows in the tiled order (scales are 8× fewer)
+        let group_bytes = (blocks.div_ceil(4) as u64) * (Q8_ROWS * 2 * 4 * 16) as u64;
+        let limit = limit.min(self.device.info().max_buffer_bytes).min(16 * u64::from(u32::MAX));
+        let per_part = usize::try_from(limit / group_bytes).unwrap_or(usize::MAX).saturating_mul(Q8_ROWS);
+        if per_part == 0 {
+            return Err(Error::Config(format!("q8 weights: 4 rows of {cols} columns do not fit into a buffer of {limit} bytes")));
         }
-        let (q, s) = tile_q8(&words(quants), scales, rows, blocks);
-        Ok(Q8Weights { quants: self.device.upload(&q)?, scales: self.device.upload(&s)?, rows, cols })
+        u32_of("q8 rows", rows)?;
+        let words = words(quants);
+        let (row_words, row_blocks) = (cols / 4, blocks);
+        let mut parts = Vec::with_capacity(rows.div_ceil(per_part));
+        for first in (0..rows).step_by(per_part) {
+            let n = per_part.min(rows - first);
+            let (q, s) = tile_q8(&words[first * row_words..(first + n) * row_words], &scales[first * row_blocks..(first + n) * row_blocks], n, blocks);
+            parts.push(Q8Part { quants: self.device.upload(&q)?, scales: self.device.upload(&s)?, first, rows: n });
+        }
+        Ok(Q8Weights { parts, rows, cols })
     }
 
     /// A zero `Q8_0` vector of `cols` values on the device, for [`Q8Vector::upload`].
@@ -937,9 +974,13 @@ impl Ops {
         if x.cols != w.cols || out.len() != w.rows {
             return Err(Error::Config(format!("q8_matvec: {} × {} matrix, vector of {}, output of {}", w.rows, w.cols, x.cols, out.len())));
         }
-        let groups = [w.rows.div_ceil(Q8_GROUP / 4 * Q8_ROWS).min(Q8_MAX_GROUPS) as u32, 1, 1];
-        let args = [w.quants.arg(), w.scales.arg(), x.quants.arg(), x.scales.arg(), out.arg(), u32_of("q8 rows", w.rows)?.into(), u32_of("q8 blocks", w.cols / Q8_BLOCK)?.into()];
-        cmd.dispatch(&self.q8_matvec, groups, &args)
+        let blocks = u32_of("q8 blocks", w.cols / Q8_BLOCK)?;
+        for p in &w.parts {
+            let groups = [p.rows.div_ceil(Q8_GROUP / 4 * Q8_ROWS).min(Q8_MAX_GROUPS) as u32, 1, 1];
+            let args = [p.quants.arg(), p.scales.arg(), x.quants.arg(), x.scales.arg(), out.arg(), u32_of("q8 rows", p.rows)?.into(), blocks.into(), u32_of("q8 first row", p.first)?.into()];
+            cmd.dispatch(&self.q8_matvec, groups, &args)?;
+        }
+        Ok(())
     }
 }
 

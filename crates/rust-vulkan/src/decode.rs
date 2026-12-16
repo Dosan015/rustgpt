@@ -325,3 +325,43 @@ impl<'m> GpuDecoder<'m> {
         ops.add_assign(cmd, &s.x, &s.proj)
     }
 }
+
+/// `generate` and `chat` of `rustllm-vk` run on this engine. Tokens go through one by one (no
+/// batched prompt yet). Errors become `rust_llm` errors: argument errors stay
+/// [`rust_llm::Error::Config`] (a chat reports them and goes on), device errors become
+/// [`rust_llm::Error::Io`] (they end the program).
+impl rust_llm::session::Engine for GpuDecoder<'_> {
+    fn forward(&mut self, tokens: &[u32]) -> rust_llm::Result<Vec<f32>> {
+        let Some((&last, first)) = tokens.split_last() else {
+            return Err(rust_llm::Error::Config("GpuDecoder: no tokens to run".into()));
+        };
+        if self.len + tokens.len() > self.context {
+            return Err(rust_llm::Error::Config(format!(
+                "GpuDecoder: {} tokens do not fit: {} of {} positions are used",
+                tokens.len(),
+                self.len,
+                self.context
+            )));
+        }
+        let llm = to_llm;
+        for &t in first {
+            GpuDecoder::forward(self, t).map_err(llm)?;
+        }
+        GpuDecoder::forward(self, last).map_err(llm)
+    }
+
+    fn truncate(&mut self, len: usize) -> usize {
+        GpuDecoder::truncate(self, len);
+        self.len
+    }
+}
+
+/// A `rust_llm` error for `e`: argument errors stay [`rust_llm::Error::Config`], everything
+/// else (device failures, Vulkan unavailable) becomes [`rust_llm::Error::Io`].
+pub(crate) fn to_llm(e: Error) -> rust_llm::Error {
+    match e {
+        Error::Config(m) => rust_llm::Error::Config(m),
+        Error::Llm(e) => e,
+        other => rust_llm::Error::Io(other.to_string()),
+    }
+}
