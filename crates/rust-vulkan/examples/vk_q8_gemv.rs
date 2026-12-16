@@ -336,6 +336,7 @@ fn main() -> rust_vulkan::Result<()> {
         .collect::<rust_vulkan::Result<Vec<_>>>()?;
     let stream = compile("q8_stream".into(), &[("WG", STREAM.0.to_string()), ("ROWS", "1".into()), ("TILE", "0".into()), ("FLOAT", "0".into()), ("STREAM", "1".into())])?;
     let gpu = Gpu { dev: dev.clone(), kernels, stream, ops: Ops::new(&dev)? };
+    gpu.ops.compile_all()?; // not inside the first measurement
 
     println!("µs per product (GPU, WG/ROWS, i/f = integer/float products, t = tiled weights); every GPU result has the CPU's bits; GB/s of quants + scales");
     print!("{:>16} {:>6} |", "shape", "MB");

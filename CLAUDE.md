@@ -320,7 +320,7 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-vulkan` v0.6.0 (2026-12-16, user: "Ops::q8_matvec-тен баста"): `Ops::q8_weights` → `Q8Weights` (tiled on the host), `Ops::q8_vector` → `Q8Vector::upload`,
   `Ops::q8_matvec(cmd, w, x, out)` (`src/kernels/q8.comp` = the example's 64/4ft kernel), bits equal `Q8Matrix::matvec_rows` on every device (exact float
   block sums, `precise` terms; independent of `fused_fma`). Phone: Adreno 48/48, lavapipe 48/48, clippy/doc clean; `vk_q8_gemv` has an `Ops` column.
-  **Open:** Fedora run of the tests and the `Ops` column (on Adreno the tiled order is slower for the 32768-row head).
+  Fedora (2026-12-16): Intel UHD and lavapipe 56/56; the `Ops` column equals 64/4ft, the tiled order is fastest there for the head too.
 - Fma rounding (user, 2026-12-16: "1-жолды қалдырамыз"): keep per-device references (`Device::fused_fma`); no fma emulation, no unfused GEMM.
 - `rust-vulkan` v0.7.0 (D1, 2026-12-16, user: "GPU декодерді баста") / `rust-llm` v0.14.0 / `rust-math` v0.22.0: `GpuDecoder<'m>` (`src/decode.rs`,
   `kernels/decode.comp`: KV_STORE, ATTN_SCORES with rust-llm's 8-lane `dot` bits, ATTN_SOFTMAX, ATTN_VALUES): Qwen3/Llama, Q8 layer matrices and head,
@@ -331,15 +331,22 @@ v0.1.0 deliberately had no arithmetic.
   logits vs CPU `Qwen3::forward` ≈ 3e-7 per step, at most a tenth of the steps up to 3e-2 (an activation quant at a rounding boundary moves by one:
   RMSNorm is f64 on the CPU, f32 on the GPU); Adreno and lavapipe pass. `examples/vk_decode_bench` (GPU vs CPU tokens/s, interleaved). The CPU model
   stays loaded next to the device copy (≈ 2 × the file): 1.7B Q8 was not run on the phone (2.7 GB free). **Open:** Fedora run of `vk_decode_bench`;
-  next steps (user's decision): a CLI (`--gpu`), Q4, fewer dispatches/barriers, reusing the command buffer, GEMM prefill.
+  next steps (user's decision): Q4, fewer dispatches/barriers, reusing the command buffer, GEMM prefill. Fedora (2026-12-16, interleaved with the CPU at
+  4 threads): 0.6B 29.4 vs 13.2, Llama 1B 21.6 vs 8.7, 1.7B 14.7 vs 6.5 tokens/s (GPU alone 15.7). On real models the logits differ by ≈ 2e-2 on
+  *every* step (one boundary flip decorrelates the later quantisation noise); GPU and CPU are equally far from the f32 path and Kazakh NLL is equal
+  (2.1293/2.1236, 1.1895/1.1927): noise, not a bug.
 - `rust-vulkan` v0.8.0 (D2, 2026-12-16, user: "D2 CLI-ды баста") / `rust-llm` v0.15.0: `rustllm-vk generate | chat [--device N] | devices` (`src/llm.rs`,
   `src/bin/rustllm-vk.rs`; rustllm's flags, `--adapter` refused). rust-llm `session::{Engine, CpuEngine, Backend, Cpu}`, `ChatSession::with_engine`,
   `cli::{run_with, chat_with}`; `rustllm` output unchanged. `impl Engine for GpuDecoder` (tokens one by one; device errors → `rust_llm::Error::Io`,
   argument errors → `Config`), `Error::Llm`. The CPU's batched prompt (f32 GEMM on dequantised weights) differs from its own token-by-token Q8 path
   by ≈ 2e-2 of the logits; the GPU equals the token-by-token path (≈ 2e-7), so `tests/llm_test.rs` compares against a one-by-one CPU backend.
   Adreno and lavapipe 3/3. `Q8Weights` is split into row parts of ≤ `max_buffer_bytes` (128 MiB on lavapipe/Adreno; the 1.7B head is 311 MB),
-  `q8_matvec` dispatches each with a `row0` offset, same bits (`Ops::q8_weights_with_limit`). **Open:** Fedora run with 1.7B Q8 (on the phone the
-  Adreno heap is 1859 MB, the GPU copy ≈ 1.95 GB; without `RUST_VULKAN_LIBRARY` the device is lavapipe).
+  `q8_matvec` dispatches each with a `row0` offset, same bits (`Ops::q8_weights_with_limit`). Fedora 1.7B Q8: 15.6 vs `rustllm` 10.3 tokens/s, but start-up is
+  slower: `Ops::new` compiled all 29 kernels (4.6 s); fixed in v0.9.0 (on the phone the Adreno heap is 1859 MB).
+- `rust-vulkan` v0.9.0 / `rust-llm` v0.15.1 (2026-12-16, user: "kernel-дерді жалқау компиляциялауды баста"): `Ops` kernels are `Lazy` (compiled on first
+  dispatch; `Ops::new` only checks shaderc), `Ops::compile_all`/`compiled`. `GpuModel::new` and the benchmarks call `compile_all` (no compile inside a
+  timing); `GpuDecoder::new` compiles its six (`Ops::compile_decoder`, keep it in step with the ops `decode.rs` dispatches: `decode_test` checks that
+  tokens compile nothing). `generate`'s "loaded in" now includes `Backend::engine`. Fedora 1.7B `rustllm-vk generate` wall 20.1 → 12.6–12.9 s.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use crate::error::{Error, Result};
 use crate::kernel::{Commands, Kernel, KernelArg};
@@ -387,33 +387,58 @@ fn tile_q8(words: &[u32], scales: &[f32], rows: usize, blocks: usize) -> (Vec<u3
 pub struct Ops {
     device: Device,
     /// The vectorised product, by `trans_a + 2·trans_b`.
-    gemm: [Kernel; 4],
+    gemm: [Lazy; 4],
     /// The bounds-checked product, by `trans_a + 2·trans_b`.
-    gemm_any: [Kernel; 4],
-    axpy: Kernel,
-    dropout: Kernel,
-    add: Kernel,
-    scale: Kernel,
-    silu_mul: Kernel,
-    silu_mul_backward: Kernel,
-    embedding: Kernel,
-    embedding_backward: Kernel,
-    rms_norm: Kernel,
-    rms_norm_backward: Kernel,
-    rms_norm_weight_partial: Kernel,
-    rms_norm_weight: Kernel,
+    gemm_any: [Lazy; 4],
+    axpy: Lazy,
+    dropout: Lazy,
+    add: Lazy,
+    scale: Lazy,
+    silu_mul: Lazy,
+    silu_mul_backward: Lazy,
+    embedding: Lazy,
+    embedding_backward: Lazy,
+    rms_norm: Lazy,
+    rms_norm_backward: Lazy,
+    rms_norm_weight_partial: Lazy,
+    rms_norm_weight: Lazy,
     /// Scratch space of the RMSNorm weight gradient, grown on demand. A recorded batch keeps
     /// the buffer it uses alive; its dispatches run in order, so one buffer serves them all.
     scratch: RefCell<Option<Buffer<f32>>>,
-    rope: Kernel,
-    permute_heads: Kernel,
-    causal_softmax: Kernel,
-    softmax_backward: Kernel,
-    cross_entropy: Kernel,
-    adamw: Kernel,
-    sum_squares: Kernel,
-    q8_matvec: Kernel,
-    q8_quantize: Kernel,
+    rope: Lazy,
+    permute_heads: Lazy,
+    causal_softmax: Lazy,
+    softmax_backward: Lazy,
+    cross_entropy: Lazy,
+    adamw: Lazy,
+    sum_squares: Lazy,
+    q8_matvec: Lazy,
+    q8_quantize: Lazy,
+}
+
+/// A kernel compiled on its first dispatch. Compiling all of [`Ops`]'s kernels took 4.6 s
+/// with shaderc on an Intel UHD (2026-12-16), while the decoder needs six of them.
+struct Lazy {
+    body: &'static str,
+    name: String,
+    defines: Vec<(&'static str, String)>,
+    kernel: OnceCell<Kernel>,
+}
+
+impl Lazy {
+    fn new(body: &'static str, name: impl Into<String>, defines: &[(&'static str, &str)]) -> Self {
+        Self { body, name: name.into(), defines: defines.iter().map(|&(k, v)| (k, v.to_string())).collect(), kernel: OnceCell::new() }
+    }
+
+    /// The kernel, compiled for `device` if this is its first use.
+    fn get(&self, device: &Device) -> Result<&Kernel> {
+        if let Some(k) = self.kernel.get() {
+            return Ok(k);
+        }
+        let defines: Vec<(&str, &str)> = self.defines.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let k = device.compile(&source(self.body), &self.name, &defines)?;
+        Ok(self.kernel.get_or_init(|| k))
+    }
 }
 
 /// `#version`, then common.glsl, then the kernel.
@@ -446,45 +471,83 @@ fn same_len(op: &str, bufs: &[(&str, usize)], n: usize) -> Result<()> {
 }
 
 impl Ops {
-    /// Compiles every kernel for `device`.
+    /// Prepares the kernels for `device`. Each is compiled with shaderc on its first dispatch
+    /// (a compile error is returned by that call); [`Ops::compile_all`] compiles them all now.
     ///
     /// # Errors
-    /// [`Error::Compile`], [`Error::Unavailable`] or [`Error::Vulkan`] from
-    /// [`Device::compile`].
+    /// [`Error::Unavailable`] without shaderc.
     pub fn new(device: &Device) -> Result<Self> {
-        let tiled = |ta: &str, tb: &str| device.compile(&source(GEMM), "gemm.comp", &[("TA", ta), ("TB", tb)]);
-        let any = |ta: &str, tb: &str| device.compile(&source(GEMM_ANY), "gemm_any.comp", &[("TA", ta), ("TB", tb)]);
-        let op = |name: &str| device.compile(&source(OPS), &format!("ops.comp ({name})"), &[(name, "1")]);
+        crate::sys::shaderc()?;
+        let tiled = |ta: &'static str, tb: &'static str| Lazy::new(GEMM, "gemm.comp", &[("TA", ta), ("TB", tb)]);
+        let any = |ta: &'static str, tb: &'static str| Lazy::new(GEMM_ANY, "gemm_any.comp", &[("TA", ta), ("TB", tb)]);
+        let op = |name: &'static str| Lazy::new(OPS, format!("ops.comp ({name})"), &[(name, "1")]);
         // per-row kernels with `width` invocations per row (fastest on an Intel UHD, TGL GT2,
         // 2026-12-15: 256 left RMSNorm and the causal softmax 2–3× slower, bound by barriers)
-        let row = |name: &str, width: &str| device.compile(&source(OPS), &format!("ops.comp ({name})"), &[(name, "1"), ("ROW_REDUCE", "1"), ("WG", width)]);
+        let row = |name: &'static str, width: &str| Lazy::new(OPS, format!("ops.comp ({name})"), &[(name, "1"), ("ROW_REDUCE", "1"), ("WG", width)]);
         Ok(Self {
             device: device.clone(),
             scratch: RefCell::new(None),
-            gemm: [tiled("0", "0")?, tiled("1", "0")?, tiled("0", "1")?, tiled("1", "1")?],
-            gemm_any: [any("0", "0")?, any("1", "0")?, any("0", "1")?, any("1", "1")?],
-            axpy: op("AXPY")?,
-            dropout: op("DROPOUT")?,
-            add: op("ADD")?,
-            scale: op("SCALE")?,
-            silu_mul: op("SILU_MUL")?,
-            silu_mul_backward: op("SILU_MUL_BACKWARD")?,
-            embedding: op("EMBEDDING")?,
-            embedding_backward: op("EMBEDDING_BACKWARD")?,
-            rms_norm: row("RMS_NORM", "32")?,
-            rms_norm_backward: row("RMS_NORM_BACKWARD", "64")?,
-            rms_norm_weight_partial: op("RMS_NORM_WEIGHT_PARTIAL")?,
-            rms_norm_weight: op("RMS_NORM_WEIGHT")?,
-            rope: op("ROPE")?,
-            permute_heads: op("PERMUTE_HEADS")?,
-            causal_softmax: row("CAUSAL_SOFTMAX", "64")?,
-            softmax_backward: row("SOFTMAX_BACKWARD", "64")?,
-            cross_entropy: row("CROSS_ENTROPY", "256")?,
-            adamw: op("ADAMW")?,
-            sum_squares: device.compile(&source(OPS), "ops.comp (SUM_SQUARES)", &[("SUM_SQUARES", "1"), ("ROW_REDUCE", "1")])?,
-            q8_matvec: device.compile(&source(Q8), "q8.comp", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_ROWS", &format!("{Q8_ROWS}u"))])?,
-            q8_quantize: device.compile(&source(Q8), "q8.comp (Q8_QUANTIZE)", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_QUANTIZE", "1")])?,
+            gemm: [tiled("0", "0"), tiled("1", "0"), tiled("0", "1"), tiled("1", "1")],
+            gemm_any: [any("0", "0"), any("1", "0"), any("0", "1"), any("1", "1")],
+            axpy: op("AXPY"),
+            dropout: op("DROPOUT"),
+            add: op("ADD"),
+            scale: op("SCALE"),
+            silu_mul: op("SILU_MUL"),
+            silu_mul_backward: op("SILU_MUL_BACKWARD"),
+            embedding: op("EMBEDDING"),
+            embedding_backward: op("EMBEDDING_BACKWARD"),
+            rms_norm: row("RMS_NORM", "32"),
+            rms_norm_backward: row("RMS_NORM_BACKWARD", "64"),
+            rms_norm_weight_partial: op("RMS_NORM_WEIGHT_PARTIAL"),
+            rms_norm_weight: op("RMS_NORM_WEIGHT"),
+            rope: op("ROPE"),
+            permute_heads: op("PERMUTE_HEADS"),
+            causal_softmax: row("CAUSAL_SOFTMAX", "64"),
+            softmax_backward: row("SOFTMAX_BACKWARD", "64"),
+            cross_entropy: row("CROSS_ENTROPY", "256"),
+            adamw: op("ADAMW"),
+            sum_squares: Lazy::new(OPS, "ops.comp (SUM_SQUARES)", &[("SUM_SQUARES", "1"), ("ROW_REDUCE", "1")]),
+            q8_matvec: Lazy::new(Q8, "q8.comp", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_ROWS", &format!("{Q8_ROWS}u"))]),
+            q8_quantize: Lazy::new(Q8, "q8.comp (Q8_QUANTIZE)", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_QUANTIZE", "1")]),
         })
+    }
+
+    fn kernels(&self) -> Vec<&Lazy> {
+        let mut all: Vec<&Lazy> = self.gemm.iter().chain(&self.gemm_any).collect();
+        all.extend([
+            &self.axpy, &self.dropout, &self.add, &self.scale, &self.silu_mul, &self.silu_mul_backward, &self.embedding, &self.embedding_backward,
+            &self.rms_norm, &self.rms_norm_backward, &self.rms_norm_weight_partial, &self.rms_norm_weight, &self.rope, &self.permute_heads,
+            &self.causal_softmax, &self.softmax_backward, &self.cross_entropy, &self.adamw, &self.sum_squares, &self.q8_matvec, &self.q8_quantize,
+        ]);
+        all
+    }
+
+    /// Compiles every kernel that is not compiled yet (otherwise each is compiled on its first
+    /// dispatch).
+    ///
+    /// # Errors
+    /// [`Error::Compile`] or [`Error::Vulkan`] from [`Device::compile`].
+    pub fn compile_all(&self) -> Result<()> {
+        for k in self.kernels() {
+            k.get(&self.device)?;
+        }
+        Ok(())
+    }
+
+    /// Compiles the kernels [`crate::GpuDecoder`] dispatches, so that loading a model pays for
+    /// them rather than its first token.
+    pub(crate) fn compile_decoder(&self) -> Result<()> {
+        for k in [&self.axpy, &self.rms_norm, &self.rope, &self.silu_mul, &self.q8_matvec, &self.q8_quantize] {
+            k.get(&self.device)?;
+        }
+        Ok(())
+    }
+
+    /// How many kernels are compiled, and how many there are.
+    pub fn compiled(&self) -> (usize, usize) {
+        let all = self.kernels();
+        (all.iter().filter(|k| k.kernel.get().is_some()).count(), all.len())
     }
 
     /// The device the kernels belong to.
@@ -523,7 +586,7 @@ impl Ops {
         }
         push.push(u32::from(g.accumulate));
         let layout = usize::from(g.trans_a) + 2 * usize::from(g.trans_b);
-        let kernel = if tiled { &self.gemm[layout] } else { &self.gemm_any[layout] };
+        let kernel = if tiled { &self.gemm[layout] } else { &self.gemm_any[layout] }.get(&self.device)?;
         let groups = [u32_of("gemm columns", g.n.div_ceil(GEMM_TILE))?, u32_of("gemm rows", g.m.div_ceil(GEMM_TILE))?, u32_of("gemm batch", g.batch)?];
         let mut args = vec![a.arg(), b.arg(), c.arg()];
         args.extend(push.into_iter().map(KernelArg::from));
@@ -537,7 +600,7 @@ impl Ops {
     pub fn add(&self, cmd: &mut Commands, a: &Buffer<f32>, b: &Buffer<f32>, y: &Buffer<f32>) -> Result<()> {
         let n = y.len();
         same_len("add", &[("a", a.len()), ("b", b.len())], n)?;
-        cmd.dispatch(&self.add, groups(n), &[a.arg(), b.arg(), y.arg(), u32_of("add", n)?.into()])
+        cmd.dispatch(self.add.get(&self.device)?, groups(n), &[a.arg(), b.arg(), y.arg(), u32_of("add", n)?.into()])
     }
 
     /// Records `y = y + x` (the residual connection).
@@ -555,7 +618,7 @@ impl Ops {
     pub fn axpy(&self, cmd: &mut Commands, y: &Buffer<f32>, alpha: f32, x: &Buffer<f32>) -> Result<()> {
         let n = y.len();
         same_len("axpy", &[("x", x.len())], n)?;
-        cmd.dispatch(&self.axpy, groups(n), &[y.arg(), x.arg(), u32_of("axpy", n)?.into(), alpha.into()])
+        cmd.dispatch(self.axpy.get(&self.device)?, groups(n), &[y.arg(), x.arg(), u32_of("axpy", n)?.into(), alpha.into()])
     }
 
     /// Records dropout: `y = x / (1 − p)`, or 0 for the elements the mask of `seed` drops
@@ -572,7 +635,7 @@ impl Ops {
         let n = x.len();
         same_len("dropout", &[("y", y.len())], n)?;
         let args = [x.arg(), y.arg(), u32_of("dropout", n)?.into(), p.into(), (1.0 / (1.0 - p)).into(), (seed as u32).into(), ((seed >> 32) as u32).into()];
-        cmd.dispatch(&self.dropout, groups(n), &args)
+        cmd.dispatch(self.dropout.get(&self.device)?, groups(n), &args)
     }
 
     /// Records `y = alpha · y`.
@@ -580,7 +643,7 @@ impl Ops {
     /// # Errors
     /// [`Error::Config`] if `y` belongs to another device.
     pub fn scale(&self, cmd: &mut Commands, y: &Buffer<f32>, alpha: f32) -> Result<()> {
-        cmd.dispatch(&self.scale, groups(y.len()), &[y.arg(), u32_of("scale", y.len())?.into(), alpha.into()])
+        cmd.dispatch(self.scale.get(&self.device)?, groups(y.len()), &[y.arg(), u32_of("scale", y.len())?.into(), alpha.into()])
     }
 
     /// Records SwiGLU: `h = silu(g) · u`, with `silu(g) = g · σ(g)` (rust-grad's `silu`,
@@ -591,7 +654,7 @@ impl Ops {
     pub fn silu_mul(&self, cmd: &mut Commands, g: &Buffer<f32>, u: &Buffer<f32>, h: &Buffer<f32>) -> Result<()> {
         let n = h.len();
         same_len("silu_mul", &[("g", g.len()), ("u", u.len())], n)?;
-        cmd.dispatch(&self.silu_mul, groups(n), &[g.arg(), u.arg(), h.arg(), u32_of("silu_mul", n)?.into()])
+        cmd.dispatch(self.silu_mul.get(&self.device)?, groups(n), &[g.arg(), u.arg(), h.arg(), u32_of("silu_mul", n)?.into()])
     }
 
     /// Records the gradients of [`Ops::silu_mul`]: `dg = dh · u · silu′(g)`,
@@ -602,7 +665,7 @@ impl Ops {
     pub fn silu_mul_backward(&self, cmd: &mut Commands, g: &Buffer<f32>, u: &Buffer<f32>, dh: &Buffer<f32>, dg: &Buffer<f32>, du: &Buffer<f32>) -> Result<()> {
         let n = g.len();
         same_len("silu_mul_backward", &[("u", u.len()), ("dh", dh.len()), ("dg", dg.len()), ("du", du.len())], n)?;
-        cmd.dispatch(&self.silu_mul_backward, groups(n), &[g.arg(), u.arg(), dh.arg(), dg.arg(), du.arg(), u32_of("silu_mul_backward", n)?.into()])
+        cmd.dispatch(self.silu_mul_backward.get(&self.device)?, groups(n), &[g.arg(), u.arg(), dh.arg(), dg.arg(), du.arg(), u32_of("silu_mul_backward", n)?.into()])
     }
 
     /// Uploads token ids (all `< vocab`) with the index for [`Ops::embedding_backward`].
@@ -674,7 +737,7 @@ impl Ops {
     pub fn embedding(&self, cmd: &mut Commands, table: &Buffer<f32>, tokens: &Tokens, out: &Buffer<f32>, d: usize) -> Result<()> {
         Self::check_embedding("embedding", table.len(), tokens, out.len(), d)?;
         let n = out.len();
-        cmd.dispatch(&self.embedding, groups(n), &[table.arg(), tokens.ids.arg(), out.arg(), u32_of("embedding", n)?.into(), u32_of("embedding", d)?.into()])
+        cmd.dispatch(self.embedding.get(&self.device)?, groups(n), &[table.arg(), tokens.ids.arg(), out.arg(), u32_of("embedding", n)?.into(), u32_of("embedding", d)?.into()])
     }
 
     /// Records `dtable[id] += Σ dout[r]` over the rows `r` with that id, summed from zero in
@@ -686,7 +749,7 @@ impl Ops {
         Self::check_embedding("embedding_backward", dtable.len(), tokens, dout.len(), d)?;
         let n = tokens.distinct * d;
         let args = [dout.arg(), tokens.unique.arg(), tokens.offsets.arg(), tokens.positions.arg(), dtable.arg(), u32_of("embedding_backward", n)?.into(), u32_of("embedding_backward", d)?.into()];
-        cmd.dispatch(&self.embedding_backward, groups(n), &args)
+        cmd.dispatch(self.embedding_backward.get(&self.device)?, groups(n), &args)
     }
 
     /// Rows of `d` in `len` elements.
@@ -708,7 +771,7 @@ impl Ops {
         let rows = Self::rows("rms_norm", x.len(), d)?;
         same_len("rms_norm", &[("y", y.len())], x.len())?;
         same_len("rms_norm", &[("rstd", rstd.len())], rows)?;
-        cmd.dispatch(&self.rms_norm, row_groups(rows), &[x.arg(), w.arg(), y.arg(), rstd.arg(), u32_of("rms_norm", rows)?.into(), u32_of("rms_norm", d)?.into(), eps.into()])
+        cmd.dispatch(self.rms_norm.get(&self.device)?, row_groups(rows), &[x.arg(), w.arg(), y.arg(), rstd.arg(), u32_of("rms_norm", rows)?.into(), u32_of("rms_norm", d)?.into(), eps.into()])
     }
 
     /// Records the gradients of [`Ops::rms_norm`]: writes `dx` (or adds to it when `add`,
@@ -724,12 +787,12 @@ impl Ops {
         same_len("rms_norm_backward", &[("rstd", rstd.len())], rows)?;
         same_len("rms_norm_backward", &[("dw", dw.len())], d)?;
         let (r, du) = (u32_of("rms_norm_backward", rows)?, u32_of("rms_norm_backward", d)?);
-        cmd.dispatch(&self.rms_norm_backward, row_groups(rows), &[x.arg(), w.arg(), rstd.arg(), dy.arg(), dx.arg(), r.into(), du.into(), u32::from(add).into()])?;
+        cmd.dispatch(self.rms_norm_backward.get(&self.device)?, row_groups(rows), &[x.arg(), w.arg(), rstd.arg(), dy.arg(), dx.arg(), r.into(), du.into(), u32::from(add).into()])?;
         let chunks = rows.div_ceil(WEIGHT_CHUNK);
         let partial = self.scratch(chunks * d)?;
         let n = u32_of("rms_norm_backward", chunks * d)?;
-        cmd.dispatch(&self.rms_norm_weight_partial, groups(chunks * d), &[x.arg(), rstd.arg(), dy.arg(), partial.arg(), r.into(), du.into(), n.into()])?;
-        cmd.dispatch(&self.rms_norm_weight, groups(d), &[partial.arg(), dw.arg(), u32_of("rms_norm_backward", chunks)?.into(), du.into()])
+        cmd.dispatch(self.rms_norm_weight_partial.get(&self.device)?, groups(chunks * d), &[x.arg(), rstd.arg(), dy.arg(), partial.arg(), r.into(), du.into(), n.into()])?;
+        cmd.dispatch(self.rms_norm_weight.get(&self.device)?, groups(d), &[partial.arg(), dw.arg(), u32_of("rms_norm_backward", chunks)?.into(), du.into()])
     }
 
     /// A scratch buffer of at least `len` elements.
@@ -775,7 +838,7 @@ impl Ops {
             args.push(v?.into());
         }
         args.push(u32::from(inverse).into());
-        cmd.dispatch(&self.rope, groups(n), &args)
+        cmd.dispatch(self.rope.get(&self.device)?, groups(n), &args)
     }
 
     /// Records the reordering of `[b, t, h, hd]` into `[b, h, t, hd]` (`to_heads`) or back.
@@ -792,7 +855,7 @@ impl Ops {
             args.push(u32_of("permute_heads", v)?.into());
         }
         args.push(u32::from(to_heads).into());
-        cmd.dispatch(&self.permute_heads, groups(x.len()), &args)
+        cmd.dispatch(self.permute_heads.get(&self.device)?, groups(x.len()), &args)
     }
 
     /// Rows of `t × t` matrices in `len` elements.
@@ -810,7 +873,7 @@ impl Ops {
     /// [`Error::Config`] unless the buffer is whole `t × t` matrices of this device.
     pub fn causal_softmax(&self, cmd: &mut Commands, s: &Buffer<f32>, t: usize, scale: f32) -> Result<()> {
         let rows = Self::score_rows("causal_softmax", s.len(), t)?;
-        cmd.dispatch(&self.causal_softmax, row_groups(rows), &[s.arg(), u32_of("causal_softmax", rows)?.into(), u32_of("causal_softmax", t)?.into(), scale.into()])
+        cmd.dispatch(self.causal_softmax.get(&self.device)?, row_groups(rows), &[s.arg(), u32_of("causal_softmax", rows)?.into(), u32_of("causal_softmax", t)?.into(), scale.into()])
     }
 
     /// Records the backward pass of [`Ops::causal_softmax`]: replaces `dp` (gradient of the
@@ -821,7 +884,7 @@ impl Ops {
     pub fn softmax_backward(&self, cmd: &mut Commands, p: &Buffer<f32>, dp: &Buffer<f32>, t: usize, scale: f32) -> Result<()> {
         let rows = Self::score_rows("softmax_backward", p.len(), t)?;
         same_len("softmax_backward", &[("dp", dp.len())], p.len())?;
-        cmd.dispatch(&self.softmax_backward, row_groups(rows), &[p.arg(), dp.arg(), u32_of("softmax_backward", rows)?.into(), u32_of("softmax_backward", t)?.into(), scale.into()])
+        cmd.dispatch(self.softmax_backward.get(&self.device)?, row_groups(rows), &[p.arg(), dp.arg(), u32_of("softmax_backward", rows)?.into(), u32_of("softmax_backward", t)?.into(), scale.into()])
     }
 
     /// Records the cross-entropy of `logits: [n, v]` against `targets` (`n` ids of a
@@ -837,7 +900,7 @@ impl Ops {
         if n.checked_mul(v) != Some(logits.len()) || losses.len() != n {
             return Err(Error::Config(format!("cross_entropy: logits of {} and losses of {} elements for {n} targets of a vocabulary of {v}", logits.len(), losses.len())));
         }
-        cmd.dispatch(&self.cross_entropy, row_groups(n), &[logits.arg(), targets.ids.arg(), losses.arg(), u32_of("cross_entropy", n)?.into(), u32_of("cross_entropy", v)?.into(), grad_scale.into()])
+        cmd.dispatch(self.cross_entropy.get(&self.device)?, row_groups(n), &[logits.arg(), targets.ids.arg(), losses.arg(), u32_of("cross_entropy", n)?.into(), u32_of("cross_entropy", v)?.into(), grad_scale.into()])
     }
 
     /// Records one AdamW update of parameter `p` with gradient `g` and moments `m`, `v`, as
@@ -859,7 +922,7 @@ impl Ops {
         let consts = [s.lr, s.beta1, s.beta2, 1.0 - s.beta1, 1.0 - s.beta2, s.eps, c1, c2, decay];
         let mut args = vec![p.arg(), g.arg(), m.arg(), v.arg(), u32_of("adamw", n)?.into()];
         args.extend(consts.map(KernelArg::from));
-        cmd.dispatch(&self.adamw, groups(n), &args)
+        cmd.dispatch(self.adamw.get(&self.device)?, groups(n), &args)
     }
 
     /// `Σ x²` over all `buffers`: per workgroup in `f32` trees (≈ 1e-7 relative), the
@@ -878,7 +941,7 @@ impl Ops {
         let mut cmd = self.device.commands()?;
         let mut base = 0;
         for (b, &groups) in buffers.iter().zip(&parts) {
-            cmd.dispatch(&self.sum_squares, [groups as u32, 1, 1], &[b.arg(), partial.arg(), u32_of("sum_squares", b.len())?.into(), u32_of("sum_squares", base)?.into()])?;
+            cmd.dispatch(self.sum_squares.get(&self.device)?, [groups as u32, 1, 1], &[b.arg(), partial.arg(), u32_of("sum_squares", b.len())?.into(), u32_of("sum_squares", base)?.into()])?;
             base += groups;
         }
         cmd.submit()?;
@@ -958,7 +1021,7 @@ impl Ops {
         }
         let blocks = out.cols / Q8_BLOCK;
         let groups = [blocks.div_ceil(Q8_GROUP).min(MAX_GROUPS) as u32, 1, 1];
-        cmd.dispatch(&self.q8_quantize, groups, &[x.arg(), out.quants.arg(), out.scales.arg(), u32_of("q8 blocks", blocks)?.into()])
+        cmd.dispatch(self.q8_quantize.get(&self.device)?, groups, &[x.arg(), out.quants.arg(), out.scales.arg(), u32_of("q8 blocks", blocks)?.into()])
     }
 
     /// Records `out = W · x` for a `Q8_0` matrix and vector: `out[i]` has the bits of
@@ -978,7 +1041,7 @@ impl Ops {
         for p in &w.parts {
             let groups = [p.rows.div_ceil(Q8_GROUP / 4 * Q8_ROWS).min(Q8_MAX_GROUPS) as u32, 1, 1];
             let args = [p.quants.arg(), p.scales.arg(), x.quants.arg(), x.scales.arg(), out.arg(), u32_of("q8 rows", p.rows)?.into(), blocks.into(), u32_of("q8 first row", p.first)?.into()];
-            cmd.dispatch(&self.q8_matvec, groups, &args)?;
+            cmd.dispatch(self.q8_matvec.get(&self.device)?, groups, &args)?;
         }
         Ok(())
     }

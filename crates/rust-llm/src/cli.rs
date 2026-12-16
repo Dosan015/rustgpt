@@ -1061,7 +1061,10 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write, backend: &dyn Backend) -> Res
         return Err(Error::Config("the prompt is empty".into()));
     }
     let stops = generation_config(&file)?.stop_tokens(&tok);
+    // a GPU backend copies the weights here: part of loading
+    let start = std::time::Instant::now();
     let mut engine = backend.engine(&model, ids.len() + a.tokens)?;
+    let loaded = loaded + start.elapsed();
     let start = std::time::Instant::now();
     let mut logits = engine.forward(&ids)?;
     let prefill = start.elapsed();

@@ -127,7 +127,7 @@ impl GpuModel {
     ///
     /// # Errors
     /// [`Error::Config`] if `gpt` is not a dense pre-norm Llama or its parameters do not have
-    /// the expected shapes; the errors of [`Ops::new`] and of uploads.
+    /// the expected shapes; the errors of [`Ops::new`], [`Ops::compile_all`] and of uploads.
     pub fn new(device: &Device, gpt: &Gpt<f32>) -> Result<Self> {
         let config = gpt.config().clone();
         if config.arch != Architecture::Llama || config.norm != NormPosition::Pre || config.moe.is_some() {
@@ -148,6 +148,8 @@ impl GpuModel {
             return Err(Error::Config(format!("unexpected parameter shapes {shapes:?}")));
         }
         let ops = Ops::new(device)?;
+        // training dispatches nearly all of them: compile now, not inside the first step
+        ops.compile_all()?;
         let params = cpu.iter().map(|p| device.upload(p.value().as_slice())).collect::<Result<Vec<_>>>()?;
         let grads = expected.iter().map(|s| device.alloc(s.iter().product())).collect::<Result<Vec<_>>>()?;
         let hd = config.head_dim();

@@ -28,6 +28,7 @@ fn main() -> rust_vulkan::Result<()> {
     let dev = Device::best()?;
     println!("\nbest: {dev:?}, fma rounds {}", if dev.fused_fma()? { "once (fused)" } else { "twice (a * b + c)" });
     let ops = Ops::new(&dev)?;
+    ops.compile_all()?; // not inside the timed product
     let a = dev.upload(&[1.0f32, 2.0, 3.0, 4.0])?;
     let b = dev.upload(&[5.0f32, 6.0, 7.0, 8.0])?;
     let c = dev.alloc::<f32>(4)?;

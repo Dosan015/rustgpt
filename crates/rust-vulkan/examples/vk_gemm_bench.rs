@@ -25,6 +25,7 @@ fn main() -> rust_vulkan::Result<()> {
     };
     let dev = Device::best()?;
     let ops = Ops::new(&dev)?;
+    ops.compile_all()?; // not inside the first measurement
     println!("{dev:?}");
     println!("{:>16} | {:>9} {:>9} {:>9} | {:>7} | GPU = CPU bits", "M×K×N", "GPU", "CPU 1", "CPU 2", "GPU/CPU2");
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;

@@ -167,8 +167,11 @@ fn matches_the_cpu_model_token_by_token() {
         let dir = TempDir::new(&format!("match{}", kind as u8));
         let cpu = model(&dir, kind, Target::Q8);
         let mut gpu = GpuDecoder::new(&ops, &cpu, 64).unwrap();
+        // loading compiles every kernel the decoder dispatches, so its tokens compile none
+        let compiled = ops.compiled();
         let mut cache = cpu.new_cache();
         let err = compare(&mut gpu, &cpu, &mut cache, &tokens(40));
+        assert_eq!(ops.compiled(), compiled, "a token compiled a kernel");
         eprintln!("model {}: largest relative logit error {err:.2e}", kind as u8);
     }
 }

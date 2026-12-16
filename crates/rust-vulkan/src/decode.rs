@@ -198,6 +198,7 @@ impl<'m> GpuDecoder<'m> {
             }
             dev.compile(&source(DECODE), &format!("decode.comp ({name})"), &defines)
         };
+        ops.compile_decoder()?;
         let kernels = Kernels { store: compile("KV_STORE", false)?, scores: compile("ATTN_SCORES", false)?, softmax: compile("ATTN_SOFTMAX", true)?, values: compile("ATTN_VALUES", false)? };
         Ok(Self {
             model,

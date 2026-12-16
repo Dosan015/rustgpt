@@ -92,6 +92,23 @@ fn run(ops: &Ops, f: impl FnOnce(&mut rust_vulkan::Commands) -> rust_vulkan::Res
     cmd.submit().unwrap();
 }
 
+#[test]
+fn kernels_compile_on_first_use() {
+    let Some(_) = ops() else { return };
+    // a fresh `Ops` of its own: other tests share none
+    let ops = Ops::new(&Device::best().unwrap()).unwrap();
+    let (none, total) = ops.compiled();
+    assert_eq!((none, total), (0, 29), "nothing is compiled by Ops::new");
+    let (x, y) = (up(&ops, &[1.0, 2.0]), up(&ops, &[3.0, 4.0]));
+    let out = ops.device().alloc::<f32>(2).unwrap();
+    run(&ops, |cmd| ops.add(cmd, &x, &y, &out));
+    run(&ops, |cmd| ops.add(cmd, &x, &y, &out));
+    assert_eq!(ops.compiled(), (1, total), "only `add`, once");
+    assert_eq!(out.download().unwrap(), [4.0, 6.0]);
+    ops.compile_all().unwrap();
+    assert_eq!(ops.compiled(), (total, total));
+}
+
 // ------------------------------------------------------------------ GEMM
 
 /// The sequential loop `acc = a.mul_add(b, acc)` over p = 0, 1, … from 0 (or from C) for
