@@ -353,6 +353,8 @@ v0.1.0 deliberately had no arithmetic.
   (`config`, `engine(context)`; `Qwen3` implements it), `Backend::load(file, adapter, vocab) -> Box<dyn Model>`, `session::load_qwen3`,
   `ChatSession::with_engine(&Qwen3Config, …)`, `qwen3::{read_matrix, read_vector}`, `Qwen3Config::from_rglm`. Phone: 1.7B Q8 now runs on Adreno
   (peak RSS 2.64 GB; 1.65 vs CPU 4.14 tokens/s). Build rust-llm's tests with `-j1` on the phone (`-j2` links ran out of memory).
+  Fedora (2026-12-17): speed unchanged (1.7B 14.5 vs CPU 6.5 tokens/s), `rustllm-vk` 1.7B wall 12.7 → 10.8 s, RSS 450 MB but system
+  `used` ≈ 2.4 GB (ANV device memory is not in RSS; CPU `rustllm` ≈ 1.9 GB). Workspace test/clippy/doc clean there after C1 (AVX2 path).
 - Phone CPU training profile (2026-12-17, SPEC «Телефонда CPU-мен оқыту профилі», Nano Llama 6L D256 T256 B8 V4096): `rust-math` v0.22.1
   (`MIN_BAND_ROWS` = 64: thin bands repacked B, `Xᵀ·dY` at 4 threads 7 → 24 GFLOP/s), `rust-grad` v0.15.0 (`Var::causal_softmax(scale)`, `Var::swiglu(up)`,
   `Var::split_heads`/`merge_heads` (one copy instead of reshape + transpose: `Tensor::reshape` copies its data),
