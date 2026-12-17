@@ -1,6 +1,6 @@
 //! Causal multi-head self-attention.
 
-use rust_grad::nn::{causal_mask, Dropout, Linear, Module, Rope};
+use rust_grad::nn::{Dropout, Linear, Module, Rope};
 use rust_grad::Var;
 use rust_math::{Float, MathError, Rng, Tensor};
 
@@ -73,20 +73,19 @@ impl<T: Float> CausalSelfAttention<T> {
         if dims[2] != d {
             return Err(MathError::DimensionMismatch { expected: d, found: dims[2] }.into());
         }
-        let (b, t) = (dims[0], dims[1]);
         let (h, hd) = (self.n_head, d / self.n_head);
         // [B, T, D] → [B, T, H, hd] → [B, H, T, hd]
-        let heads = |v: Var<T>| -> Result<Var<T>> { Ok(v.reshape([b, t, h, hd])?.transpose(1, 2)?) };
+        let heads = |v: Var<T>| -> Result<Var<T>> { Ok(v.split_heads(h)?) };
         let q = self.rotate(heads(self.query.forward(x)?)?, 0)?;
         let k = self.rotate(heads(self.key.forward(x)?)?, 0)?;
         let v = heads(self.value.forward(x)?)?;
 
         let scale = T::from_f64(1.0 / (hd as f64).sqrt());
-        let scores = q.matmul_nt(&k)?.scale(scale);
-        let att = scores.masked_fill(&causal_mask(t)?, T::NEG_INFINITY)?.softmax(3)?;
+        // scale, causal mask and softmax in one op (same bits as the three separate ops)
+        let att = q.matmul_nt(&k)?.causal_softmax(scale)?;
         let att = self.attn_dropout.forward(&att)?;
         // [B, H, T, hd] → [B, T, H, hd] → [B, T, D]
-        let y = att.matmul(&v)?.transpose(1, 2)?.reshape([b, t, d])?;
+        let y = att.matmul(&v)?.merge_heads()?;
         Ok(self.resid_dropout.forward(&self.proj.forward(&y)?)?)
     }
 
@@ -169,10 +168,10 @@ impl<T: Float> CausalSelfAttention<T> {
         if dims[2] != d {
             return Err(MathError::DimensionMismatch { expected: d, found: dims[2] }.into());
         }
-        let (b, t) = (dims[0], dims[1]);
+        let t = dims[1];
         let (h, hd) = (self.n_head, d / self.n_head);
         let past = cache.len();
-        let heads = |v: Var<T>| -> Result<Var<T>> { Ok(v.reshape([b, t, h, hd])?.transpose(1, 2)?) };
+        let heads = |v: Var<T>| -> Result<Var<T>> { Ok(v.split_heads(h)?) };
         let q = self.rotate(heads(self.query.forward(x)?)?, past)?;
         let k_new = self.rotate(heads(self.key.forward(x)?)?, past)?.value().clone();
         let v_new = heads(self.value.forward(x)?)?.value().clone();
@@ -200,7 +199,7 @@ impl<T: Float> CausalSelfAttention<T> {
             )?;
             scores.masked_fill(&mask, T::NEG_INFINITY)?.softmax(3)?
         };
-        let y = att.matmul(&v)?.transpose(1, 2)?.reshape([b, t, d])?;
+        let y = att.matmul(&v)?.merge_heads()?;
         Ok(self.proj.forward(&y)?)
     }
 }

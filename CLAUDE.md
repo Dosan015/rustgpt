@@ -20,7 +20,7 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.22.0 is done (v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.22.1 is done (v0.22.1: row bands of ≥ 64 rows (`parallel::MIN_BAND_ROWS`), same bits; v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
@@ -353,6 +353,14 @@ v0.1.0 deliberately had no arithmetic.
   (`config`, `engine(context)`; `Qwen3` implements it), `Backend::load(file, adapter, vocab) -> Box<dyn Model>`, `session::load_qwen3`,
   `ChatSession::with_engine(&Qwen3Config, …)`, `qwen3::{read_matrix, read_vector}`, `Qwen3Config::from_rglm`. Phone: 1.7B Q8 now runs on Adreno
   (peak RSS 2.64 GB; 1.65 vs CPU 4.14 tokens/s). Build rust-llm's tests with `-j1` on the phone (`-j2` links ran out of memory).
+- Phone CPU training profile (2026-12-17, SPEC «Телефонда CPU-мен оқыту профилі», Nano Llama 6L D256 T256 B8 V4096): `rust-math` v0.22.1
+  (`MIN_BAND_ROWS` = 64: thin bands repacked B, `Xᵀ·dY` at 4 threads 7 → 24 GFLOP/s), `rust-grad` v0.15.0 (`Var::causal_softmax(scale)`, `Var::swiglu(up)`,
+  `Var::split_heads`/`merge_heads` (one copy instead of reshape + transpose: `Tensor::reshape` copies its data),
+  a fused `loss::cross_entropy`: bit-identical to scale→masked_fill→softmax, silu·mul and log_softmax→pick→mean→neg, forward and backward, split across
+  threads by whole rows; `tests/fused_test.rs`), `rust-gpt`
+  v0.15.1 uses them (same bits). Step at 4 threads 293–305 → ≈ 480 tokens/s. Bigger NEON tiles (+6% in L1) and MC/NC blocking (loses at 2–4 threads)
+  were measured and rejected. Threaded `rms_norm` (∂weight by columns, rows in order) and `rope` keep the bits but gained only 0–2% per step; threading `add` gained nothing
+  (its backward copies are bound by page faults) and was reverted. Next candidate: NEON `exp`.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

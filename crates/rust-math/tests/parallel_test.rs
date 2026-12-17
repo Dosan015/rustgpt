@@ -69,6 +69,21 @@ fn batched_matmul_is_bit_identical() {
 }
 
 #[test]
+fn weight_gradients_are_bit_identical() {
+    let _guard = lock();
+    let mut rng = Rng::new(3);
+    // Xᵀ·dY with few output rows and many columns: bands are limited to a minimum height
+    // (fewer bands than 8 per thread), with ragged last bands (130, 70) and m < 64 (50).
+    for (m, k, n) in [(130, 300, 200), (70, 256, 96), (50, 200, 120), (256, 128, 260)] {
+        let x = Tensor::<f32>::randn([k, m], 0.0, 1.0, &mut rng).unwrap();
+        let dy = Tensor::<f32>::randn([k, n], 0.0, 1.0, &mut rng).unwrap();
+        for threads in [2, 3, 4, 9] {
+            same_for_threads(threads, || x.matmul_tn(&dy).unwrap());
+        }
+    }
+}
+
+#[test]
 fn small_products_stay_correct() {
     let _guard = lock();
     // below the parallel threshold, and a single-row case

@@ -570,3 +570,54 @@ fn rope_gradient_and_slice_form() -> Result<(), MathError> {
     }
     Ok(())
 }
+
+#[test]
+fn causal_softmax_gradients_and_errors() {
+    // [2, 3, 4, 4] blocks and a plain [5, 5] matrix, with a scale as in attention
+    check(|v| v[0].causal_softmax(0.7), &[randn(&[2, 3, 4, 4], 91)]);
+    check(|v| v[0].causal_softmax(1.0), &[randn(&[5, 5], 92)]);
+    let x = Var::param(randn(&[3, 4], 93));
+    assert_eq!(x.causal_softmax(1.0).unwrap_err(), MathError::DimensionMismatch { expected: 4, found: 3 });
+    let v = Var::param(randn(&[4], 94));
+    assert_eq!(v.causal_softmax(1.0).unwrap_err(), MathError::DimensionMismatch { expected: 2, found: 1 });
+}
+
+#[test]
+fn causal_softmax_values() -> Result<(), MathError> {
+    // reference: Python, row i = softmax(x[i, :i+1] * 0.5) followed by zeros
+    let x = Tensor::new([3, 3], vec![1.0f64, 9.0, 9.0, 2.0, -1.0, 9.0, 0.5, 0.25, 3.0])?;
+    let want = [
+        1.0, 0.0, 0.0,
+        0.8175744761936437, 0.18242552380635632, 0.0,
+        0.18612131127082523, 0.16425148070148662, 0.6496272080276881,
+    ];
+    let y = Var::param(x).causal_softmax(0.5)?;
+    for (a, b) in y.value().iter().zip(want) {
+        assert!((a - b).abs() < 1e-15, "{a} vs {b}");
+    }
+    Ok(())
+}
+
+#[test]
+fn swiglu_gradients_and_errors() {
+    check(|v| v[0].swiglu(&v[1]), &[randn(&[3, 7], 95).scale(3.0), randn(&[3, 7], 96)]);
+    let (a, b) = (Var::param(randn(&[2, 3], 97)), Var::param(randn(&[3, 2], 98)));
+    assert_eq!(a.swiglu(&b).unwrap_err(), MathError::ShapeMismatch { expected: Shape::Matrix(2, 3), found: Shape::Matrix(3, 2) });
+}
+
+#[test]
+fn split_and_merge_heads_gradients_and_errors() -> Result<(), MathError> {
+    check(|v| v[0].split_heads(3), &[randn(&[2, 4, 6], 99)]);
+    check(|v| v[0].merge_heads(), &[randn(&[2, 3, 4, 2], 100)]);
+    // a round trip gives the input back; element (b, t, h·hd + j) lands at (b, h, t, j)
+    let x = Var::param(randn(&[2, 4, 6], 101));
+    let s = x.split_heads(3)?;
+    assert_eq!(s.shape(), Shape::from([2, 3, 4, 2].as_slice()));
+    assert_eq!(s.value().get(&[1, 2, 3, 1])?, x.value().get(&[1, 3, 5])?);
+    assert_eq!(s.merge_heads()?.value().as_slice(), x.value().as_slice());
+    assert_eq!(x.split_heads(4).unwrap_err(), MathError::InvalidArgument { reason: "4 heads do not divide the width 6".into() });
+    assert!(matches!(x.split_heads(0), Err(MathError::InvalidArgument { .. })));
+    assert_eq!(s.split_heads(1).unwrap_err(), MathError::DimensionMismatch { expected: 3, found: 4 });
+    assert_eq!(x.merge_heads().unwrap_err(), MathError::DimensionMismatch { expected: 4, found: 3 });
+    Ok(())
+}

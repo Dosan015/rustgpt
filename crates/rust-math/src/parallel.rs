@@ -269,14 +269,22 @@ pub(crate) fn batched_gemm<T: Numeric>(ops: Operands<'_, T>, out: &mut [T], pair
     }
 }
 
+/// Smallest row band worth its own task. Every band packs all of `B`'s panels again, so
+/// thin bands multiply `B`'s memory traffic: a weight gradient `Xᵀ·dY` (`m` = model width)
+/// split into 8-row bands read `B` 32 times. Phone, 4 threads, 2048×256 → 256×4096 `Xᵀ·dY`:
+/// 6.9 GFLOP/s with 8-row bands, 24.0 with 64-row ones (128 rows unbalanced `m` = 704).
+const MIN_BAND_ROWS: usize = 64;
+
 /// Splits every block into row bands of a few rows and lets the calling thread and
 /// `threads - 1` pool workers pull bands from a shared queue. Dynamic scheduling matters
 /// on big.LITTLE CPUs: with a static split the fast cores would idle while the slowest
 /// core finishes its share.
 fn dynamic<T: Numeric>(ops: Operands<'_, T>, out: &mut [T], pairs: &[(usize, usize)], threads: usize) {
     let (m, k, n) = (ops.m, ops.k, ops.n);
-    // ~8 bands per thread overall, so the queue can balance uneven cores.
-    let bands_per_block = (8 * threads).div_ceil(pairs.len()).clamp(1, m);
+    // ~8 bands per thread overall, so the queue can balance uneven cores, but bands of at
+    // least MIN_BAND_ROWS rows while there are enough rows for every thread.
+    let max_bands = (m / MIN_BAND_ROWS).max(threads).min(m);
+    let bands_per_block = (8 * threads).div_ceil(pairs.len()).clamp(1, max_bands);
     // Bands start at multiples of the kernel's tile height, so every row lands in the
     // same tile-or-edge position as in the serial kernel: identical results for any
     // thread count, even though SIMD tiles and edges round differently.

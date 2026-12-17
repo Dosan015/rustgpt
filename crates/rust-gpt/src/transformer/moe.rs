@@ -17,7 +17,7 @@ pub(crate) struct Expert<T: Float> {
 
 impl<T: Float> Expert<T> {
     fn forward(&self, x: &Var<T>) -> Result<Var<T>> {
-        let h = self.gate.forward(x)?.silu().mul(&self.up.forward(x)?)?;
+        let h = self.gate.forward(x)?.swiglu(&self.up.forward(x)?)?;
         Ok(self.proj.forward(&h)?)
     }
 }

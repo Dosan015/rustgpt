@@ -1,7 +1,10 @@
 //! Loss functions. Each returns a scalar `Var` ready for `backward()`.
 
-use rust_math::{Float, MathError, Result};
+use rust_math::parallel::for_each_chunk;
+use rust_math::vmath::exp_slice;
+use rust_math::{Float, MathError, Result, Shape, Tensor};
 
+use crate::ops::{exp_shifted, row_max, TASK_ELEMENTS};
 use crate::var::Var;
 
 /// Mean cross-entropy between `logits: [n, classes]` and integer class `targets` (length `n`):
@@ -11,8 +14,83 @@ use crate::var::Var;
 /// # Errors
 /// * [`MathError::DimensionMismatch`] if `logits` is not rank 2 or `targets.len() != n`.
 /// * [`MathError::OutOfBounds`] if a target is `>= classes`.
+///
+/// One fused op, equal bit for bit to `logits.log_softmax(1)?.pick(targets)?.mean()?.neg()`
+/// (forward and backward): it keeps only each row's `ln Σ eˣ` instead of the `[n, classes]`
+/// log-probabilities, and large inputs are split across [`rust_math::parallel`]'s threads by
+/// whole rows, so the bits do not depend on the thread count.
 pub fn cross_entropy<T: Float>(logits: &Var<T>, targets: &[usize]) -> Result<Var<T>> {
-    Ok(logits.log_softmax(1)?.pick(targets)?.mean()?.neg())
+    let x = logits.value();
+    let dims = x.layout().dims();
+    if dims.len() < 2 {
+        // as `log_softmax(1)` reports it
+        return Err(MathError::OutOfBounds { index: vec![1], shape: x.shape().clone() });
+    }
+    if dims.len() != 2 {
+        return Err(MathError::DimensionMismatch { expected: 2, found: dims.len() });
+    }
+    let (n, c) = (dims[0], dims[1]);
+    if targets.len() != n {
+        return Err(MathError::DimensionMismatch { expected: n, found: targets.len() });
+    }
+    if let Some((r, &i)) = targets.iter().enumerate().find(|&(_, &i)| i >= c) {
+        return Err(MathError::OutOfBounds { index: vec![r, i], shape: x.shape().clone() });
+    }
+    // per row: (ln Σ eˣ, log-probability of the target)
+    let mut rows = vec![(T::ZERO, T::ZERO); n];
+    let xs = x.as_slice();
+    for_each_row_task(&mut rows, c, |r0, part| {
+        let mut scratch = vec![T::ZERO; c];
+        for (k, row) in part.iter_mut().enumerate() {
+            let r = r0 + k;
+            let xr = &xs[r * c..(r + 1) * c];
+            let max = row_max(xr);
+            let total = exp_shifted(xr, max, &mut scratch);
+            let lse = max + T::from_f64(total.ln());
+            *row = (lse, xr[targets[r]] - lse);
+        }
+    });
+    let picked = Tensor::new([n], rows.iter().map(|&(_, y)| y).collect())?;
+    let value = -&Tensor::new(Shape::Scalar, vec![picked.mean()])?;
+    let lse: Vec<T> = rows.into_iter().map(|(l, _)| l).collect();
+    let targets = targets.to_vec();
+    drop(x);
+    Ok(Var::from_op(value, vec![logits.clone()], move |g, inp, _| {
+        // the gradient `neg` → `mean` → `pick` would hand to `log_softmax`
+        let gm = -g.as_slice()[0] * (T::ONE / T::from_f64(n as f64));
+        let xs = inp[0].as_slice();
+        let mut dx = vec![T::ZERO; n * c];
+        for_each_chunk(&mut dx, rows_per_task(n, c) * c, |k, part| {
+            let r0 = k * rows_per_task(n, c);
+            for (q, d) in part.chunks_exact_mut(c).enumerate() {
+                let r = r0 + q;
+                let t = targets[r];
+                // log_softmax's backward sums the row of that gradient in f64: one non-zero
+                let total = if gm != T::ZERO { gm.to_f64() } else { (0..c).map(|j| if j == t { gm.to_f64() } else { 0.0 }).sum::<f64>() };
+                let total = T::from_f64(total);
+                for (o, &v) in d.iter_mut().zip(&xs[r * c..(r + 1) * c]) {
+                    *o = v - lse[r];
+                }
+                exp_slice(d);
+                for (j, o) in d.iter_mut().enumerate() {
+                    let gv = if j == t { gm } else { T::ZERO };
+                    *o = gv - *o * total;
+                }
+            }
+        });
+        Ok(vec![Tensor::new(inp[0].shape().clone(), dx)?])
+    }))
+}
+
+/// Rows per task for `n` rows of `c` values: all of them below `4 · TASK_ELEMENTS` values.
+fn rows_per_task(n: usize, c: usize) -> usize {
+    if n * c < 4 * TASK_ELEMENTS { n.max(1) } else { (TASK_ELEMENTS / c).max(1) }
+}
+
+/// Runs `f(first_row, items)` over one item per row, in tasks of [`rows_per_task`] rows.
+fn for_each_row_task<I: Send>(items: &mut [I], c: usize, f: impl Fn(usize, &mut [I]) + Sync) {
+    let per = rows_per_task(items.len(), c);
+    for_each_chunk(items, per, |k, part| f(k * per, part));
 }
 
 /// Mean squared error `mean((pred − target)²)`. Shapes must be equal (no broadcasting).

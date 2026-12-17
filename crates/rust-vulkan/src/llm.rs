@@ -1,5 +1,5 @@
 //! The `rustllm-vk` command line (stage D2): `rustllm generate` and `rustllm chat` with the
-//! model on a Vulkan GPU ([`GpuDecoder`]). Options and model files are those of `rustllm`
+//! model on a Vulkan GPU ([`crate::GpuDecoder`]). Options and model files are those of `rustllm`
 //! (`rust_llm::cli`); tokenization, sampling and the chat loop are rust-llm's own, only the
 //! model's forward pass runs on the device ([`Gpu`] is a `rust_llm::session::Backend`).
 
@@ -92,7 +92,7 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
     Ok(Invocation { command, device, list_devices: false })
 }
 
-/// The Vulkan backend: a [`GpuDecoder`] on one device for every engine.
+/// The Vulkan backend: models load as [`GpuQwen3`] on one device; their engines are [`crate::GpuDecoder`]s.
 pub struct Gpu {
     ops: Ops,
     label: String,

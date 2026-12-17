@@ -3,6 +3,15 @@
 RustGPT-тың тензор деңгейіндегі autograd жүйесі (reverse-mode). Ол `rust-math` үстіне құрылған.
 **Тек Rust Standard Library** қолданылады.
 
+## v0.15.0 — біріккен `causal_softmax`, `swiglu`, `cross_entropy`, `split_heads`/`merge_heads`
+
+- `Var::causal_softmax(scale)`: `[…, t, t]` attention ұпайларының causal softmax-ы бір оп-та. `i`-жол — `softmax(x[i, ..=i] · scale)`, одан кейін нөлдер. Бұрынғы `scale → masked_fill(−∞) → softmax` тізбегімен forward-та да, backward-та да **бит-бірдей**: маскаланған жартысы exp-ке түспейді, ал үлкен тензорлар `parallel::for_each_chunk` арқылы бүтін жолдармен ағындарға бөлінеді.
+- `Var::swiglu(up)`: `silu(gate) · up`, `silu().mul(up)`-пен бит-бірдей; σ әр бағытта бір рет есептеледі, ағындарға бөлінеді.
+- `loss::cross_entropy` енді бір оп: `log_softmax(1) → pick → mean → neg`-пен бит-бірдей (forward, backward, қате тармақтары). `[n, V]` log-ықтималдықтарының орнына әр жолдың `ln Σ eˣ`-ін ғана сақтайды, жолдармен ағындарға бөлінеді. Телефон, 4 ағын, `[2048, 4096]`: 299 → 96 ms (forward 141 → 31), Nano қадамы +3…8% (431–443 → 458–468 токен/с).
+- `Var::split_heads(h)` (`[b, t, h·hd] → [b, h, t, hd]`) пен `Var::merge_heads()` (кері): `reshape` + `transpose(1, 2)`-нің бір өтімдік көшірмесі (`Tensor::reshape` деректі көшіреді, сондықтан бұрын 2 көшірме еді), ағындарға бөлінеді, биттері бірдей. Телефон, 4 ағын, Nano: қадамға ≈ 275 → ≈ 100 ms, қадам +3.5–4% (459–465 → 476–481 токен/с).
+- `Var::rms_norm` пен `Var::rope` ағындарға бөлінеді (rms_norm: жолдармен, `∂weight` бағандармен, әр баған жолдар ретімен жиналады; rope: бүтін `t × hd` блоктармен), биттері бұрынғы бір ағынды кодпен бірдей. Телефон, 4 ағын, Nano (бір шақыру, forward + backward): rms_norm 8.7 → 5.9, rope 5.1 → 2.7 ms; бүкіл қадам 0–2% (шу деңгейінде). `add`-ты ағындарға бөлу 0.6 ms қана берді (backward-тың екі көшірмесін бет қателері шектейді), сондықтан қалдырылмады.
+- `nn::functional::{causal_softmax, swiglu}`. Тесттер: gradcheck, Python мәндері, қате тармақтары; `tests/fused_test.rs` бөлек оп-тармен 1/2/4/7 ағында бит-бітімен салыстырады (cross_entropy-ді seed 1, 0.25 және 0-мен).
+
 ## v0.14.0 — `Var::scatter_rows`
 
 - `scatter_rows(indices, rows)`: `index_select`-тің транспонирленгені. `[n, …]` → `[rows, …]`, `k`-жол `indices[k]`-жолға қосылады (k ретімен, нөлден бастап). Градиенті — `index_select`. Mixture-of-experts қабаты эксперттердің шығысын токендердің жолдарына осымен қайтарады. gradcheck пен `<scatter(x), y> = <x, select(y)>` тексерілді.

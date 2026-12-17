@@ -53,7 +53,7 @@ impl<T: Float> FeedForward<T> {
     pub fn forward(&self, x: &Var<T>) -> Result<Var<T>> {
         let h = match &self.gate {
             None => self.fc.forward(x)?.gelu(),
-            Some(gate) => gate.forward(x)?.silu().mul(&self.fc.forward(x)?)?,
+            Some(gate) => gate.forward(x)?.swiglu(&self.fc.forward(x)?)?,
         };
         Ok(self.dropout.forward(&self.proj.forward(&h)?)?)
     }

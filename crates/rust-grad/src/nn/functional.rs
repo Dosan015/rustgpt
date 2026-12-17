@@ -95,6 +95,22 @@ pub fn silu_slice<T: Float>(x: &mut [T]) {
     crate::ops::silu_slice(x);
 }
 
+/// Causal attention softmax: [`Var::causal_softmax`] of scores `x: [..., t, t]` scaled by `scale`.
+///
+/// # Errors
+/// As [`Var::causal_softmax`].
+pub fn causal_softmax<T: Float>(x: &Var<T>, scale: T) -> Result<Var<T>> {
+    x.causal_softmax(scale)
+}
+
+/// SwiGLU gate: [`Var::swiglu`], `silu(gate) · up`.
+///
+/// # Errors
+/// As [`Var::swiglu`].
+pub fn swiglu<T: Float>(gate: &Var<T>, up: &Var<T>) -> Result<Var<T>> {
+    gate.swiglu(up)
+}
+
 /// Rotary position embedding: [`Var::rope`] of `x: [..., t, head_dim]` with tables
 /// `cos`, `sin`: `[t, head_dim / 2]`.
 ///

@@ -2,6 +2,10 @@
 
 GPT нөлден жазылған. Ол `rust-math` пен `rust-grad` үстіне құрылған және **тек Rust Standard Library** қолданады.
 
+## v0.15.1 — біріккен attention softmax және SwiGLU
+
+Attention `split_heads`/`merge_heads` пен `causal_softmax`-ты, Llama MLP мен MoE эксперттері `swiglu`-ды (rust-grad v0.15.0) пайдаланады. Нәтиже биттері өзгермейді. Телефон, Nano Llama (6L D256 T256 B8 V4096), бір процесс емес, кезектесіп іске қосылған екі бинарник: 2 ағын +7…9% (255 → 276 токен/с), 4 ағын +4…37% (медиана ≈ +25%, 355 → 445).
+
 ## v0.15.0 — ортақ эксперт (SPEC §5e A3.5, 3-қадам)
 
 ```sh

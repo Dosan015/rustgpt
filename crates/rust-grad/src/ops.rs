@@ -2,6 +2,7 @@
 //! value; each backward rule maps the output gradient to input gradients.
 
 use rust_math::vmath::exp_slice;
+use rust_math::parallel::for_each_chunk;
 use rust_math::{broadcast_shapes, Float, MathError, Result, Shape, Tensor};
 
 use crate::var::Var;
@@ -537,31 +538,61 @@ impl<T: Float> Var<T> {
         let wv = weight.value();
         let ws = wv.as_slice();
         let eps64 = eps.to_f64();
-        let value = map_rows(&x, |row, out| {
-            let rstd = rms_rstd(row, eps64);
-            for ((o, &v), &w) in out.iter_mut().zip(row).zip(ws) {
-                *o = T::from_f64(v.to_f64() * rstd * w.to_f64());
+        let xs = x.as_slice();
+        let mut out = vec![T::ZERO; x.len()];
+        for_each_rows(&mut out, d, |r0, chunk| {
+            for (k, out) in chunk.chunks_exact_mut(d).enumerate() {
+                let row = &xs[(r0 + k) * d..(r0 + k + 1) * d];
+                let rstd = rms_rstd(row, eps64);
+                for ((o, &v), &w) in out.iter_mut().zip(row).zip(ws) {
+                    *o = T::from_f64(v.to_f64() * rstd * w.to_f64());
+                }
             }
-        })?;
+        });
+        let value = Tensor::new(x.shape().clone(), out)?;
         drop((x, wv));
         Ok(Var::from_op(value, vec![self.clone(), weight.clone()], move |g, inp, _| {
             let (x, weight) = (inp[0], inp[1].as_slice());
-            let mut dweight = vec![0.0f64; d];
+            let (xs, gs) = (x.as_slice(), g.as_slice());
+            let n = x.len() / d;
+            let mut rstds = vec![0.0f64; n];
             let mut dx = vec![T::ZERO; x.len()];
-            for ((row, gr), dxr) in x.as_slice().chunks_exact(d).zip(g.as_slice().chunks_exact(d)).zip(dx.chunks_exact_mut(d)) {
-                let rstd = rms_rstd(row, eps64);
-                let mut along = 0.0;
-                for i in 0..d {
-                    let (xhat, gi) = (row[i].to_f64() * rstd, gr[i].to_f64());
-                    along += gi * weight[i].to_f64() * xhat;
-                    dweight[i] += gi * xhat;
+            // rows in tasks: each row's ∂x and its 1/rms
+            let per = chunk_len(x.len(), d) / d;
+            let mut parts: Vec<(usize, &mut [T], &mut [f64])> =
+                dx.chunks_mut(per * d).zip(rstds.chunks_mut(per)).enumerate().map(|(k, (a, b))| (k * per, a, b)).collect();
+            for_each_chunk(&mut parts, 1, |_, part| {
+                let (r0, dx, rstds) = &mut part[0];
+                for (k, (dxr, rs)) in dx.chunks_exact_mut(d).zip(rstds.iter_mut()).enumerate() {
+                    let r = *r0 + k;
+                    let (row, gr) = (&xs[r * d..(r + 1) * d], &gs[r * d..(r + 1) * d]);
+                    let rstd = rms_rstd(row, eps64);
+                    *rs = rstd;
+                    let mut along = 0.0;
+                    for i in 0..d {
+                        let (xhat, gi) = (row[i].to_f64() * rstd, gr[i].to_f64());
+                        along += gi * weight[i].to_f64() * xhat;
+                    }
+                    let along = along / d as f64;
+                    for i in 0..d {
+                        let xhat = row[i].to_f64() * rstd;
+                        dxr[i] = T::from_f64(rstd * (gr[i].to_f64() * weight[i].to_f64() - xhat * along));
+                    }
                 }
-                let along = along / d as f64;
-                for i in 0..d {
-                    let xhat = row[i].to_f64() * rstd;
-                    dxr[i] = T::from_f64(rstd * (gr[i].to_f64() * weight[i].to_f64() - xhat * along));
+            });
+            // ∂weight: column tasks, each summing its columns over the rows in order (the
+            // order of the single-threaded loop, so the same bits)
+            let mut dweight = vec![0.0f64; d];
+            let cols = if x.len() < 4 * TASK_ELEMENTS { d } else { 16 };
+            for_each_chunk(&mut dweight, cols, |k, acc| {
+                let c0 = k * cols;
+                for (r, &rstd) in rstds.iter().enumerate() {
+                    let (row, gr) = (&xs[r * d + c0..r * d + c0 + acc.len()], &gs[r * d + c0..r * d + c0 + acc.len()]);
+                    for ((a, &v), &gv) in acc.iter_mut().zip(row).zip(gr) {
+                        *a += gv.to_f64() * (v.to_f64() * rstd);
+                    }
                 }
-            }
+            });
             let dweight = Tensor::new([d], dweight.into_iter().map(T::from_f64).collect())?;
             Ok(vec![Tensor::new(x.shape().clone(), dx)?, dweight])
         }))
@@ -595,15 +626,11 @@ impl<T: Float> Var<T> {
                 return Err(MathError::ShapeMismatch { expected: table, found: s.shape().clone() });
             }
         }
-        let mut out = x.as_slice().to_vec();
-        rotate_half_split(&mut out, cos.as_slice(), sin.as_slice(), half, false);
-        let value = Tensor::new(x.shape().clone(), out)?;
+        let value = Tensor::new(x.shape().clone(), par_rotate(x.as_slice(), cos.as_slice(), sin.as_slice(), half, false))?;
         drop(x);
         let (cos, sin) = (cos.clone(), sin.clone());
         Ok(Var::from_op(value, vec![self.clone()], move |g, _, _| {
-            let mut dx = g.as_slice().to_vec();
-            rotate_half_split(&mut dx, cos.as_slice(), sin.as_slice(), half, true);
-            Ok(vec![Tensor::new(g.shape().clone(), dx)?])
+            Ok(vec![Tensor::new(g.shape().clone(), par_rotate(g.as_slice(), cos.as_slice(), sin.as_slice(), half, true))?])
         }))
     }
 
@@ -690,6 +717,232 @@ impl<T: Float> Var<T> {
     }
 }
 
+// ---------- fused attention softmax and SwiGLU (v0.15.0) ----------
+
+impl<T: Float> Var<T> {
+    /// Causal softmax of attention scores `[…, t, t]`, fused into one op: row `i` of every
+    /// `t × t` block is `softmax(x[i, ..=i] · scale)`, followed by zeros. Equal, bit for bit,
+    /// to `self.scale(scale).masked_fill(&causal_mask(t), -inf).softmax(last)` (the same
+    /// operations in the same order, without the masked elements), in about a third of the
+    /// time: the masked half is never exponentiated, and large inputs are split across
+    /// [`rust_math::parallel`]'s threads by whole rows, so the bits do not depend on the
+    /// thread count.
+    ///
+    /// Backward: `∂x = (y · (g − Σ g·y)) · scale` on `..=i`, zero above the diagonal.
+    ///
+    /// # Errors
+    /// [`MathError::DimensionMismatch`](rust_math::MathError::DimensionMismatch) if `self` has
+    /// rank < 2 (`expected: 2`) or its last two axes differ (`expected`: the last axis).
+    pub fn causal_softmax(&self, scale: T) -> Result<Var<T>> {
+        let x = self.value();
+        let dims = x.layout().dims();
+        if dims.len() < 2 {
+            return Err(MathError::DimensionMismatch { expected: 2, found: dims.len() });
+        }
+        let t = dims[dims.len() - 1];
+        if dims[dims.len() - 2] != t {
+            return Err(MathError::DimensionMismatch { expected: t, found: dims[dims.len() - 2] });
+        }
+        let mut out = vec![T::ZERO; x.len()];
+        let xs = x.as_slice();
+        for_each_rows(&mut out, t, |row0, chunk| {
+            for (r, o) in chunk.chunks_exact_mut(t).enumerate() {
+                let (row, i) = (row0 + r, (row0 + r) % t);
+                let (o, xr) = (&mut o[..=i], &xs[row * t..=row * t + i]);
+                for (o, &v) in o.iter_mut().zip(xr) {
+                    *o = v * scale;
+                }
+                let max = row_max(o);
+                for o in o.iter_mut() {
+                    *o = *o - max;
+                }
+                exp_slice(o);
+                let total: f64 = o.iter().map(|v| v.to_f64()).sum();
+                let inv = T::from_f64(1.0 / total);
+                o.iter_mut().for_each(|o| *o = *o * inv);
+            }
+        });
+        let value = Tensor::new(x.shape().clone(), out)?;
+        drop(x);
+        Ok(Var::from_op(value, vec![self.clone()], move |g, _, y| {
+            let (gs, ys) = (g.as_slice(), y.as_slice());
+            let mut dx = vec![T::ZERO; g.len()];
+            for_each_rows(&mut dx, t, |row0, chunk| {
+                for (r, d) in chunk.chunks_exact_mut(t).enumerate() {
+                    let (row, i) = (row0 + r, (row0 + r) % t);
+                    let (gr, yr) = (&gs[row * t..=row * t + i], &ys[row * t..=row * t + i]);
+                    let dot = gr.iter().zip(yr).map(|(&a, &b)| a.to_f64() * b.to_f64()).sum::<f64>();
+                    let dot = T::from_f64(dot);
+                    for ((d, &gv), &yv) in d.iter_mut().zip(gr).zip(yr) {
+                        *d = yv * (gv - dot) * scale;
+                    }
+                }
+            });
+            Ok(vec![Tensor::new(g.shape().clone(), dx)?])
+        }))
+    }
+
+    /// Llama's SwiGLU gate, fused into one op: `silu(self) · up` element-wise (shapes must
+    /// be equal). Equal, bit for bit, to `self.silu().mul(up)`, with `σ` computed once per
+    /// element in each direction and large inputs split across threads.
+    ///
+    /// Backward: `∂up = g · silu(x)`, `∂x = (g · up) · σ(x) · (1 + x · (1 − σ(x)))`.
+    ///
+    /// # Errors
+    /// [`MathError::ShapeMismatch`](rust_math::MathError::ShapeMismatch) if `up`'s shape differs
+    /// from `self`'s.
+    pub fn swiglu(&self, up: &Var<T>) -> Result<Var<T>> {
+        let (x, u) = (self.value(), up.value());
+        if u.shape() != x.shape() {
+            return Err(MathError::ShapeMismatch { expected: x.shape().clone(), found: u.shape().clone() });
+        }
+        let mut out = x.as_slice().to_vec();
+        let us = u.as_slice();
+        for_each_rows(&mut out, 1, |start, chunk| {
+            silu_slice(chunk);
+            for (o, &uv) in chunk.iter_mut().zip(&us[start..]) {
+                *o = *o * uv;
+            }
+        });
+        let value = Tensor::new(x.shape().clone(), out)?;
+        drop((x, u));
+        Ok(Var::from_op(value, vec![self.clone(), up.clone()], |g, inp, _| {
+            let (gs, xs, us) = (g.as_slice(), inp[0].as_slice(), inp[1].as_slice());
+            let (mut dx, mut du) = (vec![T::ZERO; g.len()], vec![T::ZERO; g.len()]);
+            let mut parts: Vec<(usize, &mut [T], &mut [T])> = Vec::new();
+            let len = chunk_len(g.len(), 1);
+            for (k, (a, b)) in dx.chunks_mut(len).zip(du.chunks_mut(len)).enumerate() {
+                parts.push((k * len, a, b));
+            }
+            for_each_chunk(&mut parts, 1, |_, part| {
+                let (start, dx, du) = &mut part[0];
+                let n = dx.len();
+                swiglu_backward(&gs[*start..*start + n], &xs[*start..*start + n], &us[*start..*start + n], dx, du);
+            });
+            Ok(vec![Tensor::new(g.shape().clone(), dx)?, Tensor::new(g.shape().clone(), du)?])
+        }))
+    }
+}
+
+impl<T: Float> Var<T> {
+    /// Splits the last axis into attention heads and moves them in front of the sequence:
+    /// `[b, t, heads·hd] → [b, heads, t, hd]`. Equal to
+    /// `self.reshape([b, t, heads, hd])?.transpose(1, 2)` (a pure copy, so the same bits),
+    /// in one pass instead of two, split across threads for large inputs. Backward:
+    /// [`Var::merge_heads`] of the gradient.
+    ///
+    /// # Errors
+    /// * [`MathError::DimensionMismatch`](rust_math::MathError::DimensionMismatch) unless `self`
+    ///   has rank 3 (`expected: 3`).
+    /// * [`MathError::InvalidArgument`](rust_math::MathError::InvalidArgument) if `heads` is 0 or
+    ///   does not divide the last axis.
+    pub fn split_heads(&self, heads: usize) -> Result<Var<T>> {
+        let x = self.value();
+        let dims = x.layout().dims();
+        if dims.len() != 3 {
+            return Err(MathError::DimensionMismatch { expected: 3, found: dims.len() });
+        }
+        let (b, t, d) = (dims[0], dims[1], dims[2]);
+        if heads == 0 || !d.is_multiple_of(heads) {
+            return Err(MathError::InvalidArgument { reason: format!("{heads} heads do not divide the width {d}") });
+        }
+        let hd = d / heads;
+        let value = Tensor::new([b, heads, t, hd], move_heads(x.as_slice(), b, t, heads, hd, true))?;
+        drop(x);
+        Ok(Var::from_op(value, vec![self.clone()], move |g, _, _| {
+            Ok(vec![Tensor::new([b, t, d], move_heads(g.as_slice(), b, t, heads, hd, false))?])
+        }))
+    }
+
+    /// The inverse of [`Var::split_heads`]: `[b, heads, t, hd] → [b, t, heads·hd]`, equal to
+    /// `self.transpose(1, 2)?.reshape([b, t, heads·hd])` (same bits), in one pass.
+    ///
+    /// # Errors
+    /// [`MathError::DimensionMismatch`](rust_math::MathError::DimensionMismatch) unless `self` has
+    /// rank 4 (`expected: 4`).
+    pub fn merge_heads(&self) -> Result<Var<T>> {
+        let x = self.value();
+        let dims = x.layout().dims();
+        if dims.len() != 4 {
+            return Err(MathError::DimensionMismatch { expected: 4, found: dims.len() });
+        }
+        let (b, heads, t, hd) = (dims[0], dims[1], dims[2], dims[3]);
+        let value = Tensor::new([b, t, heads * hd], move_heads(x.as_slice(), b, t, heads, hd, false))?;
+        drop(x);
+        Ok(Var::from_op(value, vec![self.clone()], move |g, _, _| {
+            Ok(vec![Tensor::new([b, heads, t, hd], move_heads(g.as_slice(), b, t, heads, hd, true))?])
+        }))
+    }
+}
+
+/// [`rotate_half_split`] of a copy of `x`, in tasks of whole `t × 2·half` blocks.
+fn par_rotate<T: Float>(x: &[T], cos: &[T], sin: &[T], half: usize, inverse: bool) -> Vec<T> {
+    let block = 2 * cos.len();
+    let mut out = vec![T::ZERO; x.len()];
+    for_each_rows(&mut out, block, |b0, chunk| {
+        chunk.copy_from_slice(&x[b0 * block..b0 * block + chunk.len()]);
+        rotate_half_split(chunk, cos, sin, half, inverse);
+    });
+    out
+}
+
+/// Copies `[b, t, heads, hd]` data to `[b, heads, t, hd]` (`split`) or back, one `hd` run at
+/// a time, in tasks of whole runs.
+fn move_heads<T: Float>(src: &[T], b: usize, t: usize, heads: usize, hd: usize, split: bool) -> Vec<T> {
+    let mut out = vec![T::ZERO; b * t * heads * hd];
+    for_each_rows(&mut out, hd, |r0, chunk| {
+        for (k, run) in chunk.chunks_exact_mut(hd).enumerate() {
+            let r = r0 + k;
+            // output run `r` and the input run it comes from
+            let from = if split {
+                let (bh, ti) = (r / t, r % t);
+                (bh / heads * t + ti) * heads + bh % heads
+            } else {
+                let (bt, hi) = (r / heads, r % heads);
+                (bt / t * heads + hi) * t + bt % t
+            };
+            run.copy_from_slice(&src[from * hd..(from + 1) * hd]);
+        }
+    });
+    out
+}
+
+/// Elements below which the fused ops stay on the calling thread, and the size of one
+/// task above it.
+pub(crate) const TASK_ELEMENTS: usize = 1 << 13;
+
+/// Length of one task for `len` elements in rows of `d`: whole rows, ≈ [`TASK_ELEMENTS`].
+fn chunk_len(len: usize, d: usize) -> usize {
+    if len < 4 * TASK_ELEMENTS { len.max(1) } else { (TASK_ELEMENTS / d).max(1) * d }
+}
+
+/// Runs `f(first_row, rows)` over `out` cut into tasks of whole rows of length `d`, on
+/// [`for_each_chunk`]'s threads (one task, on this thread, for small inputs). The rows a
+/// call sees depend only on its arguments, never on the thread count.
+fn for_each_rows<T: Float>(out: &mut [T], d: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let len = chunk_len(out.len(), d);
+    if len >= out.len() {
+        return f(0, out);
+    }
+    for_each_chunk(out, len, |k, chunk| f(k * len / d, chunk));
+}
+
+/// `du = g · silu(x)`, `dx = (g · u) · silu′(x)`: the backward passes of `mul` and `silu`
+/// with the same operations.
+fn swiglu_backward<T: Float>(g: &[T], x: &[T], u: &[T], dx: &mut [T], du: &mut [T]) {
+    let mut buffer = [T::ZERO; BLOCK];
+    let blocks = g.chunks(BLOCK).zip(x.chunks(BLOCK)).zip(u.chunks(BLOCK)).zip(dx.chunks_mut(BLOCK).zip(du.chunks_mut(BLOCK)));
+    for (((gs, xs), us), (dxs, dus)) in blocks {
+        let s = &mut buffer[..xs.len()];
+        sigmoid_into(xs, s);
+        for i in 0..xs.len() {
+            let (g, x, s) = (gs[i], xs[i], s[i]);
+            dus[i] = g * (x * s);
+            dxs[i] = g * us[i] * (s * (T::ONE + x * (T::ONE - s)));
+        }
+    }
+}
+
 /// Applies `f(row, out_row)` to every last-axis row of `x`.
 fn map_rows<T: Float>(x: &Tensor<T>, f: impl Fn(&[T], &mut [T])) -> Result<Tensor<T>> {
     let d = *x.layout().dims().last().expect("rank >= 1");
@@ -710,12 +963,12 @@ fn map_rows2<T: Float>(a: &Tensor<T>, b: &Tensor<T>, f: impl Fn(&[T], &[T], &mut
     Tensor::new(a.shape().clone(), out)
 }
 
-fn row_max<T: Float>(row: &[T]) -> T {
+pub(crate) fn row_max<T: Float>(row: &[T]) -> T {
     row.iter().fold(T::NEG_INFINITY, |m, &v| if v > m { v } else { m })
 }
 
 /// `out = exp(row − max)`; returns the sum of `out`, accumulated in `f64`.
-fn exp_shifted<T: Float>(row: &[T], max: T, out: &mut [T]) -> f64 {
+pub(crate) fn exp_shifted<T: Float>(row: &[T], max: T, out: &mut [T]) -> f64 {
     for (o, &v) in out.iter_mut().zip(row) {
         *o = v - max;
     }
