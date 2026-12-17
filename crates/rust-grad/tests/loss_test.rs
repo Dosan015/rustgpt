@@ -1,4 +1,4 @@
-use rust_grad::loss::{cross_entropy, mse};
+use rust_grad::loss::{cross_entropy, cross_entropy_ignoring, mse};
 use rust_grad::{gradcheck, Var};
 use rust_math::{MathError, Rng, Shape, Tensor};
 
@@ -40,6 +40,22 @@ fn cross_entropy_errors() {
     assert!(matches!(cross_entropy(&x, &[0, 3]), Err(MathError::OutOfBounds { .. })));
     let r3 = Var::param(randn(&[2, 3, 4], 3));
     assert_eq!(cross_entropy(&r3, &[0, 0]).unwrap_err(), MathError::DimensionMismatch { expected: 2, found: 3 });
+}
+
+#[test]
+fn cross_entropy_ignoring_gradients_and_errors() {
+    // rows 1 and 3 skipped (one with a target that is no class, one that is)
+    let err = gradcheck(|v| cross_entropy_ignoring(&v[0], &[4, usize::MAX, 2, usize::MAX], usize::MAX), &[randn(&[4, 5], 4)], 1e-6).unwrap();
+    assert!(err < 1e-6, "{err}");
+    let err = gradcheck(|v| cross_entropy_ignoring(&v[0], &[4, 0, 2, 0], 0), &[randn(&[4, 5], 5)], 1e-6).unwrap();
+    assert!(err < 1e-6, "{err}");
+    let x = Var::param(randn(&[2, 3], 6));
+    assert_eq!(cross_entropy_ignoring(&x, &[0], 9).unwrap_err(), MathError::DimensionMismatch { expected: 2, found: 1 });
+    assert_eq!(
+        cross_entropy_ignoring(&x, &[0, 3], 9).unwrap_err(),
+        MathError::OutOfBounds { index: vec![1, 3], shape: Shape::from([2, 3]) }
+    );
+    assert!(cross_entropy_ignoring(&x, &[0, 3], 3).is_ok());
 }
 
 #[test]

@@ -13,6 +13,10 @@
 //!
 //! `f64` always uses the portable kernel.
 //!
+//! `f32` `exp` ([`vmath::exp_slice`](crate::vmath::exp_slice)): NEON intrinsics on `aarch64`,
+//! the auto-vectorised loop built for AVX2 on `x86_64`; both have the bits of the scalar
+//! function (no FMA).
+//!
 //! **Numerics.** FMA rounds `acc + a·b` once instead of twice, so `f32` products are no
 //! longer bit-identical to a naive loop (they are slightly *more* accurate). They stay
 //! deterministic on a given machine: the same inputs give the same bits for every
@@ -81,7 +85,72 @@ pub(crate) fn exp_f32_slice(x: &mut [f32]) {
         // SAFETY: on x86_64 `enabled()` implies that AVX2 was detected (`avx2_available`).
         return unsafe { exp_avx2(x) };
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if enabled() {
+        return exp_neon(x);
+    }
     exp_loop(x);
+}
+
+/// [`exp_loop`] with NEON intrinsics, four vectors (16 values) per iteration. LLVM leaves the
+/// plain loop scalar on aarch64. Phone (Cortex-A73, 2026-12-17): 8.8 → 4.1 ns per value; one
+/// vector at a time is no faster than the scalar loop (latency), eight are slower than four.
+/// The A73 issues one 128-bit operation per cycle and a vector takes ≈ 34, so ≈ 2× is the
+/// limit for these bits (FMA would save a third of them but change the bits). Every lane runs the operations of
+/// [`vmath::exp_f32`](crate::vmath) in the same order, each rounded once (`vmulq` then
+/// `vaddq`, never `vfmaq`), the comparisons as bit selects and the exponent arithmetic in
+/// wrapping `i32` lanes, so the bits are those of the scalar function. Linux runs aarch64
+/// with FPCR.FZ = 0 (subnormals kept) and FPCR.DN = 0 (NaN payloads propagate), as for the
+/// scalar instructions.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn exp_neon(x: &mut [f32]) {
+    use std::arch::aarch64::{
+        float32x4_t, vaddq_f32, vaddq_s32, vbslq_f32, vcgtq_f32, vcltq_f32, vdupq_n_f32, vdupq_n_s32, vld1q_f32, vmulq_f32,
+        vreinterpretq_f32_s32, vreinterpretq_s32_f32, vshlq_n_s32, vshrq_n_s32, vst1q_f32, vsubq_f32, vsubq_s32,
+    };
+    const MAGIC: f32 = 12_582_912.0;
+    const LN2_HI: f32 = 0.693_359_4;
+    const LN2_LO: f32 = -2.121_944_4e-4;
+    const P: [f32; 6] = [1.987_569_1e-4, 1.398_199_9e-3, 8.333_452e-3, 4.166_579_6e-2, 1.666_666_5e-1, 5e-1];
+
+    /// `N` independent vectors step by step, so their dependency chains overlap.
+    #[inline(always)]
+    fn lanes<const N: usize>(v: [float32x4_t; N]) -> [float32x4_t; N] {
+        // SAFETY: pure register arithmetic on lanes; NEON is always present on this target.
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let under = std::array::from_fn::<_, N, _>(|i| vcltq_f32(v[i], vdupq_n_f32(-104.0)));
+            let x: [float32x4_t; N] = std::array::from_fn(|i| vbslq_f32(under[i], zero, vbslq_f32(vcgtq_f32(v[i], vdupq_n_f32(89.0)), vdupq_n_f32(89.0), v[i])));
+            let shifted: [float32x4_t; N] = std::array::from_fn(|i| vaddq_f32(vmulq_f32(x[i], vdupq_n_f32(std::f32::consts::LOG2_E)), vdupq_n_f32(MAGIC)));
+            let n: [float32x4_t; N] = std::array::from_fn(|i| vsubq_f32(shifted[i], vdupq_n_f32(MAGIC)));
+            let r: [float32x4_t; N] = std::array::from_fn(|i| vsubq_f32(vsubq_f32(x[i], vmulq_f32(n[i], vdupq_n_f32(LN2_HI))), vmulq_f32(n[i], vdupq_n_f32(LN2_LO))));
+            let mut p = [vdupq_n_f32(P[0]); N];
+            for &c in &P[1..] {
+                p = std::array::from_fn(|i| vaddq_f32(vmulq_f32(p[i], r[i]), vdupq_n_f32(c)));
+            }
+            let p: [float32x4_t; N] = std::array::from_fn(|i| vaddq_f32(vaddq_f32(vmulq_f32(p[i], vmulq_f32(r[i], r[i])), r[i]), vdupq_n_f32(1.0)));
+            let pow2 = |e| vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(e, vdupq_n_s32(127))));
+            std::array::from_fn(|i| {
+                let n = vsubq_s32(vreinterpretq_s32_f32(shifted[i]), vdupq_n_s32(MAGIC.to_bits() as i32));
+                let half = vshrq_n_s32::<1>(n);
+                vbslq_f32(under[i], zero, vmulq_f32(vmulq_f32(p[i], pow2(half)), pow2(vsubq_s32(n, half))))
+            })
+        }
+    }
+    const V: usize = 4;
+    let mut blocks = x.chunks_exact_mut(4 * V);
+    for b in &mut blocks {
+        // SAFETY: `b` holds exactly 4·V values: lanes 4i..4i + 4 for i < V are in bounds;
+        // unaligned loads and stores are allowed for these intrinsics.
+        unsafe {
+            let y = lanes::<V>(std::array::from_fn(|i| vld1q_f32(b.as_ptr().add(4 * i))));
+            for (i, y) in y.into_iter().enumerate() {
+                vst1q_f32(b.as_mut_ptr().add(4 * i), y);
+            }
+        }
+    }
+    // the last 0–15 values
+    exp_loop(blocks.into_remainder());
 }
 
 #[inline(always)]

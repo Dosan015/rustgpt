@@ -360,7 +360,14 @@ v0.1.0 deliberately had no arithmetic.
   threads by whole rows; `tests/fused_test.rs`), `rust-gpt`
   v0.15.1 uses them (same bits). Step at 4 threads 293–305 → ≈ 480 tokens/s. Bigger NEON tiles (+6% in L1) and MC/NC blocking (loses at 2–4 threads)
   were measured and rejected. Threaded `rms_norm` (∂weight by columns, rows in order) and `rope` keep the bits but gained only 0–2% per step; threading `add` gained nothing
-  (its backward copies are bound by page faults) and was reverted. Next candidate: NEON `exp`.
+  (its backward copies are bound by page faults) and was reverted. NEON `exp_slice` (`simd::exp_neon`, 4 vectors per
+  iteration, no FMA) equals the scalar `exp_f32` on all 2³² inputs; 8.8 → 4.1 ns/value on the A73 (≈ 2× is the limit: one 128-bit op per cycle), step ≈ +1%.
+- `rust-grad` v0.16.0 / `rust-gpt` v0.16.0 (C1, chat, 2026-12-17): `loss::cross_entropy_ignoring` (bits of `cross_entropy` on the kept rows),
+  `TokenDataset::with_mask` + `dataset::IGNORE` (`Gpt::loss` skips them; unmasked data keeps its bits and fingerprint), `AnyTokenizer::Chat`
+  (`CHAT_TOKENS` after the base vocabulary; text never encodes to them; `vocab.json` `{"type":"chat","base":…}`), `Gpt::with_vocab_size`
+  (new rows/columns = mean), `chat` module, `rustgpt sft --model|--resume`, `rustgpt chat`. Data: `scripts/chat_kk.py` (61 691 conversations,
+  `data/kk/chat/`). Phone: Nano wiki base + 800 SFT steps (81 min), reply val 3.95 → 3.41; follows the chat format, content weak.
+  `scripts/fineweb_kk.py`: FineWeb-2 kaz_Cyrl streamed and filtered, `data/kk/web/train.txt` 500M chars (needs pyarrow).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

@@ -88,6 +88,49 @@ fn cross_entropy_equals_log_softmax_pick_mean_neg() {
     set_num_threads(DEFAULT_THREADS);
 }
 
+/// Skipping rows gives the bits of `cross_entropy` on the kept rows, and zero gradients for
+/// the skipped ones; with nothing skipped it is `cross_entropy`.
+#[test]
+fn cross_entropy_ignoring_equals_cross_entropy_on_the_kept_rows() {
+    use rust_grad::loss::{cross_entropy, cross_entropy_ignoring};
+    const SKIP: usize = usize::MAX;
+    let _guard = SETTING.lock().unwrap_or_else(|e| e.into_inner());
+    for (n, c, seed) in [(6, 7, 10), (300, 1000, 11)] {
+        let logits = randn(&[n, c], seed).scale(5.0);
+        let all: Vec<usize> = (0..n).map(|r| (r * 7919 + 3) % c).collect();
+        let targets: Vec<usize> = all.iter().enumerate().map(|(r, &t)| if r % 3 == 1 { SKIP } else { t }).collect();
+        let kept: Vec<usize> = (0..n).filter(|r| r % 3 != 1).collect();
+        let sub = Tensor::new([kept.len(), c], kept.iter().flat_map(|&r| logits.as_slice()[r * c..(r + 1) * c].to_vec()).collect()).unwrap();
+        let sub_targets: Vec<usize> = kept.iter().map(|&r| all[r]).collect();
+        for seed_value in [1.0f32, 0.25] {
+            let g = Tensor::new(rust_math::Shape::Scalar, vec![seed_value]).unwrap();
+            set_num_threads(1);
+            let want = run(std::slice::from_ref(&sub), &g, |v| cross_entropy(&v[0], &sub_targets).unwrap());
+            let plain = run(std::slice::from_ref(&logits), &g, |v| cross_entropy(&v[0], &all).unwrap());
+            for threads in [1, 2, 4, 7] {
+                set_num_threads(threads);
+                let got = run(std::slice::from_ref(&logits), &g, |v| cross_entropy_ignoring(&v[0], &targets, SKIP).unwrap());
+                assert_eq!(got[0], want[0], "value {n}x{c}, {threads} threads");
+                let grad = &got[1];
+                for r in 0..n {
+                    let row = &grad[r * c..(r + 1) * c];
+                    match kept.iter().position(|&k| k == r) {
+                        Some(i) => assert_eq!(row, &want[1][i * c..(i + 1) * c], "row {r} {n}x{c}, {threads} threads"),
+                        None => assert!(row.iter().all(|&b| b == 0), "skipped row {r}"),
+                    }
+                }
+                let none = run(std::slice::from_ref(&logits), &g, |v| cross_entropy_ignoring(&v[0], &all, SKIP).unwrap());
+                assert_eq!(none, plain, "nothing skipped {n}x{c}, {threads} threads");
+            }
+        }
+    }
+    set_num_threads(DEFAULT_THREADS);
+    // every row skipped: loss 0, zero gradient
+    let g = Tensor::new(rust_math::Shape::Scalar, vec![1.0f32]).unwrap();
+    let got = run(&[randn(&[3, 4], 12)], &g, |v| cross_entropy_ignoring(&v[0], &[SKIP; 3], SKIP).unwrap());
+    assert_eq!(got, vec![vec![0], vec![0; 12]]);
+}
+
 #[test]
 fn cross_entropy_errors_equal_the_unfused_ones() {
     use rust_grad::loss::cross_entropy;

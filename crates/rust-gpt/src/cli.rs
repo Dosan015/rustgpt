@@ -26,6 +26,9 @@ rustgpt — a GPT written from scratch in Rust
 USAGE:
   rustgpt train     --data FILE [options]   train a model and save it
   rustgpt train     --resume DIR --data FILE [--key --save-interval --log --cache]   continue a stopped run
+  rustgpt sft       --model DIR --data FILE.jsonl [training options]   fine-tune for chat
+  rustgpt sft       --resume DIR --data FILE.jsonl [--save-interval --log]
+  rustgpt chat      --model DIR [generation options]   talk to a fine-tuned model
   rustgpt generate  --model DIR --prompt TEXT [options]
   rustgpt tokenize  (--model DIR | --data FILE) --text TEXT
   rustgpt eval      --model DIR [--text FILE] [--belebele FILE] [--sib200 FILE] [--limit N]
@@ -57,6 +60,14 @@ TRAINING:  --steps N (1000) --batch N (16) --lr F (3e-3) --min-lr F (3e-4) --war
            --optimizer adamw|muon (adamw; muon: Muon for the block matrices, AdamW for the rest,
            one --lr) --muon-momentum F (0.95)
            --seed N (42) --out DIR (model) --save-interval N (500, 0 = only at the end)
+SFT:       --data FILE.jsonl: one conversation per line, {'messages': [{'role': 'user' or
+           'assistant', 'content': TEXT}, ...]} (JSON with double quotes);
+           the model gets the chat tokens <|user|> <|assistant|> <|end|> (embedding rows = the
+           mean row) and learns only the assistant's replies. --out DIR (MODEL-chat), training
+           options as for train (defaults --steps 1000 --lr 1e-3 --min-lr 1e-4 --warmup 50
+           --batch 8)
+CHAT:      --tokens N (reply limit, 200) --temperature F (0.7) --top-k N --top-p F (0.9) --seed N;
+           type a message per line, /clear forgets the conversation, /exit (or end of input) quits
 GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
 EVAL:      --text FILE (held-out documents: .txt split at blank lines, .jsonl/.csv with --key;
            nats/char and chars/token, comparable across tokenizers)
@@ -184,6 +195,45 @@ pub struct BenchmarkArgs {
     pub iters: usize,
 }
 
+/// How `rustgpt sft` starts.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SftStart {
+    /// From a trained model (`--model DIR`); chat tokens are added if it has none.
+    Model(PathBuf),
+    /// Continue an unfinished fine-tuning run (`--resume DIR`).
+    Resume(PathBuf),
+}
+
+/// Arguments of `rustgpt sft`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SftArgs {
+    /// Where the weights come from.
+    pub start: SftStart,
+    /// Conversations (JSON lines, see [`crate::chat::parse_conversations`]).
+    pub data: PathBuf,
+    /// Checkpoint directory (the run's directory when resuming).
+    pub out: PathBuf,
+    /// Training hyper-parameters (`None` when resuming: they come from the saved run).
+    pub train: Option<TrainConfig>,
+    /// Replaces the stored save interval when resuming (0 = only at the end).
+    pub save_interval: Option<usize>,
+    /// Print a log line every this many steps.
+    pub log_interval: usize,
+}
+
+/// Arguments of `rustgpt chat`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatArgs {
+    /// Checkpoint directory of a model with chat tokens.
+    pub model: PathBuf,
+    /// Most tokens per reply.
+    pub tokens: usize,
+    /// Decoding strategy.
+    pub sampler: Sampler,
+    /// Sampling seed.
+    pub seed: u64,
+}
+
 /// A parsed command line: the command and the `--threads` setting (`None` = not given).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
@@ -202,6 +252,10 @@ pub enum Command {
     Train(TrainArgs),
     /// `rustgpt train --resume`
     Resume(ResumeArgs),
+    /// `rustgpt sft`
+    Sft(SftArgs),
+    /// `rustgpt chat`
+    Chat(ChatArgs),
     /// `rustgpt generate`
     Generate(GenerateArgs),
     /// `rustgpt eval`
@@ -216,6 +270,10 @@ pub enum Command {
 
 const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed", "experts", "expert-top-k", "expert-hidden", "aux-loss", "expert-bias-rate", "shared-expert"];
 const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size", "pretokenizer", "case"];
+const TRAIN_FLAGS: &[&str] = &[
+    "steps", "batch", "lr", "min-lr", "warmup", "weight-decay", "clip", "eval-interval", "log", "out", "save-interval", "grad-accum", "optimizer",
+    "muon-momentum",
+];
 
 struct Flags {
     command: &'static str,
@@ -269,6 +327,37 @@ impl Flags {
             .get(key)
             .cloned()
             .ok_or_else(|| Error::Config(format!("{}: --{key} is required", self.command)))
+    }
+
+    /// The training hyper-parameters, `defaults` for flags not given (`--seed` defaults to 42).
+    fn train_config(&self, defaults: TrainConfig) -> Result<TrainConfig> {
+        let command = self.command;
+        let clip: f64 = self.get("clip", defaults.grad_clip.unwrap_or(0.0))?;
+        let optimizer = match self.get("optimizer", "adamw".to_string())?.as_str() {
+            "adamw" if self.values.contains_key("muon-momentum") => {
+                return Err(Error::Config(format!("{command}: --muon-momentum needs --optimizer muon")));
+            }
+            "adamw" => OptimizerKind::AdamW,
+            "muon" => OptimizerKind::Muon { momentum: self.get("muon-momentum", 0.95)? },
+            other => return Err(Error::Config(format!("{command}: --optimizer must be adamw or muon, got {other}"))),
+        };
+        let train = TrainConfig {
+            steps: self.get("steps", defaults.steps)?,
+            batch_size: self.get("batch", defaults.batch_size)?,
+            grad_accum: self.get("grad-accum", defaults.grad_accum)?,
+            learning_rate: self.get("lr", defaults.learning_rate)?,
+            min_learning_rate: self.get("min-lr", defaults.min_learning_rate)?,
+            warmup_steps: self.get("warmup", defaults.warmup_steps)?,
+            weight_decay: self.get("weight-decay", defaults.weight_decay)?,
+            optimizer,
+            grad_clip: (clip > 0.0).then_some(clip),
+            eval_interval: self.get("eval-interval", defaults.eval_interval)?,
+            eval_batches: defaults.eval_batches,
+            seed: self.get("seed", 42)?,
+            save_interval: Some(self.get("save-interval", 500)?).filter(|&n| n > 0),
+        };
+        train.validate()?;
+        Ok(train)
     }
 
     fn model(&self) -> Result<GptConfig> {
@@ -388,11 +477,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
     match command.as_str() {
         "help" | "--help" | "-h" => Ok(Command::Help),
         "train" => {
-            let train_flags: &[&str] = &[
-                "steps", "batch", "lr", "min-lr", "warmup", "weight-decay", "clip", "eval-interval", "log", "out",
-                "save-interval", "resume", "grad-accum", "cache", "optimizer", "muon-momentum",
-            ];
-            let f = Flags::parse("train", rest, &[MODEL_FLAGS, DATA_FLAGS, train_flags])?;
+            let f = Flags::parse("train", rest, &[MODEL_FLAGS, DATA_FLAGS, TRAIN_FLAGS, &["resume", "cache"]])?;
             if let Some(dir) = f.values.get("resume") {
                 let allowed = ["resume", "data", "key", "save-interval", "log", "cache"];
                 if let Some(k) = f.values.keys().filter(|k| !allowed.contains(&k.as_str())).min() {
@@ -408,32 +493,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     log_interval: f.get::<usize>("log", 50)?.max(1),
                 }));
             }
-            let clip: f64 = f.get("clip", 1.0)?;
-            let defaults = TrainConfig::default();
-            let optimizer = match f.get("optimizer", "adamw".to_string())?.as_str() {
-                "adamw" if f.values.contains_key("muon-momentum") => {
-                    return Err(Error::Config("train: --muon-momentum needs --optimizer muon".into()));
-                }
-                "adamw" => OptimizerKind::AdamW,
-                "muon" => OptimizerKind::Muon { momentum: f.get("muon-momentum", 0.95)? },
-                other => return Err(Error::Config(format!("train: --optimizer must be adamw or muon, got {other}"))),
-            };
-            let train = TrainConfig {
-                steps: f.get("steps", defaults.steps)?,
-                batch_size: f.get("batch", defaults.batch_size)?,
-                grad_accum: f.get("grad-accum", defaults.grad_accum)?,
-                learning_rate: f.get("lr", defaults.learning_rate)?,
-                min_learning_rate: f.get("min-lr", defaults.min_learning_rate)?,
-                warmup_steps: f.get("warmup", defaults.warmup_steps)?,
-                weight_decay: f.get("weight-decay", defaults.weight_decay)?,
-                optimizer,
-                grad_clip: (clip > 0.0).then_some(clip),
-                eval_interval: f.get("eval-interval", defaults.eval_interval)?,
-                eval_batches: defaults.eval_batches,
-                seed: f.get("seed", 42)?,
-                save_interval: Some(f.get("save-interval", 500)?).filter(|&n| n > 0),
-            };
-            train.validate()?;
+            let train = f.train_config(TrainConfig::default())?;
             let data: PathBuf = f.required("data")?.into();
             Ok(Command::Train(TrainArgs {
                 cache: f.cache(&data),
@@ -445,6 +505,32 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 train,
                 log_interval: f.get::<usize>("log", 50)?.max(1),
             }))
+        }
+        "sft" => {
+            let f = Flags::parse("sft", rest, &[TRAIN_FLAGS, &["model", "resume", "data", "seed"]])?;
+            let data: PathBuf = f.required("data")?.into();
+            let log_interval = f.get::<usize>("log", 50)?.max(1);
+            match (f.values.get("model"), f.values.get("resume")) {
+                (None, Some(dir)) => {
+                    let allowed = ["resume", "data", "save-interval", "log"];
+                    if let Some(k) = f.values.keys().filter(|k| !allowed.contains(&k.as_str())).min() {
+                        return Err(Error::Config(format!("sft: --{k} cannot be changed with --resume")));
+                    }
+                    Ok(Command::Sft(SftArgs { start: SftStart::Resume(dir.into()), data, out: dir.into(), train: None, save_interval: f.opt("save-interval")?, log_interval }))
+                }
+                (Some(model), None) => {
+                    let defaults = TrainConfig { learning_rate: 1e-3, min_learning_rate: 1e-4, warmup_steps: 50, batch_size: 8, ..TrainConfig::default() };
+                    let out = f.get("out", format!("{}-chat", model.trim_end_matches('/')))?.into();
+                    Ok(Command::Sft(SftArgs { start: SftStart::Model(model.into()), data, out, train: Some(f.train_config(defaults)?), save_interval: None, log_interval }))
+                }
+                _ => Err(Error::Config("sft: give exactly one of --model or --resume".into())),
+            }
+        }
+        "chat" => {
+            let f = Flags::parse("chat", rest, &[&["model", "tokens", "temperature", "top-k", "top-p", "seed"]])?;
+            let sampler = Sampler { temperature: f.get("temperature", 0.7)?, top_k: f.opt("top-k")?, top_p: Some(f.get("top-p", 0.9)?) };
+            sampler.validate()?;
+            Ok(Command::Chat(ChatArgs { model: f.required("model")?.into(), tokens: f.get("tokens", 200)?, sampler, seed: f.get("seed", 42)? }))
         }
         "generate" => {
             let f = Flags::parse("generate", rest, &[&["model", "prompt", "tokens", "temperature", "top-k", "top-p", "seed"]])?;
@@ -540,6 +626,8 @@ pub fn run(command: Command, out: &mut dyn Write) -> Result<()> {
         Command::Help => writeln!(out, "{USAGE}")?,
         Command::Train(a) => run_train(a, out)?,
         Command::Resume(a) => run_resume(a, out)?,
+        Command::Sft(a) => run_sft(a, out)?,
+        Command::Chat(a) => run_chat(a, &mut std::io::stdin().lock(), out)?,
         Command::Generate(a) => run_generate(a, out)?,
         Command::Eval(a) => {
             let (gpt, tokenizer) = checkpoint::load::<f32>(&a.model)?;
@@ -579,7 +667,7 @@ fn run_train(a: TrainArgs, out: &mut dyn Write) -> Result<()> {
 fn run_resume(a: ResumeArgs, out: &mut dyn Write) -> Result<()> {
     let run = checkpoint::load_training::<f32>(&a.dir)?;
     let data = TokenDataset::new(resume_tokens(&a, &run.tokenizer, out)?);
-    if DataFingerprint::new(data.tokens()) != run.data {
+    if fingerprint(&data) != run.data {
         return Err(Error::Data(format!("{} is not the corpus this run was started on", a.data.display())));
     }
     let mut config = run.config;
@@ -608,6 +696,139 @@ pub fn resume_tokens(a: &ResumeArgs, tokenizer: &AnyTokenizer, out: &mut dyn Wri
     Ok(tokens)
 }
 
+/// The data identity stored with a run: the tokens, and for a masked dataset also the mask
+/// (unmasked runs keep the fingerprint of earlier versions).
+fn fingerprint(data: &TokenDataset) -> DataFingerprint {
+    match data.mask() {
+        None => DataFingerprint::new(data.tokens()),
+        Some(mask) => {
+            let marked: Vec<usize> = data.tokens().iter().zip(mask).map(|(&t, &m)| if m { t } else { t | 1 << 62 }).collect();
+            DataFingerprint::new(&marked)
+        }
+    }
+}
+
+fn run_sft(a: SftArgs, out: &mut dyn Write) -> Result<()> {
+    let conversations = crate::chat::load_conversations(&a.data)?;
+    let (gpt, tokenizer, config, resume) = match &a.start {
+        SftStart::Model(dir) => {
+            if checkpoint::has_training(&a.out) {
+                return Err(Error::Config(format!(
+                    "{0} holds an unfinished run: continue it with `rustgpt sft --resume {0}`, or choose another --out",
+                    a.out.display()
+                )));
+            }
+            let (gpt, tokenizer) = checkpoint::load::<f32>(dir)?;
+            let (gpt, tokenizer) = if tokenizer.chat_ids().is_some() {
+                (gpt, tokenizer)
+            } else {
+                let tokenizer = tokenizer.with_chat_tokens();
+                (gpt.with_vocab_size(tokenizer.vocab_size())?, tokenizer)
+            };
+            (gpt, tokenizer, a.train.clone().expect("a fresh run has a training configuration"), None)
+        }
+        SftStart::Resume(dir) => {
+            let run = checkpoint::load_training::<f32>(dir)?;
+            let mut config = run.config;
+            if let Some(n) = a.save_interval {
+                config.save_interval = Some(n).filter(|&n| n > 0);
+            }
+            (run.gpt, run.tokenizer, config, Some((run.state, run.data)))
+        }
+    };
+    let start = Instant::now();
+    let data = crate::chat::chat_dataset(&tokenizer, &conversations)?;
+    let learnt = data.mask().map_or(0, |m| m.iter().filter(|&&m| m).count());
+    writeln!(
+        out,
+        "{} conversations → {} tokens ({} learnt, the replies) in {:.1?}, model: {} parameters (vocab {})",
+        conversations.len(),
+        data.len(),
+        learnt,
+        start.elapsed(),
+        gpt.num_parameters(),
+        tokenizer.vocab_size()
+    )?;
+    let state = match resume {
+        Some((state, saved)) => {
+            if fingerprint(&data) != saved {
+                return Err(Error::Data(format!("{} is not the data this run was started on", a.data.display())));
+            }
+            writeln!(out, "resuming at step {} of {}", state.step, config.steps)?;
+            Some(state)
+        }
+        None => None,
+    };
+    let job = TrainJob { gpt, tokenizer, data, config, dir: a.out, log_interval: a.log_interval };
+    job.run(state, out)
+}
+
+/// `rustgpt chat`: reads one message per line from `input` and writes the replies to `out`.
+///
+/// # Errors
+/// Loading errors, a model without chat tokens, I/O and model errors.
+pub fn run_chat(a: ChatArgs, input: &mut dyn std::io::BufRead, out: &mut dyn Write) -> Result<()> {
+    use crate::chat::{chat_ids, reply, reply_prompt, Message};
+    let (gpt, tokenizer) = checkpoint::load::<f32>(&a.model)?;
+    let ids = chat_ids(&tokenizer)?;
+    let block = gpt.config().block_size;
+    writeln!(out, "{} parameters, context {block} tokens. /clear forgets the conversation, /exit quits.", gpt.num_parameters())?;
+    let mut rng = Rng::new(a.seed);
+    let mut history: Vec<Message> = Vec::new();
+    let mut line = String::new();
+    loop {
+        write!(out, "> ")?;
+        out.flush()?;
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            writeln!(out)?;
+            break;
+        }
+        let text = line.trim();
+        match text {
+            "" => continue,
+            "/exit" => break,
+            "/clear" => {
+                history.clear();
+                writeln!(out, "(cleared)")?;
+                continue;
+            }
+            _ => {}
+        }
+        history.push(Message::user(text));
+        // forget the oldest exchanges (user + reply) while the prompt leaves less than a
+        // quarter of the context for the reply
+        let mut prompt = reply_prompt(&tokenizer, &history)?;
+        while history.len() > 1 && prompt.len() + block / 4 > block {
+            history.drain(..2);
+            prompt = reply_prompt(&tokenizer, &history)?;
+        }
+        let mut stream = Utf8Stream::new();
+        let whole = needs_whole_decoding(&tokenizer);
+        let mut write_err = None;
+        let tokens = reply(&gpt, ids, &prompt, a.tokens, &a.sampler, &mut rng, |id| {
+            if !whole {
+                let text = stream.push(&tokenizer.decode_bytes(&[id]).unwrap_or_default());
+                if let Err(e) = write!(out, "{text}").and_then(|()| out.flush()) {
+                    write_err.get_or_insert(e);
+                }
+            }
+        })?;
+        if let Some(e) = write_err {
+            return Err(e.into());
+        }
+        let answer = tokenizer.decode(&tokens)?;
+        if whole {
+            write!(out, "{answer}")?;
+        } else {
+            write!(out, "{}", stream.finish())?;
+        }
+        writeln!(out)?;
+        history.push(Message::assistant(answer.trim()));
+    }
+    Ok(())
+}
+
 /// A training run, fresh or resumed.
 struct TrainJob {
     gpt: Gpt<f32>,
@@ -624,7 +845,7 @@ impl TrainJob {
             writeln!(out, "optimizer: Muon (momentum {momentum}) for the block matrices, AdamW for the rest")?;
         }
         let (train_set, val_set) = self.data.split(0.9)?;
-        let fingerprint = DataFingerprint::new(self.data.tokens());
+        let fingerprint = fingerprint(&self.data);
         let start = Instant::now();
         let mut write_err = None;
         let on_save = |state: &TrainState<f32>| {
@@ -711,8 +932,7 @@ fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {
     let mut stream = Utf8Stream::new();
     // with case markers a token's text depends on the next ones: decode the whole output and
     // write what is new (the decoded text only grows; the last character may be incomplete)
-    let whole = matches!(&tokenizer, AnyTokenizer::ByteBpe(t) if t.case() == Case::Marker)
-        || matches!(&tokenizer, AnyTokenizer::Unigram(t) if t.case() == Case::Marker);
+    let whole = needs_whole_decoding(&tokenizer);
     let (mut ids, mut written) = (Vec::new(), 0);
     generate_with(&gpt, &prompt, a.tokens, &a.sampler, &mut rng, |id| {
         let text = if whole {
@@ -739,6 +959,13 @@ fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {
     let rest = if whole { String::from_utf8_lossy(tokenizer.decode_bytes(&ids)?.get(written..).unwrap_or_default()).into_owned() } else { stream.finish() };
     writeln!(out, "{rest}")?;
     Ok(())
+}
+
+/// With case markers a token's text depends on the next ones: output must be decoded as a
+/// whole, not token by token.
+fn needs_whole_decoding(tokenizer: &AnyTokenizer) -> bool {
+    matches!(tokenizer.base(), AnyTokenizer::ByteBpe(t) if t.case() == Case::Marker)
+        || matches!(tokenizer.base(), AnyTokenizer::Unigram(t) if t.case() == Case::Marker)
 }
 
 fn run_tokenize(a: TokenizeArgs, out: &mut dyn Write) -> Result<()> {

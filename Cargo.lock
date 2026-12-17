@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "rust-gpt"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "rust-grad",
  "rust-math",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "rust-grad"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "rust-math",
 ]

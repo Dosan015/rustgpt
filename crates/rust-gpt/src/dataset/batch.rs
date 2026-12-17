@@ -2,8 +2,13 @@ use rust_math::Rng;
 
 use crate::{Error, Result};
 
-/// One training batch for next-token prediction: `targets` is `inputs` shifted by one.
-/// Both are row-major `[batch_size, block_size]`.
+/// The target of a position that is not trained (see [`TokenDataset::with_mask`]); the
+/// model's loss skips it ([`rust_grad::loss::cross_entropy_ignoring`]).
+pub const IGNORE: usize = usize::MAX;
+
+/// One training batch for next-token prediction: `targets` is `inputs` shifted by one
+/// ([`IGNORE`] where the dataset's mask excludes the token). Both are row-major
+/// `[batch_size, block_size]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Batch {
     /// Input token ids.
@@ -16,16 +21,35 @@ pub struct Batch {
     pub block_size: usize,
 }
 
-/// A flat stream of token ids.
+/// A flat stream of token ids, optionally with a mask of the tokens to train on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenDataset {
     tokens: Vec<usize>,
+    mask: Option<Vec<bool>>,
 }
 
 impl TokenDataset {
-    /// Wraps a token stream.
+    /// Wraps a token stream; every token is a training target.
     pub fn new(tokens: Vec<usize>) -> Self {
-        Self { tokens }
+        Self { tokens, mask: None }
+    }
+
+    /// Wraps a token stream in which only tokens with `mask[i] == true` are training
+    /// targets: the others still serve as inputs (context), but their targets are
+    /// [`IGNORE`]. Used for chat fine-tuning, where only the assistant's replies are learnt.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `mask` and `tokens` differ in length.
+    pub fn with_mask(tokens: Vec<usize>, mask: Vec<bool>) -> Result<Self> {
+        if mask.len() != tokens.len() {
+            return Err(Error::Config(format!("{} mask entries for {} tokens", mask.len(), tokens.len())));
+        }
+        Ok(Self { tokens, mask: Some(mask) })
+    }
+
+    /// The mask given to [`TokenDataset::with_mask`], if any.
+    pub fn mask(&self) -> Option<&[bool]> {
+        self.mask.as_deref()
     }
 
     /// Number of tokens.
@@ -52,7 +76,8 @@ impl TokenDataset {
             return Err(Error::Config(format!("split fraction must be in (0, 1), got {fraction}")));
         }
         let at = (self.len() as f64 * fraction).round() as usize;
-        Ok((Self::new(self.tokens[..at].to_vec()), Self::new(self.tokens[at..].to_vec())))
+        let part = |r: std::ops::Range<usize>| Self { tokens: self.tokens[r.clone()].to_vec(), mask: self.mask.as_ref().map(|m| m[r].to_vec()) };
+        Ok((part(0..at), part(at..self.len())))
     }
 
     fn check(&self, batch_size: usize, block_size: usize) -> Result<usize> {
@@ -72,7 +97,11 @@ impl TokenDataset {
 
     fn window(&self, start: usize, block_size: usize, batch: &mut Batch) {
         batch.inputs.extend_from_slice(&self.tokens[start..start + block_size]);
-        batch.targets.extend_from_slice(&self.tokens[start + 1..start + block_size + 1]);
+        let next = start + 1..start + block_size + 1;
+        match &self.mask {
+            None => batch.targets.extend_from_slice(&self.tokens[next]),
+            Some(m) => batch.targets.extend(self.tokens[next.clone()].iter().zip(&m[next]).map(|(&t, &keep)| if keep { t } else { IGNORE })),
+        }
     }
 
     /// Samples `batch_size` windows at uniformly random positions (with replacement).

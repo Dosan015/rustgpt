@@ -3,6 +3,10 @@
 RustGPT-тың тензор деңгейіндегі autograd жүйесі (reverse-mode). Ол `rust-math` үстіне құрылған.
 **Тек Rust Standard Library** қолданылады.
 
+## v0.16.0 — `loss::cross_entropy_ignoring`
+
+`cross_entropy_ignoring(logits, targets, ignore)`: мақсаты `ignore`-ге тең жолдарды өткізіп жібереді (PyTorch-тың `ignore_index`), орташа қалған жолдар бойынша, өткізілген жолдардың градиенті нөл. Мәні мен қалған жолдардың градиенттері сол жолдардағы `cross_entropy`-мен **бит-бірдей**, ештеңе өткізілмесе — `cross_entropy`-дің өзі (`fused_test`, ағын саны 1–7). Чат моделін тек жауаптарға оқыту үшін (rust-gpt v0.16.0).
+
 ## v0.15.0 — біріккен `causal_softmax`, `swiglu`, `cross_entropy`, `split_heads`/`merge_heads`
 
 - `Var::causal_softmax(scale)`: `[…, t, t]` attention ұпайларының causal softmax-ы бір оп-та. `i`-жол — `softmax(x[i, ..=i] · scale)`, одан кейін нөлдер. Бұрынғы `scale → masked_fill(−∞) → softmax` тізбегімен forward-та да, backward-та да **бит-бірдей**: маскаланған жартысы exp-ке түспейді, ал үлкен тензорлар `parallel::for_each_chunk` арқылы бүтін жолдармен ағындарға бөлінеді.

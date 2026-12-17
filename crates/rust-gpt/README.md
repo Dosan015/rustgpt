@@ -2,6 +2,20 @@
 
 GPT нөлден жазылған. Ол `rust-math` пен `rust-grad` үстіне құрылған және **тек Rust Standard Library** қолданады.
 
+## v0.16.0 — чат (C1): `rustgpt sft` және `rustgpt chat`
+
+```sh
+python3 scripts/chat_kk.py data/kk/chat     # 61 691 диалог (Apache-2.0 + MIT), 70M таңба
+rustgpt sft  --model MODEL --data data/kk/chat/chat.jsonl --out MODEL-chat --steps 800
+rustgpt chat --model MODEL-chat              # бір жол — бір хабар; /clear, /exit
+```
+
+- `AnyTokenizer::Chat`: кез келген токенизатор + `<|user|>`, `<|assistant|>`, `<|end|>` (`CHAT_TOKENS`, id-лері негізгі сөздіктен кейін). Мәтін оларға ешқашан айналмайды (control-token injection жоқ); `vocab.json`-да `{"type":"chat","base":{…}}`, ескі файлдар өзгермейді.
+- `Gpt::with_vocab_size`: сөздікті кеңейтеді, жаңа embedding жолдары мен шығыс бағандары — бардың орташасы; қалған салмақтар көшіріледі.
+- `chat` модулі: `<|user|> … <|end|> <|assistant|> … <|end|>` пішімі, `encode_conversation` (маска: тек ассистент мәтіні мен оның `<|end|>`-і оқытылады), `chat_dataset` (диалогтар қатар, ағындарда кодталады), `reply` (`<|end|>`-те тоқтайды).
+- `TokenDataset::with_mask`, `dataset::IGNORE`: маскаланған позициялардың мақсаты `IGNORE`, `Gpt::loss` оларды өткізеді (`cross_entropy_ignoring`). Маскасыз деректер үшін биттер мен `train_state.bin` fingerprint-і бұрынғыдай.
+- `rustgpt sft --model DIR | --resume DIR`, `rustgpt chat` (тарих контекстке сыймаса, ескі сұрақ-жауап жұптары тасталады).
+
 ## v0.15.1 — біріккен attention softmax және SwiGLU
 
 Attention `split_heads`/`merge_heads` пен `causal_softmax`-ты, Llama MLP мен MoE эксперттері `swiglu`-ды (rust-grad v0.15.0) пайдаланады. Нәтиже биттері өзгермейді. Телефон, Nano Llama (6L D256 T256 B8 V4096), бір процесс емес, кезектесіп іске қосылған екі бинарник: 2 ағын +7…9% (255 → 276 токен/с), 4 ағын +4…37% (медиана ≈ +25%, 355 → 445).

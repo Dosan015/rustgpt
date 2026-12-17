@@ -60,6 +60,72 @@ pub enum AnyTokenizer {
     ByteBpe(ByteBpeTokenizer),
     /// Byte-level unigram language model (encodes any text).
     Unigram(UnigramTokenizer),
+    /// Another tokenizer plus the chat tokens [`CHAT_TOKENS`] at ids `base.vocab_size()..+3`.
+    /// Text never encodes to them (no control-token injection): only
+    /// [`crate::chat`] puts them into a sequence.
+    Chat(Box<AnyTokenizer>),
+}
+
+/// The chat tokens of [`AnyTokenizer::Chat`], in id order: a user turn starts, an assistant
+/// turn starts, a turn ends.
+pub const CHAT_TOKENS: [&str; 3] = ["<|user|>", "<|assistant|>", "<|end|>"];
+
+/// The ids of [`CHAT_TOKENS`] in a tokenizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatIds {
+    /// `<|user|>`
+    pub user: usize,
+    /// `<|assistant|>`
+    pub assistant: usize,
+    /// `<|end|>`
+    pub end: usize,
+}
+
+impl AnyTokenizer {
+    /// Adds the chat tokens (unchanged if it has them already).
+    pub fn with_chat_tokens(self) -> Self {
+        match self {
+            Self::Chat(_) => self,
+            t => Self::Chat(Box::new(t)),
+        }
+    }
+
+    /// The ids of the chat tokens, if this tokenizer has them.
+    pub fn chat_ids(&self) -> Option<ChatIds> {
+        match self {
+            Self::Chat(base) => {
+                let n = base.vocab_size();
+                Some(ChatIds { user: n, assistant: n + 1, end: n + 2 })
+            }
+            _ => None,
+        }
+    }
+
+    /// The tokenizer of ordinary text (itself unless it is [`AnyTokenizer::Chat`]).
+    pub fn base(&self) -> &AnyTokenizer {
+        match self {
+            Self::Chat(base) => base,
+            t => t,
+        }
+    }
+
+    /// Decodes runs of ordinary ids with the base tokenizer and chat tokens as their names.
+    fn decode_chat(base: &AnyTokenizer, ids: &[usize]) -> Result<Vec<u8>> {
+        let n = base.vocab_size();
+        let mut out = Vec::new();
+        for run in ids.split_inclusive(|&id| id >= n) {
+            let (text, special) = match run.split_last() {
+                Some((&last, text)) if last >= n => (text, Some(last)),
+                _ => (run, None),
+            };
+            out.extend(base.decode_bytes(text)?);
+            if let Some(id) = special {
+                let name = CHAT_TOKENS.get(id - n).ok_or(Error::UnknownId(id))?;
+                out.extend(name.as_bytes());
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl AnyTokenizer {
@@ -71,6 +137,10 @@ impl AnyTokenizer {
     /// [`Pretokenizer::Space`] and `"case":"marker"` unless [`Case::Keep`], so older files
     /// are unchanged.
     pub fn to_json(&self) -> String {
+        self.to_value().to_string()
+    }
+
+    fn to_value(&self) -> Json {
         let tokens = |v: &Vocab| Json::Array(v.tokens().iter().cloned().map(Json::String).collect());
         let num = |n: usize| Json::Number(n as f64);
         let merges = |m: &[((usize, usize), usize)]| {
@@ -84,7 +154,7 @@ impl AnyTokenizer {
             Case::Keep => vec![],
             c => vec![("case".to_string(), Json::String(c.name().into()))],
         };
-        let value = match self {
+        match self {
             Self::Char(t) => Json::Object(vec![
                 ("type".into(), Json::String("char".into())),
                 ("tokens".into(), tokens(t.vocab())),
@@ -116,8 +186,8 @@ impl AnyTokenizer {
                 ]
                 .concat(),
             ),
-        };
-        value.to_string()
+            Self::Chat(base) => Json::Object(vec![("type".into(), Json::String("chat".into())), ("base".into(), base.to_value())]),
+        }
     }
 
     /// Parses the format written by [`AnyTokenizer::to_json`].
@@ -125,8 +195,12 @@ impl AnyTokenizer {
     /// # Errors
     /// [`Error::Format`] for invalid JSON or an unexpected structure.
     pub fn from_json(text: &str) -> Result<Self> {
+        let value = json::parse(text).map_err(|e| Error::Format(format!("vocab.json: {e}")))?;
+        Self::from_value(&value, true)
+    }
+
+    fn from_value(value: &Json, outer: bool) -> Result<Self> {
         let bad = |what: &str| Error::Format(format!("vocab.json: {what}"));
-        let value = json::parse(text).map_err(|e| bad(&e))?;
         let vocab = || -> Result<Vocab> {
             let tokens = value
                 .get("tokens")
@@ -196,6 +270,10 @@ impl AnyTokenizer {
                 })?;
                 Ok(Self::Unigram(t))
             }
+            Some("chat") if outer => {
+                let base = value.get("base").ok_or_else(|| bad("missing \"base\" tokenizer"))?;
+                Ok(Self::Chat(Box::new(Self::from_value(base, false)?)))
+            }
             other => Err(bad(&format!("unknown tokenizer type {other:?}"))),
         }
     }
@@ -208,6 +286,7 @@ impl Tokenizer for AnyTokenizer {
             Self::Bpe(t) => t.encode(text),
             Self::ByteBpe(t) => t.encode(text),
             Self::Unigram(t) => t.encode(text),
+            Self::Chat(base) => base.encode(text),
         }
     }
 
@@ -217,6 +296,7 @@ impl Tokenizer for AnyTokenizer {
             Self::Bpe(t) => t.decode(ids),
             Self::ByteBpe(t) => t.decode(ids),
             Self::Unigram(t) => t.decode(ids),
+            Self::Chat(base) => Ok(String::from_utf8_lossy(&Self::decode_chat(base, ids)?).into_owned()),
         }
     }
 
@@ -226,6 +306,7 @@ impl Tokenizer for AnyTokenizer {
             Self::Bpe(t) => t.decode_bytes(ids),
             Self::ByteBpe(t) => t.decode_bytes(ids),
             Self::Unigram(t) => t.decode_bytes(ids),
+            Self::Chat(base) => Self::decode_chat(base, ids),
         }
     }
 
@@ -235,6 +316,7 @@ impl Tokenizer for AnyTokenizer {
             Self::Bpe(t) => t.vocab_size(),
             Self::ByteBpe(t) => t.vocab_size(),
             Self::Unigram(t) => t.vocab_size(),
+            Self::Chat(base) => base.vocab_size() + CHAT_TOKENS.len(),
         }
     }
 }

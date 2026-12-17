@@ -31,6 +31,7 @@
 #![warn(missing_docs)]
 
 pub mod attention;
+pub mod chat;
 pub mod checkpoint;
 pub mod cli;
 pub mod dataset;

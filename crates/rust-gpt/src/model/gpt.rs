@@ -1,4 +1,4 @@
-use rust_grad::loss::cross_entropy;
+use rust_grad::loss::cross_entropy_ignoring;
 use rust_grad::nn::{Dropout, Embedding, Linear, Module};
 use rust_grad::Var;
 use rust_math::{Float, Rng};
@@ -64,6 +64,50 @@ impl<T: Float> Gpt<T> {
         &self.config
     }
 
+    /// A copy of the model with `vocab_size` tokens (≥ the current number): the new tokens'
+    /// embedding rows and output columns start as the mean of the existing ones, so they begin
+    /// as an "average token"; every other weight is copied. Used to add the chat tokens to a
+    /// pretrained model.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `vocab_size` is smaller than the current one.
+    pub fn with_vocab_size(&self, vocab_size: usize) -> Result<Self> {
+        let old = self.config.vocab_size;
+        if vocab_size < old {
+            return Err(Error::Config(format!("cannot shrink the vocabulary from {old} to {vocab_size}")));
+        }
+        let grown = Self::new(GptConfig { vocab_size, ..self.config.clone() })?;
+        grown.set_expert_biases(&self.expert_biases())?;
+        for (from, to) in self.parameters().iter().zip(grown.parameters()) {
+            let src = from.value();
+            let dims = src.shape().dims();
+            let want = to.shape().dims();
+            let data: Vec<T> = if dims == want {
+                src.as_slice().to_vec()
+            } else if dims.len() == 2 && dims[0] == old && want == [vocab_size, dims[1]] {
+                // embedding [vocab, D]: new rows = mean row
+                let d = dims[1];
+                let mean: Vec<T> = (0..d).map(|j| T::from_f64((0..old).map(|i| src.as_slice()[i * d + j].to_f64()).sum::<f64>() / old as f64)).collect();
+                let mut v = src.as_slice().to_vec();
+                (old..vocab_size).for_each(|_| v.extend_from_slice(&mean));
+                v
+            } else if dims.len() == 2 && dims[1] == old && want == [dims[0], vocab_size] {
+                // output weight [D, vocab]: new columns = mean column
+                src.as_slice()
+                    .chunks_exact(old)
+                    .flat_map(|row| {
+                        let mean = T::from_f64(row.iter().map(|x| x.to_f64()).sum::<f64>() / old as f64);
+                        row.iter().copied().chain(std::iter::repeat_n(mean, vocab_size - old))
+                    })
+                    .collect()
+            } else {
+                return Err(Error::Config(format!("unexpected parameter shape {dims:?} when growing the vocabulary")));
+            };
+            to.set_value(rust_math::Tensor::new(to.shape(), data)?)?;
+        }
+        Ok(grown)
+    }
+
     /// Computes next-token logits `[batch_size, T, vocab]` for `ids`, which holds
     /// `batch_size` sequences of equal length `T` back to back.
     ///
@@ -85,7 +129,8 @@ impl<T: Float> Gpt<T> {
         Ok(self.lm_head.forward(&x)?)
     }
 
-    /// Mean cross-entropy of predicting `targets` (same layout as `ids`).
+    /// Mean cross-entropy of predicting `targets` (same layout as `ids`); targets equal to
+    /// [`IGNORE`](crate::dataset::IGNORE) are skipped (the mean runs over the others).
     ///
     /// # Errors
     /// As [`Gpt::forward`]; [`Error::Config`] if `targets.len() != ids.len()`;
@@ -100,7 +145,7 @@ impl<T: Float> Gpt<T> {
         }
         let logits = self.forward(ids, batch_size)?;
         let flat = logits.reshape([ids.len(), self.config.vocab_size])?;
-        Ok(cross_entropy(&flat, targets)?)
+        Ok(cross_entropy_ignoring(&flat, targets, crate::dataset::IGNORE)?)
     }
 
     /// The sum of the load-balancing losses that the mixture-of-experts layers recorded in

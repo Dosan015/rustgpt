@@ -30,7 +30,7 @@
 //! * [`nn`]: [`Linear`](nn::Linear), [`Embedding`](nn::Embedding),
 //!   [`LayerNorm`](nn::LayerNorm), [`Dropout`](nn::Dropout), [`Activation`](nn::Activation),
 //!   the [`Module`](nn::Module) trait and functional forms in [`nn::functional`];
-//! * [`loss`]: [`cross_entropy`](loss::cross_entropy), [`mse`](loss::mse);
+//! * [`loss`]: [`cross_entropy`](loss::cross_entropy), [`cross_entropy_ignoring`](loss::cross_entropy_ignoring), [`mse`](loss::mse);
 //! * [`optim`]: [`Sgd`](optim::Sgd) (momentum, weight decay), [`AdamW`](optim::AdamW)
 //!   and [`clip_grad_norm`](optim::clip_grad_norm) (v0.3.0, with [`Var::set_grad`]);
 //! * ops `log_softmax`, `softmax`, `index_select`, `pick`, `masked_fill`;
