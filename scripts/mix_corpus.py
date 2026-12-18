@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Mix two .txt corpora (documents separated by blank lines) into one of the same size.
 
-    python3 scripts/mix_corpus.py A.txt B.txt OUT.txt
+    python3 scripts/mix_corpus.py A.txt B.txt OUT.txt [STRIDE]
 
-Takes every other document of each input (about half of each, spread over the whole file),
+Takes every STRIDE-th document of each input (default 2: about half of each, spread over the
+whole file; 1 takes all),
 then interleaves them so that at every point the output holds A and B in equal shares of
 characters: the validation tail that `rustgpt train` cuts off is mixed too. Deterministic.
 """
@@ -17,10 +18,11 @@ def docs(path):
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         sys.exit(__doc__)
-    a = docs(sys.argv[1])[::2]
-    b = docs(sys.argv[2])[::2]
+    stride = int(sys.argv[4]) if len(sys.argv) == 5 else 2
+    a = docs(sys.argv[1])[::stride]
+    b = docs(sys.argv[2])[::stride]
     out, i, j, ca, cb = [], 0, 0, 0, 0
     while i < len(a) or j < len(b):
         if j >= len(b) or (i < len(a) and ca <= cb):
