@@ -202,6 +202,15 @@ def convert(md, charts):
             body.append(f'<section id="{sid}">\n<h2><span class="num">{n}</span>{inline(title)}</h2>')
             open_section = True
             continue
+        if lines[0].startswith("```"):
+            code = "\n".join(lines[1:-1] if lines[-1].startswith("```") else lines[1:])
+            body.append(f'<div class="code"><pre>{esc(code)}</pre></div>')
+            continue
+        m = re.match(r"^:::(why|tip|warn) (.+)$", lines[0])
+        if m:
+            text = " ".join(lines[1:])
+            body.append(f'<div class="note {m.group(1)}"><strong>{inline(m.group(2))}</strong>\n{inline(text)}</div>')
+            continue
         if lines[0].startswith("### "):
             body.append(f"<h3>{inline(lines[0][4:])}</h3>")
             continue

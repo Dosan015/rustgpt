@@ -2,205 +2,848 @@
 
 Artificial intelligence (AI) is a computer program that learns from examples. Nobody writes rules for it: it is shown many examples and finds the patterns in them by itself.
 
-This document is for someone who knows nothing about AI. No mathematics is needed: every idea is explained with an everyday example. The first half explains how AI works, and more precisely how the "language models" that write text work. The second half is about the RustGPT project: all of these models written from scratch, without anyone else's ready-made library.
+This document is for someone who knows nothing about AI. Every idea is explained with the real code, real models and real numbers of the **RustGPT** project. RustGPT writes text-generating models from scratch, without anyone's ready-made AI library. So nothing here "happens by magic somewhere": we can point to the file where each step is written.
 
-Everyday examples of AI:
+The main "character" of this document is the **Nano** model: a small Kazakh language model that RustGPT trained from scratch on a phone (Samsung, Android) in 70 minutes. It has 6 917 376 numbers (parameters). It is thousands of times smaller than models like ChatGPT, but it works on exactly their principle. What happens inside a big model is easier to see in a small one.
 
-- **A phone keyboard** suggests the next word.
-- **A translator** (for example, Google Translate) turns text into another language.
-- **Chatbots such as ChatGPT and Claude** answer questions, write letters and write code.
-- **Face recognition** unlocks a phone from a photo of its owner.
+How one sentence passes through the model (each step has its own section below):
 
-Of these, this document is only about AI that works with text.
+1. **Text** "Мен мектепке" ("I [go] to school") →
+2. **Tokens** «Мен» · « мектеп» · «ке» (the tokenizer cuts the text into pieces) →
+3. **Ids** 2266 · 864 · 297 (each piece's number in the vocabulary) →
+4. **Lists of numbers** each id becomes a list of 256 numbers →
+5. **Model** 6 layers process these numbers →
+6. **Scores** a probability for each of the 4096 tokens in the vocabulary that "this comes next" →
+7. **Choice** one token is chosen and appended to the text, and everything repeats.
 
-## A language model: a machine that predicts the next word {#lm}
+**Training** is showing the model millions of examples so that the scores of step 6 get closer to the truth. We will see that in full too.
 
-A language model does one thing only: it reads the beginning of a text and predicts **how it continues**. ChatGPT and the models in RustGPT work on exactly this principle.
+:::tip How to read this
+The sections build on one another in order. When you meet an unfamiliar word, see the Glossary at the end. Numbers in tables come from real RustGPT runs; only those marked "example" are made up for explanation. Kazakh examples are kept as they are, with a translation in brackets.
 
-An example. Anyone who reads "Almaty is the largest … of Kazakhstan" knows at once that the next word is "city". A model thinks the same way, but it states its confidence as numbers:
+## Language model: a machine that predicts the next word {#lm}
 
-| Next word | The model's estimate |
+A language model does one thing only: it reads the beginning of a text and predicts **what the next token will be**. ChatGPT and Nano both work on this principle. A long answer, a poem, program code: all of them are this one action repeated thousands of times.
+
+The model does not give one answer: it gives a probability to *every* token in the vocabulary, adding up to 100%. For example, we gave Nano (the version trained on a Wikipedia + web mix) the text "Мен мектепке" ("I … to school"). It scored the next token like this:
+
+| Next token | Nano's score |
 | --- | --- |
-| city | 82% |
-| metropolis | 9% |
-| centre | 4% |
-| every other word | 5% |
+| «,» (comma) | 4.9% |
+| « қарай» (towards) | 2.3% |
+| « » (a space) | 2.3% |
+| « бар» (go) | 2.0% |
+| « де» (too) | 1.1% |
+| « кел» (come) | 1.1% |
+| « жет» (reach) | 0.9% |
+| the other 4089 tokens | 85.5% |
 
-(These numbers are made up for the explanation.)
+This is a real result (2026-12-18, `nano-mix-ug4096-s1`). The top scores make sense: "to school *towards*", "to school I *went*", "*came* to school", "*reached* school". The model does not "know" what the sentence means, but it has noticed that in Kazakh text a verb of motion follows "to school".
 
-The model picks one word, adds it to the end of the text and predicts the next one. Word by word, a whole answer appears. A long story, a poem, program code: all of it is this one step repeated thousands of times.
+Let us show the small model's limits honestly too. Given "Алматы — Қазақстанның ең үлкен" ("Almaty is Kazakhstan's largest"), a person would say "қаласы" ("city") at once. Nano's top five: a space 2.5%, « 1» 2.4%, « «» 2.0%, « оңтүстік» ("south") 1.5%, « Қазақстан» 1.3%. "city" is not even in its top eight. Such knowledge does not fit into 7 million numbers (and 70 minutes of reading). A large model with billions of parameters says "city" right here: the principle is the same, the difference is size.
 
-A phone keyboard suggests the next word too, but it looks only at the last word or two. A language model takes the whole text into account: it "remembers" who the sentence was about and what the question asked. That is the difference.
+### Probability and a measure of "surprise"
 
-## The tokenizer: turning text into numbers {#tokenizer}
+An untrained model gives every token roughly the same score: with 4096 tokens, 1/4096 ≈ 0.024% each. The goal of training is to raise the score of the right token.
 
-A computer does not understand letters; it only computes with numbers. So text is first split into **tokens**, pieces of words, and each token gets its own number. This is the **tokenizer**'s job.
+We measure how good a model is by asking "what percentage did it give the right answer?" We check this at thousands of places in a text and take the average. On average, Nano gives the right token about 0.6%. That looks small, but it is 25 times the starting 0.024%. Put differently: where the untrained model is lost among 4096 options at every step, Nano is "torn" between only about 164.
 
-The tokenizer's "vocabulary" is limited: 4096 pieces in our small models. A frequent word becomes a single token, a rare word is split into several pieces. The examples below are the output of RustGPT's real tokenizer on Kazakh text:
+(These numbers come from the measure called **loss** in the following sections: Nano's val loss is 5.10, and e⁻⁵·¹⁰ ≈ 0.6%, e⁵·¹⁰ ≈ 164.)
+
+## Tokenizer: turning text into numbers {#tokenizer}
+
+Computers do not understand letters, they only compute with numbers. So text is first cut into **tokens** (pieces of words), and each token gets its own number. This is the job of the **tokenizer**. In RustGPT it lives in `crates/rust-gpt/src/tokenizer/`.
+
+### The computer sees text as bytes
+
+In a computer's memory each letter is stored as one or more **bytes** (a byte is one number from 0 to 255). The Latin letter "a" is one byte (97). The Kazakh letter "Қ" is two bytes (210 and 154). RustGPT's tokenizers work **at the byte level**: the first 256 "tokens" of the vocabulary are these 256 bytes. So any text, even a letter the model has never seen, can be turned into tokens: in the worst case it falls apart into bytes.
+
+But working with bytes alone is wasteful: a Kazakh word is 10–20 bytes, and the model would need 10–20 steps per word. So frequent **pieces** are added to the vocabulary.
+
+### BPE: merging frequent pairs
+
+The first method is **BPE** (Byte Pair Encoding). Example (made up): suppose the text has many of the words "ата", "ана", "атам", "анам".
+
+1. At first everything is single letters: а·т·а, а·н·а, а·т·а·м, а·н·а·м.
+2. We look for the pair that most often stands together. Say "а·т". We merge it into one new token: «ат»·а, а·н·а, «ат»·а·м, а·н·а·м.
+3. The next most frequent pair is "а·н" → «ан». Then «ат·а» → «ата», and so on.
+4. We repeat until the vocabulary reaches the size we want (4096 for Nano).
+
+In the end frequent words become whole tokens and rare words are split into pieces. RustGPT's BPE is in `bpe.rs`. Its merges are checked against a simple reference algorithm (`learn_merges_reference`): the fast version must not deviate from it by a single step, or saved models' vocabularies would break.
+
+### Unigram: splitting by probability
+
+The second method is **Unigram** (`unigram.rs`). It works the other way round: it starts with many candidate pieces, estimates how useful each piece is in the text, and drops the least useful ones step by step (25% per round). When a word can be split in several ways, it picks the most probable one.
+
+On Kazakh, Unigram came out slightly better (1.531 instead of 1.542 nats/char on the same model, lower is better; this measure is explained in "Training"), with 3% fewer tokens. So Nano uses Unigram.
+
+### Real results of Nano's tokenizer
 
 | Text | Tokens | Count |
 | --- | --- | --- |
-| Алматы — Қазақстанның ең үлкен қаласы. ("Almaty is the largest city of Kazakhstan.") | Алматы · — · Қазақстанның · ең · үлкен · қаласы · . | 7 |
-| Жасанды интеллект мысалдардан үйренеді. ("Artificial intelligence learns from examples.") | Жас · анды · ин · тел · л · ек · т · мыс · ал · дар · дан · үйрен · еді · . | 14 |
+| Мен мектепке бардым. (I went to school.) | Мен · ␣мектеп · ке · ␣бар · ды · м · . | 7 |
+| мектептерімізде (in our schools) | мек · теп · тер · іміз · де | 5 |
+| 2026 жылы (in 2026) | 2 · 0 · 2 · 6 · ␣жылы | 5 |
+| ҚАЗАҚСТАН (KAZAKHSTAN) | Қ · А · З · А · Қ · С · Т · АН | 8 |
 
-The words of the first sentence are frequent in Wikipedia, so each is one token. In the second sentence "интеллект" (intelligence) is rare and was split into five pieces. And "мыс·ал·дар·дан" (from examples) shows how Kazakh builds words: the stem and each suffix are separate tokens.
+("␣" is the space before a word. A token carries its leading space with it, so the start of a word and the middle of a word are different tokens.)
 
-On average one token holds about 3 letters. The tokenizer itself also learns from text: it searches millions of letters for the pieces that repeat most often and fills its vocabulary with them. We tried two methods: **BPE** (merge pairs that often stand side by side) and **Unigram** (keep the most probable pieces). Unigram was slightly better on Kazakh text.
+What we can see:
 
-## A neural network: millions of dials {#network}
+- **Suffixes are separate.** «бар·ды·м» (go·past·I), «тер·іміз·де» (plural·our·in): the tokenizer found the agglutinative nature of Kazakh by itself; nobody taught it grammar.
+- **Digits are always separate.** This is deliberate (`--pretokenizer words`): if "2026" were one token, the model would have to memorise every number separately. With separate digits it can see how numbers are built.
+- **Words in capitals are expensive.** "ҚАЗАҚСТАН" became 8 tokens, while "Қазақстан" is 1. We also tested giving capitals as a special marker (`--case marker`), but it did not help the small model (1.539 vs 1.531), so Nano does not use it.
 
-A model's "knowledge" is a set of numbers called **weights** (parameters). Our Nano model has 6.9 million of them; large models such as ChatGPT have hundreds of billions.
+### How many tokens should the vocabulary have?
 
-Think of the weights as the dials on a mixing desk. Each dial makes something a little stronger or a little weaker. One dial means nothing on its own, but when millions of dials are turned the right way together, the system knows that "city" follows "the largest … of Kazakhstan".
+A larger vocabulary cuts text into fewer tokens (easier for the model), but the model's input and output tables grow (more computation). We measured with the same small model (4 layers):
 
-What happens inside the model:
+| Vocabulary size | Error (nats/char, lower is better) |
+| --- | --- |
+| 1024 | 1.628 |
+| 2048 | 1.592 |
+| 4096 | 1.542 |
+| 8192 | 1.539 (but 1.45× slower) |
 
-1. Each token becomes a list of numbers (for example, 256 of them). The list describes the word's "meaning" in numbers: words with similar meanings get similar lists.
-2. These numbers are multiplied by the weights and added up. This operation is called **matrix multiplication**, and it is most of the model's computation.
-3. The result passes through several layers: each layer processes the previous layer's output.
-4. At the end the model gives an estimate for every token in its vocabulary (each of the 4096): this is the table of percentages in the "language model" section.
+Beyond 4096 there is almost no gain, so Nano uses 4096. On average one token holds 3.1 characters: the 19 035 120-character training text became 5 839 173 tokens.
 
-There is no "mind" in it besides multiplying and adding. The larger the model (more parameters, more layers), the more complex the patterns it can capture, and the more computation it needs.
+:::why The tokenizer learns too
+The tokenizer's vocabulary is not written by hand: it is built automatically from the training text. That takes a few minutes, so RustGPT stores the finished vocabulary and tokens in a `.cache` folder next to the text. Later runs do not compute it again.
+
+## Numbers and matrices: the foundation of everything {#math}
+
+Inside the model there are only numbers. They come in three shapes:
+
+- **Vector**: a list of numbers. For example, one token's "meaning" in Nano is a vector of 256 numbers.
+- **Matrix**: a table of numbers (rows and columns). For example, a 256 × 256 table.
+- **Tensor**: a table with more dimensions. For example, in one training step, 8 texts × 256 tokens × 256 numbers.
+
+Most of the model's computation is one operation: **matrix multiplication**. It means "multiply each row by each column and add up". Example (made up): multiply the vector [1, 2, 3] by a 3 × 2 matrix:
+
+| | column 1 | column 2 |
+| --- | --- | --- |
+| row 1 | 1 | 0 |
+| row 2 | 0 | 1 |
+| row 3 | 1 | 1 |
+
+The result: the first number is 1·1 + 2·0 + 3·1 = 4, the second 1·0 + 2·1 + 3·1 = 5. That is [4, 5]. This took 6 multiplications and 6 additions.
+
+In Nano, processing one token once takes about 14 million such operations (twice the parameter count). Training triples that: computing the error backwards (below) costs twice as much as the forward pass. An 800-step training run is about 70 trillion operations. The phone did it in 70 minutes, that is, about 16 billion operations per second.
+
+### rust-math: fast multiplication
+
+In RustGPT this multiplication is done by the `rust-math` crate (`crates/rust-math/src/kernels.rs`, `simd.rs`). Speed rests on three things:
+
+1. **SIMD.** The phone's processor (ARM, NEON) multiplies 4 numbers with one instruction, the laptop's (Intel, AVX2) 8. This code had to be written by hand with the processor's special instructions.
+2. **Blocks.** The matrix is cut into small blocks so they fit into the processor's fast memory (cache) and are reused there as much as possible.
+3. **Threads.** The phone's 4 big cores compute different parts of one multiplication at the same time. On Android waking threads is itself expensive (0.5–1.4 ms per wake-up, ≈ 5 ms to start threads), so the threads do not sleep: they "spin" for 10 ms waiting for the next job.
+
+Thanks to this work, Nano's training on the phone sped up from about 300 to 480 tokens/s (2026-12-17).
+
+:::why Why bit-identical results matter
+On a computer, adding fractional numbers depends on the order: (a + b) + c and a + (b + c) may differ in the last digit. In RustGPT the order of additions is the same whatever the number of threads. So if you train twice with the same settings, the weights come out identical to the bit. This makes bugs easy to find: if a result changes, the cause is a code change, not chance.
+
+## Neural network: what is inside Nano {#network}
+
+A model's "knowledge" is numbers called **weights** (parameters). Think of them as the knobs on a mixing desk. One knob means nothing, but when millions of knobs are turned just right together, the system knows that "I went" follows "to school".
+
+Nano's settings (`config.json`): vocabulary 4096, vector length 256, 6 layers, 4 "heads", a text window of 256 tokens. Its 6 917 376 parameters split like this:
+
+| Part | Shape | Parameters |
+| --- | --- | --- |
+| Input table (embedding) | 4096 × 256 | 1 048 576 |
+| Each layer's attention (Q, K, V, output) | 4 × 256 × 256 | 262 144 |
+| Each layer's MLP (3 matrices) | 3 × 256 × 704 | 540 672 |
+| Each layer's two RMSNorms | 2 × 256 | 512 |
+| **One layer in total** | | 803 328 |
+| **6 layers** | | 4 819 968 |
+| Final RMSNorm | 256 | 256 |
+| Output table (lm_head) | 256 × 4096 | 1 048 576 |
+| **Total** | | **6 917 376** |
+
+Each number takes 4 bytes (f32), so the model file `weights.bin` is 27.7 MB. For comparison: Qwen3-1.7B has 1.7 billion parameters, and GPT-4-class models have hundreds of billions.
+
+### What the parts do
+
+1. **Input table.** A table of 4096 rows: each token's id picks one row. «мектеп» (id 864) → the 256 numbers of row 864. At the start of training these numbers are random; at the end, tokens with similar meanings have similar vectors.
+2. **6 layers.** Each has "attention" (tokens take information from one another) and an "MLP" (each token thinks on its own). In full in the next section.
+3. **Output table.** Turns the final 256 numbers into 4096 scores: one number per token (called a **logit**). Then the **softmax** operation turns them into percentages: it takes the exponential of each number and divides by their sum. The result is the table in the "Language model" section.
+
+Two helper parts:
+
+- **The main channel (residual).** A layer does not replace the vector, it *adds a correction* to it: x → x + layer(x). Information passes through all 6 layers without getting lost, and during training the gradient reaches the lower layers too. Without this idea deep models do not train.
+- **RMSNorm.** Before entering each layer, the vector's "size" is brought to a standard level (the numbers are divided by the square root of their mean square). Numbers do not grow or shrink from layer to layer.
+
+:::why How the starting numbers are chosen
+At the start of training the weights are random, but not just any random: they are drawn from a normal distribution with mean 0 and spread 0.02, and the matrices that write into the main channel are √12 times smaller still. Once we started with another method (Xavier): a 12-layer model learned nothing for 380 steps. It looks like a small detail, but it is decisive.
 
 ## Training: learning by making mistakes {#training}
 
-At the start of training the weights are random numbers and the model knows nothing. Training corrects them step by step in this loop:
+At the start of training the weights are random and the model knows nothing. Training corrects them step by step in this loop. We trained Nano on the phone with exactly this command:
 
-1. **Take a piece of text.** For example, 256 tokens from Wikipedia. The answer is known: at every position the next token is right there in the text.
-2. **Predict.** The model predicts the next token at every position.
-3. **Measure the error (loss).** If the model gives the correct token a low percentage, the loss is large; a high percentage, it is small.
-4. **Turn the dials (gradient).** For every weight we compute the answer to "if we change it a little, which way does the error move?". The optimiser (AdamW here) moves each weight a little in the direction that lowers the error.
-5. **Repeat.** Thousands of times.
+```
+rustgpt train --data data/kk/mix/train-20m.txt --arch llama \
+  --layers 6 --embd 256 --heads 4 --block 256 --batch 8 \
+  --tokenizer unigram --vocab-size 4096 --pretokenizer words \
+  --steps 800 --lr 3e-3 --min-lr 3e-4 --warmup 80 --threads 4 --seed 1
+```
 
-Someone walking down a mountain in fog cannot see the valley; they only feel the slope under their feet and take a step downhill. The gradient is exactly that slope, only in millions of dimensions.
+In one step (`crates/rust-gpt/src/trainer.rs`):
+
+1. **Take text pieces.** Pieces of 256 tokens from 8 random places of the training text (`--batch 8 --block 256`): 2048 tokens in total. The answer is known: the next token at every position is in the text itself. So one piece gives 256 questions.
+2. **Predict.** At every position the model scores the next token.
+3. **Measure the error (loss).** At every position: if the model gave the right token probability p, the error is −ln p. 100% gives 0, 1% gives 4.6, 0.024% gives 8.3. The average over the 2048 positions is the step's loss.
+4. **Compute the gradient.** For each weight: "if we changed it slightly, which way and how much would the loss change?"
+5. **Move the weights.** The optimiser (AdamW) moves each weight a little in the direction that lowers the loss.
+
+Nano's 800 steps saw 1.6 million tokens: 28% of the training text. One step took about 5 seconds on the phone, 4200 seconds (70 min) in total.
+
+### Gradient: "feeling the slope"
+
+A person walking down a mountain in fog cannot see the bottom. But they feel the slope with their feet and take a step downhill. The gradient is exactly that "slope", only in 6.9 million dimensions: one direction per weight.
+
+An example with one weight (made up). The model is y = w · x, the input x = 2, the right answer 3, the weight now w = 0.5.
+
+- Prediction y = 1, error (y − 3)² = 4.
+- Gradient: if we increase w slightly, y grows and the error falls. By calculation its value is 2 · (y − 3) · x = −8 (the minus sign means w should increase).
+- Step: w := w − 0.05 · (−8) = 0.9. Now y = 1.8 and the error is 1.44. It went down.
+
+The model does exactly this, only with millions of weights and a long chain: token → table → 6 layers → softmax → loss. The derivative of each link is known; multiplying them along the chain is **backpropagation**.
+
+### rust-grad: computing the gradient automatically
+
+Deriving the gradient of each weight by hand is impossible. RustGPT's `rust-grad` crate does it automatically (`crates/rust-grad/src/var.rs`, `ops.rs`). As each operation (multiply, add, softmax…) runs, it records a "graph": which number came from where. Once the loss is computed, it walks the graph backwards and spreads the gradient with each operation's own rule.
+
+Each operation's backward rule is checked with **gradcheck**: we actually nudge a weight by 0.000001, measure how the loss changes, and compare that with the automatic gradient. If they disagree, there is a bug.
+
+### AdamW: a smarter step
+
+In the example above each weight moved by "gradient × a constant". AdamW is smarter:
+
+- **Momentum.** It averages the gradients of recent steps, so the "noise" of one step does not spoil the direction. Like a ball rolling down a hill.
+- **Its own step for each weight.** A weight whose gradient is always large moves carefully; one that rarely changes moves more boldly.
+- **Weight decay.** At every step all weights are pulled slightly towards zero, so the model does not memorise individual examples.
+
+During training each parameter also has its gradient and AdamW's two numbers, so memory is four times the model itself.
+
+### Learning rate and schedule
+
+The **learning rate** is the size of one step. Too large and training "jumps" and breaks; too small and it takes forever. Nano's log:
+
+| Step | Learning rate | What is happening |
+| --- | --- | --- |
+| 0 | 0.0000375 | Warm-up: the random model starts carefully |
+| 50 | 0.00191 | Warm-up continues |
+| 100 | 0.00299 | Reached the peak (0.003) |
+| 400 | 0.00188 | Falling gradually (along a cosine curve) |
+| 799 | 0.0003 | Ten times smaller at the end: fine corrections |
+
+|g| in the log is the overall size of the gradient. At step 0 it was 3.57, then it settled around 0.5. A gradient larger than 1.0 is scaled down to 1.0 (`--clip`), so that one "bad" piece cannot wreck the model.
 
 @@chart:loss@@
 
-The loss starts at the level of random guessing (8.32 = ln 4096). The line is not smooth because every step sees a different piece of the mixed text.
+The starting loss is at the random-guess level: 8.37 ≈ ln 4096 = 8.32. The line is not smooth because each step sees a different piece of text: some easy, some hard.
 
-Two important ideas:
+### Validation set, epochs and chance
 
-- **The validation (val) set.** Part of the text is never shown to the model. If the model predicts that text well too, it has not memorised; it has really learned the language. Like not showing the exam questions in advance.
-- **An epoch.** Reading the whole text once from start to finish. The 70-minute test on the phone saw only a quarter of the text.
+- **The val (validation) set.** We never show part of the text to the model. Ours is 268 articles (408 417 characters), split off by a hash of the Wikipedia article title. If the model predicts that text well too, it has not memorised: it has really learned the language. Like not showing the exam questions in advance.
+- **Memorising (overfitting).** If a model sees one text over and over, its training loss keeps falling, but at some point its val loss starts to rise. For example, a 50-million-parameter model stopped improving on val after about 6 epochs of Wikipedia.
+- **Epoch.** One full pass over the whole training text. Nano covered 0.28 epochs in 800 steps.
+- **Seed.** The starting point of the random numbers. Same seed, same result. Retraining with another seed moves a Nano-sized model's result by about 0.01–0.02 nats/char. So we do not trust two results that differ by less than that.
+- **Stop and resume.** Training can be stopped at any step and continued later. In RustGPT a resumed run is bit-identical to an uninterrupted one: the optimiser's state and the random generator's state are saved in `train_state.bin` too.
 
-## The transformer: words "pay attention" to each other {#transformer}
+:::why What nats/char means
+Loss is computed per *token*, and each tokenizer's tokens have different lengths. For a fair comparison we divide the total error by the number of *characters*: this is **nats/char** (`rustgpt eval --text`). Nano: 1.55. Our 46-million-parameter model (trained on a GPU): ≈ 0.83. The best ready-made Kazakh model, Qwen3.5-4B-Kazakh: 0.595. (They were tested on different texts, so this is only a rough comparison.)
 
-All of today's language models are built on a design called the **transformer** (invented in 2017). It is the T in GPT: Generative Pre-trained Transformer.
+## Transformer: tokens "pay attention" to each other {#transformer}
 
-The transformer's key idea is **attention**. Take the sentence "Aigul finished the book, then gave it to a friend." To understand what "it" is, you have to look back: it is "the book". Attention lets each word compute which of the earlier words matter to it. For "it", the weight of "the book" comes out high and the weight of "Aigul" low.
+All modern language models are built on the **transformer** (2017). The T in GPT stands for it: Generative Pre-trained Transformer. Nano uses its **Llama** variant (`--arch llama`): the improvements used in Meta's models (RoPE, RMSNorm, SwiGLU). RustGPT also has the older GPT-2 variant. On the same small model the Llama variant came out better (val 5.171 vs 5.531).
 
-The model is made of layers. Each layer (block) has two steps:
+### Attention
 
-1. **Attention.** Each token gathers the information it needs from the tokens before it. The model may look only at *earlier* tokens: if it could see the future, "predict the next word" would be cheating.
-2. **Thinking (MLP).** The gathered information is processed inside each token. This part is mainly where the model "stores" facts.
+Take the sentence "Aigul read the book, then gave it to her friend". To understand "it" you have to look back: it is "the book". Attention lets each token work out which of the earlier tokens matter to it and gather information from them.
 
-Our Nano model has 6 such layers; large models have 30–100.
+It works with three vectors, a bit like a library. Each token multiplies its vector by three matrices and gets three new vectors:
 
-Two more important parts:
+- **Q (query):** "what do I need?" For "it": "I am a pronoun; which thing is being talked about?"
+- **K (key):** "what do I have?" For "the book": "I am a thing, an object of the verb."
+- **V (value):** "if you pick me, this is what you get": the information the token hands over.
 
-- **RoPE (position signal).** Attention on its own does not know the order of words: "the dog chased the cat" and "the cat chased the dog" look the same to it. RoPE gives each token an "angle" that depends on its position, so the model can sense how far apart words are.
-- **The KV cache.** When generating text, the model keeps what it computed for each earlier token so that it does not recompute the whole text for every new word. A new token computes only itself. This makes generating long texts much faster.
+Then:
 
-## Generating text and chat {#generation}
+1. The Q vector of "it" is compared with the K vector of each earlier token (multiply and add). A good match gives a large number.
+2. Softmax turns the numbers into percentages.
+3. The V vectors of the earlier tokens are added up, each with its percentage. "it" receives this sum.
 
-At every step the model gives an estimate for every token, and we **choose** one of them. The way we choose changes the character of the answer:
+Example (numbers made up for explanation):
 
-| Method | How it chooses | Result |
+| Earlier token | Q·K number | Share of attention |
 | --- | --- | --- |
-| Greedy | Always the highest estimate | Stable, but often repeats the same words |
-| Temperature | "Softens" the estimates and picks at random | Low (0.3): careful; high (1.2): bold, with more mistakes |
-| Top-k | Only among the best k options | Completely out-of-place words never appear |
-| Top-p | Among the best options that together reach probability p | A flexible version of top-k |
+| Aigul | 1.0 | 10.4% |
+| the book | 3.0 | 76.9% |
+| read | 0.5 | 6.3% |
+| it (itself) | 0.5 | 6.3% |
 
-For example, for the Qwen3.5-4B-Kazakh model we recommend `--temperature 0.7 --top-p 0.8`.
+More than three quarters of the new vector of "it" came from "the book". So "it" now carries information about the book.
+
+Three more details:
+
+- **No looking into the future.** A token attends only to *earlier* tokens (the causal mask). Otherwise "predict the next token" would be cheating: the answer would be visible. RustGPT's tests check this specifically: changing a later token must not change the results for earlier ones.
+- **Several heads.** In Nano attention is split into 4 "heads" of 64 numbers each. Each head looks for its own thing: one grammar, one the previous word, one the topic (roles the model learns by itself; we do not assign them).
+- **Scaling.** The Q·K numbers are divided by √64 = 8. Otherwise they get too large, softmax gives 100% to one token, and learning stalls.
+
+### RoPE: marking positions
+
+On its own, attention does not know the order of words: "the dog chased the cat" and "the cat chased the dog" look the same to it. **RoPE** "rotates" each token's Q and K vectors according to its position. When two tokens are compared only the difference of the angles remains, so the model senses "this token is 3 positions before me".
+
+### MLP: each token "thinks"
+
+After attention each token processes its vector on its own: 256 numbers → 704 numbers → 256 numbers. In the middle there is a "gate" called **SwiGLU**: of two different 704-number vectors, one decides how much of the other passes through. This is where the model mainly "stores" facts: 67% of each layer's parameters are here.
+
+### KV cache: faster text generation
+
+When generating text, each new token attends to the earlier ones. The K and V vectors of earlier tokens do not change, so RustGPT keeps them (the **KV cache**). A new token only computes itself. For Nano a 256-token cache is 6 layers × (K + V) × 256 tokens × 256 numbers × 4 bytes ≈ 3.1 MB. A test checks that generation with and without the cache gives the same result (`crates/rust-gpt/src/decoder.rs`).
+
+## Text generation and chat {#generation}
+
+At every step the model scores all tokens, and we **choose** one of them (`crates/rust-gpt/src/sampling.rs`). How we choose changes the character of the answer.
+
+### Temperature: a real example
+
+We gave Nano "Қазақстан Республикасының астанасы —" ("The capital of the Republic of Kazakhstan is"). Probabilities from the same logits at three temperatures (a real result):
+
+| Next token | T = 0.5 (careful) | T = 1 (normal) | T = 2 (bold) |
+| --- | --- | --- | --- |
+| « 1» | 81.1% | 24.6% | 1.9% |
+| « 2» | 6.6% | 7.0% | 1.0% |
+| « Ертіс» (Irtysh) | 3.3% | 5.0% | 0.9% |
+| outside the top eight | 2.8% | 50.2% | 93.2% |
+
+Temperature is a number the logits are divided by before softmax. With a small T the best option dominates; with a large T the scores even out and any token may come out (many mistakes). Here the model wants to start with "1" and write a year (in Wikipedia texts a number often follows a dash). "Astana" is not in its knowledge: again the limit of the model's size.
+
+### The greedy trap
+
+If we always take the highest-scoring token (greedy), Nano quickly gets stuck. Real results:
+
+- "Қазақстан Республикасының Президенті" ("The President of the Republic of Kazakhstan") → "… Мемлекеттік мемлекеттік мемлекеттік мемлекеттік …" ("state state state …")
+- "Ол 1995 жылы" ("In 1995 he") → "… 1999 жылы 2019 жылы 1999 жылы 2019 жылы"
+
+A word that once got a high score raises its own probability again, and the model goes round in a circle. So in practice random choice is used, with limits:
+
+| Method | How it chooses |
+| --- | --- |
+| Top-k | Only among the best k options |
+| Top-p | Among the best options whose total probability reaches p |
+| Presence penalty | Lowers the scores of tokens already in the text: holds back repetition |
+
+For example, for chatting with Qwen3.5-4B-Kazakh we recommended `--temperature 0.7 --top-p 0.8`, and a presence penalty stopped its loops in chat.
 
 ### How a chat model is made
 
-A model trained only on text (a **base model**) cannot answer questions: it only continues text. Ask it "What is inflation?" and it may simply write a few more questions.
+A model trained only on text (a **base model**) cannot answer questions: it only continues text. Ask "What is inflation?" and it may write a few more questions, because lists of questions are common on the internet.
 
-Making a chat model takes a second stage: **SFT** (supervised fine-tuning). The model is shown thousands of question-and-answer dialogues. Questions are marked with a special `<|user|>` token and answers with `<|assistant|>`, and the error is counted only on the *answer part*. So the model learns to answer instead of repeating the question.
+Making a chat model takes a second stage, **SFT** (supervised fine-tuning, `rustgpt sft`). The model is shown thousands of "question and answer" conversations. RustGPT wraps them like this:
 
-In RustGPT we ran SFT on the phone with 61,691 Kazakh dialogues. The model learned the chat format: it answers and stops at the `<|end|>` token. But the content is still weak: «Инфляция деген не?» ("What is inflation?") → «Жүкен жоспарлау - бұл пикцияда қолданылатын архитектура…» (a fluent-sounding but meaningless sentence about "an architecture used in fiction"). This is normal for a 7-million-parameter model: it knows little.
+```
+<|user|>Инфляция деген не?<|end|><|assistant|>Инфляция — бағалардың жалпы өсуі…<|end|>
+```
+
+- `<|user|>`, `<|assistant|>`, `<|end|>` are three **special tokens** added to the vocabulary. Ordinary text never turns into them: even if a user types "<|end|>", it stays plain letters. This protects the model from being tricked.
+- The new tokens' input vectors start as the average of the existing vectors.
+- The error is computed **only on the answer** (a mask): the model learns to answer, not to predict the question.
+
+In RustGPT we ran SFT on the phone with 61 691 Kazakh conversations. The val loss on the replies fell 3.95 → 3.41 in 800 steps (81 min), and to 3.26 after 600 more. The model learned the chat format: it answers and stops at `<|end|>`. But the content is still weak: "What is inflation?" → "Жүкен жоспарлау - бұл пикцияда қолданылатын архитектура…" (grammatical-looking nonsense). The format comes from SFT; the knowledge comes from the base model. A 7-million-parameter base model knows little.
+
+## Running large ready-made models {#llm}
+
+Training a model with billions of parameters from scratch takes thousands of GPU-months. But some companies publish the weights of trained models (**open-weight models**): Alibaba's Qwen, Meta's Llama. ISSAI (Nazarbayev University) adapted Qwen3.5-4B to Kazakh. RustGPT's `rust-llm` crate runs these models with its own engine: from the file format (`safetensors`) to the tokenizer and the model.
+
+### Checking against a reference
+
+Because we wrote the model ourselves, "does it work correctly?" is the key question. Every model is compared with an independent Python/numpy program (at high precision, f64). On Qwen3-0.6B the difference is 0.000013, on Llama 3.2 1B 0.000023: the natural rounding of fractional numbers. The tokenizer must match the Hugging Face library token for token.
+
+### Compression: Q8 and Q4
+
+A model's weights are usually stored as 2-byte numbers (bf16): Qwen3-1.7B is ≈ 3.5 GB. That is heavy for a phone's memory. **Quantisation** squeezes each weight into 8 or 4 bits.
+
+Q8 works like this (`crates/rust-math/src/quant.rs`): weights are grouped 32 at a time. In each group the largest absolute value is found, and scale = that value / 127. Each weight becomes a whole number between −127 and 127. Example (made up, three numbers of a group):
+
+| Original | Whole number (scale 0.5 / 127) | Restored |
+| --- | --- | --- |
+| 0.50 | 127 | 0.500 |
+| −0.12 | −30 | −0.118 |
+| 0.03 | 8 | 0.031 |
+
+The error is small, and 32 numbers take 36 bytes instead of 128 (f32): 32 whole numbers and a 4-byte scale. Qwen3-1.7B's files: Q8 1.95 GB, Q4 1.24 GB.
+
+But the cost of compression depends on the language: on Qwen3-0.6B, Q4 raised the error (perplexity) of English text by 5.6% and of Kazakh by 25%. So RustGPT has **mixed** compression: sensitive layers stay Q8, the rest become Q4. And **calibrated** Q4: it measures activations on real text and keeps the important weights more precisely. On Qwen3-1.7B the calibrated mixed version is only 0.4% worse than Q8, at 1.44 GB.
+
+### Memory limits the speed
+
+To produce one token, the model must read *all* its weights once. The phone reads about 5.5 GB per second from memory. So a 1.7B Q8 model gives ≈ 4 tokens/s on the phone, and Q4 ≈ 5.5 tokens/s: however much faster we make the arithmetic, we cannot beat the memory's read speed.
+
+One more trick: of the model's 151 936-token vocabulary, keep only those that occur in Kazakh text (`--vocab`). The final table shrinks and generation gets about 20% faster.
+
+### LoRA: adaptation, and its lesson
+
+**LoRA** adapts a large model without retraining it fully: small "correction" matrices are added to each matrix, and only those are trained. We trained Qwen3-1.7B on Kazakh text for 300 steps (5.1 hours): the error on Kazakh text (PPL) improved 7.50 → 6.32.
+
+But on a 41-question test the result got *worse*: 19/41 → 14/41. The model continued Kazakh better but mixed up facts (it said "Berlin" where the right answer was "Paris"). The lesson: predicting text well and answering correctly are different things. Test models not only by their error but with real questions too (`rustllm eval`).
+
+The best result is ISSAI's Qwen3.5-4B-Kazakh: 130 of 141 Kazakh questions right (in RustGPT, on the Fedora laptop, ≈ 4–5 tokens per second).
+
+## Graphics cards: why a GPU is fast {#gpu}
+
+A processor (CPU) is a few very clever workers: they do any complex task quickly, but there are only 4–8 of them. A graphics card (GPU) is thousands of simple workers: each is slow, but all work at once. Matrix multiplication is millions of identical, independent multiplications, so it suits the GPU exactly.
+
+RustGPT has two GPU paths:
+
+- **rust-cuda (NVIDIA).** On a rented NVIDIA L40S server. All compute kernels are written by hand in CUDA C (no ready-made library such as cuBLAS). A 46-million-parameter Kazakh model was trained in 28 000 steps in 58 minutes. One training step of the same model takes 26.0 ms, and 23.8 ms in the best-tuned PyTorch: only 9% slower than the world's most popular tool.
+- **rust-vulkan (any GPU).** On the Fedora laptop's built-in Intel graphics, training is 5–7 times faster than the processor (46M model: 1095 vs 222 tokens/s). Qwen3-1.7B generation: 15.6 tokens/s (10.3 on the processor).
+
+But on the phone's Adreno GPU, generation came out *slower* than the processor (1.65 vs 4.14 tokens/s). The reason is in the previous section: generation is limited by memory, and on a phone the GPU and CPU share the same memory. A GPU only wins when there is a lot of computation.
+
+:::why Why speed depends on bf16 and FP8
+A GPU's special units multiply 2-byte (bf16) and 1-byte (FP8) numbers several times faster than 4-byte ones. In RustGPT training with bf16 is about 4 times faster than f32, at the same quality (the same val). FP8 sped up our model sizes by only 0.5–1.5%, so that direction was closed.
 
 ## RustGPT: writing everything from scratch {#project}
 
-RustGPT is a project that writes everything described above, from the tokenizer to chat, from scratch in the **Rust** language. Its main goal is to train and run Kazakh-language models in pure Rust with few resources, even on a phone.
+RustGPT writes everything described above, from the tokenizer to chat and the GPU kernels, from scratch in the **Rust** language. The main goal is to train and run Kazakh models in pure Rust with few resources (even on a phone).
 
 The project's main rules:
 
-- **No outside libraries.** AI developers usually use ready-made tools such as PyTorch. Here there is only Rust's standard library (std): everything, starting with matrix multiplication, is written by hand.
-- **Accuracy is checked.** Every computation is compared with an independent reference (Python/numpy, Hugging Face). For example, the Qwen3 model's results match the reference to about 0.00001.
-- **Runs are repeatable.** Train twice with the same settings and the weights come out identical to the last bit. The same holds when a stopped training run is resumed.
-- **Step by step.** The work is divided into milestones, and each milestone ends with tests.
+- **No external libraries.** AI developers usually use ready-made tools such as PyTorch. Here there is only Rust's standard library (std): from matrix multiplication to reading JSON, everything is written by hand. Even the graphics driver is only loaded when the program starts.
+- **Accuracy is checked.** Every computation is compared with an independent reference (Python/numpy, Hugging Face, an f64 model on the processor). The GPU versions are compared with the model on the processor.
+- **Reproducible.** Train twice with the same settings and the weights are identical to the bit. The same holds when a stopped run is continued.
+- **Risky code is limited.** Code marked "unsafe" in Rust, which the compiler cannot check, is allowed in only four places (SIMD, the thread pool, the boundary to the CUDA and Vulkan drivers), each with an explanation.
+- **Step by step.** Work is split into milestones (`SPEC.md`); each ends with tests (`cargo test`), a lint check (`clippy`) and documentation.
 
-The project does two kinds of work:
+The project runs in three places: an Android phone (Samsung, Termux), a Fedora laptop (Intel i3, built-in graphics) and a rented NVIDIA GPU server.
 
-1. **Training our own models.** Small GPT models trained from scratch on Kazakh Wikipedia and web text (7–50 million parameters).
-2. **Running existing models.** Open models such as Qwen3, Llama 3.2 and Qwen3.5-4B-Kazakh run on a phone or laptop with our own engine, and are adapted to Kazakh (LoRA).
+## Project structure {#structure}
 
-The project runs in three places: an Android phone (Samsung, Termux), a Fedora laptop (Intel i3 with integrated graphics) and a rented NVIDIA GPU server.
-
-## How the project is organised {#structure}
-
-The project is split into six parts (in Rust they are called **crates**). They are like the floors of a house: the lowest is the foundation and the upper ones rest on it.
+The project is split into six parts (in Rust they are called **crates**). They are like the floors of a house: the lowest is the foundation, the upper ones rest on it.
 
 @@chart:crates@@
 
-The benefit of this order: when rust-math gets faster, everything that rests on it gets faster too. The graphics-card versions (rust-cuda, rust-vulkan) re-implement rust-gpt's model and are checked against it. That is why the three programs (rustgpt, rustgpt-gpu, rustgpt-vk) read the same model files and can continue each other's training runs.
+Where the topics of this document live in the code:
 
-## The project's history {#history}
+| Topic | File |
+| --- | --- |
+| Matrix multiplication, SIMD, threads | `crates/rust-math/src/kernels.rs`, `simd.rs`, `parallel.rs` |
+| Gradients, layers, AdamW | `crates/rust-grad/src/var.rs`, `ops.rs`, `nn/`, `optim/` |
+| Tokenizers | `crates/rust-gpt/src/tokenizer/` |
+| Attention, MLP, model | `crates/rust-gpt/src/attention/`, `transformer/`, `model/` |
+| Training loop | `crates/rust-gpt/src/trainer.rs` |
+| Generation, KV cache, sampling | `crates/rust-gpt/src/decoder.rs`, `sampling.rs` |
+| Chat (SFT) | `crates/rust-gpt/src/chat.rs` |
+| Ready-made models, compression, LoRA | `crates/rust-llm/src/qwen3.rs`, `convert.rs`, `finetune/` |
+| GPU | `crates/rust-cuda/src/kernels/`, `crates/rust-vulkan/src/kernels/` |
 
-The project began in early December 2026 with a matrix library. Two weeks later it trains and runs models on a phone, a laptop and a GPU server. The most recent entry is at the top.
+The benefit of this order: when rust-math gets faster, every part that rests on it gets faster too. The graphics-card versions (rust-cuda, rust-vulkan) repeat rust-gpt's model and are checked against it. That is why the three programs (rustgpt, rustgpt-gpu, rustgpt-vk) can read the same model file and continue each other's training.
+
+## Inside rust-math: the number store {#inside-math}
+
+`rust-math` is the foundation of the whole project: 20 modules, about 5 200 lines of code, 157 tests. There is nothing about AI in it: only storing numbers and computing with them fast. The other five crates rest on it.
+
+### How numbers are stored
+
+| Module | What is in it | In plain words |
+| --- | --- | --- |
+| `numeric.rs` | `Numeric`, `Float` | What a "number" is: a type you can add and multiply. Two today: f32 (4 bytes, fast) and f64 (8 bytes, precise, for checking) |
+| `dtype.rs` | `DType` | A label for the kind of numbers stored in a file |
+| `shape.rs` | `Shape` | The shape: a scalar (one number), a vector [256], a matrix [256, 704], a tensor [8, 256, 256] |
+| `memory.rs` | `Buffer`, `Layout` | The numbers lying in one row in memory, and the sum "where is element (i, j)?" |
+| `scalar.rs`, `vector.rs`, `matrix.rs`, `tensor.rs` | `Scalar`, `Vector`, `Matrix`, `Tensor` | Four containers. The model mostly uses `Tensor` |
+| `error.rs` | `MathError` | Kinds of error: shapes do not match, index out of range, empty container, bad argument |
+
+There are three strict rules:
+
+- **Numbers always lie in a row, row by row.** The matrix [[1, 2], [3, 4]] sits in memory as 1, 2, 3, 4. So the position of element (i, j) = i · number of columns + j. This simplicity makes fast kernels possible.
+- **No empty containers.** Every dimension is at least 1. Trying to make an empty tensor is an error.
+- **The program does not crash.** If shapes do not match, a function returns an error (`MathError`) instead of stopping the program. For example, multiplying a [2, 3] matrix by a [4, 5] one gives "inner dimension: expected 3, found 4".
+
+### Operations
+
+| Module | What it does |
+| --- | --- |
+| `broadcast.rs` | Adding numbers of different shapes (below) |
+| `macros.rs` | Writes `+ − × ÷` once for every container instead of repeating them |
+| `reduce.rs` | Sum, mean, variance, max/min, argmax: over a whole tensor or along one axis |
+| `vmath.rs` | A fast eˣ over many numbers at once, with an error below 1 ulp (one unit of the last digit) |
+| `kernels.rs` | The heart of matrix multiplication (below) |
+| `simd.rs` | The phone (NEON) and PC (AVX2) versions of that kernel |
+| `parallel.rs` | Splitting one product across several cores; a persistent worker pool |
+| `blas.rs` | Using the inner kernel directly on lists of numbers, without tensors (for other crates) |
+| `quant.rs` | Q8 and Q4 compression and dot products of compressed numbers |
+| `random.rs` | Random numbers and filling the starting weights |
+
+Tensors have many methods of their own too: changing the shape (`reshape`), swapping axes (`transpose`, `permute`), joining (`concat`, `stack`), cutting (`split`, `chunk`, `narrow`), picking rows (`select_rows`).
+
+### Broadcasting: adding different shapes
+
+The model often has to add a [256] vector (a bias, say) to every row of a [2048, 256] matrix. Instead of copying the vector 2048 times, `rust-math` "stretches" it over each row. The rule (as in NumPy): dimensions are compared from the right; they match if they are equal or one of them is 1. For example, [4, 1, 3] and [2, 1] → [4, 2, 3].
+
+### The multiplication kernel: 4 × 16 tiles
+
+Matrix multiplication takes the most time, so it got the most work (`kernels.rs`, `simd.rs`). The obvious way is three nested loops: each row, each column, each term. It is correct but slow: it reads every number from memory again and again.
+
+The kernel computes the result in **tiles** of 4 rows × 16 columns. The 64 results stay in the processor's registers (its fastest "pockets"). One row of matrix B is read from memory once and used 4 times; one number of A is used 16 times. Pieces of B are "packed" into a convenient order in advance, so they do not push each other out of the processor's cache.
+
+Most importantly, this kernel gives results **identical to the bit** to the plain three loops (its portable version). A test checks this on many shapes. The NEON/AVX2 version uses FMA (multiply and add in one step, with one rounding), so it may differ in the last digit, but it is always the same whatever the number of threads.
+
+To multiply by a transposed matrix (Aᵀ, Bᵀ) it does not copy it: it reads the same data with a different "stride" (`View`: element (r, c) = data[offset + r·rs + c·cs]). Backpropagation needs this all the time.
+
+### Threads: sharing one product
+
+`parallel.rs` cuts a large product into bands of rows (at least 64 rows each). The worker threads are started once when the program begins; waiting for work they "spin" for 10 ms, then sleep. That is because on the phone starting a new thread costs ≈ 5 ms, more than one product of a small model takes.
+
+Each result element is computed by exactly one thread, in one order. So the results with 1 thread and with 4 threads are identical to the bit. The default is 2 threads; with `--threads 0` the library measures for itself whether threads really help.
+
+### Random numbers
+
+`Rng` is the xoshiro256** algorithm. One seed gives the same sequence of numbers on every device (the phone, Intel, the NVIDIA server). The sequence is "pinned" by a test: if the algorithm changes by accident, the test fails. From it come the normal distribution (Box–Muller) and starting-weight methods such as Xavier and Kaiming. The generator's state can be saved and resumed from exactly the same place (`RngState`): continuing a stopped run to the bit depends on this.
+
+## Inside rust-grad: the gradient machine {#inside-grad}
+
+`rust-grad` is the layer on top of `rust-math`: 18 files, about 3 000 lines, 96 tests. It provides three things: automatic gradients (`Var`), the parts of a neural network (`nn`, `loss`), and the rules for updating weights (`optim`).
+
+### Var: a number that remembers its history
+
+A `Var` is a tensor plus "where it came from". Inside (`var.rs`):
+
+| Field | Meaning |
+| --- | --- |
+| `value` | The tensor itself |
+| `grad` | The accumulated gradient (only in trainable weights) |
+| `requires_grad` | Whether this number needs a gradient (a weight: yes; the input text: no) |
+| `parents` | Which numbers this one was computed from |
+| `backward` | The backward rule: a function that turns the output's gradient into the inputs' gradients |
+
+A real example from the documentation (it runs as a test): x = [1, 2] (a constant), w = [3, −1], b = 0.5 (weights), y = Σ (w·x + b)².
+
+1. Forward: w·x = [3, −2], + b → [3.5, −1.5], squared → [12.25, 2.25], sum y = 14.5. Each step creates a node of the graph.
+2. `y.backward()` walks the graph in reverse (topological order: a node only after everything that came after it is done).
+3. Result: ∂y/∂w = [7, −6], ∂y/∂b = 4. b had been "stretched" over two positions, so its gradient is the sum over both: 2·3.5 + 2·(−1.5) = 4.
+
+A few important details:
+
+- **A backward rule never holds a `Var`**, only constants (an axis, an exponent). It receives the values as arguments. So the graph never forms a cycle and its memory is freed.
+- **The graph is torn down iteratively.** The default teardown would recurse once per link and overflow the stack on long chains, so `Drop` is written as a loop.
+- **`no_grad`.** Generation needs no gradients: in this mode no graph is recorded at all, saving memory and time.
+- **Gradients accumulate.** `zero_grad` must be called before each training step. This property is useful for `--grad-accum` (adding up the gradients of several batches).
+- **`Var::custom`.** Another crate (for example rust-llm's LoRA) can add its own operation together with its forward and backward rules.
+
+### Operations (`ops.rs`)
+
+Each of the 34 operations has a forward and a backward rule:
+
+| Group | Operations |
+| --- | --- |
+| Arithmetic | `add`, `sub`, `mul`, `div`, `neg`, `scale`, `powf` |
+| Functions | `exp`, `ln`, `tanh`, `relu`, `gelu`, `silu` |
+| Products | `matmul`, `matmul_nt` |
+| Sums | `sum`, `mean`, `sum_axis`, `mean_axis` |
+| Shape | `reshape`, `transpose`, `split_heads`, `merge_heads` |
+| Probability | `softmax`, `log_softmax`, `causal_softmax` |
+| Normalisation, position | `layer_norm`, `rms_norm`, `rope` |
+| Selection | `index_select`, `scatter_rows`, `pick`, `masked_fill` |
+| Llama MLP | `swiglu` |
+
+Some are **fused**: for example `causal_softmax` does scaling + mask + softmax in one operation, and `split_heads` replaces reshape and transpose with a single copy. The result is identical to the bit to the separate operations (there is a test), but it costs less memory and time. Part of the phone's speed-up came from this.
+
+### gradcheck: every rule is checked
+
+Writing a backward rule by hand is easy to get wrong. `gradcheck` checks it numerically: it nudges each input number by ε = 0.000001 forwards and backwards, computes (f(x + ε) − f(x − ε)) / 2ε, and compares it with the automatic gradient. The project's rule: every new operation needs a gradcheck test in f64, with an error below 0.000001.
+
+### nn: the network's parts
+
+| Part | What it does | In Nano |
+| --- | --- | --- |
+| `Linear` | x · W (+ b): turns a vector into one of another length | The Q, K, V and MLP matrices |
+| `Embedding` | Token id → vector | The input table |
+| `RmsNorm`, `LayerNorm` | Bring a vector's size to a standard level | RMSNorm (Llama); LayerNorm in the GPT-2 variant |
+| `Rope` | Rotation by position | In attention |
+| `Dropout` | During training, randomly sets numbers to 0 (against memorising) | 0 in Nano (off) |
+| `Activation` | Non-linear functions such as ReLU, GELU, SiLU | SiLU (inside SwiGLU) |
+
+Each part comes in two forms: a struct that owns its weights (the `Module` trait: `parameters()` returns all the weights) and a weightless "functional" form (`nn::functional`). The functional form is convenient for gradcheck.
+
+### loss: measuring the error
+
+- `cross_entropy`: −ln p (the loss of the Training section). Fused: log_softmax → pick → mean in one operation, with rows split across threads.
+- `cross_entropy_ignoring`: skips some positions (the question part in SFT).
+- `mse`: mean squared error (for tasks that predict numbers, not words).
+
+### optim: updating the weights
+
+| Rule | What it does |
+| --- | --- |
+| `Sgd` | The simplest: weight −= learning rate × gradient (with momentum if you like) |
+| `AdamW` | Momentum + a step of its own for each weight + weight decay. Nano uses this |
+| `Muon` | "Orthogonalises" the update of matrix weights, so the update is equally strong in every direction. Computed with a Newton–Schulz iteration. Embedding and norm weights stay on AdamW |
+| `clip_grad_norm` | Scales the gradient down if its overall size exceeds a limit (the g number in the log) |
+
+An optimiser's state (AdamW's two numbers, Muon's momentum) can be saved and loaded again: `train_state.bin` stores it.
+
+### Examples
+
+`rust-grad` has its own examples. `xor` is a tiny 2 → 8 → 1 network that learns the XOR logic (1 when exactly one of the two inputs is 1) with plain gradient descent. `bigram` is the simplest character-level language model: Embedding → Linear → cross_entropy, trained with AdamW, predicting the next letter from the previous one only. The code calls it "the smallest ancestor of GPT". Both show the whole chain without a transformer:
+
+```
+cargo run -p rust-grad --example xor
+cargo run -p rust-grad --release --example bigram
+```
+
+## Inside rust-gpt: building your own model {#inside-gpt}
+
+`rust-gpt` is the crate that assembles `rust-grad`'s parts into a complete language model: 35 files, about 7 800 lines, 125 tests. Nano was built, trained and made to speak with it. Its `rustgpt` program knows these commands: `train`, `generate`, `tokenize`, `eval`, `sft`, `chat`, `benchmark`.
+
+### Modules
+
+| Module | What is in it | In plain words |
+| --- | --- | --- |
+| `tokenizer/` | `char`, `bpe`, `byte_bpe`, `unigram`, `pretokenize`, `case`, `parallel`, `vocab` | Five ways of cutting text into tokens, and their helpers |
+| `token_cache.rs` | Token cache | Text is tokenized once and the result kept on disk. The next start takes 4.5 s instead of 27 s |
+| `dataset/` | `loader`, `batch`, `json`, `csv` | Reading text files (the JSON and CSV readers are hand-written) and making batches |
+| `model/` | `GptConfig`, `Gpt` | The model's settings and the model itself |
+| `attention/` | `CausalSelfAttention` | The attention mechanism |
+| `transformer/` | `Block`, `FeedForward`, `MixtureOfExperts`, `norm` | A transformer layer, the MLP, a mixture of experts |
+| `trainer.rs` | `TrainConfig`, `TrainState`, `StepLog` | The training loop: learning-rate schedule, clipping, validation |
+| `checkpoint.rs` | Saving and loading | `config.json`, `vocab.json`, `weights.bin`, `train_state.bin` |
+| `decoder.rs`, `inference.rs` | `Decoder`, `generate` | The fast text-generation path (with a KV cache) |
+| `sampling.rs` | `Sampler` | Choosing the next token: temperature, top-k, top-p |
+| `chat.rs` | Chat format | SFT data and `rustgpt chat` |
+| `eval.rs` | Evaluation | The Belebele and SIB-200 tests, nats/char |
+| `cli.rs` | Commands | Argument parsing (a pure function, checked by tests) |
+
+### One config, three architectures
+
+`GptConfig` describes the model's whole shape: number of layers, D, number of heads, context length, vocabulary size. Two fields choose the kind of model: `Architecture` (GPT-2 or Llama) and, for GPT-2, `NormPosition` (where the norm goes). Three kinds in all:
+
+- **GPT-2 (norm first)**: LayerNorm, GELU, biases, a table of its own for positions.
+- **GPT-2 (norm last)**: as in the original transformer, the norm after the addition.
+- **Llama** (`--arch llama`): RMSNorm, RoPE, SwiGLU, no biases. Nano is this kind.
+
+In one small experiment (4 layers, D 128, Kazakh text) the Llama kind reached a validation loss of 5.171 and GPT-2 5.531. That is why Nano is a Llama.
+
+If you like, the MLP can be replaced by a **mixture of experts** (MoE: `--experts 8 --expert-top-k 2`). A small "router" sends each token to only two of 8 MLPs. Many parameters, but little computation per token.
+
+### The model's forward pass (`Gpt::forward`)
+
+1. Token ids → vectors from the embedding table.
+2. 6 times `Block`: norm → attention → add; norm → MLP → add.
+3. Final norm → `lm_head` → 4096 numbers (logits) at every position.
+4. In training: `cross_entropy` → one number, the loss.
+
+This path runs on `Var`s, so `backward` gives the gradients of all 6.9 million weights.
+
+### The fast decoder: the model written a second time
+
+Generating text needs no gradients, but the `Var` graph still costs time and memory. So `decoder.rs` writes the very same model **a second time** on plain lists of numbers: no graph, no new memory at each step, with a KV cache. The two paths must predict the same: a test compares them in f64 to 10⁻¹². If the model's maths changes, the decoder has to change with it, and the test does not let that rule be broken.
+
+### The training loop and resuming to the bit
+
+In one step `trainer.rs` does: take a batch → forward → backward → clip → AdamW (or Muon) → update the learning rate. Every `eval_interval` steps the loss on the validation data is measured.
+
+Training can be stopped anywhere and continued (`--resume`). `train_state.bin` keeps everything: the optimiser's two numbers, the random-number generator's state, the step number, and a "fingerprint" of the data (`DataFingerprint`: if the data has changed, resuming stops). The project's strict rule: a run that was stopped and resumed gives weights **identical to the bit** to an uninterrupted run. `resume_test.rs` checks it.
+
+All three programs understand this file: `rustgpt` (the processor), `rustgpt-gpu` (NVIDIA) and `rustgpt-vk` (any graphics card). A run started on the phone can be continued on the Fedora laptop's graphics card.
+
+## Inside rust-llm: running other people's large models {#inside-llm}
+
+`rust-llm` is the crate that runs open models trained by others (Qwen3, Llama 3, Qwen3.5): 29 files, about 13 000 lines (4 600 of them generated Unicode tables), 154 tests. Its program is `rustllm`: `convert`, `inspect`, `tokenize`, `generate`, `chat`, `perplexity`, `eval`, `finetune`, `quantize`, `calibrate`, `mix`, `vocab`.
+
+### From file to model
+
+| Module | What it does |
+| --- | --- |
+| `safetensors.rs`, `checkpoint.rs` | Reading Hugging Face's file format (also files split into several parts) |
+| `dtype.rs` | Converting bf16, f16 and f32 numbers |
+| `rglm.rs` | The project's own `.rglm` format: one file, starting with the mark "RGLM", a version, a header and its checksum |
+| `convert.rs` | safetensors → `.rglm`, piece by piece (even when the model does not fit in memory) |
+| `qwen3.rs` | The model itself: Qwen3, Llama, Qwen3.5, the KV cache, Q8/Q4 weights |
+| `tokenizer/`, `unicode/` | An exact copy of the Hugging Face tokenizer, and the Unicode 16.0 tables |
+| `tokenizer/chat.rs` | Chat templates (ChatML, Llama 3, Qwen3.5) |
+| `session.rs`, `generation.rs` | A chat session, text generation, penalties against repetition |
+| `eval.rs` | The 141-question test |
+| `finetune/` | LoRA: training an adapter |
+| `mix.rs`, `calibrate.rs` | Mixed and calibrated Q4 |
+| `vocab.rs` | Narrowing the output vocabulary |
+
+The main rule: **every file is checked completely before use**. Sizes in the header are compared with the file's length, and every tensor's position is checked. If a file says "this is 100 GB", the program does not believe it: it reports an error before asking for any memory. On the phone a model can be larger than memory, so weights are read piece by piece. An output file is first written under a `.tmp` name and renamed only when complete: if something interrupts it, no half-written file is left.
+
+### The tokenizer: not one bit off
+
+A model understands only the tokens it was trained on. If one token is cut differently, the model "hears a foreign language". So `rust-llm`'s tokenizer must give results **exactly equal** to Hugging Face's. References made by independent code check this: Python `re` (the splitting rules), jinja2 (the chat template), a classic GPT-2 BPE loop. If an unknown setting appears, the program does not approximate it: it reports an error.
+
+The chat template (the order of marks around questions and answers) must be exact too. It is recognised by the hash of its text; an unknown template is an error. The user's text never turns into special marks: if someone writes `<|im_end|>` in a message, it stays plain text.
+
+### The model: three architectures in one file
+
+`qwen3.rs` runs three families:
+
+- **Qwen3**: a plain transformer (Llama-like, with an extra norm on Q and K).
+- **Llama 3**: RoPE scaling for long contexts, its own tokenizer.
+- **Qwen3.5**: a hybrid: part of its layers are not attention but **Gated DeltaNet**. It collects the whole past text not in an ever-growing cache but in a fixed-size "memory matrix". The drawback: that state cannot be wound back token by token. So the session returns to the last saved state and feeds the rest again.
+
+The maths is checked against an independent reference written with numpy in f64 (`qwen3_reference.py`). The difference is 1.3·10⁻⁵ on Qwen3-0.6B and 2.3·10⁻⁵ on Llama 3.2 1B.
+
+### The session: remembering the conversation
+
+`ChatSession` keeps the conversation history in the KV cache. When a new question comes, it does not recompute the whole history: it compares the tokens in the cache with the new history and computes only the difference. The rule: `cached` always equals the tokens in the cache, also after an error. A session runs on the processor (`CpuEngine`) and on a graphics card (`GpuDecoder`) alike: the `Engine` trait presents both the same way.
+
+### finetune: training LoRA in Rust
+
+For LoRA the model's forward pass is written **once more** with `Var` operations (`finetune/model.rs`). The large weights stay frozen in Q8; gradients flow only into the small adapter matrices. Every operation has a gradcheck test. An interrupted fine-tuning run also resumes to the bit (`train.json`).
+
+## Inside rust-cuda: training on an NVIDIA card {#inside-cuda}
+
+`rust-cuda` trains on NVIDIA cards: 23 files, about 10 000 lines (2 700 of them CUDA C kernels), 107 tests. Its program is `rustgpt-gpu train`. It uses no ready-made libraries (cuBLAS, cuDNN, NCCL): every kernel, including matrix multiplication and attention, is written by hand.
+
+### Layers
+
+| Module | What it does |
+| --- | --- |
+| `sys.rs`, `driver.rs` | The connection to NVIDIA's driver. The library is opened only at run time (`dlopen`), so the crate builds even on a computer without a card |
+| `device.rs`, `buffer.rs` | Choosing a card, memory on the card (`DeviceBuffer`) |
+| `kernel.rs` | Compiling CUDA C text with NVRTC while the program runs |
+| `kernels/*.cu` | The kernels: GEMM (f32, bf16, FP8), attention, MoE, the other operations |
+| `ops.rs` | `Ops`: safe functions that check and launch each kernel (dozens of them) |
+| `model.rs` | `GpuModel`: the Llama model on the card, by hand (forward + backward) |
+| `train.rs` | The training loop (the same schedule, batches and AdamW/Muon as on the processor) |
+| `parallel.rs` | Several cards: a copy of the model on each, gradients added together |
+| `fp8.rs` | 8-bit numbers |
+
+### No autograd: backward by hand
+
+`rust-grad`'s `Var` graph does not suit a card: asking for memory for every operation is too slow. So `GpuModel` writes the whole model's forward and backward passes **by hand**, with buffers fixed in advance. To catch mistakes, `model_test.rs` compares the card's results with the f64 model on the processor: the logits, the loss and the gradient of **every** weight (difference below 2·10⁻⁴).
+
+### Number precision: f32, bf16, FP8
+
+- **f32**: the same precision as the processor; it stays the reference.
+- **bf16**: 16 bits: 8 exponent bits (as in f32), 7 mantissa bits. The card's special units (tensor cores) multiply it several times faster. Check: a model trained in bf16 is as good as one in f32 (1500 steps: val 4.83 and 4.95).
+- **FP8**: 8 bits. On the L40S, multiplication was 1.5–1.85 times faster, but the gain for the whole model was only 0.5–1.5%: the models are small. So this direction was closed.
+
+### Fused kernels and flash attention
+
+On a card the most expensive thing is writing to and reading from memory. So many operations are fused into one kernel: as soon as a matrix product is done, before the result is written to memory, RoPE, SwiGLU or the residual addition is applied to it (`Epilogue`). **Flash attention** never writes the T × T attention matrix to memory at all: it computes it in small tiles and multiplies by V right away. Every fused kernel gives results identical to the bit to the separate operations, and a test checks it.
+
+The result: one L40S card trains the L8 model (46 million parameters) at ≈ 270 000–295 000 tokens per second. On the Fedora processor the same model does ≈ 220 tokens per second. PyTorch's best setup does one step in 23.8 ms, `rustgpt-gpu` in 26.0 ms.
+
+### Determinism
+
+None of the kernels uses `atomicAdd` (an operation where many threads add into one number in no fixed order): every sum runs in a fixed order. So a run started twice on one card is identical to the bit. On two cards each copy adds the gradients in the same order too, so the copies never drift apart.
+
+## Inside rust-vulkan: any graphics card {#inside-vulkan}
+
+`rust-vulkan` is for non-NVIDIA cards (the Fedora laptop's Intel UHD, the phone's Adreno 512): 22 files, about 6 400 lines (850 of them GLSL kernels), 57 tests. It has two programs: `rustgpt-vk` (training) and `rustllm-vk` (running large models).
+
+### How it differs from CUDA
+
+| | rust-cuda | rust-vulkan |
+| --- | --- | --- |
+| Card | NVIDIA only | Any that supports Vulkan |
+| Kernel language | CUDA C (compiled by NVRTC) | GLSL (compiled to SPIR-V by shaderc) |
+| Memory | The card's own memory; copying needed | On a built-in card, memory shared with the processor |
+| Precision | f32, bf16, FP8 | f32 |
+| Model | Llama, MoE, several cards | Llama (dense), one card; Qwen3/Llama Q8 generation |
+
+### Modules
+
+| Module | What it does |
+| --- | --- |
+| `sys.rs`, `driver.rs` | The connection to the Vulkan and shaderc libraries (`dlopen`). The memory layout of the structures is checked against the official `vulkan_core.h` |
+| `spirv.rs` | Reads a compiled kernel and finds its inputs (number of buffers, parameters). Every launch is checked against this |
+| `kernels/` | `gemm`, `ops` (RMSNorm, RoPE, softmax, AdamW, …), `q8` (compressed matrix × vector), `decode` (attention) |
+| `ops.rs` | `Ops`: checked functions. Kernels are compiled "lazily": only when first needed |
+| `model.rs`, `train.rs` | The Llama model and the training loop (as in rust-cuda, but simpler) |
+| `decode.rs`, `llm.rs` | `GpuDecoder`, `GpuQwen3`: making Qwen3/Llama Q8 models speak on the card |
+
+### One command list, one token
+
+Sending every task to the card separately is expensive: on Fedora, sending one token's matrices one by one took 75–86 ms for the sending alone, while the card's computing took only 37 ms. So a whole token's computation (≈ 24 kernels per layer) is written into one `Commands` list and sent once. The result on Fedora: Qwen3-1.7B Q8 at 14.7 tokens per second on the card, 6.5 on the processor.
+
+### Every card has its own character
+
+The same GLSL code may compute slightly differently on each card:
+
+- On Intel, `a·b + c` (fma) is done with one rounding; on the Adreno 512 with two. So `Device::fused_fma()` measures the card once, and the tests pick the reference that matches that card.
+- On Intel, division, square root and logarithm are off in the last digit or two, and f64 is missing altogether. So the tests state clearly, for each operation, whether it must be "identical to the bit" or "within 10⁻⁶ of f64".
+
+On the phone the Adreno turned out slower than the processor (1.7B: 1.65 versus 4.14 tokens/s), because on the phone the card and the processor share one slow memory. On Fedora it is the other way round: the card is twice as fast as the processor. This is a real measurement showing that "a graphics card is always faster" is not always true.
+
+## The project's path {#history}
+
+The project started in early December 2026 with a matrix library. Two weeks later it trains and runs models on a phone, a laptop and a GPU server. The newest entry is at the top.
 
 | Date | What was done | Result |
 | --- | --- | --- |
-| 2026-12-18 | Base models compared on Wikipedia, web text and a mix of both | The mix is best on the average of the two tests |
-| 2026-12-17 | Faster training on the phone; chat (SFT) | ≈ 300 → ≈ 480 tokens/s on the phone; the Nano model learned the chat format |
-| 2026-12-16 | An existing model on the laptop's integrated graphics (Vulkan) | Qwen3-1.7B: 15.6 tokens/s (10.3 on the processor) |
-| 2026-12-15 | Training on the laptop's integrated graphics; an arithmetic test | 5–7 times faster than the processor; a model learned a+b with 99.4% accuracy |
-| 2026-12-10 | The Muon optimiser, FP8, mixture of experts (MoE) | MoE trained better than a dense model in the same number of steps |
-| 2026-12-09 | Training on an NVIDIA GPU (CUDA) | A 46-million-parameter Kazakh model trained in 58 minutes; speed close to PyTorch |
-| 2026-12-06 | Running the Qwen3.5-4B-Kazakh model | 130 of 141 Kazakh questions answered correctly |
-| 2026-12-04 | Running an existing model on the phone; compression (Q8/Q4) | Qwen3-1.7B at ≈ 4–5.5 tokens/s on the phone |
-| 2026-12-03 | Direction chosen: run existing open models in pure Rust (rust-llm) | Qwen3-0.6B matches the reference to ≈ 0.00001 |
-| early December | Matrices (rust-math), gradients (rust-grad), GPT (rust-gpt) | All 20 SPEC stages done: a model learns and writes text |
+| 2026-12-18 | This explainer was expanded: every topic with the Nano model's real numbers | Nano's real predictions, its parameter breakdown, the training log; the insides of every crate in sections of their own |
+| 2026-12-18 | Base model compared on wiki, web and a mix of the two | The mix is best on the average of both tests |
+| 2026-12-17 | Faster training on the phone, chat (SFT) | ≈ 300 → ≈ 480 tokens/s on the phone; the Nano model learned the chat format |
+| 2026-12-16 | Running a ready-made model on the laptop's built-in graphics (Vulkan) | Qwen3-1.7B: 15.6 tokens/s (10.3 on the processor) |
+| 2026-12-15 | Training on the laptop's built-in graphics; an arithmetic test | 5–7× faster than the processor; the model learned a+b, 99.4% correct |
+| 2026-12-10 | The Muon optimiser, FP8, mixture of experts (MoE) | MoE learned better than a dense model at the same number of steps |
+| 2026-12-09 | Training on an NVIDIA GPU (CUDA) | A 46M-parameter Kazakh model trained in 58 minutes; speed close to PyTorch |
+| 2026-12-06 | Running Qwen3.5-4B-Kazakh | 130 of 141 Kazakh questions right |
+| 2026-12-04 | Running a ready-made model on the phone, compression (Q8/Q4) | Qwen3-1.7B on the phone ≈ 4–5.5 tokens/s |
+| 2026-12-03 | Direction chosen: run open models in pure Rust (rust-llm) | Qwen3-0.6B matches the reference to ≈ 0.00001 |
+| early December | Matrices (rust-math), gradients (rust-grad), GPT (rust-gpt) | All 20 SPEC stages done: the model trains and writes text |
 
-## The latest experiment: which text should a model learn from? {#experiment}
+## Latest experiment: which text to train on? {#experiment}
 
-The model trained on a mix of Wikipedia and web text generalised best. Three identical Nano models (6.9 million parameters) were each trained on the phone for about 70 minutes. The only difference was the training text:
+The model trained on a mix of Wikipedia and web text generalised best. Three identical Nano models (6.9M parameters) were each trained for about 70 minutes on the phone. The only difference is the training text:
 
-- **Wiki model**: 20 million letters of Kazakh Wikipedia;
-- **Web model**: Kazakh text collected from the internet (FineWeb-2), 20 million letters;
-- **Mix model**: both in equal shares, 19 million letters in total.
+- **Wiki model**: 20M characters of Kazakh Wikipedia;
+- **Web model**: Kazakh text collected from the internet (FineWeb-2), 20M characters;
+- **Mix model**: equal shares of both, 19M characters in total.
 
-Then each model predicted two texts it had never seen. The measure is **nats/char**: the average error per letter. It does not depend on the tokenizer, so different models can be compared directly.
+Then each model predicted two texts it had never seen. The measure is **nats/char**, the average error per character. It does not depend on the tokenizer, so different models can be compared directly.
 
 @@chart:compare@@
 
-Each pure model wins on its own kind of text but falls behind on the other. The web model is especially weak on Wikipedia: web text is noisier (advertising, machine translation). The mix model was even better on web text than the pure web model: Wikipedia's clean language helps there too.
+The pure models lead on their own text but fall behind on the other one. The web model is especially weak on Wikipedia: web text is noisier (ads, machine translation). The mix model did better on web text than even the pure web model: Wikipedia's clean language helps there too.
 
-Each model was trained only once, but the differences are larger than the random variation measured earlier (0.01–0.02).
+The difference shows in the models' predictions too, as in the "Алматы — Қазақстанның ең үлкен" example. The wiki model's first guess is « хатшысы» ("secretary", from lists of officials in Wikipedia), while the mix model ranks geographic words such as « оңтүстік» ("south") and « Қазақстан» high.
 
-**Next step:** train the full mix (40 million letters) for longer on the Fedora laptop (5600 steps). The data is ready. After that, chat SFT can be done on top of that base model.
+Each model was trained only once, but the differences are larger than the random variation measured before (0.01–0.02).
+
+**Next step:** train the full mix (40M characters) longer on the Fedora laptop (5600 steps). The data is ready. After that a chat SFT can be done on top of that base model.
 
 ## Glossary {#glossary}
 
 | Term | Meaning |
 | --- | --- |
-| AdamW, Muon | Optimisers: the rules that decide how to move the weights given the gradient |
-| Base model | A model that has learned to continue text but not yet to answer questions |
-| GPU (graphics card) | A chip that does thousands of simple computations at once; it multiplies matrices much faster than a processor |
-| Gradient | Numbers that show which way to change each weight to lower the error |
-| KV cache | Keeping the computations for earlier tokens during generation instead of recomputing them |
-| LoRA | Adapting a large model by adding a small number of extra weights instead of retraining all of it |
-| Loss (error) | A number for how far the model's prediction is from the right answer; lower is better |
-| MoE | Mixture of experts: each token is processed by only two of the model's several parts |
-| nats/char | Average error per letter; suitable for comparing models with different tokenizers |
-| Parameter (weight) | One of the numbers adjusted during training; together they are the model's "knowledge" |
-| Q8, Q4 (compression) | Storing weights in 8 or 4 bits: the file shrinks and accuracy drops slightly |
-| SFT | Further training of a base model on question-and-answer dialogues to turn it into a chat model |
-| Seed | The starting point of the random numbers; the same seed gives the same result |
-| Token | A piece of text the model reads: a word, part of a word or a punctuation mark |
-| Transformer | The design of today's language models: attention plus processing layers |
-| Val (validation set) | Text the model never sees in training, kept only for evaluation |
+| AdamW, Muon | Optimisers: rules that decide how to move the weights according to the gradient |
+| Attention | Each token gathering the information it needs from earlier tokens (through Q, K, V vectors) |
+| Backpropagation | Computing the gradient backwards from the loss through every link of the model |
+| Base model | A model that has learned only to continue text, not yet to answer questions |
+| Batch | The text pieces processed together in one step; 8 × 256 tokens in Nano |
+| bf16, f32 | Ways of storing a fractional number in 2 or 4 bytes; bf16 is faster but less precise |
+| Embedding | The table that gives each token a vector: the model's input |
 | Epoch | One full pass over the whole training text |
+| GPU (graphics card) | A chip that does thousands of simple computations in parallel; multiplies matrices much faster than a processor |
+| Gradient | Numbers that show which way to change each weight to lower the error |
+| KV cache | Keeping earlier tokens' K and V vectors during generation instead of recomputing them |
+| Learning rate | The size of one training step; in Nano it falls from 0.003 to 0.0003 |
+| Logit | The model's "raw" score for each token; softmax turns it into a percentage |
+| LoRA | Adapting a large model by adding a few extra weights instead of retraining it fully |
+| Loss (error) | The negative logarithm of the probability given to the right token (−ln p); lower is better |
+| MLP | The part of a layer that processes each token on its own; the main "store" of facts |
+| MoE | Mixture of experts: each token is processed by only two of several parts of the model |
+| nats/char | Average error per character; lets models with different tokenizers be compared |
+| Parameter (weight) | A number the model adjusts during training; the model's "knowledge" |
+| Perplexity (PPL) | Roughly how many options the model is "torn" between at each step: e^loss |
+| Q8, Q4 (compression) | Storing weights in 8 or 4 bits: the file shrinks, precision drops a little |
+| Residual (main channel) | The structure in which a layer adds a correction to the vector instead of replacing it |
+| RMSNorm | An operation that brings a vector's size to a standard level |
+| RoPE | Marking a token's position by rotating its Q and K vectors |
+| SFT | Further training a base model on "question and answer" conversations to make a chat model |
+| Seed | The starting point of the random numbers; the same seed gives the same result |
+| SIMD | A processor handling several numbers with one instruction (NEON, AVX2) |
+| Softmax | An operation that turns a list of numbers into percentages adding up to 100% |
+| Temperature | A number that sharpens (T < 1) or flattens (T > 1) the scores when choosing |
+| Token | A piece of text the model reads: a word, part of a word or a punctuation mark |
+| Transformer | The structure of modern language models: attention + MLP layers |
+| Val (validation set) | Text the model never sees in training, kept only for evaluation |
