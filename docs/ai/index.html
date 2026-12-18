@@ -1,0 +1,575 @@
+<!doctype html>
+<html lang="kk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Жасанды интеллект және RustGPT: қарапайым тілмен</title>
+<link rel="alternate" hreflang="en" href="en.html">
+<style>
+:root {
+  --bg: #fbfaf7; --surface: #ffffff; --surface-2: #f3f1ec; --text: #1d1c1a; --muted: #5f5b53;
+  --border: #e2ded5; --accent: #b4461f; --accent-soft: #f6e4dc; --code-bg: #f3f1ec;
+  --ok: #2f7a4b; --ok-soft: #e1f1e6; --warn: #8a5a00; --warn-soft: #fbefd5; --info: #2b5c8a; --info-soft: #e2edf7;
+  --chart-1: #b4461f; --chart-2: #2b5c8a; --grid: #e7e3da;
+  --sidebar-w: 280px; --radius: 10px;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161513; --surface: #1e1d1a; --surface-2: #272521; --text: #ece9e2; --muted: #a8a397;
+    --border: #34312b; --accent: #f08a5d; --accent-soft: #3a261d; --code-bg: #24221e;
+    --ok: #7fcf9b; --ok-soft: #1d3125; --warn: #e8b85c; --warn-soft: #362b17; --info: #8cbbe6; --info-soft: #1b2a38;
+    --chart-1: #f08a5d; --chart-2: #8cbbe6; --grid: #2e2c27;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161513; --surface: #1e1d1a; --surface-2: #272521; --text: #ece9e2; --muted: #a8a397;
+  --border: #34312b; --accent: #f08a5d; --accent-soft: #3a261d; --code-bg: #24221e;
+  --ok: #7fcf9b; --ok-soft: #1d3125; --warn: #e8b85c; --warn-soft: #362b17; --info: #8cbbe6; --info-soft: #1b2a38;
+  --chart-1: #f08a5d; --chart-2: #8cbbe6; --grid: #2e2c27;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 72px; -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.65 var(--sans); }
+a { color: var(--accent); }
+code, pre, kbd { font-family: var(--mono); font-size: 0.88em; }
+:not(pre) > code { background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 5px; overflow-wrap: anywhere; }
+
+/* Layout */
+.topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 12px;
+  height: 56px; padding: 0 16px; background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+.topbar .brand { font-weight: 700; letter-spacing: -0.01em; text-decoration: none; color: var(--text); }
+.topbar .brand span { color: var(--accent); }
+.topbar .spacer { flex: 1; }
+.icon-btn { border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 8px;
+  height: 36px; min-width: 36px; padding: 0 10px; font: inherit; font-size: 14px; cursor: pointer; }
+.menu-btn { display: none; }
+.progress { position: absolute; left: 0; bottom: -1px; height: 2px; background: var(--accent); width: 0; }
+
+.layout { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); max-width: 1240px; margin: 0 auto; }
+nav.toc { position: sticky; top: 56px; align-self: start; height: calc(100vh - 56px); overflow-y: auto;
+  padding: 24px 16px 40px 20px; border-right: 1px solid var(--border); font-size: 14.5px; }
+nav.toc ol { list-style: none; margin: 0; padding: 0; counter-reset: s; }
+nav.toc li { counter-increment: s; }
+nav.toc a { display: flex; gap: 8px; padding: 6px 10px; border-radius: 7px; color: var(--muted); text-decoration: none; line-height: 1.35; }
+nav.toc a::before { content: counter(s); min-width: 1.4em; color: var(--muted); opacity: 0.7; font-variant-numeric: tabular-nums; }
+nav.toc a:hover { background: var(--surface-2); color: var(--text); }
+nav.toc a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+nav.toc .toc-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 10px 10px; }
+
+main { padding: 32px 48px 120px; min-width: 0; }
+.content { max-width: 780px; }
+header.hero { padding: 8px 0 24px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+header.hero h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.15; margin: 0 0 12px; letter-spacing: -0.02em; }
+header.hero p { color: var(--muted); margin: 0; font-size: 18px; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.chip { font-size: 13px; padding: 3px 10px; border-radius: 99px; background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+
+section { padding-top: 32px; }
+h2 { font-size: 26px; line-height: 1.25; margin: 16px 0 12px; letter-spacing: -0.01em; }
+h2 .num { color: var(--accent); margin-right: 8px; }
+h3 { font-size: 19px; margin: 28px 0 8px; }
+p, ul, ol { margin: 0 0 14px; }
+li { margin-bottom: 4px; }
+.lead { font-size: 18px; color: var(--muted); }
+
+/* Code */
+.code { position: relative; margin: 12px 0 18px; }
+.code pre { margin: 0; background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 16px; overflow-x: auto; line-height: 1.55; font-size: 14px; }
+.code .label { position: absolute; top: 0; left: 14px; transform: translateY(-50%); font-size: 11px; padding: 0 6px;
+  background: var(--bg); color: var(--muted); border-radius: 4px; font-family: var(--sans); letter-spacing: 0.04em; }
+.copy { position: absolute; top: 8px; right: 8px; font-size: 12px; height: 28px; padding: 0 9px; opacity: 0.85; }
+.c { color: var(--muted); }
+.out { color: var(--muted); }
+
+/* Callouts */
+.note { border-radius: var(--radius); padding: 12px 16px; margin: 16px 0; border: 1px solid; }
+.note > :last-child { margin-bottom: 0; }
+.note strong:first-child { display: block; margin-bottom: 2px; }
+.note.why { background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 30%, transparent); }
+.note.why strong:first-child { color: var(--info); }
+.note.tip { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 30%, transparent); }
+.note.tip strong:first-child { color: var(--ok); }
+.note.warn { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
+.note.warn strong:first-child { color: var(--warn); }
+
+/* Tables */
+.table-wrap { overflow-x: auto; margin: 12px 0 18px; border: 1px solid var(--border); border-radius: var(--radius); }
+table { border-collapse: collapse; width: 100%; font-size: 15px; background: var(--surface); }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { background: var(--surface-2); font-weight: 600; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* Steps */
+.steps { counter-reset: st; list-style: none; padding: 0; }
+.steps > li { counter-increment: st; position: relative; padding-left: 44px; margin-bottom: 18px; }
+.steps > li::before { content: counter(st); position: absolute; left: 0; top: 0; width: 30px; height: 30px; border-radius: 50%;
+  background: var(--accent); color: #fff; display: grid; place-items: center; font-weight: 700; font-size: 14px; }
+
+/* Cards / widgets */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin: 16px 0 22px; }
+.card h4 { margin: 0 0 4px; font-size: 16px; }
+.card .sub { color: var(--muted); font-size: 14px; margin-bottom: 14px; }
+.form { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.form input, .form select { font: inherit; font-size: 15px; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); width: 100%; min-width: 0; }
+.result { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.stat { background: var(--surface-2); border-radius: 10px; padding: 10px 12px; }
+.stat .k { font-size: 12.5px; color: var(--muted); }
+.stat .v { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.stat .v small { font-size: 13px; font-weight: 500; color: var(--muted); }
+svg text { font-family: var(--sans); }
+.chart { width: 100%; height: auto; display: block; }
+.figure { margin: 16px 0 22px; }
+.figure figcaption { font-size: 14px; color: var(--muted); margin-top: 6px; }
+.pipeline { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; margin: 16px 0 22px; }
+.pipeline .box { flex: 1 1 120px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 14px; }
+.pipeline .box b { display: block; font-size: 13px; color: var(--accent); margin-bottom: 2px; }
+.pipeline .arrow { align-self: center; color: var(--muted); font-size: 18px; }
+details { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; margin: 10px 0; }
+details summary { cursor: pointer; font-weight: 600; }
+details[open] summary { margin-bottom: 8px; }
+.kbd { font-family: var(--mono); font-size: 0.85em; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px; padding: 0 5px; background: var(--surface); }
+footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 14px; }
+.backtop { position: fixed; right: 16px; bottom: 16px; z-index: 15; opacity: 0; pointer-events: none; transition: opacity .2s; }
+.backtop.show { opacity: 1; pointer-events: auto; }
+
+/* Mobile */
+@media (max-width: 920px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .menu-btn { display: inline-block; }
+  nav.toc { position: fixed; top: 56px; left: 0; bottom: 0; width: min(86vw, 320px); height: auto; z-index: 30;
+    background: var(--bg); transform: translateX(-102%); transition: transform .22s ease; border-right: 1px solid var(--border);
+    box-shadow: 0 10px 30px rgba(0,0,0,.18); }
+  body.nav-open nav.toc { transform: none; }
+  .scrim { display: none; position: fixed; inset: 56px 0 0 0; background: rgba(0,0,0,.35); z-index: 25; }
+  body.nav-open .scrim { display: block; }
+  main { padding: 20px 16px 100px; }
+  body { font-size: 16.5px; }
+  h2 { font-size: 23px; }
+  .code pre { font-size: 13px; padding: 12px; }
+  .steps > li { padding-left: 40px; }
+}
+@media print {
+  .topbar, nav.toc, .copy, .backtop, .scrim { display: none !important; }
+  .layout { display: block; } main { padding: 0; }
+}
+
+/* docs/ai */
+.lang { text-decoration: none; font-size: 14px; display: inline-flex; align-items: center; }
+svg .ink { fill: var(--text); } svg .quiet { fill: var(--muted); }
+svg .gridl { stroke: var(--grid); } svg .refl { stroke: var(--muted); }
+svg .axisl { stroke: var(--muted); } svg .axisf { fill: var(--muted); }
+svg .accl { stroke: var(--accent); } svg .accf { fill: var(--accent); }
+svg .inks { stroke: var(--text); }
+svg .mut1 { fill: var(--muted); fill-opacity: 0.8; } svg .mut2 { fill: var(--muted); fill-opacity: 0.35; }
+svg .box { fill: none; stroke: var(--muted); }
+svg .boxacc { fill: var(--accent-soft); stroke: var(--accent); }
+
+</style>
+</head>
+<body>
+<div class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Мазмұн" aria-expanded="false">☰ Мазмұн</button>
+  <a class="brand" href="#top">Rust<span>GPT</span> · ЖИ қарапайым тілмен</a>
+  <div class="spacer"></div>
+  <a class="icon-btn lang" href="en.html" hreflang="en">English</a>
+  <button class="icon-btn" id="themeBtn" aria-label="Тақырыпты ауыстыру" title="Тақырыпты ауыстыру">◐</button>
+  <div class="progress" id="progress"></div>
+</div>
+<div class="scrim" id="scrim"></div>
+
+<div class="layout">
+<nav class="toc" id="toc" aria-label="Мазмұн">
+  <div class="toc-title">Мазмұн</div>
+  <ol>
+<li><a href="#intro">Кіріспе</a></li>
+<li><a href="#lm">Тіл моделі: келесі сөзді болжайтын машина</a></li>
+<li><a href="#tokenizer">Токенизатор: мәтінді сандарға айналдыру</a></li>
+<li><a href="#network">Нейрон желісі: миллиондаған реттегіш</a></li>
+<li><a href="#training">Оқыту: қателесіп үйрену</a></li>
+<li><a href="#transformer">Трансформер: сөздер бір-біріне «назар аударады»</a></li>
+<li><a href="#generation">Мәтін жасау және чат</a></li>
+<li><a href="#project">RustGPT: бәрін нөлден жазу</a></li>
+<li><a href="#structure">Жобаның құрылымы</a></li>
+<li><a href="#history">Жобаның жолы</a></li>
+<li><a href="#experiment">Соңғы сынақ: қандай мәтінмен оқытқан дұрыс?</a></li>
+<li><a href="#glossary">Сөздік</a></li>
+  </ol>
+</nav>
+
+<main id="top">
+<div class="content">
+
+<header class="hero">
+  <h1>Жасанды интеллект және RustGPT: қарапайым тілмен</h1>
+  <p>Тіл модельдері қалай жұмыс істейді және RustGPT оларды нөлден қалай жасайды: ЖИ туралы ештеңе білмейтін оқырманға.</p>
+  <div class="meta">
+    <span class="chip">2026-12-18</span>
+    <span class="chip">RustGPT</span>
+    <span class="chip">Қазақша түпнұсқа</span>
+  </div>
+</header>
+
+<section id="intro">
+<h2><span class="num">1</span>Кіріспе</h2>
+<p>Жасанды интеллект (ЖИ) — мысалдардан үйренетін компьютер бағдарламасы. Оған ереже жазылмайды: оған көп мысал көрсетіледі, ол сол мысалдардағы заңдылықтарды өзі табады.</p>
+<p>Бұл құжат ЖИ туралы ештеңе білмейтін адамға арналған. Математика білу шарт емес: әр ұғым күнделікті мысалмен түсіндіріледі. Құжаттың бірінші жартысы ЖИ, нақтырақ айтқанда мәтін жазатын «тіл модельдері» қалай жұмыс істейтінін айтады. Екінші жартысы — RustGPT жобасы туралы: осы модельдердің бәрін нөлден, ешкімнің дайын кітапханасынсыз жазып шыққан жұмыс.</p>
+<p>Күнделікті өмірдегі ЖИ мысалдары:</p>
+<ul>
+<li><strong>Телефон пернетақтасы</strong> келесі сөзді ұсынады.</li>
+<li><strong>Аудармашы</strong> (мысалы, Google Translate) мәтінді басқа тілге аударады.</li>
+<li><strong>ChatGPT, Claude сияқты чат-боттар</strong> сұраққа жауап береді, хат жазады, код жазады.</li>
+<li><strong>Фотодағы бетті тану</strong> телефонның құлпын ашады.</li>
+</ul>
+<p>Осылардың ішінде бұл құжат тек мәтінмен жұмыс істейтін ЖИ туралы.</p>
+</section>
+<section id="lm">
+<h2><span class="num">2</span>Тіл моделі: келесі сөзді болжайтын машина</h2>
+<p>Тіл моделі бір ғана нәрсені істейді: мәтіннің басын оқып, оның <strong>жалғасы қандай болатынын</strong> болжайды. ChatGPT те, біздің RustGPT-дағы модельдер де дәл осы принциппен жұмыс істейді.</p>
+<p>Мысал. «Алматы — Қазақстанның ең үлкен …» деген сөйлемді оқыған адам келесі сөз «қаласы» болатынын бірден біледі. Модель де осылай ойлайды, бірақ сенімділігін санмен айтады:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Келесі сөз</th><th>Модельдің бағасы</th></tr></thead>
+<tbody>
+<tr><td>қаласы</td><td>82%</td></tr>
+<tr><td>мегаполисі</td><td>9%</td></tr>
+<tr><td>орталығы</td><td>4%</td></tr>
+<tr><td>басқа сөздердің бәрі</td><td>5%</td></tr>
+</tbody>
+</table></div>
+<p>(Бұл сандар түсіндіру үшін ойдан алынған.)</p>
+<p>Модель бір сөзді таңдайды, оны мәтіннің соңына қосады да, келесі сөзді болжайды. Осылай сөз артынан сөз қосылып, тұтас жауап шығады. Ұзын әңгіме де, өлең де, бағдарлама коды да — бәрі осы бір әрекеттің мыңдаған рет қайталануы.</p>
+<p>Телефон пернетақтасы да келесі сөзді ұсынады, бірақ ол тек соңғы бір-екі сөзге қарайды. Тіл моделі бүкіл мәтінді ескереді: сөйлемнің басында кім туралы айтылғанын, сұрақтың не туралы екенін «есте ұстайды». Айырма осында.</p>
+</section>
+<section id="tokenizer">
+<h2><span class="num">3</span>Токенизатор: мәтінді сандарға айналдыру</h2>
+<p>Компьютер әріптерді түсінбейді, тек сандармен есептейді. Сондықтан мәтін алдымен <strong>токендерге</strong> — сөздің бөліктеріне — бөлінеді, әр токенге өз нөмірі беріледі. Бұл жұмысты <strong>токенизатор</strong> атқарады.</p>
+<p>Токенизатордың «сөздігі» шектеулі: біздің шағын модельдерде 4096 бөлік. Жиі кездесетін сөз тұтас бір токен болады, сирек сөз бірнеше бөлікке бөлінеді. Төмендегі мысалдар — RustGPT-тің нақты токенизаторының нәтижесі:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Мәтін</th><th>Токендер</th><th>Саны</th></tr></thead>
+<tbody>
+<tr><td>Алматы — Қазақстанның ең үлкен қаласы.</td><td>Алматы · — · Қазақстанның · ең · үлкен · қаласы · .</td><td>7</td></tr>
+<tr><td>Жасанды интеллект мысалдардан үйренеді.</td><td>Жас · анды · ин · тел · л · ек · т · мыс · ал · дар · дан · үйрен · еді · .</td><td>14</td></tr>
+</tbody>
+</table></div>
+<p>Бірінші сөйлемнің сөздері Уикипедияда жиі кездеседі, сондықтан әрқайсысы бір токен. Екінші сөйлемдегі «интеллект» сирек, ол бес бөлікке бөлінді. Ал «мыс·ал·дар·дан» қазақ тілінің жалғауларын көрсетеді: түбір мен жұрнақтар бөлек токендер.</p>
+<p>Бір токенге орта есеппен 3 әріптей келеді. Токенизатордың өзі де мәтіннен үйренеді: ол миллиондаған әріптің ішінен ең жиі қайталанатын бөліктерді іздеп, сөздігін соларға толтырады. Біз екі тәсілді сынадық: <strong>BPE</strong> (жиі қатар тұратын жұптарды біріктіру) және <strong>Unigram</strong> (ықтималдығы ең жоғары бөліктерді қалдыру). Қазақ мәтінінде Unigram сәл жақсы шықты.</p>
+</section>
+<section id="network">
+<h2><span class="num">4</span>Нейрон желісі: миллиондаған реттегіш</h2>
+<p>Модельдің «білімі» — <strong>салмақтар</strong> (параметрлер) деп аталатын сандар. Біздің Nano моделімізде олар 6.9 миллион, ChatGPT сияқты үлкен модельдерде жүздеген миллиард.</p>
+<p>Салмақтарды дыбыс пультіндегі реттегіштерге ұқсатуға болады. Әр реттегіш бір нәрсені сәл күшейтеді не әлсіретеді. Бір реттегіштің мағынасы жоқ, бірақ миллиондаған реттегіш бірге дұрыс бұралса, жүйе «Қазақстанның ең үлкен» дегеннен кейін «қаласы» келетінін білетін болады.</p>
+<p>Модельдің ішінде не болады:</p>
+<ol>
+<li>Әр токен сандар тізіміне айналады (мысалы, 256 сан). Бұл тізім сөздің «мағынасын» сандармен сипаттайды: мағынасы жақын сөздердің тізімдері де жақын.</li>
+<li>Осы сандар салмақтарға көбейтіліп, қосылады. Бұл амалдың аты — <strong>матрицаларды көбейту</strong>. Модельдің есептеуінің басым бөлігі осы.</li>
+<li>Нәтиже бірнеше қабаттан өтеді: әр қабат алдыңғысының шығысын өңдейді.</li>
+<li>Ең соңында модель сөздіктегі әр токенге (4096-ның әрқайсысына) баға береді: бұл кесте «Тіл моделі» бөліміндегі пайыздар.</li>
+</ol>
+<p>Көбейту мен қосудан басқа ешқандай «ақыл» жоқ. Модель неғұрлым үлкен болса (параметр көп, қабат көп), соғұрлым күрделі заңдылықтарды ұстай алады, бірақ соғұрлым көп есептеу керек.</p>
+</section>
+<section id="training">
+<h2><span class="num">5</span>Оқыту: қателесіп үйрену</h2>
+<p>Оқытудың басында салмақтар кездейсоқ сандар, модель ештеңе білмейді. Оқыту — оларды мына циклмен біртіндеп түзету:</p>
+<ol>
+<li><strong>Мәтін үзіндісін алу.</strong> Мысалы, Уикипедиядан 256 токен. Жауабы белгілі: әр орындағы келесі токен мәтіннің өзінде тұр.</li>
+<li><strong>Болжау.</strong> Модель әр орында келесі токенді болжайды.</li>
+<li><strong>Қатені өлшеу (loss).</strong> Дұрыс токенге модель төмен пайыз берсе, loss үлкен; жоғары пайыз берсе, кіші.</li>
+<li><strong>Реттегіштерді бұрау (градиент).</strong> Әр салмақ үшін «оны аздап өзгертсек, қате қай жаққа өзгереді?» деген сұраққа жауап есептеледі. Оптимизатор (бізде AdamW) әр салмақты қате азаятын жаққа сәл жылжытады.</li>
+<li><strong>Қайталау.</strong> Мыңдаған рет.</li>
+</ol>
+<p>Таудан түскен адам түстісті көрмей, тек аяқ астындағы еңісті сезіп, сол жаққа бір қадам жасайды. Градиент — дәл сол «еңіс», тек миллиондаған өлшемде.</p>
+<figure class="figure">
+<svg class="chart" viewBox="0 0 760 360" role="img" aria-label="Оқыту кезінде қате 8.4-тен 5.1-ге дейін түсті">
+<text x="24.0" y="30.0" font-size="15" text-anchor="start" class="ink" font-weight="600">Оқыту кезінде қате 8.4-тен 5.1-ге дейін түсті</text>
+<text x="24.0" y="50.0" font-size="11.5" text-anchor="start" class="quiet">Nano моделі, Уики + веб қоспасы, телефонда 70 минут. Төмен болса — жақсы.</text>
+<line x1="72" x2="700" y1="300.0" y2="300.0" class="gridl"/>
+<text x="62.0" y="304.0" font-size="11.5" text-anchor="end" class="quiet">4</text>
+<line x1="72" x2="700" y1="256.8" y2="256.8" class="gridl"/>
+<text x="62.0" y="260.8" font-size="11.5" text-anchor="end" class="quiet">5</text>
+<line x1="72" x2="700" y1="213.6" y2="213.6" class="gridl"/>
+<text x="62.0" y="217.6" font-size="11.5" text-anchor="end" class="quiet">6</text>
+<line x1="72" x2="700" y1="170.4" y2="170.4" class="gridl"/>
+<text x="62.0" y="174.4" font-size="11.5" text-anchor="end" class="quiet">7</text>
+<line x1="72" x2="700" y1="127.2" y2="127.2" class="gridl"/>
+<text x="62.0" y="131.2" font-size="11.5" text-anchor="end" class="quiet">8</text>
+<line x1="72" x2="700" y1="84.0" y2="84.0" class="gridl"/>
+<text x="62.0" y="88.0" font-size="11.5" text-anchor="end" class="quiet">9</text>
+<text x="62.0" y="70.0" font-size="11.5" text-anchor="end" class="quiet">loss</text>
+<text x="72.0" y="320.0" font-size="11.5" text-anchor="middle" class="quiet">0</text>
+<text x="229.0" y="320.0" font-size="11.5" text-anchor="middle" class="quiet">200</text>
+<text x="386.0" y="320.0" font-size="11.5" text-anchor="middle" class="quiet">400</text>
+<text x="543.0" y="320.0" font-size="11.5" text-anchor="middle" class="quiet">600</text>
+<text x="700.0" y="320.0" font-size="11.5" text-anchor="middle" class="quiet">800</text>
+<text x="386.0" y="342.0" font-size="11.5" text-anchor="middle" class="quiet">оқыту қадамы</text>
+<line x1="72" x2="700" y1="113.5" y2="113.5" class="refl" stroke-dasharray="4 4"/>
+<text x="700.0" y="105.5" font-size="11.5" text-anchor="end" class="quiet">кездейсоқ болжау деңгейі (4096 токеннің бірі)</text>
+<path d="M72.0 111.2L111.2 172.7L150.5 192.8L189.8 198.1L229.0 202.4L268.2 232.6L307.5 222.0L346.8 225.1L386.0 236.2L425.2 243.7L464.5 244.9L503.8 239.3L543.0 258.5L582.2 245.6L621.5 252.8L660.8 254.9L699.2 244.5" class="accl" fill="none" stroke-width="2"/>
+<circle cx="72.0" cy="111.2" r="2.5" class="accf"><title>0: 8.3715</title></circle>
+<circle cx="111.2" cy="172.7" r="2.5" class="accf"><title>50: 6.946</title></circle>
+<circle cx="150.5" cy="192.8" r="2.5" class="accf"><title>100: 6.4817</title></circle>
+<circle cx="189.8" cy="198.1" r="2.5" class="accf"><title>150: 6.3577</title></circle>
+<circle cx="229.0" cy="202.4" r="2.5" class="accf"><title>200: 6.2587</title></circle>
+<circle cx="268.2" cy="232.6" r="2.5" class="accf"><title>250: 5.5606</title></circle>
+<circle cx="307.5" cy="222.0" r="2.5" class="accf"><title>300: 5.8047</title></circle>
+<circle cx="346.8" cy="225.1" r="2.5" class="accf"><title>350: 5.7347</title></circle>
+<circle cx="386.0" cy="236.2" r="2.5" class="accf"><title>400: 5.478</title></circle>
+<circle cx="425.2" cy="243.7" r="2.5" class="accf"><title>450: 5.3021</title></circle>
+<circle cx="464.5" cy="244.9" r="2.5" class="accf"><title>500: 5.2753</title></circle>
+<circle cx="503.8" cy="239.3" r="2.5" class="accf"><title>550: 5.4059</title></circle>
+<circle cx="543.0" cy="258.5" r="2.5" class="accf"><title>600: 4.9599</title></circle>
+<circle cx="582.2" cy="245.6" r="2.5" class="accf"><title>650: 5.2595</title></circle>
+<circle cx="621.5" cy="252.8" r="2.5" class="accf"><title>700: 5.0935</title></circle>
+<circle cx="660.8" cy="254.9" r="2.5" class="accf"><title>750: 5.0436</title></circle>
+<circle cx="699.2" cy="244.5" r="2.5" class="accf"><title>799: 5.2853</title></circle>
+<text x="82.0" y="127.2" font-size="12" text-anchor="start" class="ink" font-weight="600">8.37</text>
+<text x="691.2" y="234.5" font-size="12" text-anchor="end" class="ink">оқыту 5.29</text>
+<circle cx="699.2" cy="252.4" r="5" fill="none" class="inks" stroke-width="1.5"/>
+<text x="691.2" y="272.4" font-size="12" text-anchor="end" class="ink" font-weight="600">val 5.10</text>
+</svg>
+<figcaption>Нақты оқыту журналы: <code>data/kk/exp/nano-mix-ug4096-s1.log</code>, 800 қадам, 2026-12-18.</figcaption>
+</figure>
+<p>Бастапқы loss кездейсоқ болжау деңгейінде (8.32 = ln 4096). Сызық тік емес, себебі әр қадам аралас мәтіннің басқа үзіндісін көреді.</p>
+<p>Екі маңызды ұғым:</p>
+<ul>
+<li><strong>val (тексеру) жинағы.</strong> Мәтіннің бір бөлігін модельге мүлде көрсетпейміз. Модель сол мәтінді де жақсы болжаса, ол жаттап алмаған, шынымен тілді үйренген. Емтихан сұрақтарын алдын ала көрсетпеу сияқты.</li>
+<li><strong>Эпоха.</strong> Бүкіл мәтінді бір рет толық оқып шығу. Телефондағы 70 минуттық сынақ мәтіннің төрттен бірін ғана көрді.</li>
+</ul>
+</section>
+<section id="transformer">
+<h2><span class="num">6</span>Трансформер: сөздер бір-біріне «назар аударады»</h2>
+<p>Қазіргі тіл модельдерінің бәрі <strong>трансформер</strong> деп аталатын құрылымға негізделген (2017 жылы ойлап табылған). GPT атауындағы T әрпі осыны білдіреді: Generative Pre-trained Transformer.</p>
+<p>Трансформердің басты идеясы — <strong>назар (attention)</strong>. «Айгүл кітапты оқып болды, сосын оны досына берді» деген сөйлемді алайық. «Оны» сөзінің не екенін түсіну үшін алдыңғы сөздерге қарау керек: ол «кітап». Назар механизмі әр сөзге алдындағы сөздердің қайсысы өзі үшін маңызды екенін есептеуге мүмкіндік береді. «Оны» үшін «кітапты» сөзінің салмағы жоғары, «Айгүл» сөзінікі төмен шығады.</p>
+<p>Модель қабаттардан құралады. Әр қабатта (блокта) екі қадам бар:</p>
+<ol>
+<li><strong>Назар.</strong> Әр токен алдыңғы токендерден өзіне керек ақпаратты жинайды. Модель тек <em>алдыңғы</em> токендерге қарай алады: болашақты көрсе, «келесі сөзді болжау» алдау болар еді.</li>
+<li><strong>Ойлау (MLP).</strong> Жиналған ақпарат әр токеннің ішінде өңделеді. Модельдің фактілерді «есте сақтайтын» жері негізінен осы бөлік.</li>
+</ol>
+<p>Біздің Nano модельде осындай 6 қабат бар, үлкен модельдерде 30–100.</p>
+<p>Тағы екі маңызды бөлшек:</p>
+<ul>
+<li><strong>RoPE (орын белгісі).</strong> Назар механизмі өз бетінше сөздердің ретін білмейді: «ит мысықты қуды» мен «мысық итті қуды» оған бірдей. RoPE әр токенге оның орнына қарай «бұрыш» береді, сонда модель сөздердің ара қашықтығын сезеді.</li>
+<li><strong>KV-кэш.</strong> Мәтін жасағанда әр жаңа сөз үшін бүкіл алдыңғы мәтінді қайта есептемеу үшін, модель әр токен туралы есептегенін сақтап қояды. Жаңа токен тек өзін есептейді. Бұл ұзын мәтінді жасауды әлдеқайда тездетеді.</li>
+</ul>
+</section>
+<section id="generation">
+<h2><span class="num">7</span>Мәтін жасау және чат</h2>
+<p>Модель әр қадамда барлық токенге баға береді, ал біз солардың біреуін <strong>таңдаймыз</strong>. Таңдау тәсілі жауаптың сипатын өзгертеді:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Тәсіл</th><th>Қалай таңдайды</th><th>Нәтиже</th></tr></thead>
+<tbody>
+<tr><td>Ашкөз (greedy)</td><td>Әрқашан ең жоғары бағалысын</td><td>Тұрақты, бірақ жиі бір сөзді қайталай береді</td></tr>
+<tr><td>Температура</td><td>Бағаларды «жұмсартып», кездейсоқ таңдайды</td><td>Төмен (0.3) — сақ, жоғары (1.2) — батыл әрі қателігі көп</td></tr>
+<tr><td>Top-k</td><td>Тек ең жақсы k нұсқаның ішінен</td><td>Мүлде орынсыз сөздер шықпайды</td></tr>
+<tr><td>Top-p</td><td>Жалпы ықтималдығы p болатын ең жақсы нұсқалардан</td><td>Top-k-ның икемді түрі</td></tr>
+</tbody>
+</table></div>
+<p>Мысалы, Qwen3.5-4B-Kazakh моделіне біз <code>--temperature 0.7 --top-p 0.8</code> баптауын ұсындық.</p>
+<h3>Чат модель қалай жасалады</h3>
+<p>Мәтінмен ғана оқытылған модель (<strong>базалық модель</strong>) сұраққа жауап бере алмайды: ол тек мәтінді жалғастырады. «Инфляция деген не?» десеңіз, тағы бірнеше сұрақ жазып кетуі мүмкін.</p>
+<p>Чат модель жасау үшін екінші кезең бар — <strong>SFT</strong> (бақыланатын баптау). Модельге мыңдаған «сұрақ — жауап» диалогы көрсетіледі. Сұрақтар арнайы <code>&lt;|user|&gt;</code>, жауаптар <code>&lt;|assistant|&gt;</code> белгісімен таңбаланады, ал қате тек <em>жауап бөлігінде</em> есептеледі. Сөйтіп модель сұрақты қайталауды емес, жауап беруді үйренеді.</p>
+<p>RustGPT-те телефонда 61 691 қазақша диалогпен SFT жасадық. Модель чат пішімін үйренді: жауап береді, <code>&lt;|end|&gt;</code> белгісінде тоқтайды. Бірақ мазмұны әлі әлсіз: «Инфляция деген не?» → «Жүкен жоспарлау - бұл пикцияда қолданылатын архитектура…». 7 миллион параметрлі модель үшін бұл қалыпты жағдай: білімі аз.</p>
+</section>
+<section id="project">
+<h2><span class="num">8</span>RustGPT: бәрін нөлден жазу</h2>
+<p>RustGPT — жоғарыда сипатталған нәрселердің бәрін — токенизатордан чатқа дейін — <strong>Rust</strong> тілінде нөлден жазып шыққан жоба. Басты мақсат — қазақ тіліндегі модельдерді таза Rust-пен, аз ресурспен (тіпті телефонда) оқыту және іске қосу.</p>
+<p>Жобаның басты ережелері:</p>
+<ul>
+<li><strong>Сыртқы кітапхана жоқ.</strong> Әдетте ЖИ жасаушылар PyTorch сияқты дайын құралдарды пайдаланады. Мұнда тек Rust-тың стандартты кітапханасы (std) бар: матрица көбейтуден бастап, бәрі қолмен жазылған.</li>
+<li><strong>Дәлдік тексеріледі.</strong> Әр есептеу тәуелсіз эталонмен салыстырылады (Python/numpy, Hugging Face). Мысалы, Qwen3 моделінің нәтижесі эталонмен ≈ 0.00001 дәлдікпен сәйкес келеді.</li>
+<li><strong>Қайталанады.</strong> Бірдей баптаумен екі рет оқытсаңыз, салмақтар битке дейін бірдей шығады. Тоқтатылған оқытуды жалғастырсаңыз да солай.</li>
+<li><strong>Кезең-кезеңмен.</strong> Жұмыс кезеңдерге бөлінеді, әр кезең сынақтармен аяқталады.</li>
+</ul>
+<p>Жоба екі түрлі жұмыс істейді:</p>
+<ol>
+<li><strong>Өз модельдерімізді оқыту.</strong> Қазақ Уикипедиясы мен веб мәтіндерінде кіші GPT модельдерін нөлден оқыту (7–50 миллион параметр).</li>
+<li><strong>Дайын модельдерді іске қосу.</strong> Qwen3, Llama 3.2, Qwen3.5-4B-Kazakh сияқты ашық модельдерді өзіміз жазған қозғалтқышпен телефонда не ноутбукте жұмыс істету және оларды қазақшаға бейімдеу (LoRA).</li>
+</ol>
+<p>Жоба үш жерде жұмыс істейді: Android телефон (Samsung, Termux), Fedora ноутбугі (Intel i3, ішкі видеокарта) және жалға алынатын NVIDIA GPU сервері.</p>
+</section>
+<section id="structure">
+<h2><span class="num">9</span>Жобаның құрылымы</h2>
+<p>Жоба алты бөлікке (Rust-та олар <strong>крейт</strong> деп аталады) бөлінген. Олар үйдің қабаттары сияқты: төменгісі іргетас, жоғарғылары оған сүйенеді.</p>
+<figure class="figure">
+<svg class="chart" viewBox="0 0 760 524" role="img" aria-label="Әр қабат астындағысына сүйенеді, бәрінің негізі — rust-math">
+<defs><marker id="crate-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="axisf"/></marker></defs>
+<text x="24.0" y="30.0" font-size="15" text-anchor="start" class="ink" font-weight="600">Әр қабат астындағысына сүйенеді, бәрінің негізі — rust-math</text>
+<text x="24.0" y="50.0" font-size="11.5" text-anchor="start" class="quiet">Көрсеткі «пайдаланады» дегенді білдіреді. Жоғарғы екеуі — видеокартаға арналған.</text>
+<path d="M194.0 148L194.0 192" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M566.0 148L566.0 192" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M436 148L324 192" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M396 230.0L364 230.0" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M194.0 268L194.0 312" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M566.0 268L566.0 312" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M380.0 388L380.0 420" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<rect x="24" y="72" width="340" height="76" rx="8" class="box" stroke-width="1.25"/>
+<text x="40.0" y="96.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-cuda</text>
+<text x="40.0" y="116.0" font-size="11.5" text-anchor="start" class="ink">NVIDIA видеокартасында оқыту (CUDA)</text>
+<text x="40.0" y="132.0" font-size="11.5" text-anchor="start" class="quiet">rustgpt-gpu бағдарламасы</text>
+<rect x="396" y="72" width="340" height="76" rx="8" class="box" stroke-width="1.25"/>
+<text x="412.0" y="96.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-vulkan</text>
+<text x="412.0" y="116.0" font-size="11.5" text-anchor="start" class="ink">Кез келген GPU: Intel, телефонның Adreno-сы</text>
+<text x="412.0" y="132.0" font-size="11.5" text-anchor="start" class="quiet">оқыту және Qwen3 генерациясы</text>
+<rect x="24" y="192" width="340" height="76" rx="8" class="box" stroke-width="1.25"/>
+<text x="40.0" y="216.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-gpt</text>
+<text x="40.0" y="236.0" font-size="11.5" text-anchor="start" class="ink">Өз модельдеріміз: токенизатор, трансформер,</text>
+<text x="40.0" y="252.0" font-size="11.5" text-anchor="start" class="quiet">оқыту, чат; rustgpt бағдарламасы</text>
+<rect x="396" y="192" width="340" height="76" rx="8" class="box" stroke-width="1.25"/>
+<text x="412.0" y="216.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-llm</text>
+<text x="412.0" y="236.0" font-size="11.5" text-anchor="start" class="ink">Дайын модельдер: Qwen3, Llama, Qwen3.5</text>
+<text x="412.0" y="252.0" font-size="11.5" text-anchor="start" class="quiet">сығу (Q8/Q4), LoRA; rustllm бағдарламасы</text>
+<rect x="24" y="312" width="712" height="76" rx="8" class="box" stroke-width="1.25"/>
+<text x="40.0" y="336.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-grad</text>
+<text x="40.0" y="356.0" font-size="11.5" text-anchor="start" class="ink">Автоматты градиент: қате азаюы үшін әр салмақты қай жаққа бұрау керектігін есептейді</text>
+<text x="40.0" y="372.0" font-size="11.5" text-anchor="start" class="quiet">қабаттар (Linear, Embedding, RMSNorm), loss, оптимизаторлар (AdamW, Muon)</text>
+<rect x="24" y="420" width="712" height="76" rx="8" class="boxacc" stroke-width="2"/>
+<text x="40.0" y="444.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-math</text>
+<text x="40.0" y="464.0" font-size="11.5" text-anchor="start" class="ink">Матрицалар мен оларды көбейту — барлық есептеудің негізі</text>
+<text x="40.0" y="480.0" font-size="11.5" text-anchor="start" class="quiet">телефон (NEON) мен компьютер (AVX2) процессорларына жылдам ядролар, бірнеше ағын</text>
+</svg>
+<figcaption>RustGPT крейттері: 6 бөлік, 4 қабат.</figcaption>
+</figure>
+<p>Бұл тәртіптің пайдасы: rust-math-ты жылдамдатсақ, оған сүйенетін барлық бөлік те тездейді. Видеокарта нұсқалары (rust-cuda, rust-vulkan) rust-gpt-тің моделін қайталайды және сонымен салыстырылып тексеріледі. Сондықтан үш бағдарлама (rustgpt, rustgpt-gpu, rustgpt-vk) бір модель файлын оқи алады және бір-бірінің оқытуын жалғастыра алады.</p>
+</section>
+<section id="history">
+<h2><span class="num">10</span>Жобаның жолы</h2>
+<p>Жоба 2026 жылдың желтоқсанының басында матрицалар кітапханасынан басталды. Екі аптадан кейін ол телефонда, ноутбукте және GPU серверінде модельдерді оқытады және іске қосады. Кестеде ең соңғысы ең жоғарыда.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Күні</th><th>Не жасалды</th><th>Нәтиже</th></tr></thead>
+<tbody>
+<tr><td>2026-12-18</td><td>Уики, веб және олардың қоспасында базалық модельді салыстыру</td><td>Қоспа екі тесттің орташасы бойынша ең жақсы</td></tr>
+<tr><td>2026-12-17</td><td>Телефондағы оқытуды жылдамдату, чат (SFT)</td><td>Телефонда ≈ 300 → ≈ 480 токен/с; Nano моделі чат пішімін үйренді</td></tr>
+<tr><td>2026-12-16</td><td>Дайын модельді ноутбуктің ішкі видеокартасында іске қосу (Vulkan)</td><td>Qwen3-1.7B: 15.6 токен/с (процессорда 10.3)</td></tr>
+<tr><td>2026-12-15</td><td>Ноутбуктің ішкі видеокартасында оқыту; арифметика сынағы</td><td>Процессордан 5–7 есе тез; модель a+b қосуды 99.4% дұрыс үйренді</td></tr>
+<tr><td>2026-12-10</td><td>Muon оптимизаторы, FP8, сарапшылар қоспасы (MoE)</td><td>MoE бірдей қадам санында тығыз модельден жақсырақ оқыды</td></tr>
+<tr><td>2026-12-09</td><td>NVIDIA GPU-де оқыту (CUDA)</td><td>46 млн параметрлі қазақ моделі 58 минутта оқытылды; PyTorch-пен жылдамдығы жақын</td></tr>
+<tr><td>2026-12-06</td><td>Qwen3.5-4B-Kazakh моделін іске қосу</td><td>141 қазақша сұрақтың 130-ына дұрыс жауап</td></tr>
+<tr><td>2026-12-04</td><td>Дайын модельді телефонда іске қосу, сығу (Q8/Q4)</td><td>Qwen3-1.7B телефонда ≈ 4–5.5 токен/с</td></tr>
+<tr><td>2026-12-03</td><td>Бағыт таңдалды: дайын ашық модельдерді таза Rust-пен іске қосу (rust-llm)</td><td>Qwen3-0.6B эталонмен ≈ 0.00001 дәлдікпен сәйкес</td></tr>
+<tr><td>желтоқсанның басы</td><td>Матрицалар (rust-math), градиент (rust-grad), GPT (rust-gpt)</td><td>SPEC-тің 20 кезеңі дайын: модель оқып, мәтін жазады</td></tr>
+</tbody>
+</table></div>
+</section>
+<section id="experiment">
+<h2><span class="num">11</span>Соңғы сынақ: қандай мәтінмен оқытқан дұрыс?</h2>
+<p>Уикипедия мен веб мәтінінің қоспасымен оқытылған модель ең жақсы жалпыланды. Үш бірдей Nano моделі (6.9 млн параметр) телефонда әрқайсысы шамамен 70 минут оқытылды. Айырмасы тек оқу мәтінінде:</p>
+<ul>
+<li><strong>Уики моделі</strong> — қазақ Уикипедиясының 20 млн әрпі;</li>
+<li><strong>Веб моделі</strong> — интернеттен жиналған қазақ мәтіні (FineWeb-2), 20 млн әріп;</li>
+<li><strong>Қоспа моделі</strong> — екеуінен тең үлеспен, барлығы 19 млн әріп.</li>
+</ul>
+<p>Кейін әр модель мүлде көрмеген екі мәтінді болжап көрді. Өлшем — <strong>nats/char</strong>, яғни бір әріпке келетін орташа қате. Ол токенизаторға тәуелді емес, сондықтан әртүрлі модельдерді тікелей салыстыруға болады.</p>
+<figure class="figure">
+<svg class="chart" viewBox="0 0 760 340" role="img" aria-label="Қоспа моделі екі мәтінде де жақсы, ал таза модельдер тек өз мәтінінде">
+<text x="24.0" y="30.0" font-size="15" text-anchor="start" class="ink" font-weight="600">Қоспа моделі екі мәтінде де жақсы, ал таза модельдер тек өз мәтінінде</text>
+<text x="24.0" y="50.0" font-size="11.5" text-anchor="start" class="quiet">Бейтаныс мәтінді болжау қатесі, nats/char. Нүкте солға қарай болса — жақсы.</text>
+<circle cx="32" cy="84" r="6" class="mut1"/>
+<text x="44.0" y="88.0" font-size="12" text-anchor="start" class="ink">Уики моделі (орташа 1.563)</text>
+<circle cx="262" cy="84" r="6" class="mut2"/>
+<text x="274.0" y="88.0" font-size="12" text-anchor="start" class="ink">Веб моделі (орташа 1.664)</text>
+<circle cx="492" cy="84" r="6" class="accf"/>
+<text x="504.0" y="88.0" font-size="12" text-anchor="start" class="ink" font-weight="600">Қоспа моделі (орташа 1.556)</text>
+<line x1="271.4" x2="271.4" y1="120" y2="280" class="gridl"/>
+<text x="271.4" y="300.0" font-size="11.5" text-anchor="middle" class="quiet">1.5</text>
+<line x1="414.3" x2="414.3" y1="120" y2="280" class="gridl"/>
+<text x="414.3" y="300.0" font-size="11.5" text-anchor="middle" class="quiet">1.6</text>
+<line x1="557.1" x2="557.1" y1="120" y2="280" class="gridl"/>
+<text x="557.1" y="300.0" font-size="11.5" text-anchor="middle" class="quiet">1.7</text>
+<line x1="700.0" x2="700.0" y1="120" y2="280" class="gridl"/>
+<text x="700.0" y="300.0" font-size="11.5" text-anchor="middle" class="quiet">1.8</text>
+<text x="700.0" y="322.0" font-size="11.5" text-anchor="end" class="quiet">nats/char (төмен — жақсы)</text>
+<line x1="200" x2="700" y1="160" y2="160" class="gridl"/>
+<text x="24.0" y="164.0" font-size="13" text-anchor="start" class="ink">Уики мәтіні</text>
+<line x1="200" x2="700" y1="244" y2="244" class="gridl"/>
+<text x="24.0" y="248.0" font-size="13" text-anchor="start" class="ink">Веб мәтіні</text>
+<circle cx="261.4" cy="160" r="7" class="mut1"><title>Уики моделі, Уики мәтіні: 1.493</title></circle>
+<text x="261.4" y="146.0" font-size="11.5" text-anchor="middle" class="quiet">1.493</text>
+<circle cx="462.9" cy="244" r="7" class="mut1"><title>Уики моделі, Веб мәтіні: 1.634</title></circle>
+<text x="462.9" y="230.0" font-size="11.5" text-anchor="middle" class="quiet">1.634</text>
+<circle cx="624.3" cy="160" r="7" class="mut2"><title>Веб моделі, Уики мәтіні: 1.747</title></circle>
+<text x="624.3" y="184.0" font-size="11.5" text-anchor="middle" class="quiet">1.747</text>
+<circle cx="387.1" cy="244" r="7" class="mut2"><title>Веб моделі, Веб мәтіні: 1.581</title></circle>
+<text x="387.1" y="268.0" font-size="11.5" text-anchor="middle" class="quiet">1.581</text>
+<circle cx="345.7" cy="160" r="8" class="accf"><title>Қоспа моделі, Уики мәтіні: 1.552</title></circle>
+<text x="345.7" y="146.0" font-size="11.5" text-anchor="middle" class="ink" font-weight="600">1.552</text>
+<circle cx="358.6" cy="244" r="8" class="accf"><title>Қоспа моделі, Веб мәтіні: 1.561</title></circle>
+<text x="358.6" y="230.0" font-size="11.5" text-anchor="middle" class="ink" font-weight="600">1.561</text>
+</svg>
+<figcaption><code>data/kk/exp/results.tsv</code> және <code>rustgpt eval</code>: Nano 6.9M, 800 қадам, seed 1, 2026-12-17/18.</figcaption>
+</figure>
+<p>Таза модельдер өз мәтінінде озады, бірақ бөтен мәтінде артта қалады. Веб моделі Уикиде әсіресе нашар: веб мәтіні шулырақ (жарнама, машиналық аударма). Қоспа моделі веб мәтінінде таза веб моделінен де жақсы шықты: Уикипедияның таза тілі оған да көмектеседі.</p>
+<p>Әр модель бір рет қана оқытылды, бірақ айырмалар бұрын өлшенген кездейсоқ ауытқудан (0.01–0.02) үлкен.</p>
+<p><strong>Келесі қадам:</strong> қоспаның толық нұсқасын (40 млн әріп) Fedora ноутбугінде ұзақтау оқыту (5600 қадам). Деректер дайын. Одан кейін сол базалық модельдің үстінен чат SFT жасауға болады.</p>
+</section>
+<section id="glossary">
+<h2><span class="num">12</span>Сөздік</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Термин</th><th>Мағынасы</th></tr></thead>
+<tbody>
+<tr><td>AdamW, Muon</td><td>Оптимизаторлар: градиент бойынша салмақтарды қалай жылжыту керектігін шешетін ережелер</td></tr>
+<tr><td>Базалық модель</td><td>Тек мәтінді жалғастыруды үйренген, сұраққа жауап беруді әлі үйренбеген модель</td></tr>
+<tr><td>GPU (видеокарта)</td><td>Мыңдаған қарапайым есептеуді қатар жасайтын чип; матрица көбейтуді процессордан әлдеқайда жылдам істейді</td></tr>
+<tr><td>Градиент</td><td>Әр салмақты қай жаққа өзгертсе, қате азаятынын көрсететін сандар</td></tr>
+<tr><td>KV-кэш</td><td>Мәтін жасағанда алдыңғы токендердің есептеуін сақтап, қайта есептемеу</td></tr>
+<tr><td>LoRA</td><td>Үлкен модельді толық қайта оқытпай, оған аз ғана қосымша салмақ қосып бейімдеу</td></tr>
+<tr><td>Loss (қате)</td><td>Модельдің болжамы дұрыс жауаптан қаншалықты алыс екенін көрсететін сан; аз болса — жақсы</td></tr>
+<tr><td>MoE</td><td>Сарапшылар қоспасы: әр токенді модельдің бірнеше бөлігінің тек екеуі өңдейді</td></tr>
+<tr><td>nats/char</td><td>Бір әріпке келетін орташа қате; әр түрлі токенизаторлы модельдерді салыстыруға жарайды</td></tr>
+<tr><td>Параметр (салмақ)</td><td>Модельдің оқыту кезінде реттелетін сандары; модельдің «білімі»</td></tr>
+<tr><td>Q8, Q4 (сығу)</td><td>Салмақтарды 8 не 4 битпен сақтау: файл кішірейеді, дәлдігі сәл төмендейді</td></tr>
+<tr><td>SFT</td><td>Базалық модельді «сұрақ — жауап» диалогтарымен қосымша оқытып, чат моделіне айналдыру</td></tr>
+<tr><td>Seed</td><td>Кездейсоқ сандардың бастапқы нүктесі; бірдей seed бірдей нәтиже береді</td></tr>
+<tr><td>Токен</td><td>Модель оқитын мәтін бөлігі: сөз, сөздің бөлігі не тыныс белгісі</td></tr>
+<tr><td>Трансформер</td><td>Қазіргі тіл модельдерінің құрылымы: назар + өңдеу қабаттары</td></tr>
+<tr><td>Val (тексеру жинағы)</td><td>Модель оқытуда көрмеген, тек бағалауға арналған мәтін</td></tr>
+<tr><td>Эпоха</td><td>Бүкіл оқу мәтінін бір рет толық өту</td></tr>
+</tbody>
+</table></div>
+</section>
+
+<footer>RustGPT · бұл бет репозиторийдегі <code>docs/ai/</code> ішінде. Оқыту нұсқаулығы: <a href="../guide/index.html">docs/guide</a>.</footer>
+</div>
+</main>
+</div>
+<button class="icon-btn backtop" id="backTop" aria-label="↑ Жоғары">↑ Жоғары</button>
+
+<script>
+(function () {
+  "use strict";
+  var root = document.documentElement;
+  try { var saved = localStorage.getItem("rgpt-theme"); if (saved) root.setAttribute("data-theme", saved); } catch (e) {}
+  document.getElementById("themeBtn").addEventListener("click", function () {
+    var dark = root.getAttribute("data-theme") ? root.getAttribute("data-theme") === "dark"
+      : window.matchMedia("(prefers-color-scheme: dark)").matches;
+    var next = dark ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try { localStorage.setItem("rgpt-theme", next); } catch (e) {}
+  });
+  var menuBtn = document.getElementById("menuBtn");
+  function setNav(open) { document.body.classList.toggle("nav-open", open); menuBtn.setAttribute("aria-expanded", open); }
+  menuBtn.addEventListener("click", function () { setNav(!document.body.classList.contains("nav-open")); });
+  document.getElementById("scrim").addEventListener("click", function () { setNav(false); });
+  document.querySelectorAll("nav.toc a").forEach(function (a) { a.addEventListener("click", function () { setNav(false); }); });
+  var links = Array.prototype.slice.call(document.querySelectorAll("nav.toc a"));
+  var sections = links.map(function (a) { return document.querySelector(a.getAttribute("href")); });
+  var progress = document.getElementById("progress"), backTop = document.getElementById("backTop");
+  function onScroll() {
+    var y = window.scrollY, h = document.documentElement.scrollHeight - window.innerHeight;
+    progress.style.width = (h > 0 ? (y / h) * 100 : 0) + "%";
+    backTop.classList.toggle("show", y > 800);
+    var current = 0;
+    sections.forEach(function (s, i) { if (s && s.getBoundingClientRect().top < 120) current = i; });
+    links.forEach(function (a, i) { a.classList.toggle("active", i === current); });
+  }
+  window.addEventListener("scroll", onScroll, { passive: true });
+  backTop.addEventListener("click", function () { window.scrollTo({ top: 0 }); });
+  onScroll();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,575 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Artificial intelligence and RustGPT in plain words</title>
+<link rel="alternate" hreflang="kk" href="index.html">
+<style>
+:root {
+  --bg: #fbfaf7; --surface: #ffffff; --surface-2: #f3f1ec; --text: #1d1c1a; --muted: #5f5b53;
+  --border: #e2ded5; --accent: #b4461f; --accent-soft: #f6e4dc; --code-bg: #f3f1ec;
+  --ok: #2f7a4b; --ok-soft: #e1f1e6; --warn: #8a5a00; --warn-soft: #fbefd5; --info: #2b5c8a; --info-soft: #e2edf7;
+  --chart-1: #b4461f; --chart-2: #2b5c8a; --grid: #e7e3da;
+  --sidebar-w: 280px; --radius: 10px;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #161513; --surface: #1e1d1a; --surface-2: #272521; --text: #ece9e2; --muted: #a8a397;
+    --border: #34312b; --accent: #f08a5d; --accent-soft: #3a261d; --code-bg: #24221e;
+    --ok: #7fcf9b; --ok-soft: #1d3125; --warn: #e8b85c; --warn-soft: #362b17; --info: #8cbbe6; --info-soft: #1b2a38;
+    --chart-1: #f08a5d; --chart-2: #8cbbe6; --grid: #2e2c27;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #161513; --surface: #1e1d1a; --surface-2: #272521; --text: #ece9e2; --muted: #a8a397;
+  --border: #34312b; --accent: #f08a5d; --accent-soft: #3a261d; --code-bg: #24221e;
+  --ok: #7fcf9b; --ok-soft: #1d3125; --warn: #e8b85c; --warn-soft: #362b17; --info: #8cbbe6; --info-soft: #1b2a38;
+  --chart-1: #f08a5d; --chart-2: #8cbbe6; --grid: #2e2c27;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 72px; -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.65 var(--sans); }
+a { color: var(--accent); }
+code, pre, kbd { font-family: var(--mono); font-size: 0.88em; }
+:not(pre) > code { background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 5px; overflow-wrap: anywhere; }
+
+/* Layout */
+.topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 12px;
+  height: 56px; padding: 0 16px; background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+.topbar .brand { font-weight: 700; letter-spacing: -0.01em; text-decoration: none; color: var(--text); }
+.topbar .brand span { color: var(--accent); }
+.topbar .spacer { flex: 1; }
+.icon-btn { border: 1px solid var(--border); background: var(--surface); color: var(--text); border-radius: 8px;
+  height: 36px; min-width: 36px; padding: 0 10px; font: inherit; font-size: 14px; cursor: pointer; }
+.menu-btn { display: none; }
+.progress { position: absolute; left: 0; bottom: -1px; height: 2px; background: var(--accent); width: 0; }
+
+.layout { display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr); max-width: 1240px; margin: 0 auto; }
+nav.toc { position: sticky; top: 56px; align-self: start; height: calc(100vh - 56px); overflow-y: auto;
+  padding: 24px 16px 40px 20px; border-right: 1px solid var(--border); font-size: 14.5px; }
+nav.toc ol { list-style: none; margin: 0; padding: 0; counter-reset: s; }
+nav.toc li { counter-increment: s; }
+nav.toc a { display: flex; gap: 8px; padding: 6px 10px; border-radius: 7px; color: var(--muted); text-decoration: none; line-height: 1.35; }
+nav.toc a::before { content: counter(s); min-width: 1.4em; color: var(--muted); opacity: 0.7; font-variant-numeric: tabular-nums; }
+nav.toc a:hover { background: var(--surface-2); color: var(--text); }
+nav.toc a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+nav.toc .toc-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 10px 10px; }
+
+main { padding: 32px 48px 120px; min-width: 0; }
+.content { max-width: 780px; }
+header.hero { padding: 8px 0 24px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+header.hero h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.15; margin: 0 0 12px; letter-spacing: -0.02em; }
+header.hero p { color: var(--muted); margin: 0; font-size: 18px; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.chip { font-size: 13px; padding: 3px 10px; border-radius: 99px; background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+
+section { padding-top: 32px; }
+h2 { font-size: 26px; line-height: 1.25; margin: 16px 0 12px; letter-spacing: -0.01em; }
+h2 .num { color: var(--accent); margin-right: 8px; }
+h3 { font-size: 19px; margin: 28px 0 8px; }
+p, ul, ol { margin: 0 0 14px; }
+li { margin-bottom: 4px; }
+.lead { font-size: 18px; color: var(--muted); }
+
+/* Code */
+.code { position: relative; margin: 12px 0 18px; }
+.code pre { margin: 0; background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 16px; overflow-x: auto; line-height: 1.55; font-size: 14px; }
+.code .label { position: absolute; top: 0; left: 14px; transform: translateY(-50%); font-size: 11px; padding: 0 6px;
+  background: var(--bg); color: var(--muted); border-radius: 4px; font-family: var(--sans); letter-spacing: 0.04em; }
+.copy { position: absolute; top: 8px; right: 8px; font-size: 12px; height: 28px; padding: 0 9px; opacity: 0.85; }
+.c { color: var(--muted); }
+.out { color: var(--muted); }
+
+/* Callouts */
+.note { border-radius: var(--radius); padding: 12px 16px; margin: 16px 0; border: 1px solid; }
+.note > :last-child { margin-bottom: 0; }
+.note strong:first-child { display: block; margin-bottom: 2px; }
+.note.why { background: var(--info-soft); border-color: color-mix(in srgb, var(--info) 30%, transparent); }
+.note.why strong:first-child { color: var(--info); }
+.note.tip { background: var(--ok-soft); border-color: color-mix(in srgb, var(--ok) 30%, transparent); }
+.note.tip strong:first-child { color: var(--ok); }
+.note.warn { background: var(--warn-soft); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
+.note.warn strong:first-child { color: var(--warn); }
+
+/* Tables */
+.table-wrap { overflow-x: auto; margin: 12px 0 18px; border: 1px solid var(--border); border-radius: var(--radius); }
+table { border-collapse: collapse; width: 100%; font-size: 15px; background: var(--surface); }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { background: var(--surface-2); font-weight: 600; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* Steps */
+.steps { counter-reset: st; list-style: none; padding: 0; }
+.steps > li { counter-increment: st; position: relative; padding-left: 44px; margin-bottom: 18px; }
+.steps > li::before { content: counter(st); position: absolute; left: 0; top: 0; width: 30px; height: 30px; border-radius: 50%;
+  background: var(--accent); color: #fff; display: grid; place-items: center; font-weight: 700; font-size: 14px; }
+
+/* Cards / widgets */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin: 16px 0 22px; }
+.card h4 { margin: 0 0 4px; font-size: 16px; }
+.card .sub { color: var(--muted); font-size: 14px; margin-bottom: 14px; }
+.form { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.form input, .form select { font: inherit; font-size: 15px; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text); width: 100%; min-width: 0; }
+.result { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.stat { background: var(--surface-2); border-radius: 10px; padding: 10px 12px; }
+.stat .k { font-size: 12.5px; color: var(--muted); }
+.stat .v { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.stat .v small { font-size: 13px; font-weight: 500; color: var(--muted); }
+svg text { font-family: var(--sans); }
+.chart { width: 100%; height: auto; display: block; }
+.figure { margin: 16px 0 22px; }
+.figure figcaption { font-size: 14px; color: var(--muted); margin-top: 6px; }
+.pipeline { display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px; margin: 16px 0 22px; }
+.pipeline .box { flex: 1 1 120px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 14px; }
+.pipeline .box b { display: block; font-size: 13px; color: var(--accent); margin-bottom: 2px; }
+.pipeline .arrow { align-self: center; color: var(--muted); font-size: 18px; }
+details { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; margin: 10px 0; }
+details summary { cursor: pointer; font-weight: 600; }
+details[open] summary { margin-bottom: 8px; }
+.kbd { font-family: var(--mono); font-size: 0.85em; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px; padding: 0 5px; background: var(--surface); }
+footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 14px; }
+.backtop { position: fixed; right: 16px; bottom: 16px; z-index: 15; opacity: 0; pointer-events: none; transition: opacity .2s; }
+.backtop.show { opacity: 1; pointer-events: auto; }
+
+/* Mobile */
+@media (max-width: 920px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .menu-btn { display: inline-block; }
+  nav.toc { position: fixed; top: 56px; left: 0; bottom: 0; width: min(86vw, 320px); height: auto; z-index: 30;
+    background: var(--bg); transform: translateX(-102%); transition: transform .22s ease; border-right: 1px solid var(--border);
+    box-shadow: 0 10px 30px rgba(0,0,0,.18); }
+  body.nav-open nav.toc { transform: none; }
+  .scrim { display: none; position: fixed; inset: 56px 0 0 0; background: rgba(0,0,0,.35); z-index: 25; }
+  body.nav-open .scrim { display: block; }
+  main { padding: 20px 16px 100px; }
+  body { font-size: 16.5px; }
+  h2 { font-size: 23px; }
+  .code pre { font-size: 13px; padding: 12px; }
+  .steps > li { padding-left: 40px; }
+}
+@media print {
+  .topbar, nav.toc, .copy, .backtop, .scrim { display: none !important; }
+  .layout { display: block; } main { padding: 0; }
+}
+
+/* docs/ai */
+.lang { text-decoration: none; font-size: 14px; display: inline-flex; align-items: center; }
+svg .ink { fill: var(--text); } svg .quiet { fill: var(--muted); }
+svg .gridl { stroke: var(--grid); } svg .refl { stroke: var(--muted); }
+svg .axisl { stroke: var(--muted); } svg .axisf { fill: var(--muted); }
+svg .accl { stroke: var(--accent); } svg .accf { fill: var(--accent); }
+svg .inks { stroke: var(--text); }
+svg .mut1 { fill: var(--muted); fill-opacity: 0.8; } svg .mut2 { fill: var(--muted); fill-opacity: 0.35; }
+svg .box { fill: none; stroke: var(--muted); }
+svg .boxacc { fill: var(--accent-soft); stroke: var(--accent); }
+
+</style>
+</head>
+<body>
+<div class="topbar">
+  <button class="icon-btn menu-btn" id="menuBtn" aria-label="Contents" aria-expanded="false">☰ Contents</button>
+  <a class="brand" href="#top">Rust<span>GPT</span> · AI in plain words</a>
+  <div class="spacer"></div>
+  <a class="icon-btn lang" href="index.html" hreflang="kk">Қазақша</a>
+  <button class="icon-btn" id="themeBtn" aria-label="Switch theme" title="Switch theme">◐</button>
+  <div class="progress" id="progress"></div>
+</div>
+<div class="scrim" id="scrim"></div>
+
+<div class="layout">
+<nav class="toc" id="toc" aria-label="Contents">
+  <div class="toc-title">Contents</div>
+  <ol>
+<li><a href="#intro">Introduction</a></li>
+<li><a href="#lm">A language model: a machine that predicts the next word</a></li>
+<li><a href="#tokenizer">The tokenizer: turning text into numbers</a></li>
+<li><a href="#network">A neural network: millions of dials</a></li>
+<li><a href="#training">Training: learning by making mistakes</a></li>
+<li><a href="#transformer">The transformer: words &quot;pay attention&quot; to each other</a></li>
+<li><a href="#generation">Generating text and chat</a></li>
+<li><a href="#project">RustGPT: writing everything from scratch</a></li>
+<li><a href="#structure">How the project is organised</a></li>
+<li><a href="#history">The project&#x27;s history</a></li>
+<li><a href="#experiment">The latest experiment: which text should a model learn from?</a></li>
+<li><a href="#glossary">Glossary</a></li>
+  </ol>
+</nav>
+
+<main id="top">
+<div class="content">
+
+<header class="hero">
+  <h1>Artificial intelligence and RustGPT in plain words</h1>
+  <p>How language models work, and how RustGPT builds them from scratch: for readers who know nothing about AI.</p>
+  <div class="meta">
+    <span class="chip">2026-12-18</span>
+    <span class="chip">RustGPT</span>
+    <span class="chip">Translated from Kazakh</span>
+  </div>
+</header>
+
+<section id="intro">
+<h2><span class="num">1</span>Introduction</h2>
+<p>Artificial intelligence (AI) is a computer program that learns from examples. Nobody writes rules for it: it is shown many examples and finds the patterns in them by itself.</p>
+<p>This document is for someone who knows nothing about AI. No mathematics is needed: every idea is explained with an everyday example. The first half explains how AI works, and more precisely how the &quot;language models&quot; that write text work. The second half is about the RustGPT project: all of these models written from scratch, without anyone else&#x27;s ready-made library.</p>
+<p>Everyday examples of AI:</p>
+<ul>
+<li><strong>A phone keyboard</strong> suggests the next word.</li>
+<li><strong>A translator</strong> (for example, Google Translate) turns text into another language.</li>
+<li><strong>Chatbots such as ChatGPT and Claude</strong> answer questions, write letters and write code.</li>
+<li><strong>Face recognition</strong> unlocks a phone from a photo of its owner.</li>
+</ul>
+<p>Of these, this document is only about AI that works with text.</p>
+</section>
+<section id="lm">
+<h2><span class="num">2</span>A language model: a machine that predicts the next word</h2>
+<p>A language model does one thing only: it reads the beginning of a text and predicts <strong>how it continues</strong>. ChatGPT and the models in RustGPT work on exactly this principle.</p>
+<p>An example. Anyone who reads &quot;Almaty is the largest … of Kazakhstan&quot; knows at once that the next word is &quot;city&quot;. A model thinks the same way, but it states its confidence as numbers:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Next word</th><th>The model&#x27;s estimate</th></tr></thead>
+<tbody>
+<tr><td>city</td><td>82%</td></tr>
+<tr><td>metropolis</td><td>9%</td></tr>
+<tr><td>centre</td><td>4%</td></tr>
+<tr><td>every other word</td><td>5%</td></tr>
+</tbody>
+</table></div>
+<p>(These numbers are made up for the explanation.)</p>
+<p>The model picks one word, adds it to the end of the text and predicts the next one. Word by word, a whole answer appears. A long story, a poem, program code: all of it is this one step repeated thousands of times.</p>
+<p>A phone keyboard suggests the next word too, but it looks only at the last word or two. A language model takes the whole text into account: it &quot;remembers&quot; who the sentence was about and what the question asked. That is the difference.</p>
+</section>
+<section id="tokenizer">
+<h2><span class="num">3</span>The tokenizer: turning text into numbers</h2>
+<p>A computer does not understand letters; it only computes with numbers. So text is first split into <strong>tokens</strong>, pieces of words, and each token gets its own number. This is the <strong>tokenizer</strong>&#x27;s job.</p>
+<p>The tokenizer&#x27;s &quot;vocabulary&quot; is limited: 4096 pieces in our small models. A frequent word becomes a single token, a rare word is split into several pieces. The examples below are the output of RustGPT&#x27;s real tokenizer on Kazakh text:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Text</th><th>Tokens</th><th>Count</th></tr></thead>
+<tbody>
+<tr><td>Алматы — Қазақстанның ең үлкен қаласы. (&quot;Almaty is the largest city of Kazakhstan.&quot;)</td><td>Алматы · — · Қазақстанның · ең · үлкен · қаласы · .</td><td>7</td></tr>
+<tr><td>Жасанды интеллект мысалдардан үйренеді. (&quot;Artificial intelligence learns from examples.&quot;)</td><td>Жас · анды · ин · тел · л · ек · т · мыс · ал · дар · дан · үйрен · еді · .</td><td>14</td></tr>
+</tbody>
+</table></div>
+<p>The words of the first sentence are frequent in Wikipedia, so each is one token. In the second sentence &quot;интеллект&quot; (intelligence) is rare and was split into five pieces. And &quot;мыс·ал·дар·дан&quot; (from examples) shows how Kazakh builds words: the stem and each suffix are separate tokens.</p>
+<p>On average one token holds about 3 letters. The tokenizer itself also learns from text: it searches millions of letters for the pieces that repeat most often and fills its vocabulary with them. We tried two methods: <strong>BPE</strong> (merge pairs that often stand side by side) and <strong>Unigram</strong> (keep the most probable pieces). Unigram was slightly better on Kazakh text.</p>
+</section>
+<section id="network">
+<h2><span class="num">4</span>A neural network: millions of dials</h2>
+<p>A model&#x27;s &quot;knowledge&quot; is a set of numbers called <strong>weights</strong> (parameters). Our Nano model has 6.9 million of them; large models such as ChatGPT have hundreds of billions.</p>
+<p>Think of the weights as the dials on a mixing desk. Each dial makes something a little stronger or a little weaker. One dial means nothing on its own, but when millions of dials are turned the right way together, the system knows that &quot;city&quot; follows &quot;the largest … of Kazakhstan&quot;.</p>
+<p>What happens inside the model:</p>
+<ol>
+<li>Each token becomes a list of numbers (for example, 256 of them). The list describes the word&#x27;s &quot;meaning&quot; in numbers: words with similar meanings get similar lists.</li>
+<li>These numbers are multiplied by the weights and added up. This operation is called <strong>matrix multiplication</strong>, and it is most of the model&#x27;s computation.</li>
+<li>The result passes through several layers: each layer processes the previous layer&#x27;s output.</li>
+<li>At the end the model gives an estimate for every token in its vocabulary (each of the 4096): this is the table of percentages in the &quot;language model&quot; section.</li>
+</ol>
+<p>There is no &quot;mind&quot; in it besides multiplying and adding. The larger the model (more parameters, more layers), the more complex the patterns it can capture, and the more computation it needs.</p>
+</section>
+<section id="training">
+<h2><span class="num">5</span>Training: learning by making mistakes</h2>
+<p>At the start of training the weights are random numbers and the model knows nothing. Training corrects them step by step in this loop:</p>
+<ol>
+<li><strong>Take a piece of text.</strong> For example, 256 tokens from Wikipedia. The answer is known: at every position the next token is right there in the text.</li>
+<li><strong>Predict.</strong> The model predicts the next token at every position.</li>
+<li><strong>Measure the error (loss).</strong> If the model gives the correct token a low percentage, the loss is large; a high percentage, it is small.</li>
+<li><strong>Turn the dials (gradient).</strong> For every weight we compute the answer to &quot;if we change it a little, which way does the error move?&quot;. The optimiser (AdamW here) moves each weight a little in the direction that lowers the error.</li>
+<li><strong>Repeat.</strong> Thousands of times.</li>
+</ol>
+<p>Someone walking down a mountain in fog cannot see the valley; they only feel the slope under their feet and take a step downhill. The gradient is exactly that slope, only in millions of dimensions.</p>
+<figure class="figure">
+<svg class="chart" viewBox="0 0 760 360" role="img" aria-label="During training the error fell from 8.4 to 5.1">
+<text x="24.0" y="30.0" font-size="15" text-anchor="start" class="ink" font-weight="600">During training the error fell from 8.4 to 5.1</text>
+<text x="24.0" y="50.0" font-size="11.5" text-anchor="start" class="quiet">Nano model, Wikipedia + web mix, 70 minutes on the phone. Lower is better.</text>
+<line x1="72" x2="700" y1="300.0" y2="300.0" class="gridl"/>
+<text x="62.0" y="304.0" font-size="11.5" text-anchor="end" class="quiet">4</text>
+<line x1="72" x2="700" y1="256.8" y2="256.8" class="gridl"/>
+<text x="62.0" y="260.8" font-size="11.5" text-anchor="end" class="quiet">5</text>
+<line x1="72" x2="700" y1="213.6" y2="213.6" class="gridl"/>
+<text x="62.0" y="217.6" font-size="11.5" text-anchor="end" class="quiet">6</text>
+<line x1="72" x2="700" y1="170.4" y2="170.4" class="gridl"/>
+<text x="62.0" y="174.4" font-size="11.5" text-anchor="end" class="quiet">7</text>
+<line x1="72" x2="700" y1="127.2" y2="127.2" class="gridl"/>
+<text x="62.0" y="131.2" font-size="11.5" text-anchor="end" class="quiet">8</text>
+<line x1="72" x2="700" y1="84.0" y2="84.0" class="gridl"/>
+<text x="62.0" y="88.0" font-size="11.5" text-anchor="end" class="quiet">9</text>
+<text x="62.0" y="70.0" font-size="11.5" text-anchor="end" class="quiet">loss</text>
+<text x="72.0" y="320.0" font-size="11.5" text-anchor="middle" class="quiet">0</text>
+<text x="229.0" y="320.0" font-size="11.5" text-anchor="middle" class="quiet">200</text>
+<text x="386.0" y="320.0" font-size="11.5" text-anchor="middle" class="quiet">400</text>
+<text x="543.0" y="320.0" font-size="11.5" text-anchor="middle" class="quiet">600</text>
+<text x="700.0" y="320.0" font-size="11.5" text-anchor="middle" class="quiet">800</text>
+<text x="386.0" y="342.0" font-size="11.5" text-anchor="middle" class="quiet">training step</text>
+<line x1="72" x2="700" y1="113.5" y2="113.5" class="refl" stroke-dasharray="4 4"/>
+<text x="700.0" y="105.5" font-size="11.5" text-anchor="end" class="quiet">random-guess level (one of 4096 tokens)</text>
+<path d="M72.0 111.2L111.2 172.7L150.5 192.8L189.8 198.1L229.0 202.4L268.2 232.6L307.5 222.0L346.8 225.1L386.0 236.2L425.2 243.7L464.5 244.9L503.8 239.3L543.0 258.5L582.2 245.6L621.5 252.8L660.8 254.9L699.2 244.5" class="accl" fill="none" stroke-width="2"/>
+<circle cx="72.0" cy="111.2" r="2.5" class="accf"><title>0: 8.3715</title></circle>
+<circle cx="111.2" cy="172.7" r="2.5" class="accf"><title>50: 6.946</title></circle>
+<circle cx="150.5" cy="192.8" r="2.5" class="accf"><title>100: 6.4817</title></circle>
+<circle cx="189.8" cy="198.1" r="2.5" class="accf"><title>150: 6.3577</title></circle>
+<circle cx="229.0" cy="202.4" r="2.5" class="accf"><title>200: 6.2587</title></circle>
+<circle cx="268.2" cy="232.6" r="2.5" class="accf"><title>250: 5.5606</title></circle>
+<circle cx="307.5" cy="222.0" r="2.5" class="accf"><title>300: 5.8047</title></circle>
+<circle cx="346.8" cy="225.1" r="2.5" class="accf"><title>350: 5.7347</title></circle>
+<circle cx="386.0" cy="236.2" r="2.5" class="accf"><title>400: 5.478</title></circle>
+<circle cx="425.2" cy="243.7" r="2.5" class="accf"><title>450: 5.3021</title></circle>
+<circle cx="464.5" cy="244.9" r="2.5" class="accf"><title>500: 5.2753</title></circle>
+<circle cx="503.8" cy="239.3" r="2.5" class="accf"><title>550: 5.4059</title></circle>
+<circle cx="543.0" cy="258.5" r="2.5" class="accf"><title>600: 4.9599</title></circle>
+<circle cx="582.2" cy="245.6" r="2.5" class="accf"><title>650: 5.2595</title></circle>
+<circle cx="621.5" cy="252.8" r="2.5" class="accf"><title>700: 5.0935</title></circle>
+<circle cx="660.8" cy="254.9" r="2.5" class="accf"><title>750: 5.0436</title></circle>
+<circle cx="699.2" cy="244.5" r="2.5" class="accf"><title>799: 5.2853</title></circle>
+<text x="82.0" y="127.2" font-size="12" text-anchor="start" class="ink" font-weight="600">8.37</text>
+<text x="691.2" y="234.5" font-size="12" text-anchor="end" class="ink">training 5.29</text>
+<circle cx="699.2" cy="252.4" r="5" fill="none" class="inks" stroke-width="1.5"/>
+<text x="691.2" y="272.4" font-size="12" text-anchor="end" class="ink" font-weight="600">val 5.10</text>
+</svg>
+<figcaption>Real training log: <code>data/kk/exp/nano-mix-ug4096-s1.log</code>, 800 steps, 2026-12-18.</figcaption>
+</figure>
+<p>The loss starts at the level of random guessing (8.32 = ln 4096). The line is not smooth because every step sees a different piece of the mixed text.</p>
+<p>Two important ideas:</p>
+<ul>
+<li><strong>The validation (val) set.</strong> Part of the text is never shown to the model. If the model predicts that text well too, it has not memorised; it has really learned the language. Like not showing the exam questions in advance.</li>
+<li><strong>An epoch.</strong> Reading the whole text once from start to finish. The 70-minute test on the phone saw only a quarter of the text.</li>
+</ul>
+</section>
+<section id="transformer">
+<h2><span class="num">6</span>The transformer: words &quot;pay attention&quot; to each other</h2>
+<p>All of today&#x27;s language models are built on a design called the <strong>transformer</strong> (invented in 2017). It is the T in GPT: Generative Pre-trained Transformer.</p>
+<p>The transformer&#x27;s key idea is <strong>attention</strong>. Take the sentence &quot;Aigul finished the book, then gave it to a friend.&quot; To understand what &quot;it&quot; is, you have to look back: it is &quot;the book&quot;. Attention lets each word compute which of the earlier words matter to it. For &quot;it&quot;, the weight of &quot;the book&quot; comes out high and the weight of &quot;Aigul&quot; low.</p>
+<p>The model is made of layers. Each layer (block) has two steps:</p>
+<ol>
+<li><strong>Attention.</strong> Each token gathers the information it needs from the tokens before it. The model may look only at <em>earlier</em> tokens: if it could see the future, &quot;predict the next word&quot; would be cheating.</li>
+<li><strong>Thinking (MLP).</strong> The gathered information is processed inside each token. This part is mainly where the model &quot;stores&quot; facts.</li>
+</ol>
+<p>Our Nano model has 6 such layers; large models have 30–100.</p>
+<p>Two more important parts:</p>
+<ul>
+<li><strong>RoPE (position signal).</strong> Attention on its own does not know the order of words: &quot;the dog chased the cat&quot; and &quot;the cat chased the dog&quot; look the same to it. RoPE gives each token an &quot;angle&quot; that depends on its position, so the model can sense how far apart words are.</li>
+<li><strong>The KV cache.</strong> When generating text, the model keeps what it computed for each earlier token so that it does not recompute the whole text for every new word. A new token computes only itself. This makes generating long texts much faster.</li>
+</ul>
+</section>
+<section id="generation">
+<h2><span class="num">7</span>Generating text and chat</h2>
+<p>At every step the model gives an estimate for every token, and we <strong>choose</strong> one of them. The way we choose changes the character of the answer:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Method</th><th>How it chooses</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Greedy</td><td>Always the highest estimate</td><td>Stable, but often repeats the same words</td></tr>
+<tr><td>Temperature</td><td>&quot;Softens&quot; the estimates and picks at random</td><td>Low (0.3): careful; high (1.2): bold, with more mistakes</td></tr>
+<tr><td>Top-k</td><td>Only among the best k options</td><td>Completely out-of-place words never appear</td></tr>
+<tr><td>Top-p</td><td>Among the best options that together reach probability p</td><td>A flexible version of top-k</td></tr>
+</tbody>
+</table></div>
+<p>For example, for the Qwen3.5-4B-Kazakh model we recommend <code>--temperature 0.7 --top-p 0.8</code>.</p>
+<h3>How a chat model is made</h3>
+<p>A model trained only on text (a <strong>base model</strong>) cannot answer questions: it only continues text. Ask it &quot;What is inflation?&quot; and it may simply write a few more questions.</p>
+<p>Making a chat model takes a second stage: <strong>SFT</strong> (supervised fine-tuning). The model is shown thousands of question-and-answer dialogues. Questions are marked with a special <code>&lt;|user|&gt;</code> token and answers with <code>&lt;|assistant|&gt;</code>, and the error is counted only on the <em>answer part</em>. So the model learns to answer instead of repeating the question.</p>
+<p>In RustGPT we ran SFT on the phone with 61,691 Kazakh dialogues. The model learned the chat format: it answers and stops at the <code>&lt;|end|&gt;</code> token. But the content is still weak: «Инфляция деген не?» (&quot;What is inflation?&quot;) → «Жүкен жоспарлау - бұл пикцияда қолданылатын архитектура…» (a fluent-sounding but meaningless sentence about &quot;an architecture used in fiction&quot;). This is normal for a 7-million-parameter model: it knows little.</p>
+</section>
+<section id="project">
+<h2><span class="num">8</span>RustGPT: writing everything from scratch</h2>
+<p>RustGPT is a project that writes everything described above, from the tokenizer to chat, from scratch in the <strong>Rust</strong> language. Its main goal is to train and run Kazakh-language models in pure Rust with few resources, even on a phone.</p>
+<p>The project&#x27;s main rules:</p>
+<ul>
+<li><strong>No outside libraries.</strong> AI developers usually use ready-made tools such as PyTorch. Here there is only Rust&#x27;s standard library (std): everything, starting with matrix multiplication, is written by hand.</li>
+<li><strong>Accuracy is checked.</strong> Every computation is compared with an independent reference (Python/numpy, Hugging Face). For example, the Qwen3 model&#x27;s results match the reference to about 0.00001.</li>
+<li><strong>Runs are repeatable.</strong> Train twice with the same settings and the weights come out identical to the last bit. The same holds when a stopped training run is resumed.</li>
+<li><strong>Step by step.</strong> The work is divided into milestones, and each milestone ends with tests.</li>
+</ul>
+<p>The project does two kinds of work:</p>
+<ol>
+<li><strong>Training our own models.</strong> Small GPT models trained from scratch on Kazakh Wikipedia and web text (7–50 million parameters).</li>
+<li><strong>Running existing models.</strong> Open models such as Qwen3, Llama 3.2 and Qwen3.5-4B-Kazakh run on a phone or laptop with our own engine, and are adapted to Kazakh (LoRA).</li>
+</ol>
+<p>The project runs in three places: an Android phone (Samsung, Termux), a Fedora laptop (Intel i3 with integrated graphics) and a rented NVIDIA GPU server.</p>
+</section>
+<section id="structure">
+<h2><span class="num">9</span>How the project is organised</h2>
+<p>The project is split into six parts (in Rust they are called <strong>crates</strong>). They are like the floors of a house: the lowest is the foundation and the upper ones rest on it.</p>
+<figure class="figure">
+<svg class="chart" viewBox="0 0 760 524" role="img" aria-label="Each layer rests on the one below; rust-math is the foundation">
+<defs><marker id="crate-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="axisf"/></marker></defs>
+<text x="24.0" y="30.0" font-size="15" text-anchor="start" class="ink" font-weight="600">Each layer rests on the one below; rust-math is the foundation</text>
+<text x="24.0" y="50.0" font-size="11.5" text-anchor="start" class="quiet">An arrow means “uses”. The top two are for graphics cards.</text>
+<path d="M194.0 148L194.0 192" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M566.0 148L566.0 192" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M436 148L324 192" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M396 230.0L364 230.0" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M194.0 268L194.0 312" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M566.0 268L566.0 312" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<path d="M380.0 388L380.0 420" class="axisl" fill="none" stroke-width="1.25" marker-end="url(#crate-arrow)"/>
+<rect x="24" y="72" width="340" height="76" rx="8" class="box" stroke-width="1.25"/>
+<text x="40.0" y="96.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-cuda</text>
+<text x="40.0" y="116.0" font-size="11.5" text-anchor="start" class="ink">Training on NVIDIA graphics cards (CUDA)</text>
+<text x="40.0" y="132.0" font-size="11.5" text-anchor="start" class="quiet">the rustgpt-gpu program</text>
+<rect x="396" y="72" width="340" height="76" rx="8" class="box" stroke-width="1.25"/>
+<text x="412.0" y="96.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-vulkan</text>
+<text x="412.0" y="116.0" font-size="11.5" text-anchor="start" class="ink">Any GPU: Intel, the phone&#x27;s Adreno</text>
+<text x="412.0" y="132.0" font-size="11.5" text-anchor="start" class="quiet">training and Qwen3 generation</text>
+<rect x="24" y="192" width="340" height="76" rx="8" class="box" stroke-width="1.25"/>
+<text x="40.0" y="216.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-gpt</text>
+<text x="40.0" y="236.0" font-size="11.5" text-anchor="start" class="ink">Our own models: tokenizer, transformer,</text>
+<text x="40.0" y="252.0" font-size="11.5" text-anchor="start" class="quiet">training, chat; the rustgpt program</text>
+<rect x="396" y="192" width="340" height="76" rx="8" class="box" stroke-width="1.25"/>
+<text x="412.0" y="216.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-llm</text>
+<text x="412.0" y="236.0" font-size="11.5" text-anchor="start" class="ink">Existing models: Qwen3, Llama, Qwen3.5</text>
+<text x="412.0" y="252.0" font-size="11.5" text-anchor="start" class="quiet">compression (Q8/Q4), LoRA; the rustllm program</text>
+<rect x="24" y="312" width="712" height="76" rx="8" class="box" stroke-width="1.25"/>
+<text x="40.0" y="336.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-grad</text>
+<text x="40.0" y="356.0" font-size="11.5" text-anchor="start" class="ink">Automatic gradients: which way to turn each weight so the error goes down</text>
+<text x="40.0" y="372.0" font-size="11.5" text-anchor="start" class="quiet">layers (Linear, Embedding, RMSNorm), loss, optimisers (AdamW, Muon)</text>
+<rect x="24" y="420" width="712" height="76" rx="8" class="boxacc" stroke-width="2"/>
+<text x="40.0" y="444.0" font-size="13" text-anchor="start" class="ink" font-weight="600">rust-math</text>
+<text x="40.0" y="464.0" font-size="11.5" text-anchor="start" class="ink">Matrices and their multiplication: the basis of all computation</text>
+<text x="40.0" y="480.0" font-size="11.5" text-anchor="start" class="quiet">fast kernels for phone (NEON) and PC (AVX2) processors, several threads</text>
+</svg>
+<figcaption>RustGPT's crates: 6 parts, 4 layers.</figcaption>
+</figure>
+<p>The benefit of this order: when rust-math gets faster, everything that rests on it gets faster too. The graphics-card versions (rust-cuda, rust-vulkan) re-implement rust-gpt&#x27;s model and are checked against it. That is why the three programs (rustgpt, rustgpt-gpu, rustgpt-vk) read the same model files and can continue each other&#x27;s training runs.</p>
+</section>
+<section id="history">
+<h2><span class="num">10</span>The project&#x27;s history</h2>
+<p>The project began in early December 2026 with a matrix library. Two weeks later it trains and runs models on a phone, a laptop and a GPU server. The most recent entry is at the top.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Date</th><th>What was done</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>2026-12-18</td><td>Base models compared on Wikipedia, web text and a mix of both</td><td>The mix is best on the average of the two tests</td></tr>
+<tr><td>2026-12-17</td><td>Faster training on the phone; chat (SFT)</td><td>≈ 300 → ≈ 480 tokens/s on the phone; the Nano model learned the chat format</td></tr>
+<tr><td>2026-12-16</td><td>An existing model on the laptop&#x27;s integrated graphics (Vulkan)</td><td>Qwen3-1.7B: 15.6 tokens/s (10.3 on the processor)</td></tr>
+<tr><td>2026-12-15</td><td>Training on the laptop&#x27;s integrated graphics; an arithmetic test</td><td>5–7 times faster than the processor; a model learned a+b with 99.4% accuracy</td></tr>
+<tr><td>2026-12-10</td><td>The Muon optimiser, FP8, mixture of experts (MoE)</td><td>MoE trained better than a dense model in the same number of steps</td></tr>
+<tr><td>2026-12-09</td><td>Training on an NVIDIA GPU (CUDA)</td><td>A 46-million-parameter Kazakh model trained in 58 minutes; speed close to PyTorch</td></tr>
+<tr><td>2026-12-06</td><td>Running the Qwen3.5-4B-Kazakh model</td><td>130 of 141 Kazakh questions answered correctly</td></tr>
+<tr><td>2026-12-04</td><td>Running an existing model on the phone; compression (Q8/Q4)</td><td>Qwen3-1.7B at ≈ 4–5.5 tokens/s on the phone</td></tr>
+<tr><td>2026-12-03</td><td>Direction chosen: run existing open models in pure Rust (rust-llm)</td><td>Qwen3-0.6B matches the reference to ≈ 0.00001</td></tr>
+<tr><td>early December</td><td>Matrices (rust-math), gradients (rust-grad), GPT (rust-gpt)</td><td>All 20 SPEC stages done: a model learns and writes text</td></tr>
+</tbody>
+</table></div>
+</section>
+<section id="experiment">
+<h2><span class="num">11</span>The latest experiment: which text should a model learn from?</h2>
+<p>The model trained on a mix of Wikipedia and web text generalised best. Three identical Nano models (6.9 million parameters) were each trained on the phone for about 70 minutes. The only difference was the training text:</p>
+<ul>
+<li><strong>Wiki model</strong>: 20 million letters of Kazakh Wikipedia;</li>
+<li><strong>Web model</strong>: Kazakh text collected from the internet (FineWeb-2), 20 million letters;</li>
+<li><strong>Mix model</strong>: both in equal shares, 19 million letters in total.</li>
+</ul>
+<p>Then each model predicted two texts it had never seen. The measure is <strong>nats/char</strong>: the average error per letter. It does not depend on the tokenizer, so different models can be compared directly.</p>
+<figure class="figure">
+<svg class="chart" viewBox="0 0 760 340" role="img" aria-label="The mix model does well on both texts; pure models only on their own">
+<text x="24.0" y="30.0" font-size="15" text-anchor="start" class="ink" font-weight="600">The mix model does well on both texts; pure models only on their own</text>
+<text x="24.0" y="50.0" font-size="11.5" text-anchor="start" class="quiet">Error predicting unseen text, nats/char. Further left is better.</text>
+<circle cx="32" cy="84" r="6" class="mut1"/>
+<text x="44.0" y="88.0" font-size="12" text-anchor="start" class="ink">Wiki model (average 1.563)</text>
+<circle cx="262" cy="84" r="6" class="mut2"/>
+<text x="274.0" y="88.0" font-size="12" text-anchor="start" class="ink">Web model (average 1.664)</text>
+<circle cx="492" cy="84" r="6" class="accf"/>
+<text x="504.0" y="88.0" font-size="12" text-anchor="start" class="ink" font-weight="600">Mix model (average 1.556)</text>
+<line x1="271.4" x2="271.4" y1="120" y2="280" class="gridl"/>
+<text x="271.4" y="300.0" font-size="11.5" text-anchor="middle" class="quiet">1.5</text>
+<line x1="414.3" x2="414.3" y1="120" y2="280" class="gridl"/>
+<text x="414.3" y="300.0" font-size="11.5" text-anchor="middle" class="quiet">1.6</text>
+<line x1="557.1" x2="557.1" y1="120" y2="280" class="gridl"/>
+<text x="557.1" y="300.0" font-size="11.5" text-anchor="middle" class="quiet">1.7</text>
+<line x1="700.0" x2="700.0" y1="120" y2="280" class="gridl"/>
+<text x="700.0" y="300.0" font-size="11.5" text-anchor="middle" class="quiet">1.8</text>
+<text x="700.0" y="322.0" font-size="11.5" text-anchor="end" class="quiet">nats/char (lower is better)</text>
+<line x1="200" x2="700" y1="160" y2="160" class="gridl"/>
+<text x="24.0" y="164.0" font-size="13" text-anchor="start" class="ink">Wikipedia text</text>
+<line x1="200" x2="700" y1="244" y2="244" class="gridl"/>
+<text x="24.0" y="248.0" font-size="13" text-anchor="start" class="ink">Web text</text>
+<circle cx="261.4" cy="160" r="7" class="mut1"><title>Wiki model, Wikipedia text: 1.493</title></circle>
+<text x="261.4" y="146.0" font-size="11.5" text-anchor="middle" class="quiet">1.493</text>
+<circle cx="462.9" cy="244" r="7" class="mut1"><title>Wiki model, Web text: 1.634</title></circle>
+<text x="462.9" y="230.0" font-size="11.5" text-anchor="middle" class="quiet">1.634</text>
+<circle cx="624.3" cy="160" r="7" class="mut2"><title>Web model, Wikipedia text: 1.747</title></circle>
+<text x="624.3" y="184.0" font-size="11.5" text-anchor="middle" class="quiet">1.747</text>
+<circle cx="387.1" cy="244" r="7" class="mut2"><title>Web model, Web text: 1.581</title></circle>
+<text x="387.1" y="268.0" font-size="11.5" text-anchor="middle" class="quiet">1.581</text>
+<circle cx="345.7" cy="160" r="8" class="accf"><title>Mix model, Wikipedia text: 1.552</title></circle>
+<text x="345.7" y="146.0" font-size="11.5" text-anchor="middle" class="ink" font-weight="600">1.552</text>
+<circle cx="358.6" cy="244" r="8" class="accf"><title>Mix model, Web text: 1.561</title></circle>
+<text x="358.6" y="230.0" font-size="11.5" text-anchor="middle" class="ink" font-weight="600">1.561</text>
+</svg>
+<figcaption><code>data/kk/exp/results.tsv</code> and <code>rustgpt eval</code>: Nano 6.9M, 800 steps, seed 1, 2026-12-17/18.</figcaption>
+</figure>
+<p>Each pure model wins on its own kind of text but falls behind on the other. The web model is especially weak on Wikipedia: web text is noisier (advertising, machine translation). The mix model was even better on web text than the pure web model: Wikipedia&#x27;s clean language helps there too.</p>
+<p>Each model was trained only once, but the differences are larger than the random variation measured earlier (0.01–0.02).</p>
+<p><strong>Next step:</strong> train the full mix (40 million letters) for longer on the Fedora laptop (5600 steps). The data is ready. After that, chat SFT can be done on top of that base model.</p>
+</section>
+<section id="glossary">
+<h2><span class="num">12</span>Glossary</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Term</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>AdamW, Muon</td><td>Optimisers: the rules that decide how to move the weights given the gradient</td></tr>
+<tr><td>Base model</td><td>A model that has learned to continue text but not yet to answer questions</td></tr>
+<tr><td>GPU (graphics card)</td><td>A chip that does thousands of simple computations at once; it multiplies matrices much faster than a processor</td></tr>
+<tr><td>Gradient</td><td>Numbers that show which way to change each weight to lower the error</td></tr>
+<tr><td>KV cache</td><td>Keeping the computations for earlier tokens during generation instead of recomputing them</td></tr>
+<tr><td>LoRA</td><td>Adapting a large model by adding a small number of extra weights instead of retraining all of it</td></tr>
+<tr><td>Loss (error)</td><td>A number for how far the model&#x27;s prediction is from the right answer; lower is better</td></tr>
+<tr><td>MoE</td><td>Mixture of experts: each token is processed by only two of the model&#x27;s several parts</td></tr>
+<tr><td>nats/char</td><td>Average error per letter; suitable for comparing models with different tokenizers</td></tr>
+<tr><td>Parameter (weight)</td><td>One of the numbers adjusted during training; together they are the model&#x27;s &quot;knowledge&quot;</td></tr>
+<tr><td>Q8, Q4 (compression)</td><td>Storing weights in 8 or 4 bits: the file shrinks and accuracy drops slightly</td></tr>
+<tr><td>SFT</td><td>Further training of a base model on question-and-answer dialogues to turn it into a chat model</td></tr>
+<tr><td>Seed</td><td>The starting point of the random numbers; the same seed gives the same result</td></tr>
+<tr><td>Token</td><td>A piece of text the model reads: a word, part of a word or a punctuation mark</td></tr>
+<tr><td>Transformer</td><td>The design of today&#x27;s language models: attention plus processing layers</td></tr>
+<tr><td>Val (validation set)</td><td>Text the model never sees in training, kept only for evaluation</td></tr>
+<tr><td>Epoch</td><td>One full pass over the whole training text</td></tr>
+</tbody>
+</table></div>
+</section>
+
+<footer>RustGPT · this page lives in the repository under <code>docs/ai/</code>. The Kazakh original: <a href="index.html">index.html</a>.</footer>
+</div>
+</main>
+</div>
+<button class="icon-btn backtop" id="backTop" aria-label="↑ Top">↑ Top</button>
+
+<script>
+(function () {
+  "use strict";
+  var root = document.documentElement;
+  try { var saved = localStorage.getItem("rgpt-theme"); if (saved) root.setAttribute("data-theme", saved); } catch (e) {}
+  document.getElementById("themeBtn").addEventListener("click", function () {
+    var dark = root.getAttribute("data-theme") ? root.getAttribute("data-theme") === "dark"
+      : window.matchMedia("(prefers-color-scheme: dark)").matches;
+    var next = dark ? "light" : "dark";
+    root.setAttribute("data-theme", next);
+    try { localStorage.setItem("rgpt-theme", next); } catch (e) {}
+  });
+  var menuBtn = document.getElementById("menuBtn");
+  function setNav(open) { document.body.classList.toggle("nav-open", open); menuBtn.setAttribute("aria-expanded", open); }
+  menuBtn.addEventListener("click", function () { setNav(!document.body.classList.contains("nav-open")); });
+  document.getElementById("scrim").addEventListener("click", function () { setNav(false); });
+  document.querySelectorAll("nav.toc a").forEach(function (a) { a.addEventListener("click", function () { setNav(false); }); });
+  var links = Array.prototype.slice.call(document.querySelectorAll("nav.toc a"));
+  var sections = links.map(function (a) { return document.querySelector(a.getAttribute("href")); });
+  var progress = document.getElementById("progress"), backTop = document.getElementById("backTop");
+  function onScroll() {
+    var y = window.scrollY, h = document.documentElement.scrollHeight - window.innerHeight;
+    progress.style.width = (h > 0 ? (y / h) * 100 : 0) + "%";
+    backTop.classList.toggle("show", y > 800);
+    var current = 0;
+    sections.forEach(function (s, i) { if (s && s.getBoundingClientRect().top < 120) current = i; });
+    links.forEach(function (a, i) { a.classList.toggle("active", i === current); });
+  }
+  window.addEventListener("scroll", onScroll, { passive: true });
+  backTop.addEventListener("click", function () { window.scrollTo({ top: 0 }); });
+  onScroll();
+})();
+</script>
+</body>
+</html>

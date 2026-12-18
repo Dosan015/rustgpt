@@ -91,6 +91,9 @@ RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan
 python3 -m http.server 8000 -d docs/guide   # сосын браузерде http://localhost:8000
 ```
 
+ЖИ және осы жоба туралы ЖИ білмейтін оқырманға арналған түсіндірме: `docs/ai/index.html` (қазақша) және
+`docs/ai/en.html` (ағылшынша аудармасы). Мәтіні `docs/ai/src/kk.md` пен `en.md`-де; өзгерткен соң `python3 docs/ai/src/build.py`.
+
 ## Іске қосу
 
 ```sh

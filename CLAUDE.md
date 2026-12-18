@@ -8,6 +8,12 @@ the roadmap and the design rules. This file covers how to work here.
 - The user writes in **Kazakh**. Reply in Kazakh. Code identifiers and RustDoc are in English.
 - **The user commits by themselves.** Do not run `git commit`/`git push`. At the end of a
   milestone, give a short commit message (2–3 lines) for them to copy.
+- **Keep the plain-language explainer current** (user, 2026-12-18: «әр жұмыс жасалған кезде код жаңарған кезде осы
+  құжатты жаңартып отыруды ұмытпа»). After every piece of work that changes code or gives a new result, update
+  `docs/ai/src/kk.md` (original) and `docs/ai/src/en.md` (its translation) together, run `python3 docs/ai/src/build.py`
+  (rebuilds `docs/ai/index.html`, `en.html`; chart data lives in `build.py`), and apply the same change to the Claude Docs
+  copy (https://claude.ai/artifact/NbtLMp1XiQFJv3h2awuYhQ). At least: a row at the top of the «Жобаның жолы» table, and
+  any section the change makes wrong. Same audience: no jargon without explanation, numbers only from real runs.
 
 ## Project in one paragraph
 
