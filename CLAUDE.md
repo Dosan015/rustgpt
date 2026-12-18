@@ -366,7 +366,7 @@ v0.1.0 deliberately had no arithmetic.
   `TokenDataset::with_mask` + `dataset::IGNORE` (`Gpt::loss` skips them; unmasked data keeps its bits and fingerprint), `AnyTokenizer::Chat`
   (`CHAT_TOKENS` after the base vocabulary; text never encodes to them; `vocab.json` `{"type":"chat","base":…}`), `Gpt::with_vocab_size`
   (new rows/columns = mean), `chat` module, `rustgpt sft --model|--resume`, `rustgpt chat`. Data: `scripts/chat_kk.py` (61 691 conversations,
-  `data/kk/chat/`). Phone: Nano wiki base + 800 SFT steps (81 min), reply val 3.95 → 3.41; follows the chat format, content weak.
+  `data/kk/chat/`). Phone: Nano wiki base + 800 SFT steps (81 min), reply val 3.95 → 3.41; follows the chat format, content weak. A further 600 steps from it (`nano-chat-s2`, lr 3e-4 → 5e-5, 63 min): val 3.26, but `val` is 8 random batches (noise ≈ ±0.1) and replies show no clear gain; a fixed chat val set is still missing.
   `scripts/fineweb_kk.py`: FineWeb-2 kaz_Cyrl streamed and filtered, `data/kk/web/train.txt` 500M chars (needs pyarrow).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
