@@ -210,9 +210,14 @@ pub(crate) fn count_pieces(text: &str, pre: Pretokenizer) -> HashMap<&str, usize
 
 /// Encodes `text` piece by piece, calling `encode_piece` once per distinct piece.
 pub(crate) fn encode_pieces(text: &str, pre: Pretokenizer, encode_piece: impl Fn(&str) -> Result<Vec<usize>>) -> Result<Vec<usize>> {
+    encode_split(pre.split(text), encode_piece)
+}
+
+/// [`encode_pieces`] of text that is already cut.
+pub(crate) fn encode_split(pieces: Vec<&str>, encode_piece: impl Fn(&str) -> Result<Vec<usize>>) -> Result<Vec<usize>> {
     let mut ids = Vec::new();
     let mut seen: HashMap<&str, Range<usize>> = HashMap::new();
-    for piece in pre.split(text) {
+    for piece in pieces {
         if let Some(range) = seen.get(piece) {
             ids.extend_from_within(range.clone());
         } else {

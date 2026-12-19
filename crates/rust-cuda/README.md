@@ -18,6 +18,10 @@ RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен**
 - Жаңа машинада бәрін бір командамен тексеруге болады: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
 - Генерация үшін керек `rustgpt` бинарына CUDA мүлдем қажет емес.
 
+## v0.20.0 — `train --special on`, `--phrases N`
+
+Корпус пен токенизаторды `rust_gpt::cli::training_corpus` дайындайды (rust-gpt v0.19.0). GPU коды өзгерген жоқ; CUDA бар машинада әлі іске қосылмады.
+
 ## v0.19.0 — ортақ эксперт (SPEC §5e, A3.5)
 
 - `rustgpt-gpu train --shared-expert N`: `GpuModel` ортақ эксперттің көбейтінділерін бар `gemm`/`gemm_bf16` және SwiGLU epilogue-ларымен жасайды (жаңа ядро жоқ). bf16 жолы үшін N 8-ге еселі болуы керек. f32 және bf16 жолдары CPU моделімен, тренер CPU тренерімен (AdamW, Muon) салыстырылды.

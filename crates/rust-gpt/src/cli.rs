@@ -11,8 +11,8 @@ use rust_grad::nn::Module;
 use rust_math::Rng;
 
 use crate::checkpoint::DataFingerprint;
-use crate::dataset::{load_corpus, load_documents, TokenDataset};
-use crate::inference::{generate_naive, generate_with, generate_with_decoder, Decoder};
+use crate::dataset::{load_corpus, load_documents, load_special_corpus, TokenDataset};
+use crate::inference::{generate_naive, generate_with, generate_until, Decoder};
 use crate::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
 use crate::sampling::Sampler;
 use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, Case, CharTokenizer, Pretokenizer, Tokenizer, UnigramTokenizer, Utf8Stream};
@@ -45,6 +45,11 @@ TOKENIZER: --tokenizer char|bpe|byte-bpe|unigram (default char)  --vocab-size N 
            digits and other symbols are separate pieces, each with one leading space at most)
            --case keep|marker (byte-bpe, unigram with --pretokenizer words; marker: capitalised
            and all-capital words become a marker token + the lower-case word)
+           --phrases N (unigram with --pretokenizer words, default 0): N places of the
+           vocabulary are for frequent phrases of 2-4 words
+           --special on|off (train, default off): FILE.jsonl holds {'source': 'wiki'|'web', 'text': TEXT}
+           and {'source': 'chat', 'messages': [...]} lines; <|doc|>, the source and the chat roles become
+           tokens of the model from the start (scripts/build_corpus.py)
 MODEL:     --block N (64) --layers N (2) --heads N (4) --embd N (64) --dropout F (0.1) --norm pre|post
            --arch gpt2|llama (gpt2; llama: RoPE, RMSNorm, SwiGLU, no biases, pre-norm only)
            --experts N (llama: a mixture of N experts in every block) --expert-top-k K (2)
@@ -91,6 +96,8 @@ pub enum TokenizerKind {
     ByteBpe(usize, Pretokenizer, Case),
     /// [`UnigramTokenizer`] with the given vocabulary size (> 256), pre-tokenizer and case mode.
     Unigram(usize, Pretokenizer, Case),
+    /// [`UnigramTokenizer::train_phrases`]: vocabulary size and the most phrase tokens.
+    UnigramPhrases(usize, usize),
 }
 
 /// Arguments of `rustgpt train`.
@@ -110,6 +117,8 @@ pub struct TrainArgs {
     pub train: TrainConfig,
     /// Print a log line every this many steps.
     pub log_interval: usize,
+    /// The corpus is structured and its special tokens join the vocabulary (`--special on`).
+    pub special: bool,
     /// Tokenizer and token cache directory (`--cache`; `None` with `--cache off`).
     pub cache: Option<PathBuf>,
 }
@@ -285,7 +294,7 @@ pub enum Command {
 }
 
 const MODEL_FLAGS: &[&str] = &["block", "layers", "heads", "embd", "dropout", "norm", "arch", "seed", "experts", "expert-top-k", "expert-hidden", "aux-loss", "expert-bias-rate", "shared-expert"];
-const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size", "pretokenizer", "case"];
+const DATA_FLAGS: &[&str] = &["data", "key", "tokenizer", "vocab-size", "pretokenizer", "case", "phrases"];
 const TRAIN_FLAGS: &[&str] = &[
     "steps", "batch", "lr", "min-lr", "warmup", "weight-decay", "clip", "eval-interval", "log", "out", "save-interval", "grad-accum", "optimizer",
     "muon-momentum",
@@ -465,10 +474,15 @@ impl Flags {
         if matches!(kind, None | Some("char") | Some("bpe")) && self.values.contains_key("case") {
             return Err(Error::Config(format!("{}: --case needs --tokenizer byte-bpe or unigram", self.command)));
         }
+        let phrases = self.get("phrases", 0)?;
+        if phrases > 0 && (kind != Some("unigram") || pre()? != Pretokenizer::Words || case()? != Case::Keep) {
+            return Err(Error::Config(format!("{}: --phrases needs --tokenizer unigram --pretokenizer words without case markers", self.command)));
+        }
         match kind {
             None | Some("char") => Ok(TokenizerKind::Char),
             Some("bpe") => Ok(TokenizerKind::Bpe(self.get("vocab-size", 256)?, pre()?)),
             Some("byte-bpe") => Ok(TokenizerKind::ByteBpe(self.get("vocab-size", 512)?, pre()?, case()?)),
+            Some("unigram") if phrases > 0 => Ok(TokenizerKind::UnigramPhrases(self.get("vocab-size", 512)?, phrases)),
             Some("unigram") => Ok(TokenizerKind::Unigram(self.get("vocab-size", 512)?, pre()?, case()?)),
             Some(other) => Err(Error::Config(format!("{}: --tokenizer must be char, bpe, byte-bpe or unigram, got {other:?}", self.command))),
         }
@@ -512,7 +526,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
     match command.as_str() {
         "help" | "--help" | "-h" => Ok(Command::Help),
         "train" => {
-            let f = Flags::parse("train", rest, &[MODEL_FLAGS, DATA_FLAGS, TRAIN_FLAGS, &["resume", "cache"]])?;
+            let f = Flags::parse("train", rest, &[MODEL_FLAGS, DATA_FLAGS, TRAIN_FLAGS, &["resume", "cache", "special"]])?;
             if let Some(dir) = f.values.get("resume") {
                 let allowed = ["resume", "data", "key", "save-interval", "log", "cache"];
                 if let Some(k) = f.values.keys().filter(|k| !allowed.contains(&k.as_str())).min() {
@@ -536,6 +550,11 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 key: f.get("key", "text".to_string())?,
                 out: f.get("out", "model".to_string())?.into(),
                 tokenizer: f.tokenizer()?,
+                special: match f.values.get("special").map(String::as_str) {
+                    None | Some("off") => false,
+                    Some("on") => true,
+                    Some(other) => return Err(Error::Config(format!("train: --special must be on or off, not {other:?}"))),
+                },
                 model: f.model()?,
                 train,
                 log_interval: f.get::<usize>("log", 50)?.max(1),
@@ -642,6 +661,7 @@ pub fn build_tokenizer(text: &str, kind: TokenizerKind) -> Result<AnyTokenizer> 
         TokenizerKind::Char => AnyTokenizer::Char(CharTokenizer::from_text(text)),
         TokenizerKind::Bpe(n, pre) => AnyTokenizer::Bpe(BpeTokenizer::train_with(text, n, pre)?),
         TokenizerKind::ByteBpe(n, pre, case) => AnyTokenizer::ByteBpe(ByteBpeTokenizer::train_cased(text, n, pre, case)?),
+        TokenizerKind::UnigramPhrases(n, phrases) => AnyTokenizer::Unigram(UnigramTokenizer::train_phrases(text, n, phrases)?),
         TokenizerKind::Unigram(n, pre, case) => AnyTokenizer::Unigram(UnigramTokenizer::train(text, n, pre, case)?),
     })
 }
@@ -694,22 +714,39 @@ fn run_train(a: TrainArgs, out: &mut dyn Write) -> Result<()> {
             a.out.display()
         )));
     }
-    let text = load_corpus(&a.data, &a.key)?;
-    let prepared = token_cache::prepare(&text, a.tokenizer, a.cache.as_deref())?;
-    writeln!(out, "{}", prepared.summary())?;
-    let (tokenizer, data) = (prepared.tokenizer, TokenDataset::new(prepared.tokens));
+    let (tokenizer, data, chars) = training_corpus(&a, out)?;
     let config = GptConfig { vocab_size: tokenizer.vocab_size(), ..a.model };
     let gpt = Gpt::<f32>::new(config)?;
     writeln!(
         out,
         "corpus: {} chars → {} tokens (vocab {}), model: {} parameters",
-        text.chars().count(),
+        chars,
         data.len(),
         tokenizer.vocab_size(),
         gpt.num_parameters()
     )?;
     let job = TrainJob { gpt, tokenizer, data, config: a.train, dir: a.out, log_interval: a.log_interval };
     job.run(None, out)
+}
+
+/// Loads the corpus of a fresh run (structured with `--special on`), trains its tokenizer and
+/// encodes it, both through the cache; returns them with the number of characters. Shared by
+/// all training binaries.
+///
+/// # Errors
+/// The errors of loading the corpus, of tokenizer training and of encoding.
+pub fn training_corpus(a: &TrainArgs, out: &mut dyn Write) -> Result<(AnyTokenizer, TokenDataset, usize)> {
+    let (text, prepared) = if a.special {
+        let text = load_special_corpus(&a.data)?;
+        let prepared = token_cache::prepare_special(&text, a.tokenizer, a.cache.as_deref())?;
+        (text, prepared)
+    } else {
+        let text = load_corpus(&a.data, &a.key)?;
+        let prepared = token_cache::prepare(&text, a.tokenizer, a.cache.as_deref())?;
+        (text, prepared)
+    };
+    writeln!(out, "{}", prepared.summary())?;
+    Ok((prepared.tokenizer, TokenDataset::new(prepared.tokens), text.chars().count()))
 }
 
 fn run_resume(a: ResumeArgs, out: &mut dyn Write) -> Result<()> {
@@ -733,7 +770,7 @@ fn run_resume(a: ResumeArgs, out: &mut dyn Write) -> Result<()> {
 /// # Errors
 /// The errors of loading and encoding the corpus.
 pub fn resume_tokens(a: &ResumeArgs, tokenizer: &AnyTokenizer, out: &mut dyn Write) -> Result<Vec<usize>> {
-    let text = load_corpus(&a.data, &a.key)?;
+    let text = if matches!(tokenizer, AnyTokenizer::Special(_)) { load_special_corpus(&a.data)? } else { load_corpus(&a.data, &a.key)? };
     let (tokens, source, warning) = token_cache::encode(&text, tokenizer, a.cache.as_deref())?;
     if source == token_cache::Source::Cached {
         writeln!(out, "tokens from the cache")?;
@@ -1004,7 +1041,11 @@ pub fn run_eval(a: &EvalArgs, tokenizer: &AnyTokenizer, scorer: &mut dyn crate::
 
 fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {
     let (gpt, tokenizer) = checkpoint::load::<f32>(&a.model)?;
-    let prompt = tokenizer.encode(&a.prompt)?;
+    let mut prompt = tokenizer.encode(&a.prompt)?;
+    let stop = tokenizer.document_start();
+    if let (Some(id), false) = (stop, prompt.is_empty()) {
+        prompt.insert(0, id);
+    }
     write!(out, "{}", a.prompt)?;
     let mut rng = Rng::new(a.seed);
     let mut write_err = None;
@@ -1014,7 +1055,7 @@ fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {
     let whole = needs_whole_decoding(&tokenizer);
     let (mut ids, mut written) = (Vec::new(), 0);
     let mut decoder = decoder(&gpt, a.bf16, a.kv_bf16);
-    generate_with_decoder(&mut decoder, &prompt, a.tokens, &a.sampler, &mut rng, |id| {
+    generate_until(&mut decoder, &prompt, a.tokens, stop, &a.sampler, &mut rng, |id| {
         let text = if whole {
             ids.push(id);
             let bytes = tokenizer.decode_bytes(&ids).unwrap_or_default();

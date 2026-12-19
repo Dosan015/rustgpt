@@ -20,12 +20,18 @@ pub(crate) fn workers(len: usize) -> usize {
 /// Cuts `text` into at most `parts` consecutive slices, each (but the first) starting at
 /// a piece boundary. The slices concatenate to `text`.
 pub(crate) fn split_at_pieces(text: &str, parts: usize) -> Vec<&str> {
+    split_where(text, parts, |prev, c| c.is_whitespace() && !prev.is_whitespace())
+}
+
+/// Cuts `text` into at most `parts` consecutive slices; a slice (but the first) starts at a
+/// character `c` after `prev` with `cut(prev, c)`.
+pub(crate) fn split_where(text: &str, parts: usize, cut: impl Fn(char, char) -> bool) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut chunks = Vec::with_capacity(parts.max(1));
     let mut start = 0;
     for k in 1..parts.max(1) {
         let mut i = (text.len() * k / parts).max(start + 1);
-        // the next boundary at or after i: whitespace whose previous character is not
+        // the next boundary at or after i
         let mut found = None;
         while i < text.len() {
             if !text.is_char_boundary(i) {
@@ -33,26 +39,33 @@ pub(crate) fn split_at_pieces(text: &str, parts: usize) -> Vec<&str> {
                 continue;
             }
             let c = text[i..].chars().next().expect("not at the end");
-            if c.is_whitespace() {
-                let prev = text[..i].chars().next_back().expect("i > 0");
-                if !prev.is_whitespace() {
-                    found = Some(i);
-                    break;
-                }
+            if cut(text[..i].chars().next_back().expect("i > 0"), c) {
+                found = Some(i);
+                break;
             }
             i += if bytes[i] < 0x80 { 1 } else { c.len_utf8() };
         }
-        let Some(cut) = found else { break };
-        chunks.push(&text[start..cut]);
-        start = cut;
+        let Some(at) = found else { break };
+        chunks.push(&text[start..at]);
+        start = at;
     }
     chunks.push(&text[start..]);
     chunks
 }
 
+/// [`split_at_pieces`] for tokens that span words: cuts only at line breaks (after
+/// non-whitespace), which no phrase crosses.
+pub(crate) fn split_at_lines(text: &str, parts: usize) -> Vec<&str> {
+    split_where(text, parts, |prev, c| c == '\n' && !prev.is_whitespace())
+}
+
 /// `f` on each chunk of `split_at_pieces(text, parts)`, on its own thread, in order.
 pub(crate) fn map_chunks<'a, R: Send>(text: &'a str, parts: usize, f: impl Fn(&'a str) -> R + Sync) -> Vec<R> {
-    let chunks = split_at_pieces(text, parts);
+    run_chunks(split_at_pieces(text, parts), f)
+}
+
+/// `f` on each chunk, on its own thread, in order.
+pub(crate) fn run_chunks<'a, R: Send>(chunks: Vec<&'a str>, f: impl Fn(&'a str) -> R + Sync) -> Vec<R> {
     if chunks.len() == 1 {
         return vec![f(chunks[0])];
     }
@@ -93,7 +106,8 @@ pub(crate) fn distinct_chars_in(text: &str, parts: usize) -> Vec<char> {
 
 /// `tokenizer.encode(text)` over `parts` threads.
 pub(crate) fn encode_in<T: Tokenizer + Sync + ?Sized>(tokenizer: &T, text: &str, parts: usize) -> Result<Vec<usize>> {
-    let pieces = map_chunks(text, parts, |chunk| tokenizer.encode(chunk));
+    let chunks = if tokenizer.joins_words() { split_at_lines(text, parts) } else { split_at_pieces(text, parts) };
+    let pieces = run_chunks(chunks, |chunk| tokenizer.encode(chunk));
     let mut ids = Vec::with_capacity(pieces.iter().map(|p| p.as_ref().map_or(0, Vec::len)).sum());
     for p in pieces {
         ids.extend(p?);

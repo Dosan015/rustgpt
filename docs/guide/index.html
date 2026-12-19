@@ -508,7 +508,7 @@ scripts/train_l8.sh stop     <span class="c"># тоқтату; келесі star
 scripts/train_l8.sh install  <span class="c"># әр кіргенде өзі басталсын (systemd --user)</span></pre></div>
 <p>Әдепкі бойынша скрипт ноутбуктың GPU-ында <code>rustgpt-vk</code>-пен оқытады (CPU-дан ≈ 5 есе жылдам, 10 800 қадам ≈ 23 сағ). CPU-да оқыту үшін: <code>BACKEND=cpu scripts/train_l8.sh start</code>. Екеуі бір checkpoint-ты қолданады, сондықтан бір жүгірісті CPU-да бастап, GPU-да жалғастыруға болады (және керісінше). GPU-да <code>stop</code> STOP файлын жасайды: ағымдағы қадамнан кейін күй сақталып, ештеңе жоғалмайды.</p>
 <p>Қысқа команда үшін <code>~/.bashrc</code>-ке: <code>alias train='$HOME/projects/vibe-coding/rustgpt/scripts/train_l8.sh'</code>. Сонда <code>train start</code>, <code>train status</code>.</p>
-<p><b>23M базалық модель</b> (8 қабат, D=448, T=512; iGPU-да ≈ 3.5 сағ): <code>scripts/train_25m.sh start</code>, сондай-ақ <code>stop</code>, <code>log</code>, <code>status</code>. Бұл — <code>train_l8.sh</code>-тың басқа баптаулары. Батарея 20%-ға түссе (<code>BATTERY_STOP=20</code>, 0 = өшірулі), оқыту күйін сақтап, өзі тоқтайды; ноутбукты қуатқа қосып, қайта <code>start</code> беріңіз.</p>
+<p><b>23M базалық модель</b> (8 қабат, D=448, T=512; iGPU-да ≈ 3.5 сағ): <code>scripts/train_25m.sh start</code>, сондай-ақ <code>stop</code>, <code>log</code>, <code>status</code>. Бұл — <code>train_l8.sh</code>-тың басқа баптаулары. Батарея 20%-ға түссе (<code>BATTERY_STOP=20</code>, 0 = өшірулі), оқыту күйін сақтап, өзі тоқтайды; ноутбукты қуатқа қосып, қайта <code>start</code> беріңіз. Нәтижесі (2026-12-19): Уики 1.143, веб 1.131 nats/char (Nano: 1.251 / 1.289).</p>
 <p>Корпустарды қайталаусыз біріктіру: <code>python3 scripts/clean_corpus.py IN.txt OUT.txt --exclude VAL.txt [...]</code>. Басқа файлмен 13 сөздік ортақ тізбегі бар құжат тасталады, сондықтан val мәтіні оқытуға түспейді.</p>
 <p>Баптаулар файлдың басында, оларды орта айнымалысымен де беруге болады (<code>MODEL=… STEPS=… scripts/train_l8.sh start</code>). Кесте бірінші іске қосылғанда бекітіледі: кейін өзгерту үшін жаңа <code>MODEL</code> қалтасымен басынан бастау керек. Скрипт Fedora-ға арналған (<code>flock</code>, <code>setsid</code>, <code>fuser</code>, <code>systemd</code> керек); телефонда <a href="#phone">төмендегі</a> жолды қолданыңыз.</p>
 </section>
@@ -599,6 +599,12 @@ cargo run -p rust-vulkan --release --bin rustgpt-vk -- train --data data/small.t
 cargo run -p rust-vulkan --release --bin rustgpt-vk -- train --resume models/vk-test --data data/small.txt
 cargo run -p rust-vulkan --release --bin rustgpt-vk -- sft --model models/nano-mix --data data/kk/chat/chat.jsonl \
     --out models/nano-mix-chat-v2 --steps 10000          <span class="c"># чатқа үйрету, ≈ 41 мин</span>
+python3 scripts/own_corpus.py data/kk/own2 scripts/own_corpus_more.txt   <span class="c"># кеңейтілген нұсқасы: әр жауапқа 10–15 сұрақ</span>
+python3 scripts/own_corpus.py data/kk/own   <span class="c"># қолдан жазылған шағын корпус және 286 сұрақтық тексеру</span>
+target/release/rustgpt-vk train --data data/kk/own/train.jsonl --special on --tokenizer unigram --pretokenizer words --vocab-size 1024 \
+  --arch llama --layers 4 --embd 256 --heads 4 --block 128 --batch 16 --steps 800 --lr 2e-3 --min-lr 2e-4 --warmup 50 --out models/own-s1   <span class="c"># ≈ 2 минут</span>
+cargo run -p rust-gpt --release --example answer_eval -- models/own-s1 data/kk/own/seen.jsonl data/kk/own/test.jsonl   <span class="c"># дәл жауаптардың саны</span>
+cargo run -p rust-gpt --release --example chat_gain -- data/kk/chat/chat.jsonl 400 models/nano-mix-chat-v2   <span class="c"># модель сұрақты пайдалана ма: жауаптың loss-ы өз сұрағымен және бөтен сұрақпен</span>
 cargo run -p rust-gpt --release --bin rustgpt -- chat --model models/nano-mix-chat-v2
 cargo run -p rust-gpt --release --bin rustgpt -- generate --model models/vk-test --prompt "Қазақстан"</pre></div>
 <div class="table-wrap"><table>

@@ -8,7 +8,7 @@
 //! <|user|> question <|end|> <|assistant|> reply <|end|> <|user|> … <|end|> <|assistant|> …
 //! ```
 //!
-//! Fine-tuning learns only the assistant's replies and their `<|end|>` (the mask of
+//! (after `<|doc|><|chat|>` for a model with [`AnyTokenizer::Special`] tokens). Fine-tuning learns only the assistant's replies and their `<|end|>` (the mask of
 //! [`encode_conversation`]); the user's text and the role tokens are context.
 
 use std::path::Path;
@@ -68,7 +68,8 @@ pub fn chat_ids(tokenizer: &AnyTokenizer) -> Result<ChatIds> {
 /// [`Error::Config`] if the tokenizer has no chat tokens; encoding errors.
 pub fn encode_conversation(tokenizer: &AnyTokenizer, messages: &[Message]) -> Result<(Vec<usize>, Vec<bool>)> {
     let ids = chat_ids(tokenizer)?;
-    let (mut tokens, mut mask) = (Vec::new(), Vec::new());
+    let mut tokens: Vec<usize> = ids.opening.into_iter().flatten().collect();
+    let mut mask = vec![false; tokens.len()];
     for m in messages {
         let (start, learn) = match m.role {
             Role::User => (ids.user, false),
@@ -164,7 +165,7 @@ pub fn chat_dataset(tokenizer: &AnyTokenizer, conversations: &[Vec<Message>]) ->
 }
 
 /// Generates the assistant's reply to `prompt` (from [`reply_prompt`]): samples until
-/// `<|end|>` (not returned), `max_tokens` tokens, or the end of the context window, calling
+/// `<|end|>` or a new `<|doc|>` (not returned), `max_tokens` tokens, or the end of the context window, calling
 /// `on_token` with each token of the reply. Prompts longer than the context keep their last
 /// `block_size - 1` tokens.
 ///
@@ -206,7 +207,7 @@ pub fn reply_with<T: Float>(
     let mut out = Vec::new();
     while out.len() < max_tokens {
         let next = sampler.sample(decoder.logits(), rng)?;
-        if next == ids.end {
+        if next == ids.end || ids.opening.is_some_and(|o| next == o[0]) {
             break;
         }
         on_token(next);

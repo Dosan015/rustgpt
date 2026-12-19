@@ -39,6 +39,11 @@ fn parse_commands() {
     assert_eq!(u.tokenizer, TokenizerKind::Unigram(4096, Pretokenizer::Words, Case::Marker));
     let Command::Train(u) = parse(&args("train --data c.txt --tokenizer byte-bpe --pretokenizer words --case keep")).unwrap() else { panic!() };
     assert_eq!(u.tokenizer, TokenizerKind::ByteBpe(512, Pretokenizer::Words, Case::Keep));
+    assert!(!u.special, "default: plain text");
+    let Command::Train(u) = parse(&args("train --data c.jsonl --tokenizer unigram --vocab-size 4096 --pretokenizer words --phrases 512 --special on")).unwrap() else { panic!() };
+    assert_eq!((u.tokenizer, u.special), (TokenizerKind::UnigramPhrases(4096, 512), true));
+    let Command::Train(u) = parse(&args("train --data c.jsonl --tokenizer unigram --pretokenizer words --phrases 0 --special off")).unwrap() else { panic!() };
+    assert_eq!((u.tokenizer, u.special), (TokenizerKind::Unigram(512, Pretokenizer::Words, Case::Keep), false));
     let Command::Tokenize(k) = parse(&args("tokenize --data c.txt --tokenizer bpe --vocab-size 90 --pretokenizer space --text a")).unwrap() else { panic!() };
     assert!(matches!(k.source, TokenizerSource::Data { kind: TokenizerKind::Bpe(90, Pretokenizer::Space), .. }));
     for bad in [
@@ -49,6 +54,10 @@ fn parse_commands() {
         "train --data c.txt --tokenizer bpe --pretokenizer words --case marker",
         "train --data c.txt --tokenizer unigram --pretokenizer words --case upper",
         "train --data c.txt --tokenizer wordpiece",
+        "train --data c.txt --tokenizer byte-bpe --pretokenizer words --phrases 5",
+        "train --data c.txt --tokenizer unigram --phrases 5",
+        "train --data c.txt --tokenizer unigram --pretokenizer words --case marker --phrases 5",
+        "train --data c.txt --special yes",
     ] {
         assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
     }
@@ -302,4 +311,29 @@ fn threads_option() {
     run_invocation(parse_invocation(&args("benchmark --threads 1 --layers 1 --heads 2 --embd 16 --block 8 --batch 1 --iters 1")).unwrap(), &mut out).unwrap();
     rust_math::parallel::set_num_threads(rust_math::parallel::DEFAULT_THREADS);
     assert!(String::from_utf8(out).unwrap().contains("matmul threads: 1"));
+}
+
+#[test]
+fn a_special_corpus_trains_generates_chats_and_evaluates() {
+    let dir = std::env::temp_dir().join(format!("rustgpt-cli-special-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (data, model, val) = (dir.join("c.jsonl"), dir.join("m"), dir.join("v.txt"));
+    let lines = "{\"source\":\"wiki\",\"text\":\"бір екі үш\"}\n{\"source\":\"chat\",\"messages\":[{\"role\":\"user\",\"content\":\"бір\"},{\"role\":\"assistant\",\"content\":\"екі\"}]}\n";
+    std::fs::write(&data, lines.repeat(60)).unwrap();
+    std::fs::write(&val, "бір екі").unwrap();
+    let (d, m) = (data.display(), model.display());
+    let train = format!("train --data {d} --special on --tokenizer unigram --vocab-size 280 --pretokenizer words --arch llama --layers 1 --embd 16 --heads 2 --block 16 --dropout 0 --batch 8 --steps 150 --lr 1e-2 --out {m}");
+    let text = output(parse(&args(&train)).unwrap());
+    assert!(text.contains("tokenizer and tokens built"), "{text}");
+    // the model has learnt where a document ends: generation stops there
+    let text = output(parse(&["generate", "--model", &m.to_string(), "--prompt", "бір екі", "--tokens", "30", "--temperature", "0"].map(String::from)).unwrap());
+    assert!(text.contains("бір екі үш\n") && !text.contains("<|"), "{text:?}");
+    let mut out = Vec::new();
+    let Command::Chat(c) = parse(&args(&format!("chat --model {m} --temperature 0 --tokens 8"))).unwrap() else { panic!() };
+    rust_gpt::cli::run_chat(c, &mut "бір\n".as_bytes(), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("> екі\n"), "{text:?}");
+    assert!(output(parse(&args(&format!("eval --model {m} --text {}", val.display()))).unwrap()).contains("nats/char"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

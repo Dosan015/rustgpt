@@ -387,7 +387,22 @@ v0.1.0 deliberately had no arithmetic.
   3.395 → 3.133. Replies fit the kind of question better; facts stay wrong. Judge chat models by this own-vs-other-question loss, not by the logged val alone.
 - 23M base on the iGPU (started 2026-12-18, user: "иә, 25M базаны iGPU-да оқытуды баста"): `scripts/train_25m.sh start|stop|log|status` (wraps `train_l8.sh`, which gained
   `TOKENIZER`, `PRETOKENIZER` and `BATTERY_STOP`, a clean stop on low battery) → `models/kk-25m`, 8L D448 T512, `data/kk/mix/train-130m.txt` (36.67M tokens, recipe in
-  `data/kk/mix/RUN-130m.txt`, `scripts/clean_corpus.py`). 8000 steps ≈ 3.5 h. When done: `eval --text` on both vals, SFT, own-question gain against `nano-mix-chat-v2`.
+  `data/kk/mix/RUN-130m.txt`, `scripts/clean_corpus.py`). 8000 steps ≈ 3.3 h. Done 2026-12-19: wiki 1.143 / web 1.131 nats/char (nano-mix 1.251 / 1.289); facts still invented.
+  SFT started 2026-12-19: `rustgpt-vk sft --model models/kk-25m --out models/kk-25m-chat --steps 5000 --batch 8 --lr 5e-4 --min-lr 5e-5 --warmup 100 --seed 1` (2.2 h): `chat_gain`
+  0.375 ± 0.019 nats/token (own 1.031 nats/char; nano v2 0.317, 1.104), but it forgets the base (wiki 1.381, web 1.319) and its answers stay wrong. Next (not decided): less forgetting.
+- `rust-gpt` v0.19.0 / `rust-vulkan` v0.12.0 / `rust-cuda` v0.20.0 (K4, SPEC §5f, 2026-12-19): `train --special on` (`tokenizer/special.rs`, `dataset/corpus.rs`: JSONL corpus, `<|doc|>`,
+  source, chat roles; only `encode_corpus` makes them, never plain text), `--phrases N` (`tokenizer/phrases.rs`; phrase tokenizers split text for threads only at line ends). Phrases did not
+  reduce the token count on 50M chars. The 5-way A/B (`scripts/vocab_ab.sh`, `data/kk/v2`) was stopped by the user: they read the corpus and found it unintelligible (in Fedora's old
+  `data/kazakh_full.txt` many articles lost their first paragraph: 11% of the v2 wiki texts do not name their subject; do not use that file again). Redone 2026-12-20: fresh dump `data/kk/v3/raw`,
+  `kkwiki_extract.py` → `data/kk/v3/full`, `scripts/wiki_readable.py` → `data/kk/v3/wiki/wiki-clean.jsonl` (88 545 articles, 69.6M chars, title first, beginnings ≤ 1500 chars; `{"source","title","text"}`);
+  the strict plain-language filter leaves only 653 articles. Not trained on yet. **Corpora must be readable: show the user samples before training.**
+  Own corpus: `scripts/own_corpus.py` → `data/kk/own` (211K chars), judged by `--example answer_eval` (`seen.jsonl`, `test.jsonl`). From scratch 4L D256, 800 steps, 2 min: seen 261/286,
+  test 218/286 (definitions, plurals, opposites 144/145; why/how 6/18, greetings 2/10, new sums 5/38). SFT of
+  `models/kk-25m` on it (300 steps B8 T512, 8 min, `models/kk-25m-own`): seen 224, test 193/286, no better (why/how 6/18 again), but it had not learnt the corpus fully. 10–15 wordings per
+  answer (`scripts/own_corpus_more.txt` → `data/kk/own2`, no sums, `models/own2-1800`, equal steps): why/how 6/18 → 15/18, small talk 4/10 → 9/10, but 49/136 on `test-new.jsonl`, the
+  cleaner test (the extra questions were written with the old test known). Next (proposed): SFT of `models/kk-25m` on own2.
+- `crates/rust-gpt/examples/chat_gain.rs` (2026-12-19): reply loss after the own vs another question on 400 held-out conversations; use it to judge chat models. `nano-mix-chat` gain
+  0.130, `-v2` 0.317 nats/token (a different selection from the earlier 0.083/0.209: do not mix them).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

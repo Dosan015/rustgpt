@@ -174,6 +174,10 @@ cmd.submit()?;
 - Бір көбейтіндіге бөлек submit баяу (Fedora-да токенге 75–86 мс, CPU 55 мс): пайда бүкіл токен бір `Commands` batch-ында жүргенде ғана.
 - Тесттер: Adreno 512 мен lavapipe-те 48/48. `vk_q8_gemv`-тің `Ops` бағаны 64/4ft-пен бірдей жылдамдықта.
 
+## v0.12.0 — `train --special on`, `--phrases N`
+
+Корпус пен токенизаторды `rust_gpt::cli::training_corpus` дайындайды (rust-gpt v0.19.0), сондықтан флагтар `rustgpt train`-дегідей. GPU коды өзгерген жоқ.
+
 ## v0.11.0 — `rustgpt-vk sft`
 
 ```sh

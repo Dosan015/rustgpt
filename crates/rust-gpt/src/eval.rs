@@ -415,7 +415,7 @@ impl TextResult {
     }
 }
 
-/// Scores each text after `"\n"` (in pieces of at most `window` tokens, each after the
+/// Scores each text after the tokenizer's [`Tokenizer::document_start`], else `"\n"` (in pieces of at most `window` tokens, each after the
 /// previous piece's last tokens) and sums the negative log-likelihood. Characters are those
 /// of the encoded text (after removing unencodable ones).
 ///
@@ -424,7 +424,10 @@ impl TextResult {
 pub fn evaluate_text<T: Tokenizer + ?Sized>(texts: &[String], tokenizer: &T, scorer: &mut dyn Scorer, mut progress: impl FnMut(usize, usize)) -> Result<TextResult> {
     let window = scorer.window();
     let mut clean = Cleaner::new(tokenizer);
-    let newline = clean.encode("\n")?;
+    let opening = match tokenizer.document_start() {
+        Some(id) => vec![id],
+        None => clean.encode("\n")?,
+    };
     let mut result = TextResult { texts: texts.len(), chars: 0, tokens: 0, nats: 0.0, dropped_chars: 0 };
     for (n, text) in texts.iter().enumerate() {
         let before = clean.dropped;
@@ -439,7 +442,7 @@ pub fn evaluate_text<T: Tokenizer + ?Sized>(texts: &[String], tokenizer: &T, sco
         let mut start = 0;
         while start < ids.len() {
             let end = (start + step).min(ids.len());
-            let context = if start == 0 { newline.clone() } else { ids[start.saturating_sub(window - (end - start) + 1)..start].to_vec() };
+            let context = if start == 0 { opening.clone() } else { ids[start.saturating_sub(window - (end - start) + 1)..start].to_vec() };
             let lp = scorer.logprobs(&[(fit(context, &ids[start..end], window)?, ids[start..end].to_vec())])?;
             result.nats -= lp[0].iter().sum::<f64>();
             start = end;

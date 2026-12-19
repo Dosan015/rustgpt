@@ -785,6 +785,12 @@ The project started in early December 2026 with a matrix library. Two weeks late
 
 | Date | What was done | Result |
 | --- | --- | --- |
+| 2026-12-20 | Kazakh Wikipedia was processed again: in the old file some articles had lost their first paragraph; now every text starts with its title | 88.5 thousand clean articles of 129 thousand (69.6M characters); few are in plain language: 653 articles pass the strict filter |
+| 2026-12-19 | Every "why/how" and small-talk answer of the small corpus got 10–15 differently worded questions instead of 3 (96 answers, 489K characters); the tiny model was trained from scratch in 4 minutes | Reworded "why/how" questions 6/18 → 15/18, small talk 4/10 → 9/10 (same number of steps). On the test of the new topics 49/136 |
+| 2026-12-19 | The same small corpus was taught to the 23M-parameter model that had already read a lot of Kazakh (8 minutes) | Not what we expected: 193/286 of the reworded questions right, against 218/286 for the tiny model trained from scratch; "why/how" 6/18 for both. But this model has not fully learnt the corpus yet (224/286) |
+| 2026-12-19 | A small hand-written corpus in plain language (211K characters, 1130 questions with answers) and a 286-question test; a tiny model was trained on it from scratch in 2 minutes | It answers 261/286 of the questions it has read exactly. Asked in other words, 218/286: definitions, plurals and opposites 144/145, but "why/how" 6/18, greetings 2/10 and new sums 5/38 |
+| 2026-12-19 | The 23M-parameter model was taught to chat (SFT) | 2 hours 9 minutes; error on replies 1.104 → 1.031 nats/char, it uses the question a little more than the Nano chat model, but its answers are still wrong |
+| 2026-12-19 | A larger base model (23M parameters, 3.3 times Nano) trained on the laptop's built-in graphics on a 123M-character mix | ≈ 3.3 hours; error on wiki 1.251 → 1.143, on web 1.289 → 1.131 nats/char; its facts are still wrong |
 | 2026-12-19 | During generation, attention's memory (the KV cache) can be stored as bf16: half the memory | Nano got only a little faster (≈ 3.5%): the limit there was arithmetic, not memory; quality unchanged: wiki 1.5520, web 1.5614 nats/char |
 | 2026-12-19 | During generation, attention is split over the phone's 4 cores: each head on its own core, with the same bits as before | Nano writes a token in 2.0 ms instead of 2.3 on average (2.8 → 2.2 ms at the end of the context) |
 | 2026-12-19 | Generation weights on the phone are now stored as bf16 (2 bytes per number instead of 4) | Nano writes a token in 3.0 ms instead of 5.0 (1.7×); prediction quality is unchanged: wiki 1.5520, web 1.5614 nats/char |
@@ -824,7 +830,11 @@ Each model was trained only once, but the differences are larger than the random
 
 **Follow-up: training for longer.** We trained the same model on the laptop's built-in graphics for 5600 steps on a 40M-character mix (about one full pass over the text). It took 21 minutes. The error fell from 1.552 to 1.251 on wiki and from 1.561 to 1.289 on web, about 18% lower. Both the number of steps and the amount of text grew, so this test does not show how much each contributed. The model now builds connected sentences but still invents facts: it continued "Қазақстан Республикасының астанасы —" ("The capital of the Republic of Kazakhstan is") with "the Graora river".
 
-**Next step:** train the full mix (40M characters) longer on the Fedora laptop (5600 steps). The data is ready. After that a chat SFT can be done on top of that base model.
+**A larger model.** Next we trained a model with 23M parameters (Nano has 6.9M) for 8000 steps on a 123M-character mix: about one full pass over the text, ≈ 3.3 hours. The error fell from 1.251 to 1.143 on wiki (9%) and from 1.289 to 1.131 on web (12%). The model, the text and the piece it sees at once (512 tokens instead of 256) all grew, so the share of each is unknown. It still invents facts: it continued "Қазақстан Республикасының астанасы —" ("The capital of the Republic of Kazakhstan is") with "a representative of the world's largest international summit".
+
+**The larger model's chat.** We taught this model to chat on 61,691 conversations (5000 steps, 2 hours 9 minutes). To check whether it uses the question, we let it predict 400 replies it had never seen, first after their own question and then after a different one. A large gap means the model really looks at the question. The gap is 0.116 nats/char for the Nano chat model and 0.136 for the larger one: a small gain. Its replies are fluent but still wrong: asked "Қазақстанның астанасы қай қала?" ("Which city is the capital of Kazakhstan?"), it lists countries and cities. Chat training also made it forget part of what the base model knew: the error rose from 1.143 to 1.381 on wiki and from 1.131 to 1.319 on web.
+
+**Next step:** teach the extended small corpus for longer to the 23M-parameter model that has read a lot of Kazakh, and check whether it does better on the test of the new topics (now 49/136).
 
 ## Glossary {#glossary}
 

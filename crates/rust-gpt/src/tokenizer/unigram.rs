@@ -1,5 +1,9 @@
-use super::bpe::{count_pieces, encode_pieces};
+use std::collections::HashMap;
+
+use super::bpe::{count_pieces, encode_split};
 use super::byte_bpe::{check_case, learn_byte_tokens};
+use super::parallel::workers;
+use super::phrases::{candidates, Phrases};
 use super::{Case, Pretokenizer, Tokenizer};
 use crate::{Error, Result};
 
@@ -26,6 +30,8 @@ pub struct UnigramTokenizer {
     pre: Pretokenizer,
     case: Case,
     trie: Trie,
+    /// Tokens that join words (see [`UnigramTokenizer::train_phrases`]).
+    phrases: Phrases,
 }
 
 /// Seed vocabulary size as a multiple of the target size.
@@ -221,48 +227,66 @@ impl UnigramTokenizer {
         }
         check_case(pre, case)?;
         let text = case.apply(text);
-        let mut pieces: Vec<(Vec<u8>, f64)> = count_pieces(&text, pre).into_iter().map(|(p, n)| (p.as_bytes().to_vec(), n as f64)).collect();
-        pieces.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let words = pieces.iter().map(|(p, n)| (p.iter().map(|&b| usize::from(b)).collect(), *n as usize)).collect();
-        let mut tokens = learn_byte_tokens(words, vocab_size * SEED_FACTOR);
-        let mut scores = vec![-(tokens.len() as f64).ln(); tokens.len()];
-        loop {
-            let mut counts = Vec::new();
-            for _ in 0..EM_ROUNDS {
-                let trie = Trie::new(&tokens);
-                counts = e_step(&trie, &scores, &pieces);
-                scores = m_step(&counts);
-                // tokens nobody uses go (bytes stay)
-                let keep: Vec<bool> = (0..tokens.len()).map(|i| i < 256 || counts[i] > 0.0).collect();
-                (tokens, scores, counts) = retain(tokens, scores, counts, &keep);
-            }
-            if tokens.len() <= vocab_size {
-                break;
-            }
-            let trie = Trie::new(&tokens);
-            let mut loss: Vec<(f64, usize)> = (256..tokens.len())
-                .map(|i| {
-                    let (alt, _) = viterbi(&trie, &scores, &tokens[i], Some(i));
-                    (counts[i] * (scores[i] - alt), i)
-                })
-                .collect();
-            // the most costly to lose first; ties: the lower id
-            loss.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            let target = ((tokens.len() as f64 * KEEP) as usize).max(vocab_size);
-            let mut keep = vec![false; tokens.len()];
-            keep[..256].iter_mut().for_each(|k| *k = true);
-            for &(_, i) in &loss[..target - 256] {
-                keep[i] = true;
-            }
-            (tokens, scores, _) = retain(tokens, scores, counts, &keep);
-        }
-        // bytes first, then the most probable tokens (ties: by bytes)
-        let mut order: Vec<usize> = (256..tokens.len()).collect();
-        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(tokens[a].cmp(&tokens[b])));
-        let order: Vec<usize> = (0..256).chain(order).collect();
-        let tokens: Vec<Vec<u8>> = order.iter().map(|&i| tokens[i].clone()).collect();
-        let scores: Vec<f64> = order.iter().map(|&i| scores[i]).collect();
+        let pieces = sorted_pieces(count_pieces(&text, pre));
+        let (tokens, scores) = fit(seeds(&pieces, vocab_size), &pieces, vocab_size, &Phrases::default(), 0);
         Self::from_parts(tokens[256..].to_vec(), scores, pre, case)
+    }
+
+    /// [`UnigramTokenizer::train`] with [`Pretokenizer::Words`], where `phrases` places of the
+    /// vocabulary are set aside for frequent runs of 2–4 words of one line (" болып табылады"; fewer
+    /// if the text has fewer). The 2 × `phrases` runs that would save the most tokens join the seed
+    /// vocabulary as whole tokens; pruning keeps those whose loss would cost the most likelihood.
+    /// Encoding first joins the
+    /// words of a phrase, from left to right, the longest phrase first.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `vocab_size <= 256 + phrases`.
+    pub fn train_phrases(text: &str, vocab_size: usize, phrases: usize) -> Result<Self> {
+        if vocab_size <= 256 + phrases {
+            return Err(Error::Config(format!("{phrases} phrases need vocab_size > {}, got {vocab_size}", 256 + phrases)));
+        }
+        let words = Self::train(text, vocab_size, Pretokenizer::Words, Case::Keep)?;
+        if phrases == 0 {
+            return Ok(words);
+        }
+        let parts = workers(text.len());
+        let length = |run: &str| Pretokenizer::Words.split(run).iter().map(|w| viterbi(&words.trie, &words.scores, w.as_bytes(), None).1.len()).sum();
+        let set = |list: Vec<String>| Phrases::new(list).expect("candidates are runs of words");
+        let wanted = set(candidates(text, parts, 2 * phrases, length));
+        let mut tokens = seeds(&sorted_pieces(count_pieces(text, Pretokenizer::Words)), vocab_size);
+        let pieces = sorted_pieces(wanted.count(text, parts));
+        // phrases that never win against a longer or earlier one have no piece
+        tokens.extend(pieces.iter().filter(|(p, _)| is_phrase(&wanted, p)).map(|(p, _)| p.clone()));
+        let (tokens, _) = fit(tokens, &pieces, vocab_size, &wanted, phrases);
+        // without the dropped candidates the text is cut differently: estimate the scores again
+        let kept = set(tokens.iter().filter(|t| is_phrase(&wanted, t)).map(|t| String::from_utf8_lossy(t).into_owned()).collect());
+        let pieces = sorted_pieces(kept.count(text, parts));
+        let (tokens, scores) = fit(tokens, &pieces, vocab_size, &kept, phrases);
+        let ids: Vec<usize> = (256..tokens.len()).filter(|&i| is_phrase(&kept, &tokens[i])).collect();
+        Self::from_parts(tokens[256..].to_vec(), scores, Pretokenizer::Words, Case::Keep)?.with_phrases(&ids)
+    }
+
+    /// Marks tokens as phrases (none by default).
+    ///
+    /// # Errors
+    /// [`Error::Format`] if an id is unknown or its token is not a run of 2–4 words, or for
+    /// phrases without [`Pretokenizer::Words`] or with case markers.
+    pub fn with_phrases(mut self, ids: &[usize]) -> Result<Self> {
+        let bad = || Error::Format("a phrase is not a learned token of 2 to 4 words".into());
+        if !ids.is_empty() && (self.pre != Pretokenizer::Words || self.case != Case::Keep) {
+            return Err(Error::Format("phrases need the words pre-tokenizer without case markers".into()));
+        }
+        let texts = ids.iter().map(|&i| self.tokens.get(i).and_then(|t| String::from_utf8(t.clone()).ok()).ok_or_else(bad)).collect::<Result<Vec<_>>>()?;
+        self.phrases = Phrases::new(texts).ok_or_else(bad)?;
+        Ok(self)
+    }
+
+    /// The ids of the phrase tokens, ascending.
+    pub fn phrase_ids(&self) -> Vec<usize> {
+        if self.phrases.is_empty() {
+            return vec![];
+        }
+        (256..self.tokens.len()).filter(|&i| is_phrase(&self.phrases, &self.tokens[i])).collect()
     }
 
     /// Rebuilds a tokenizer from its learned tokens (ids 256…; the bytes are implicit) and the
@@ -290,7 +314,7 @@ impl UnigramTokenizer {
             return Err(Error::Format("a token is repeated".into()));
         }
         let trie = Trie::new(&tokens);
-        Ok(Self { tokens, scores, pre, case, trie })
+        Ok(Self { tokens, scores, pre, case, trie, phrases: Phrases::default() })
     }
 
     /// The bytes of token `id`.
@@ -319,6 +343,76 @@ impl UnigramTokenizer {
     }
 }
 
+/// Pieces as bytes with their counts, in byte order.
+fn sorted_pieces(counts: HashMap<&str, usize>) -> Vec<(Vec<u8>, f64)> {
+    let mut pieces: Vec<(Vec<u8>, f64)> = counts.into_iter().map(|(p, n)| (p.as_bytes().to_vec(), n as f64)).collect();
+    pieces.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    pieces
+}
+
+/// The seed vocabulary: byte-level BPE on `pieces`.
+fn seeds(pieces: &[(Vec<u8>, f64)], vocab_size: usize) -> Vec<Vec<u8>> {
+    let words = pieces.iter().map(|(p, n)| (p.iter().map(|&b| usize::from(b)).collect(), *n as usize)).collect();
+    learn_byte_tokens(words, vocab_size * SEED_FACTOR)
+}
+
+fn is_phrase(phrases: &Phrases, token: &[u8]) -> bool {
+    !phrases.is_empty() && std::str::from_utf8(token).is_ok_and(|t| phrases.contains(t))
+}
+
+/// EM and pruning from the seed `tokens` down to `vocab_size` tokens, at most `max_phrases` of
+/// them in `phrases`; returns the tokens (bytes first, then by probability) and their scores.
+fn fit(mut tokens: Vec<Vec<u8>>, pieces: &[(Vec<u8>, f64)], vocab_size: usize, phrases: &Phrases, max_phrases: usize) -> (Vec<Vec<u8>>, Vec<f64>) {
+    let mut scores = vec![-(tokens.len() as f64).ln(); tokens.len()];
+    loop {
+        let mut counts = Vec::new();
+        for _ in 0..EM_ROUNDS {
+            let trie = Trie::new(&tokens);
+            counts = e_step(&trie, &scores, pieces);
+            scores = m_step(&counts);
+            // tokens nobody uses go (bytes stay)
+            let keep: Vec<bool> = (0..tokens.len()).map(|i| i < 256 || counts[i] > 0.0).collect();
+            (tokens, scores, counts) = retain(tokens, scores, counts, &keep);
+        }
+        let joined = tokens.iter().filter(|t| is_phrase(phrases, t)).count();
+        if tokens.len() <= vocab_size && joined <= max_phrases {
+            break;
+        }
+        let trie = Trie::new(&tokens);
+        let mut loss: Vec<(f64, usize)> = (256..tokens.len())
+            .map(|i| {
+                let (alt, _) = viterbi(&trie, &scores, &tokens[i], Some(i));
+                (counts[i] * (scores[i] - alt), i)
+            })
+            .collect();
+        // the most costly to lose first; ties: the lower id
+        loss.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let target = ((tokens.len() as f64 * KEEP) as usize).max(vocab_size.min(tokens.len()));
+        // a pruning round keeps the same share of the phrases, the last one at most `max_phrases`
+        let mut room = if target <= vocab_size { max_phrases } else { max_phrases.max((joined as f64 * KEEP) as usize) };
+        // phrases have their own places: in open competition nearly all of them lose to word parts
+        let mut left = target - 256 - room.min(joined);
+        let mut keep = vec![false; tokens.len()];
+        keep[..256].iter_mut().for_each(|k| *k = true);
+        for &(_, i) in &loss {
+            let phrase = is_phrase(phrases, &tokens[i]);
+            let places = if phrase { &mut room } else { &mut left };
+            if *places > 0 {
+                keep[i] = true;
+                *places -= 1;
+            }
+        }
+        (tokens, scores, _) = retain(tokens, scores, counts, &keep);
+    }
+    // bytes first, then the most probable tokens (ties: by bytes)
+    let mut order: Vec<usize> = (256..tokens.len()).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(tokens[a].cmp(&tokens[b])));
+    let order: Vec<usize> = (0..256).chain(order).collect();
+    let tokens: Vec<Vec<u8>> = order.iter().map(|&i| tokens[i].clone()).collect();
+    let scores: Vec<f64> = order.iter().map(|&i| scores[i]).collect();
+    (tokens, scores)
+}
+
 /// Keeps the entries marked in `keep`.
 fn retain(tokens: Vec<Vec<u8>>, scores: Vec<f64>, counts: Vec<f64>, keep: &[bool]) -> (Vec<Vec<u8>>, Vec<f64>, Vec<f64>) {
     let mut out = (Vec::new(), Vec::new(), Vec::new());
@@ -334,7 +428,9 @@ fn retain(tokens: Vec<Vec<u8>>, scores: Vec<f64>, counts: Vec<f64>, keep: &[bool
 
 impl Tokenizer for UnigramTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<usize>> {
-        encode_pieces(&self.case.apply(text), self.pre, |piece| Ok(viterbi(&self.trie, &self.scores, piece.as_bytes(), None).1))
+        let text = self.case.apply(text);
+        let pieces = if self.phrases.is_empty() { self.pre.split(&text) } else { self.phrases.split(&text) };
+        encode_split(pieces, |piece| Ok(viterbi(&self.trie, &self.scores, piece.as_bytes(), None).1))
     }
 
     /// Decodes to text; invalid UTF-8 (e.g. a single token that splits a character) becomes
@@ -354,6 +450,10 @@ impl Tokenizer for UnigramTokenizer {
 
     fn vocab_size(&self) -> usize {
         self.tokens.len()
+    }
+
+    fn joins_words(&self) -> bool {
+        !self.phrases.is_empty()
     }
 }
 

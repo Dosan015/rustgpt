@@ -58,6 +58,23 @@ pub fn generate_with_decoder<T: Float>(
     max_new_tokens: usize,
     sampler: &Sampler,
     rng: &mut Rng,
+    on_token: impl FnMut(usize),
+) -> Result<Vec<usize>> {
+    generate_until(decoder, prompt, max_new_tokens, None, sampler, rng, on_token)
+}
+
+/// [`generate_with_decoder`] that ends early when it samples `stop` (e.g. the start of the
+/// next document), which is neither returned nor passed to `on_token`.
+///
+/// # Errors
+/// As [`generate_with`].
+pub fn generate_until<T: Float>(
+    decoder: &mut Decoder<'_, T>,
+    prompt: &[usize],
+    max_new_tokens: usize,
+    stop: Option<usize>,
+    sampler: &Sampler,
+    rng: &mut Rng,
     mut on_token: impl FnMut(usize),
 ) -> Result<Vec<usize>> {
     check(prompt, sampler)?;
@@ -68,6 +85,9 @@ pub fn generate_with_decoder<T: Float>(
     for step in 0..max_new_tokens {
         // the decoder's logits are those after the last fed token
         let next = sampler.sample(decoder.logits(), rng)?;
+        if Some(next) == stop {
+            break;
+        }
         on_token(next);
         ids.push(next);
         if step + 1 == max_new_tokens {

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use rust_gpt::checkpoint::{self, DataFingerprint};
 use rust_gpt::cli::{Command, ResumeArgs, TrainArgs};
-use rust_gpt::dataset::{load_corpus, TokenDataset};
+use rust_gpt::dataset::TokenDataset;
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
 use rust_gpt::tokenizer::{AnyTokenizer, Tokenizer};
 use rust_gpt::trainer::{OptimizerKind, TrainConfig, TrainState};
@@ -174,16 +174,13 @@ fn run_train(a: TrainArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()> 
         ))));
     }
     let (devices, label) = open(&inv.devices)?;
-    let text = load_corpus(&a.data, &a.key)?;
-    let prepared = rust_gpt::token_cache::prepare(&text, a.tokenizer, a.cache.as_deref())?;
-    writeln!(out, "{}", prepared.summary())?;
-    let (tokenizer, data) = (prepared.tokenizer, TokenDataset::new(prepared.tokens));
+    let (tokenizer, data, chars) = rust_gpt::cli::training_corpus(&a, out)?;
     let config = GptConfig { vocab_size: tokenizer.vocab_size(), ..a.model };
     let gpt = Gpt::<f32>::new(config)?;
     writeln!(
         out,
         "corpus: {} chars → {} tokens (vocab {}), model: {} parameters, GPU: {}",
-        text.chars().count(),
+        chars,
         data.len(),
         tokenizer.vocab_size(),
         gpt.num_parameters(),
