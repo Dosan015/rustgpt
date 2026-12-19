@@ -66,6 +66,7 @@
 #[macro_use]
 mod macros;
 
+pub mod bf16;
 pub mod blas;
 pub mod broadcast;
 pub mod dtype;

@@ -12,7 +12,7 @@ use rust_math::Rng;
 
 use crate::checkpoint::DataFingerprint;
 use crate::dataset::{load_corpus, load_documents, TokenDataset};
-use crate::inference::{generate_naive, generate_with};
+use crate::inference::{generate_naive, generate_with, generate_with_decoder, Decoder};
 use crate::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
 use crate::sampling::Sampler;
 use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, Case, CharTokenizer, Pretokenizer, Tokenizer, UnigramTokenizer, Utf8Stream};
@@ -69,6 +69,10 @@ SFT:       --data FILE.jsonl: one conversation per line, {'messages': [{'role': 
 CHAT:      --tokens N (reply limit, 200) --temperature F (0.7) --top-k N --top-p F (0.9) --seed N;
            type a message per line, /clear forgets the conversation, /exit (or end of input) quits
 GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
+WEIGHTS:   --weights f32|bf16 (generate, chat, eval; default f32): bf16 keeps the linear layers'
+           weights as bf16 (half the memory read per token); eval rounds them to measure the cost
+           --kv-cache f32|bf16 (generate, chat; default f32): attention keys/values as bf16; given to
+           eval, it scores through the generation decoder instead (slower) with that cache
 EVAL:      --text FILE (held-out documents: .txt split at blank lines, .jsonl/.csv with --key;
            nats/char and chars/token, comparable across tokenizers)
            --belebele FILE (Belebele kaz_Cyrl jsonl; also nats/char on its passages)
@@ -140,6 +144,10 @@ pub struct GenerateArgs {
     pub sampler: Sampler,
     /// Sampling seed.
     pub seed: u64,
+    /// Linear weights as `bf16` (`--weights bf16`).
+    pub bf16: bool,
+    /// Attention keys/values cached as `bf16` (`--kv-cache bf16`).
+    pub kv_bf16: bool,
 }
 
 /// Where `rustgpt tokenize` gets its tokenizer.
@@ -182,6 +190,10 @@ pub struct EvalArgs {
     pub key: String,
     /// Only the first N items of each task (a quick check).
     pub limit: Option<usize>,
+    /// Score with the linear weights rounded to `bf16` (`--weights bf16`).
+    pub bf16: bool,
+    /// `--kv-cache`: score through the generation decoder, its cache `bf16` if `Some(true)`.
+    pub kv_cache: Option<bool>,
 }
 
 /// Arguments of `rustgpt benchmark`.
@@ -232,6 +244,10 @@ pub struct ChatArgs {
     pub sampler: Sampler,
     /// Sampling seed.
     pub seed: u64,
+    /// Linear weights as `bf16` (`--weights bf16`).
+    pub bf16: bool,
+    /// Attention keys/values cached as `bf16` (`--kv-cache bf16`).
+    pub kv_bf16: bool,
 }
 
 /// A parsed command line: the command and the `--threads` setting (`None` = not given).
@@ -320,6 +336,25 @@ impl Flags {
 
     fn get<T: FromStr>(&self, key: &str, default: T) -> Result<T> {
         Ok(self.opt(key)?.unwrap_or(default))
+    }
+
+    /// `--weights f32|bf16` (default `f32`): whether linear weights are `bf16`.
+    fn bf16(&self) -> Result<bool> {
+        match self.values.get("weights").map(String::as_str) {
+            None | Some("f32") => Ok(false),
+            Some("bf16") => Ok(true),
+            Some(other) => Err(Error::Config(format!("{}: --weights must be f32 or bf16, not {other:?}", self.command))),
+        }
+    }
+
+    /// `--kv-cache f32|bf16`: `Some(true)` for `bf16`, `None` if not given.
+    fn kv_cache(&self) -> Result<Option<bool>> {
+        match self.values.get("kv-cache").map(String::as_str) {
+            None => Ok(None),
+            Some("f32") => Ok(Some(false)),
+            Some("bf16") => Ok(Some(true)),
+            Some(other) => Err(Error::Config(format!("{}: --kv-cache must be f32 or bf16, not {other:?}", self.command))),
+        }
     }
 
     fn required(&self, key: &str) -> Result<String> {
@@ -527,13 +562,14 @@ pub fn parse(args: &[String]) -> Result<Command> {
             }
         }
         "chat" => {
-            let f = Flags::parse("chat", rest, &[&["model", "tokens", "temperature", "top-k", "top-p", "seed"]])?;
+            let f = Flags::parse("chat", rest, &[&["model", "tokens", "temperature", "top-k", "top-p", "seed", "weights", "kv-cache"]])?;
             let sampler = Sampler { temperature: f.get("temperature", 0.7)?, top_k: f.opt("top-k")?, top_p: Some(f.get("top-p", 0.9)?) };
             sampler.validate()?;
-            Ok(Command::Chat(ChatArgs { model: f.required("model")?.into(), tokens: f.get("tokens", 200)?, sampler, seed: f.get("seed", 42)? }))
+            let (tokens, seed, bf16, kv_bf16) = (f.get("tokens", 200)?, f.get("seed", 42)?, f.bf16()?, f.kv_cache()?.unwrap_or(false));
+            Ok(Command::Chat(ChatArgs { model: f.required("model")?.into(), tokens, sampler, seed, bf16, kv_bf16 }))
         }
         "generate" => {
-            let f = Flags::parse("generate", rest, &[&["model", "prompt", "tokens", "temperature", "top-k", "top-p", "seed"]])?;
+            let f = Flags::parse("generate", rest, &[&["model", "prompt", "tokens", "temperature", "top-k", "top-p", "seed", "weights", "kv-cache"]])?;
             let sampler = Sampler {
                 temperature: f.get("temperature", 0.8)?,
                 top_k: f.opt("top-k")?,
@@ -546,6 +582,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 tokens: f.get("tokens", 200)?,
                 sampler,
                 seed: f.get("seed", 42)?,
+                bf16: f.bf16()?,
+                kv_bf16: f.kv_cache()?.unwrap_or(false),
             }))
         }
         "tokenize" => {
@@ -562,7 +600,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
             Ok(Command::Tokenize(TokenizeArgs { source, text: f.required("text")? }))
         }
         "eval" => {
-            let f = Flags::parse("eval", rest, &[&["model", "belebele", "sib200", "text", "key", "limit"]])?;
+            let f = Flags::parse("eval", rest, &[&["model", "belebele", "sib200", "text", "key", "limit", "weights", "kv-cache"]])?;
             let a = EvalArgs {
                 model: f.required("model")?.into(),
                 belebele: f.opt::<String>("belebele")?.map(PathBuf::from),
@@ -570,6 +608,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 text: f.opt::<String>("text")?.map(PathBuf::from),
                 key: f.get("key", "text".to_string())?,
                 limit: f.opt("limit")?,
+                bf16: f.bf16()?,
+                kv_cache: f.kv_cache()?,
             };
             if a.belebele.is_none() && a.sib200.is_none() && a.text.is_none() {
                 return Err(Error::Config("eval: give --text FILE, --belebele FILE and/or --sib200 FILE".into()));
@@ -631,7 +671,15 @@ pub fn run(command: Command, out: &mut dyn Write) -> Result<()> {
         Command::Generate(a) => run_generate(a, out)?,
         Command::Eval(a) => {
             let (gpt, tokenizer) = checkpoint::load::<f32>(&a.model)?;
-            run_eval(&a, &tokenizer, &mut crate::eval::GptScorer::new(&gpt), out)?
+            if let Some(kv_bf16) = a.kv_cache {
+                let mut scorer = crate::eval::DecoderScorer::new(decoder(&gpt, a.bf16, kv_bf16));
+                run_eval(&a, &tokenizer, &mut scorer, out)?
+            } else {
+                if a.bf16 {
+                    crate::inference::round_linear_weights_to_bf16(&gpt)?;
+                }
+                run_eval(&a, &tokenizer, &mut crate::eval::GptScorer::new(&gpt), out)?
+            }
         }
         Command::Tokenize(a) => run_tokenize(a, out)?,
         Command::Benchmark(a) => run_benchmark(a, out)?,
@@ -798,8 +846,9 @@ fn run_sft(a: SftArgs, out: &mut dyn Write) -> Result<()> {
 /// # Errors
 /// Loading errors, a model without chat tokens, I/O and model errors.
 pub fn run_chat(a: ChatArgs, input: &mut dyn std::io::BufRead, out: &mut dyn Write) -> Result<()> {
-    use crate::chat::{chat_ids, reply, reply_prompt, Message};
+    use crate::chat::{chat_ids, reply_prompt, reply_with, Message};
     let (gpt, tokenizer) = checkpoint::load::<f32>(&a.model)?;
+    let mut decoder = decoder(&gpt, a.bf16, a.kv_bf16);
     let ids = chat_ids(&tokenizer)?;
     let block = gpt.config().block_size;
     writeln!(out, "{} parameters, context {block} tokens. /clear forgets the conversation, /exit quits.", gpt.num_parameters())?;
@@ -836,7 +885,7 @@ pub fn run_chat(a: ChatArgs, input: &mut dyn std::io::BufRead, out: &mut dyn Wri
         let mut stream = Utf8Stream::new();
         let whole = needs_whole_decoding(&tokenizer);
         let mut write_err = None;
-        let tokens = reply(&gpt, ids, &prompt, a.tokens, &a.sampler, &mut rng, |id| {
+        let tokens = reply_with(&mut decoder, ids, &prompt, a.tokens, &a.sampler, &mut rng, |id| {
             if !whole {
                 let text = stream.push(&tokenizer.decode_bytes(&[id]).unwrap_or_default());
                 if let Err(e) = write!(out, "{text}").and_then(|()| out.flush()) {
@@ -964,7 +1013,8 @@ fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {
     // write what is new (the decoded text only grows; the last character may be incomplete)
     let whole = needs_whole_decoding(&tokenizer);
     let (mut ids, mut written) = (Vec::new(), 0);
-    generate_with(&gpt, &prompt, a.tokens, &a.sampler, &mut rng, |id| {
+    let mut decoder = decoder(&gpt, a.bf16, a.kv_bf16);
+    generate_with_decoder(&mut decoder, &prompt, a.tokens, &a.sampler, &mut rng, |id| {
         let text = if whole {
             ids.push(id);
             let bytes = tokenizer.decode_bytes(&ids).unwrap_or_default();
@@ -989,6 +1039,12 @@ fn run_generate(a: GenerateArgs, out: &mut dyn Write) -> Result<()> {
     let rest = if whole { String::from_utf8_lossy(tokenizer.decode_bytes(&ids)?.get(written..).unwrap_or_default()).into_owned() } else { stream.finish() };
     writeln!(out, "{rest}")?;
     Ok(())
+}
+
+/// A generation decoder for `gpt` with `bf16` weights and/or key/value cache.
+fn decoder(gpt: &Gpt<f32>, bf16_weights: bool, bf16_cache: bool) -> Decoder<'_, f32> {
+    let d = if bf16_weights { Decoder::with_bf16_weights(gpt) } else { Decoder::new(gpt) };
+    if bf16_cache { d.with_bf16_cache() } else { d }
 }
 
 /// With case markers a token's text depends on the next ones: output must be decoded as a

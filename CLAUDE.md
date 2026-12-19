@@ -26,7 +26,7 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.22.1 is done (v0.22.1: row bands of ≥ 64 rows (`parallel::MIN_BAND_ROWS`), same bits; v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.24.0 is done (v0.24.0: `bf16` module and `blas::row_product_bf16`, NEON kernel, bits of `row_product` on the widened matrix; v0.23.0: NEON `simd::row_product` and `blas::row_product`, one-row products split into column blocks across threads, same bits; v0.22.1: row bands of ≥ 64 rows (`parallel::MIN_BAND_ROWS`), same bits; v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
@@ -713,6 +713,25 @@ The user works on two machines.
   ≈ 58% of training samples at D=128 (gdb sampling, before v0.14.0). `--threads 2` helps only large models (D=256: 1.35×) and slows small ones.
 - One-row products on x86 use `simd::row_product`, which streams rows of `B`. Plain 1×16
   tiles were *slower* than the portable loop at 1×1024×1024 (0.83×). Keep it.
+  Since v0.23.0 aarch64 has one too (4 rows of `B` at a time; 16 rows was 5× slower): the 1×16 strips
+  ran at ≈ 0.2 GMAC/s on a wide `lm_head` (each step a new page). `blas::row_product` (used by `Decoder`)
+  splits one-row products with k·n ≥ 2¹⁵ into 16-aligned column blocks across threads (same bits).
+  Phone, Nano decoder, 4 threads: V 4096 5.6–7.2 → 4.4 ms/token, V 16384 11.7–14.3 → 6.1. Generation is now
+  bound by reading the f32 weights (≈ 6.3 GB/s at 4 threads, ≈ 3.3 at 1).
+- `bf16` weights (rust-math v0.24.0, rust-gpt v0.18.0): `Decoder::with_bf16_weights` stores every linear layer's weight
+  as bf16 (embeddings, norms, biases stay `T`), `rustgpt generate|chat|eval --weights bf16` (eval rounds in place with
+  `round_linear_weights_to_bf16`). The bf16 product must keep the bits of `row_product` on the widened matrix (tests in
+  `parallel_test`, `decoder_test`); when the decoder's linear layers change, update `with_bf16_weights` and
+  `round_linear_weights_to_bf16` together. Only aarch64 has a bf16 kernel; elsewhere tiles are widened on the stack
+  (correct, 2–4× slower than f32 on the phone): an AVX2 kernel must be written and tested on Fedora.
+  Phone, Nano: 4 threads 5.0–5.3 → 3.0 ms/token, 1 thread 9.3 → 5.3; Kazakh val nats/char unchanged (1.5520/1.5614).
+  The decoder's attention runs one head per task on threads once 2·(pos+1)·d ≥ 2¹⁴ (`MIN_PARALLEL_ATTENTION`); each head
+  has its own scratch in `heads`, so bits do not depend on the thread count (`threaded_attention_keeps_the_bits`).
+  Phone, Nano bf16, 4 threads: mean 2.32 → 2.01 ms/token (3.04 → 2.48 in the phone's slow state). Phone timings jump
+  between two states run to run: compare variants interleaved, several times.
+  `Decoder::with_bf16_cache` / `--kv-cache bf16` stores K/V as bf16 (rounded once on store): Nano speed only −3.5% at 4 threads
+  (attention is bound by the scalar dot chain, not by reading the 3 MB cache), val nats/char unchanged. `eval --kv-cache f32|bf16`
+  scores through the decoder (`eval::DecoderScorer`, ≈ 6× slower than the batched forward pass, same result).
 - Ragged columns (`n % 16`) use padded tiles for full tile rows only. The bottom `m % MR`
   rows must always use `edge`: a thread's last band may consist of them alone, so any
   rule that depends on the band's `m` would make results depend on the thread count.

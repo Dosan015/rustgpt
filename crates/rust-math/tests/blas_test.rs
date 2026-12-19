@@ -29,3 +29,38 @@ fn gemm_acc_checks_lengths() {
     assert_eq!(blas::gemm_acc(&[0.0; 4], &[0.0; 5], &mut out, 2, 2, 2), err(4, 5));
     assert_eq!(blas::gemm_acc(&[0.0; 4], &[0.0; 4], &mut out[..3], 2, 2, 2), err(4, 3));
 }
+
+#[test]
+fn row_product_accumulates_and_checks_lengths() {
+    // out += x · W, with W = [[1, 2, 3], [4, 5, 6]]
+    let mut y = vec![10.0f32, 20.0, 30.0];
+    blas::row_product(&[1.0, 2.0], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &mut y, 2, 3).unwrap();
+    assert_eq!(y, [19.0, 32.0, 45.0]);
+    // empty dimensions leave `out` unchanged
+    let mut z = vec![1.0f64; 2];
+    blas::row_product(&[], &[], &mut z, 0, 2).unwrap();
+    assert_eq!(z, [1.0; 2]);
+    blas::row_product(&[1.0, 2.0], &[], &mut [], 2, 0).unwrap();
+    let err = |e: usize, f: usize| Err(MathError::DimensionMismatch { expected: e, found: f });
+    let mut out = vec![0.0f32; 3];
+    assert_eq!(blas::row_product(&[0.0; 3], &[0.0; 6], &mut out, 2, 3), err(2, 3));
+    assert_eq!(blas::row_product(&[0.0; 2], &[0.0; 5], &mut out, 2, 3), err(6, 5));
+    assert_eq!(blas::row_product(&[0.0; 2], &[0.0; 6], &mut out[..2], 2, 3), err(3, 2));
+}
+
+#[test]
+fn row_product_bf16_widens_and_checks_lengths() {
+    use rust_math::bf16::from_f32_slice;
+    let w = from_f32_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let mut y = vec![10.0f32, 20.0, 30.0];
+    blas::row_product_bf16(&[1.0, 2.0], &w, &mut y, 2, 3).unwrap();
+    assert_eq!(y, [19.0, 32.0, 45.0]);
+    let mut z = vec![1.0f64; 2];
+    blas::row_product_bf16(&[], &[], &mut z, 0, 2).unwrap();
+    assert_eq!(z, [1.0; 2]);
+    let err = |e: usize, f: usize| Err(MathError::DimensionMismatch { expected: e, found: f });
+    let mut out = vec![0.0f32; 3];
+    assert_eq!(blas::row_product_bf16(&[0.0; 3], &w, &mut out, 2, 3), err(2, 3));
+    assert_eq!(blas::row_product_bf16(&[0.0; 2], &w[..5], &mut out, 2, 3), err(6, 5));
+    assert_eq!(blas::row_product_bf16(&[0.0; 2], &w, &mut out[..2], 2, 3), err(3, 2));
+}

@@ -372,7 +372,7 @@ fn fine_tunes_for_chat_and_resumes_bit_identically() {
     let full = dir.join("full");
     let log = vk(&sft(&full)).unwrap();
     assert!(log.contains("60 conversations →") && log.contains("GPU:") && log.contains("saved to"), "{log}");
-    let chat = rust_gpt::cli::ChatArgs { model: full.clone(), tokens: 6, sampler: rust_gpt::sampling::Sampler::greedy(), seed: 1 };
+    let chat = rust_gpt::cli::ChatArgs { model: full.clone(), tokens: 6, sampler: rust_gpt::sampling::Sampler::greedy(), seed: 1, bf16: false, kv_bf16: false };
     let mut out = Vec::new();
     rust_gpt::cli::run_chat(chat, &mut std::io::Cursor::new("ab\n/clear\nxy\n/exit\n"), &mut out).unwrap();
     let transcript = String::from_utf8(out).unwrap();

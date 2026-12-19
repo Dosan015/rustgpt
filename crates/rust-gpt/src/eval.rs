@@ -200,6 +200,44 @@ impl GptScorer<'_> {
     }
 }
 
+/// [`Scorer`] through a [`Decoder`](crate::inference::Decoder), one token at a time: the path
+/// generation takes (e.g. to measure a `bf16` key/value cache). Slower than [`GptScorer`].
+#[derive(Debug)]
+pub struct DecoderScorer<'a> {
+    decoder: crate::inference::Decoder<'a, f32>,
+}
+
+impl<'a> DecoderScorer<'a> {
+    /// Scores with `decoder` (it is reset for every request).
+    pub fn new(decoder: crate::inference::Decoder<'a, f32>) -> Self {
+        Self { decoder }
+    }
+}
+
+impl Scorer for DecoderScorer<'_> {
+    fn window(&self) -> usize {
+        self.decoder.block_size()
+    }
+
+    fn logprobs(&mut self, requests: &[(Vec<usize>, Vec<usize>)]) -> Result<Vec<Vec<f64>>> {
+        requests
+            .iter()
+            .map(|(context, continuation)| {
+                self.decoder.reset();
+                let mut logits = self.decoder.feed_all(context)?;
+                let mut out = Vec::with_capacity(continuation.len());
+                for (j, &id) in continuation.iter().enumerate() {
+                    out.push(log_softmax_at(logits, id));
+                    if j + 1 < continuation.len() {
+                        logits = self.decoder.feed(id)?;
+                    }
+                }
+                Ok(out)
+            })
+            .collect()
+    }
+}
+
 /// `log softmax(row)[i]` in f64.
 fn log_softmax_at(row: &[f32], i: usize) -> f64 {
     let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;

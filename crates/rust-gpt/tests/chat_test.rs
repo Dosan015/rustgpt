@@ -201,7 +201,7 @@ fn parse_sft_and_chat() {
         assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
     }
     let Command::Chat(c) = parse(&args("chat --model m")).unwrap() else { panic!() };
-    assert_eq!(c, ChatArgs { model: "m".into(), tokens: 200, sampler: Sampler { temperature: 0.7, top_k: None, top_p: Some(0.9) }, seed: 42 });
+    assert_eq!(c, ChatArgs { model: "m".into(), tokens: 200, sampler: Sampler { temperature: 0.7, top_k: None, top_p: Some(0.9) }, seed: 42, bf16: false, kv_bf16: false });
     let Command::Chat(c) = parse(&args("chat --model m --tokens 5 --temperature 0 --top-k 3 --top-p 1 --seed 1")).unwrap() else { panic!() };
     assert_eq!((c.tokens, c.sampler.temperature, c.sampler.top_k, c.seed), (5, 0.0, Some(3), 1));
     assert!(matches!(parse(&args("chat")), Err(Error::Config(_))));
@@ -245,12 +245,14 @@ fn train_sft_chat_end_to_end() {
     let log = String::from_utf8(out).unwrap();
     assert!(log.contains("60 conversations →") && log.contains("saved to"), "{log}");
 
-    let args = ChatArgs { model: chat_model.clone(), tokens: 6, sampler: Sampler::greedy(), seed: 1 };
-    let mut out = Vec::new();
-    run_chat(args.clone(), &mut Cursor::new("ab\n/clear\nxy\n/exit\nignored\n"), &mut out).unwrap();
-    let transcript = String::from_utf8(out).unwrap();
-    assert!(transcript.contains("> cd\n") && transcript.contains("> zz\n") && transcript.contains("(cleared)"), "{transcript}");
-    assert!(!transcript.contains("ignored"));
+    let args = ChatArgs { model: chat_model.clone(), tokens: 6, sampler: Sampler::greedy(), seed: 1, bf16: false, kv_bf16: false };
+    for bf16 in [false, true] {
+        let mut out = Vec::new();
+        run_chat(ChatArgs { bf16, kv_bf16: bf16, ..args.clone() }, &mut Cursor::new("ab\n/clear\nxy\n/exit\nignored\n"), &mut out).unwrap();
+        let transcript = String::from_utf8(out).unwrap();
+        assert!(transcript.contains("> cd\n") && transcript.contains("> zz\n") && transcript.contains("(cleared)"), "bf16 {bf16}: {transcript}");
+        assert!(!transcript.contains("ignored"));
+    }
     // a model without chat tokens is refused
     let err = run_chat(ChatArgs { model: base, ..args }, &mut Cursor::new(""), &mut Vec::new()).unwrap_err();
     assert!(matches!(err, Error::Config(_)), "{err}");

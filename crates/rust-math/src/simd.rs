@@ -452,8 +452,158 @@ unsafe fn axpy_avx2<const D: usize>(t: &Tile<'_>, step: usize, width: usize, out
     }
 }
 
+/// NEON [`row_product`]: the same streaming walk over rows of `B` (`ROWS` at a time), with
+/// the same FMAs in the same order as the 1×16 tiles, so the bits are identical to them.
+///
+/// The 1×16 tiles walk down a 16-column strip of `B`; with a wide `B` (the `lm_head` of a
+/// generation step) each step lands on a new page, and on the phone that ran at
+/// ≈ 0.2 GMAC/s.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(crate) fn row_product(t: &Tile<'_>, width: usize, out: &mut [f32]) -> bool {
+    if t.depth == 0 || width == 0 {
+        return true;
+    }
+    let last_a = t.a_at + (t.depth - 1) * t.a_cs;
+    let last_b = t.b_at + (t.depth - 1) * t.ldb + width - 1;
+    let last_o = t.o_at + width - 1;
+    assert!(last_a < t.a.len() && last_b < t.b.len() && last_o < out.len(), "row out of bounds");
+    assert!(width.is_multiple_of(16) && t.ldb >= width, "rows of B must hold `width` values");
+    let mut step = 0;
+    // SAFETY: the bounds required by `axpy_neon` hold for every `step + D <= depth`, and
+    // `width` is a multiple of 16 (all checked above).
+    unsafe {
+        while step + ROWS <= t.depth {
+            axpy_neon::<ROWS>(t, step, width, out);
+            step += ROWS;
+        }
+        while step < t.depth {
+            axpy_neon::<1>(t, step, width, out);
+            step += 1;
+        }
+    }
+    true
+}
+
+/// Rows of `B` that [`row_product`] streams at once on NEON.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const ROWS: usize = 4;
+
+/// `out[o_at..o_at+width] += Σ_{d<D} a[step + d] · B[step + d, ..width]`, in increasing `d`.
+///
+/// # Safety
+/// `step + D <= depth`, `width` is a multiple of 16, and the bounds checked in
+/// [`row_product`] hold.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+unsafe fn axpy_neon<const D: usize>(t: &Tile<'_>, step: usize, width: usize, out: &mut [f32]) {
+    use std::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
+
+    // SAFETY: a offsets use steps `step + d < depth`, b offsets those steps and lanes
+    // `j + 15 < width`, out lanes `j + 15 < width`: within the bounds promised by the
+    // caller. Borrows are valid, `out` is exclusive, loads and stores accept unaligned
+    // addresses.
+    unsafe {
+        let o = out.as_mut_ptr().add(t.o_at);
+        let (ap, bp) = (t.a.as_ptr().add(t.a_at), t.b.as_ptr().add(t.b_at));
+        let av: [_; D] = std::array::from_fn(|d| vdupq_n_f32(*ap.add((step + d) * t.a_cs)));
+        let rows: [_; D] = std::array::from_fn(|d| bp.add((step + d) * t.ldb));
+        let mut j = 0;
+        while j < width {
+            let mut acc = [vld1q_f32(o.add(j)), vld1q_f32(o.add(j + 4)), vld1q_f32(o.add(j + 8)), vld1q_f32(o.add(j + 12))];
+            for d in 0..D {
+                let r = rows[d].add(j);
+                for (v, lane) in acc.iter_mut().enumerate() {
+                    *lane = vfmaq_f32(*lane, vld1q_f32(r.add(4 * v)), av[d]);
+                }
+            }
+            for (v, &lane) in acc.iter().enumerate() {
+                vst1q_f32(o.add(j + 4 * v), lane);
+            }
+            j += 16;
+        }
+    }
+}
+
+/// `out[..width] += a[..depth] · B[..depth, ..width]` for a row-major `bf16` matrix `B`
+/// (`b[b_at + p·ldb + j]`), `width` a multiple of 16, and returns `true`; or `false` if this
+/// target has no such kernel. Each `B` value is widened exactly, and every output gets the FMAs
+/// of [`row_product`] in the same order (so the bits of the `f32` product on the widened matrix).
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn row_product_bf16(a: &[f32], b: &[u16], b_at: usize, ldb: usize, depth: usize, width: usize, out: &mut [f32]) -> bool {
+    if depth == 0 || width == 0 {
+        return true;
+    }
+    assert!(depth <= a.len() && width <= out.len(), "row out of bounds");
+    assert!(b_at + (depth - 1) * ldb + width <= b.len(), "row out of bounds");
+    assert!(width.is_multiple_of(16) && ldb >= width, "rows of B must hold `width` values");
+    let mut step = 0;
+    // SAFETY: the bounds required by `axpy_bf16_neon` hold for every `step + D <= depth` (checked above).
+    unsafe {
+        while step + ROWS <= depth {
+            axpy_bf16_neon::<ROWS>(a, b, b_at, ldb, step, width, out);
+            step += ROWS;
+        }
+        while step < depth {
+            axpy_bf16_neon::<1>(a, b, b_at, ldb, step, width, out);
+            step += 1;
+        }
+    }
+    true
+}
+
+/// `out[..width] += Σ_{d<D} a[step + d] · widen(B[step + d, ..width])`, in increasing `d`.
+///
+/// # Safety
+/// `step + D <= depth`, `width` is a multiple of 16, and the bounds checked in
+/// [`row_product_bf16`] hold.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+unsafe fn axpy_bf16_neon<const D: usize>(a: &[f32], b: &[u16], b_at: usize, ldb: usize, step: usize, width: usize, out: &mut [f32]) {
+    use std::arch::aarch64::{
+        vdupq_n_f32, vfmaq_f32, vget_low_u16, vld1q_f32, vld1q_u16, vreinterpretq_f32_u32, vshll_high_n_u16, vshll_n_u16, vst1q_f32,
+    };
+
+    // SAFETY: a offsets are `step + d < depth <= a.len()`, b offsets `b_at + (step + d)·ldb + j + 15`
+    // with `j + 15 < width` (within the checked bound), out lanes `j + 15 < width <= out.len()`.
+    // Borrows are valid, `out` is exclusive, and the loads and stores accept unaligned addresses.
+    unsafe {
+        let o = out.as_mut_ptr();
+        let av: [_; D] = std::array::from_fn(|d| vdupq_n_f32(*a.as_ptr().add(step + d)));
+        let rows: [_; D] = std::array::from_fn(|d| b.as_ptr().add(b_at + (step + d) * ldb));
+        let mut j = 0;
+        while j < width {
+            let mut acc = [vld1q_f32(o.add(j)), vld1q_f32(o.add(j + 4)), vld1q_f32(o.add(j + 8)), vld1q_f32(o.add(j + 12))];
+            for d in 0..D {
+                let (lo, hi) = (vld1q_u16(rows[d].add(j)), vld1q_u16(rows[d].add(j + 8)));
+                // bf16 → f32: the 16 bits become the upper half of the f32 (exact)
+                let w = [
+                    vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(lo))),
+                    vreinterpretq_f32_u32(vshll_high_n_u16::<16>(lo)),
+                    vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(hi))),
+                    vreinterpretq_f32_u32(vshll_high_n_u16::<16>(hi)),
+                ];
+                for (lane, &wv) in acc.iter_mut().zip(&w) {
+                    *lane = vfmaq_f32(*lane, wv, av[d]);
+                }
+            }
+            for (v, &lane) in acc.iter().enumerate() {
+                vst1q_f32(o.add(j + 4 * v), lane);
+            }
+            j += 16;
+        }
+    }
+}
+
+/// No `bf16` row kernel on this target: the caller widens tiles for the `f32` kernels.
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn row_product_bf16(_: &[f32], _: &[u16], _: usize, _: usize, _: usize, _: usize, _: &mut [f32]) -> bool {
+    false
+}
+
 /// No streaming row kernel on this target: the caller uses [`tile_1x16`].
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon"))))]
 pub(crate) fn row_product(_: &Tile<'_>, _: usize, _: &mut [f32]) -> bool {
     false
 }

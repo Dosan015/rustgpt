@@ -44,6 +44,11 @@ impl<'a, T: Copy> View<'a, T> {
         Self { offset: self.offset + r * self.rs, ..self }
     }
 
+    /// The view starting at column `c`.
+    pub(crate) fn skip_cols(self, c: usize) -> Self {
+        Self { offset: self.offset + c * self.cs, ..self }
+    }
+
     #[inline(always)]
     fn at(&self, r: usize, c: usize) -> T {
         self.data[self.offset + r * self.rs + c * self.cs]
@@ -160,6 +165,49 @@ pub(crate) fn gemm_view_with<T: Numeric>(
         }
         let bottom_cols = if simd { n_full..n } else { 0..n };
         edge(a, b, out, m_full..m, bottom_cols, p0..p1, n);
+    }
+}
+
+/// Columns of one widened `bf16` tile (a multiple of the SIMD tile width).
+const BF16_COLS: usize = 64;
+/// Rows of one widened `bf16` tile.
+const BF16_ROWS: usize = 128;
+
+/// `out += a · B[.., c0..c0 + out.len()]` for one row, where `B` is a row-major `k×n` matrix of
+/// `bf16` bits. Tiles of `BF16_ROWS × BF16_COLS` are widened on the stack and multiplied by
+/// [`gemm_view`], in increasing `p` and with the ragged columns in the last tile only, so every
+/// element gets exactly the operations of the `f32` product on the widened matrix.
+pub(crate) fn row_product_bf16<T: crate::numeric::Float>(a: &[T], b: &[u16], out: &mut [T], c0: usize, k: usize, n: usize) {
+    debug_assert!(a.len() == k && b.len() == k * n && c0 + out.len() <= n);
+    // f32 with SIMD: the streaming kernel on the whole tile columns, then the ragged columns
+    // with the plain loop (as `edge` does them in the `f32` product)
+    if crate::simd::enabled() && crate::simd::backend() != "portable" {
+        let full = out.len().min((n - n % NR).saturating_sub(c0));
+        let done = match (crate::simd::as_f32(a), crate::simd::as_f32_mut(&mut out[..full])) {
+            (Some(a32), Some(o32)) => crate::simd::row_product_bf16(a32, b, c0, n, k, full, o32),
+            _ => false,
+        };
+        if done {
+            for (jj, o) in out.iter_mut().enumerate().skip(full) {
+                for (p, &av) in a.iter().enumerate() {
+                    *o = *o + av * T::from_f64(f64::from(crate::bf16::to_f32(b[p * n + c0 + jj])));
+                }
+            }
+            return;
+        }
+    }
+    let mut tile = [T::ZERO; BF16_ROWS * BF16_COLS];
+    for (t, o) in out.chunks_mut(BF16_COLS).enumerate() {
+        let (j, w) = (c0 + t * BF16_COLS, o.len());
+        for p0 in (0..k).step_by(BF16_ROWS) {
+            let depth = BF16_ROWS.min(k - p0);
+            for (dst, src) in tile.chunks_exact_mut(w).zip(b[p0 * n + j..].chunks(n)).take(depth) {
+                for (d, &s) in dst.iter_mut().zip(&src[..w]) {
+                    *d = T::from_f64(f64::from(crate::bf16::to_f32(s)));
+                }
+            }
+            gemm_view(View::row_major(&a[p0..p0 + depth], 0, depth), View::row_major(&tile[..depth * w], 0, w), o, 1, depth, w);
+        }
     }
 }
 
@@ -580,6 +628,34 @@ mod tests {
                     kernel(&Tile { depth: 0, ..t }, &mut out);
                     assert!(out.iter().all(|&x| x == depth as f32));
                 }
+            }
+        }
+    }
+
+    /// The `bf16` row kernel must reject a row that is one element too long in `a`, `b` or
+    /// `out`, accept the exact fit, and touch nothing at zero depth.
+    #[test]
+    fn bf16_row_kernel_checks_every_bound() {
+        use crate::simd::row_product_bf16;
+        let (depth, width) = (9, 32);
+        let one = crate::bf16::from_f32(1.0);
+        for short in [None, Some(0), Some(1), Some(2)] {
+            let len = |which: usize, full: usize| full - usize::from(short == Some(which));
+            let a = vec![1.0f32; len(0, depth)];
+            let b = vec![one; len(1, depth * width)];
+            let mut out = vec![0.0f32; len(2, width)];
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                row_product_bf16(&a, &b, 0, width, depth, width, &mut out)
+            }));
+            match result {
+                Ok(false) => return, // no bf16 kernel on this target
+                Ok(true) => {
+                    assert!(short.is_none(), "short = {short:?}");
+                    assert!(out.iter().all(|&x| x == depth as f32));
+                    assert!(row_product_bf16(&a, &b, 0, width, 0, width, &mut out));
+                    assert!(out.iter().all(|&x| x == depth as f32));
+                }
+                Err(_) => assert!(short.is_some()),
             }
         }
     }

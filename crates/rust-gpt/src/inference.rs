@@ -4,7 +4,7 @@ use rust_math::{Float, Rng};
 
 use crate::model::Gpt;
 
-pub use crate::decoder::Decoder;
+pub use crate::decoder::{round_linear_weights_to_bf16, Decoder};
 use crate::sampling::Sampler;
 use crate::{Error, Result};
 
@@ -43,11 +43,26 @@ pub fn generate_with<T: Float>(
     max_new_tokens: usize,
     sampler: &Sampler,
     rng: &mut Rng,
+    on_token: impl FnMut(usize),
+) -> Result<Vec<usize>> {
+    generate_with_decoder(&mut Decoder::new(gpt), prompt, max_new_tokens, sampler, rng, on_token)
+}
+
+/// [`generate_with`] on a given (e.g. [`Decoder::with_bf16_weights`]) decoder, which is reset first.
+///
+/// # Errors
+/// As [`generate_with`].
+pub fn generate_with_decoder<T: Float>(
+    decoder: &mut Decoder<'_, T>,
+    prompt: &[usize],
+    max_new_tokens: usize,
+    sampler: &Sampler,
+    rng: &mut Rng,
     mut on_token: impl FnMut(usize),
 ) -> Result<Vec<usize>> {
     check(prompt, sampler)?;
-    let block = gpt.config().block_size;
-    let mut decoder = Decoder::new(gpt);
+    let block = decoder.block_size();
+    decoder.reset();
     let mut ids = prompt.to_vec();
     decoder.feed_all(&ids[ids.len().saturating_sub(block)..])?;
     for step in 0..max_new_tokens {

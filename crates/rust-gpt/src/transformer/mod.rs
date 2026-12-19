@@ -2,7 +2,7 @@
 
 mod block;
 mod feedforward;
-mod moe;
+pub(crate) mod moe;
 mod norm;
 
 pub use block::{Block, Mlp};

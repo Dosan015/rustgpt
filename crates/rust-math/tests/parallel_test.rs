@@ -197,3 +197,72 @@ fn for_each_chunk_propagates_panics() {
     assert_eq!(v[99], 9);
     set_num_threads(DEFAULT_THREADS);
 }
+
+/// One-row products are split into column blocks; ragged widths, small and large ones, and
+/// the `Matrix` path (a 1-row `matmul`) must all keep the bits of the serial `gemm_acc`.
+#[test]
+fn row_products_are_bit_identical() {
+    let _guard = lock();
+    let mut rng = Rng::new(21);
+    // (k, n): below and above the split threshold, n % 16 ≠ 0, n smaller than two blocks
+    for (k, n) in [(3, 17), (256, 31), (256, 256), (128, 4096 + 5), (300, 1000), (1, 40_000), (513, 777)] {
+        let a = Matrix::<f32>::randn(1, k, 0.0, 1.0, &mut rng).unwrap();
+        let b = Matrix::<f32>::randn(k, n, 0.0, 1.0, &mut rng).unwrap();
+        let init = Matrix::<f32>::randn(1, n, 0.0, 1.0, &mut rng).unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        set_num_threads(1);
+        let mut want = init.as_slice().to_vec();
+        rust_math::blas::gemm_acc(a.as_slice(), b.as_slice(), &mut want, 1, k, n).unwrap();
+        let matmul = bits(a.matmul(&b).unwrap().as_slice());
+        for threads in [1, 2, 3, 4, 7] {
+            set_num_threads(threads);
+            let mut got = init.as_slice().to_vec();
+            rust_math::blas::row_product(a.as_slice(), b.as_slice(), &mut got, k, n).unwrap();
+            assert_eq!(bits(&got), bits(&want), "{k}×{n}, {threads} threads");
+            assert_eq!(bits(a.matmul(&b).unwrap().as_slice()), matmul, "matmul {k}×{n}, {threads} threads");
+        }
+    }
+    // f64 runs the portable kernel in every block
+    let a: Vec<f64> = (0..200).map(|i| (i as f64 * 0.37).sin()).collect();
+    let b: Vec<f64> = (0..200 * 3001).map(|i| (i as f64 * 0.11).cos()).collect();
+    same_for_threads(4, || {
+        let mut out = vec![0.5f64; 3001];
+        rust_math::blas::row_product(&a, &b, &mut out, 200, 3001).unwrap();
+        out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    });
+    set_num_threads(DEFAULT_THREADS);
+}
+
+/// A `bf16` matrix gives the bits of the `f32` product on its widened values, for any thread
+/// count, ragged widths and depths that cross the widened tiles (128 rows, 64 columns).
+#[test]
+fn bf16_row_products_equal_f32_on_widened_weights() {
+    let _guard = lock();
+    let mut rng = Rng::new(22);
+    for (k, n) in [(1, 1), (3, 17), (129, 65), (256, 4096 + 5), (300, 1000), (513, 64), (2, 40_000)] {
+        let a = Matrix::<f32>::randn(1, k, 0.0, 1.0, &mut rng).unwrap();
+        let w = Matrix::<f32>::randn(k, n, 0.0, 1.0, &mut rng).unwrap();
+        let bits16 = rust_math::bf16::from_f32_slice(w.as_slice());
+        let widened: Vec<f32> = bits16.iter().map(|&b| rust_math::bf16::to_f32(b)).collect();
+        let init = Matrix::<f32>::randn(1, n, 0.0, 1.0, &mut rng).unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        set_num_threads(1);
+        let mut want = init.as_slice().to_vec();
+        rust_math::blas::row_product(a.as_slice(), &widened, &mut want, k, n).unwrap();
+        for threads in [1, 2, 4, 7] {
+            set_num_threads(threads);
+            let mut got = init.as_slice().to_vec();
+            rust_math::blas::row_product_bf16(a.as_slice(), &bits16, &mut got, k, n).unwrap();
+            assert_eq!(bits(&got), bits(&want), "{k}×{n}, {threads} threads");
+        }
+        // f64 activations: the portable kernel on the same (exact) weights
+        let a64: Vec<f64> = a.as_slice().iter().map(|&x| f64::from(x)).collect();
+        let w64: Vec<f64> = widened.iter().map(|&x| f64::from(x)).collect();
+        let mut want64 = vec![0.25f64; n];
+        rust_math::blas::row_product(&a64, &w64, &mut want64, k, n).unwrap();
+        let mut got64 = vec![0.25f64; n];
+        rust_math::blas::row_product_bf16(&a64, &bits16, &mut got64, k, n).unwrap();
+        assert_eq!(got64, want64, "f64 {k}×{n}");
+    }
+    set_num_threads(DEFAULT_THREADS);
+}

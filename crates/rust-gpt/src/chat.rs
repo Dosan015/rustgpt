@@ -178,14 +178,30 @@ pub fn reply<T: Float>(
     max_tokens: usize,
     sampler: &Sampler,
     rng: &mut Rng,
+    on_token: impl FnMut(usize),
+) -> Result<Vec<usize>> {
+    reply_with(&mut Decoder::new(gpt), ids, prompt, max_tokens, sampler, rng, on_token)
+}
+
+/// [`reply`] on a given (e.g. [`Decoder::with_bf16_weights`]) decoder, which is reset first.
+///
+/// # Errors
+/// As [`reply`].
+pub fn reply_with<T: Float>(
+    decoder: &mut Decoder<'_, T>,
+    ids: ChatIds,
+    prompt: &[usize],
+    max_tokens: usize,
+    sampler: &Sampler,
+    rng: &mut Rng,
     mut on_token: impl FnMut(usize),
 ) -> Result<Vec<usize>> {
     if prompt.is_empty() {
         return Err(Error::Config("prompt must contain at least one token".into()));
     }
     sampler.validate()?;
-    let block = gpt.config().block_size;
-    let mut decoder = Decoder::new(gpt);
+    let block = decoder.block_size();
+    decoder.reset();
     decoder.feed_all(&prompt[prompt.len().saturating_sub(block - 1).min(prompt.len() - 1)..])?;
     let mut out = Vec::new();
     while out.len() < max_tokens {

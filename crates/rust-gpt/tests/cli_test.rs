@@ -72,6 +72,31 @@ fn parse_commands() {
 
     let Command::Generate(g) = parse(&args("generate --model m --prompt hi --tokens 5 --temperature 0 --top-k 3 --top-p 0.9")).unwrap() else { panic!() };
     assert_eq!((g.prompt.as_str(), g.tokens, g.sampler.temperature, g.sampler.top_k, g.sampler.top_p), ("hi", 5, 0.0, Some(3), Some(0.9)));
+    assert!(!g.bf16);
+    // --weights f32|bf16 on generate, chat and eval
+    for (line, want) in [("generate --model m --prompt hi --weights bf16", true), ("generate --model m --prompt hi --weights f32", false)] {
+        let Command::Generate(g) = parse(&args(line)).unwrap() else { panic!() };
+        assert_eq!(g.bf16, want, "{line}");
+    }
+    let Command::Chat(c) = parse(&args("chat --model m --weights bf16")).unwrap() else { panic!() };
+    assert!(c.bf16 && !c.kv_bf16);
+    let Command::Eval(e) = parse(&args("eval --model m --text t --weights bf16")).unwrap() else { panic!() };
+    assert!(e.bf16 && e.kv_cache.is_none());
+    // --kv-cache f32|bf16; on eval it selects the decoder scorer
+    let Command::Generate(g) = parse(&args("generate --model m --prompt hi --kv-cache bf16")).unwrap() else { panic!() };
+    assert!(g.kv_bf16 && !g.bf16);
+    let Command::Chat(c) = parse(&args("chat --model m --kv-cache bf16 --weights bf16")).unwrap() else { panic!() };
+    assert!(c.kv_bf16 && c.bf16);
+    let Command::Eval(e) = parse(&args("eval --model m --text t --kv-cache f32")).unwrap() else { panic!() };
+    assert_eq!(e.kv_cache, Some(false));
+    let Command::Eval(e) = parse(&args("eval --model m --text t --kv-cache bf16")).unwrap() else { panic!() };
+    assert_eq!(e.kv_cache, Some(true));
+    for bad in ["generate --model m --prompt hi --kv-cache f16", "eval --model m --text t --kv-cache", "train --data d --kv-cache bf16"] {
+        assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
+    }
+    for bad in ["generate --model m --prompt hi --weights f16", "chat --model m --weights", "eval --model m --text t --weights q8", "train --data d --weights bf16"] {
+        assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
+    }
 
     let Command::Eval(e) = parse(&args("eval --model m --belebele b.jsonl --limit 5")).unwrap() else { panic!() };
     assert_eq!((e.model, e.belebele, e.sib200, e.limit), (PathBuf::from("m"), Some(PathBuf::from("b.jsonl")), None, Some(5)));
@@ -152,6 +177,10 @@ fn train_generate_tokenize_end_to_end() {
 
     let generated = output(parse(&args(&format!("generate --model {} --prompt abc --tokens 8 --temperature 0", model.display()))).unwrap());
     assert_eq!(generated.trim_end(), "abcdefghabc", "the cyclic pattern was learned");
+    let generated = output(parse(&args(&format!("generate --model {} --prompt abc --tokens 8 --temperature 0 --weights bf16", model.display()))).unwrap());
+    assert_eq!(generated.trim_end(), "abcdefghabc", "bf16 weights keep the learned pattern");
+    let generated = output(parse(&args(&format!("generate --model {} --prompt abc --tokens 8 --temperature 0 --weights bf16 --kv-cache bf16", model.display()))).unwrap());
+    assert_eq!(generated.trim_end(), "abcdefghabc", "a bf16 cache keeps the learned pattern");
 
     let tok = output(parse(&args(&format!("tokenize --model {} --text cab", model.display()))).unwrap());
     assert!(tok.contains("ids:     [2, 0, 1]") && tok.contains("decoded: cab"), "{tok}");
@@ -193,6 +222,15 @@ fn train_generate_tokenize_end_to_end() {
     std::fs::write(&held, "\nabc def\n\n\n\ngh\n").unwrap();
     let report = output(parse(&args(&format!("eval --model {} --text {}", eval_model.display(), held.display()))).unwrap());
     assert!(report.contains(": 2 texts, 9 chars, 9 tokens: ") && report.contains("1.000 chars/token"), "{report}");
+    let rounded = output(parse(&args(&format!("eval --model {} --text {} --weights bf16", eval_model.display(), held.display()))).unwrap());
+    let nats = |r: &str| r.split(" nats/char").next().unwrap().rsplit(' ').next().unwrap().to_string();
+    assert!(rounded.contains(": 2 texts, 9 chars, 9 tokens: ") && nats(&rounded) != nats(&report), "{report}\n{rounded}");
+    // the decoder scorer agrees with the batched forward pass (to f32 rounding)
+    let through = output(parse(&args(&format!("eval --model {} --text {} --kv-cache f32", eval_model.display(), held.display()))).unwrap());
+    let value = |r: &str| nats(r).parse::<f64>().unwrap();
+    assert!((value(&through) - value(&report)).abs() < 2e-4, "{report}\n{through}");
+    let half = output(parse(&args(&format!("eval --model {} --text {} --kv-cache bf16", eval_model.display(), held.display()))).unwrap());
+    assert!((value(&half) - value(&report)).abs() < 0.05, "{report}\n{half}");
     std::fs::write(&held, "\n\n").unwrap();
     assert!(matches!(run(parse(&args(&format!("eval --model {} --text {}", eval_model.display(), held.display()))).unwrap(), &mut Vec::new()), Err(Error::Config(_))));
     // a words pre-tokenizer is kept in the saved model

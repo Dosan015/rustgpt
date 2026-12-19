@@ -646,6 +646,8 @@ This path runs on `Var`s, so `backward` gives the gradients of all 6.9 million w
 
 Generating text needs no gradients, but the `Var` graph still costs time and memory. So `decoder.rs` writes the very same model **a second time** on plain lists of numbers: no graph, no new memory at each step, with a KV cache. The two paths must predict the same: a test compares them in f64 to 10⁻¹². If the model's maths changes, the decoder has to change with it, and the test does not let that rule be broken.
 
+On the phone, generation speed is limited by reading the weights from memory: every token reads all of the model's weights once. So the decoder can keep the weights as **bf16** (2 bytes instead of 4, `--weights bf16`). The arithmetic itself stays in f32. Nano writes 1.7 times faster, and the prediction quality (nats/char) is unchanged to four digits.
+
 ### The training loop and resuming to the bit
 
 In one step `trainer.rs` does: take a batch → forward → backward → clip → AdamW (or Muon) → update the learning rate. Every `eval_interval` steps the loss on the validation data is measured.
@@ -783,6 +785,11 @@ The project started in early December 2026 with a matrix library. Two weeks late
 
 | Date | What was done | Result |
 | --- | --- | --- |
+| 2026-12-19 | During generation, attention's memory (the KV cache) can be stored as bf16: half the memory | Nano got only a little faster (≈ 3.5%): the limit there was arithmetic, not memory; quality unchanged: wiki 1.5520, web 1.5614 nats/char |
+| 2026-12-19 | During generation, attention is split over the phone's 4 cores: each head on its own core, with the same bits as before | Nano writes a token in 2.0 ms instead of 2.3 on average (2.8 → 2.2 ms at the end of the context) |
+| 2026-12-19 | Generation weights on the phone are now stored as bf16 (2 bytes per number instead of 4) | Nano writes a token in 3.0 ms instead of 5.0 (1.7×); prediction quality is unchanged: wiki 1.5520, web 1.5614 nats/char |
+| 2026-12-19 | The final product of a generation step was sped up on the phone: weights are read from memory in order and the work is split over 4 cores, with the same bits as before | Nano writes a token in 4.4 ms instead of 5.6–7.2 ms (with a 16384 vocabulary 11.7–14.3 → 6.1 ms); speed is now limited by memory bandwidth |
+| 2026-12-19 | Vocabulary size (4096, 8192, 16384 tokens) and generation speed measured on the phone | A larger vocabulary splits text into 13–21% fewer tokens, but on the phone Nano writes 27–57% slower (386 → 282 → 167 characters/s): most of the time goes to the final product, which runs on one thread and slowly |
 | 2026-12-18 | Chat training (SFT) now runs on the laptop's built-in graphics | 10 000 steps in 41 minutes; a bug in the training windows was found and fixed: the model uses the question 2.5 times more |
 | 2026-12-18 | Training Nano for longer on the laptop's built-in graphics: 5600 steps instead of 800, 40M characters of mixed text | 21 minutes; error on wiki 1.552 → 1.251, on web 1.561 → 1.289 nats/char |
 | 2026-12-18 | This explainer was expanded: every topic with the Nano model's real numbers | Nano's real predictions, its parameter breakdown, the training log; the insides of every crate in sections of their own |

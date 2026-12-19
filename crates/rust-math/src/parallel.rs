@@ -259,7 +259,10 @@ pub(crate) fn batched_gemm<T: Numeric>(ops: Operands<'_, T>, out: &mut [T], pair
         return;
     }
     let threads = num_threads();
-    if worth_parallel(pairs.len() * m * k * n, threads) {
+    if m == 1 && pairs.len() == 1 {
+        let (a, b) = ops.views(pairs[0]);
+        row_product(a, b, out, k, n);
+    } else if worth_parallel(pairs.len() * m * k * n, threads) {
         dynamic(ops, out, pairs, threads);
     } else {
         for (o, &p) in out.chunks_exact_mut(m * n).zip(pairs) {
@@ -267,6 +270,43 @@ pub(crate) fn batched_gemm<T: Numeric>(ops: Operands<'_, T>, out: &mut [T], pair
             gemm_view(a, b, o, m, k, n);
         }
     }
+}
+
+/// Smallest one-row product (`k·n` multiply-adds) that is split across threads. One-row
+/// products read every weight once, so they are bound by memory bandwidth, which one core
+/// of the phone does not saturate (≈ 3.5 GB/s; 4 threads ≈ 7). Phone, Nano decoder
+/// (6 layers, D 256, V 4096), 4 threads: 4.9 ms per token with this limit, 8.3–10 ms with
+/// `1 << 18` (which leaves the 256×256 and 256×704 block products serial).
+const MIN_ROW_PARALLEL_WORK: usize = 1 << 15;
+
+/// Column blocks per thread of a split one-row product (so the queue can balance cores).
+const ROW_BLOCKS_PER_THREAD: usize = 4;
+
+/// `out += a · B` for one row (`a` is `1×k`, `B` is `k×n`, `out` holds `n` values), split
+/// into column blocks across threads when it is large enough.
+///
+/// Blocks start at multiples of the SIMD tile width (16), and only the last block holds the
+/// ragged columns, so every column runs the same kernel in the same order as in the serial
+/// product: results are bit-identical for any thread count.
+pub(crate) fn row_product<T: Numeric>(a: View<'_, T>, b: View<'_, T>, out: &mut [T], k: usize, n: usize) {
+    debug_assert_eq!(out.len(), n);
+    let threads = effective_threads();
+    if threads <= 1 || k * n < MIN_ROW_PARALLEL_WORK || n < 32 {
+        return gemm_view(a, b, out, 1, k, n);
+    }
+    let block = n.div_ceil(threads * ROW_BLOCKS_PER_THREAD).next_multiple_of(16);
+    for_each_chunk(out, block, |i, cols| gemm_view(a, b.skip_cols(i * block), cols, 1, k, cols.len()));
+}
+
+/// [`row_product`] with a `bf16` matrix `b` (row-major `k×n` bits), split the same way.
+pub(crate) fn row_product_bf16<T: crate::numeric::Float>(a: &[T], b: &[u16], out: &mut [T], k: usize, n: usize) {
+    debug_assert_eq!(out.len(), n);
+    let threads = effective_threads();
+    if threads <= 1 || k * n < MIN_ROW_PARALLEL_WORK || n < 32 {
+        return crate::kernels::row_product_bf16(a, b, out, 0, k, n);
+    }
+    let block = n.div_ceil(threads * ROW_BLOCKS_PER_THREAD).next_multiple_of(16);
+    for_each_chunk(out, block, |i, cols| crate::kernels::row_product_bf16(a, b, cols, i * block, k, n));
 }
 
 /// Smallest row band worth its own task. Every band packs all of `B`'s panels again, so
