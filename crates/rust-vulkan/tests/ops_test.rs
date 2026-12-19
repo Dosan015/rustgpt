@@ -489,6 +489,59 @@ fn cross_entropy_matches_rust_grad() {
     assert!(matches!(ops.cross_entropy(&mut cmd, &l9, &tokens, &l2, 1.0), Err(Error::Config(_))));
 }
 
+/// Skipped rows: loss and gradient 0; the kept rows have the bits of the unskipped kernel,
+/// and the mean over them is `rust-grad`'s.
+#[test]
+fn cross_entropy_skips_ignored_targets() {
+    let Some(ops) = ops() else { return };
+    const SKIP: usize = usize::MAX;
+    for (n, v) in [(37, 1000), (5, 3), (64, 4099)] {
+        let logits: Vec<f32> = uniform(n * v, 2).iter().map(|x| x * 10.0).collect();
+        let full: Vec<usize> = (0..n).map(|i| (i * 131) % v).collect();
+        let masked: Vec<usize> = full.iter().enumerate().map(|(i, &t)| if i % 3 == 1 { SKIP } else { t }).collect();
+        let kept = masked.iter().filter(|&&t| t != SKIP).count();
+        let targets = ops.targets(&masked, v, SKIP).unwrap();
+        assert_eq!((targets.len(), targets.kept(), targets.vocab(), targets.is_empty()), (n, kept, v, false));
+        let scale = 1.0 / kept as f32;
+        let (dl, losses) = (up(&ops, &logits), ops.device().alloc::<f32>(n).unwrap());
+        run(&ops, |cmd| ops.cross_entropy_ignoring(cmd, &dl, &targets, &losses, scale));
+        let (got, got_losses) = (dl.download().unwrap(), losses.download().unwrap());
+
+        let (dl, losses) = (up(&ops, &logits), ops.device().alloc::<f32>(n).unwrap());
+        let tokens = ops.tokens(&full, v).unwrap();
+        run(&ops, |cmd| ops.cross_entropy(cmd, &dl, &tokens, &losses, scale));
+        let (mut want, mut want_losses) = (dl.download().unwrap(), losses.download().unwrap());
+        for r in (0..n).filter(|&r| masked[r] == SKIP) {
+            want[r * v..(r + 1) * v].fill(0.0);
+            want_losses[r] = 0.0;
+        }
+        assert_bits(&got, &want, "gradient");
+        assert_bits(&got_losses, &want_losses, "losses");
+
+        let lv = var(&[n, v], &logits);
+        let loss = rust_grad::loss::cross_entropy_ignoring(&lv, &masked, SKIP).unwrap();
+        loss.backward().unwrap();
+        let mean = got_losses.iter().map(|&l| l as f64).sum::<f64>() / kept as f64;
+        let expected = loss.value().as_slice()[0];
+        assert!((mean - expected).abs() < 1e-6 * expected.abs(), "{n}×{v}: {mean} vs {expected}");
+        assert!(rel_err(&got, &grad(&lv)) < 1e-6, "{n}×{v}");
+    }
+    // refilling, every row skipped, bad arguments
+    let mut t = ops.targets(&[1, SKIP], 4, SKIP).unwrap();
+    ops.refill_targets(&mut t, &[SKIP, SKIP], SKIP).unwrap();
+    assert_eq!(t.kept(), 0);
+    let (dl, losses) = (up(&ops, &uniform(8, 3)), up(&ops, &[7.0, 7.0]));
+    run(&ops, |cmd| ops.cross_entropy_ignoring(cmd, &dl, &t, &losses, 1.0));
+    assert!(dl.download().unwrap().iter().chain(&losses.download().unwrap()).all(|&x| x == 0.0));
+    let config = |r: Result<(), Error>| assert!(matches!(r, Err(Error::Config(_))), "{r:?}");
+    config(ops.refill_targets(&mut t, &[1], SKIP));
+    config(ops.refill_targets(&mut t, &[1, 4], SKIP));
+    config(ops.targets(&[], 4, SKIP).map(|_| ()));
+    config(ops.targets(&[4], 4, SKIP).map(|_| ()));
+    let mut cmd = ops.device().commands().unwrap();
+    config(ops.cross_entropy_ignoring(&mut cmd, &up(&ops, &uniform(9, 1)), &t, &losses, 1.0));
+}
+
 // ------------------------------------------------------------------ optimiser
 
 #[test]

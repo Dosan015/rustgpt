@@ -1,6 +1,7 @@
 //! The Vulkan Llama against `rust_gpt::Gpt` on the CPU in f64: logits, loss and every
 //! parameter's gradient. Skips without Vulkan or shaderc unless `RUST_VULKAN_REQUIRED=1`.
 
+use rust_gpt::dataset::IGNORE;
 use rust_gpt::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
 use rust_grad::nn::Module;
 use rust_math::{Rng, Tensor};
@@ -45,11 +46,17 @@ fn rel_err(gpu: &[f32], reference: &[f64]) -> f64 {
 }
 
 fn check_against_cpu(cfg: GptConfig, b: usize, t: usize) {
+    check_with_targets(cfg, b, t, |_, target| target);
+}
+
+/// `edit(i, target)` replaces target `i`.
+fn check_with_targets(cfg: GptConfig, b: usize, t: usize, edit: impl Fn(usize, usize) -> usize) {
     let Some(dev) = device() else { return };
     let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
     let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
     let reference = cpu64(&gpt);
     let (ids, targets) = batch(b * t, cfg.vocab_size, 3);
+    let targets: Vec<usize> = targets.into_iter().enumerate().map(|(i, t)| edit(i, t)).collect();
 
     let logits = gpu.logits(&ids, b).unwrap();
     let expected = reference.forward(&ids, b).unwrap();
@@ -82,6 +89,19 @@ fn matches_the_cpu_model_with_more_heads_and_layers() {
 #[test]
 fn matches_the_cpu_model_on_tiled_shapes() {
     check_against_cpu(config(256, 64, 2, 2, 128, 0.0), 2, 64);
+}
+
+/// Chat fine-tuning: only some targets count, and the loss is the mean over those.
+#[test]
+fn matches_the_cpu_model_with_ignored_targets() {
+    check_with_targets(config(53, 16, 2, 2, 32, 0.0), 3, 11, |i, t| if i % 11 < 5 { IGNORE } else { t });
+    // nothing to learn: loss 0, no gradient
+    let Some(dev) = device() else { return };
+    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(config(20, 8, 1, 2, 16, 0.0)).unwrap()).unwrap();
+    assert_eq!(gpu.forward_backward(&[1, 2, 3], &[IGNORE; 3], 1, 1.0, 0).unwrap(), 0.0);
+    assert_eq!(gpu.gradient_norm().unwrap(), 0.0);
+    assert!(matches!(gpu.loss(&[1, 2, 3], &[IGNORE, 20, 1], 1), Err(Error::Config(_))));
+    assert!(matches!(gpu.loss(&[1, IGNORE, 3], &[1, 1, 1], 1), Err(Error::Config(_))));
 }
 
 #[test]

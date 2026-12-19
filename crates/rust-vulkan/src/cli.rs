@@ -1,5 +1,5 @@
-//! The `rustgpt-vk` command line (stage V4): `rustgpt train` on a Vulkan GPU (the laptop's
-//! integrated GPU too). Options and checkpoint files are those of `rustgpt`
+//! The `rustgpt-vk` command line (stage V4): `rustgpt train` and `rustgpt sft` on a Vulkan
+//! GPU (the laptop's integrated GPU too). Options and checkpoint files are those of `rustgpt`
 //! (`rust_gpt::cli`); generation and tokenization stay with `rustgpt`.
 
 use std::io::Write;
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rust_gpt::checkpoint::{self, DataFingerprint};
-use rust_gpt::cli::{Command, ResumeArgs, TrainArgs};
+use rust_gpt::cli::{fingerprint, prepare_sft, Command, ResumeArgs, SftArgs, SftRun, TrainArgs};
 use rust_gpt::dataset::{load_corpus, TokenDataset};
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
 use rust_gpt::tokenizer::{AnyTokenizer, Tokenizer};
@@ -24,6 +24,8 @@ rustgpt-vk — trains RustGPT models on a Vulkan GPU (integrated GPUs too)
 USAGE:
   rustgpt-vk train --data FILE --arch llama [options]   options and files as `rustgpt train`
   rustgpt-vk train --resume DIR --data FILE [--key --save-interval --log --cache]
+  rustgpt-vk sft --model DIR --data FILE.jsonl [options]  fine-tune for chat, as `rustgpt sft`
+  rustgpt-vk sft --resume DIR --data FILE.jsonl [--save-interval --log]
   rustgpt-vk devices                                     list the Vulkan devices
   rustgpt-vk help
 
@@ -32,20 +34,21 @@ Vulkan. --device N picks the device by its number in `rustgpt-vk devices` (defau
 best one, a discrete GPU before an integrated one before a CPU implementation). Products
 and all arithmetic are f32: the CPU's results to rounding. Dropout masks are rust-cuda's,
 not the CPU's. A run resumes bit for bit on the same device; generate and tokenize with
-`rustgpt` (the checkpoint files are the same), and `rustgpt train --resume` or
-`rustgpt-gpu train --resume` can continue a Vulkan run (and the other way round).
+`rustgpt` (the checkpoint files are the same), talk to a fine-tuned model with `rustgpt chat`, and
+`rustgpt train --resume`, `rustgpt sft --resume` or `rustgpt-gpu train --resume` can
+continue a Vulkan run (and the other way round).
 
 To stop a run cleanly, create a file STOP in its --out directory (touch DIR/STOP): after the
 current step the training state is saved, STOP is removed and the program exits; continue
-with `rustgpt-vk train --resume DIR --data FILE`.";
+with `rustgpt-vk train --resume DIR --data FILE` (or `sft --resume`).";
 
-/// The file that asks a running `rustgpt-vk train` to save its state and exit.
+/// The file that asks a running `rustgpt-vk train` or `sft` to save its state and exit.
 pub const STOP_FILE: &str = "STOP";
 
 /// A parsed `rustgpt-vk` command line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
-    /// `Command::Train`, `Command::Resume` or `Command::Help`.
+    /// `Command::Train`, `Command::Resume`, `Command::Sft` or `Command::Help`.
     pub command: Command,
     /// The device number (`None`: [`Device::best`]).
     pub device: Option<usize>,
@@ -58,7 +61,7 @@ pub struct Invocation {
 ///
 /// # Errors
 /// [`Error::Gpt`] (`rust_gpt::Error::Config`) for anything `rust_gpt::cli::parse` rejects, a
-/// bad or repeated `--device`, a command other than `train`, `devices` and `help`, or a
+/// bad or repeated `--device`, a command other than `train`, `sft`, `devices` and `help`, or a
 /// training run that is not a dense pre-norm Llama with AdamW.
 pub fn parse(args: &[String]) -> Result<Invocation> {
     let config = |msg: String| Error::Gpt(rust_gpt::Error::Config(msg));
@@ -91,10 +94,13 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
         Command::Train(a) if a.train.optimizer != OptimizerKind::AdamW => {
             return Err(config("Vulkan trains with AdamW only: drop --optimizer muon".into()));
         }
-        Command::Train(_) | Command::Resume(_) => {}
+        Command::Sft(SftArgs { train: Some(t), .. }) if t.optimizer != OptimizerKind::AdamW => {
+            return Err(config("Vulkan trains with AdamW only: drop --optimizer muon".into()));
+        }
+        Command::Train(_) | Command::Resume(_) | Command::Sft(_) => {}
         Command::Help if device.is_none() => {}
         Command::Help => return Err(config("--device needs a command".into())),
-        _ => return Err(config("rustgpt-vk only trains; use rustgpt to generate, tokenize or benchmark".into())),
+        _ => return Err(config("rustgpt-vk only trains (train, sft); use rustgpt to generate, chat, tokenize or benchmark".into())),
     }
     Ok(Invocation { command, device, list_devices: false })
 }
@@ -114,6 +120,7 @@ pub fn run(invocation: Invocation, out: &mut dyn Write) -> Result<()> {
     match invocation.command.clone() {
         Command::Train(a) => run_train(a, &invocation, out),
         Command::Resume(a) => run_resume(a, &invocation, out),
+        Command::Sft(a) => run_sft(a, &invocation, out),
         _ => {
             writeln!(out, "{USAGE}\n\nOPTIONS (as rustgpt):\n{}", rust_gpt::cli::USAGE)?;
             Ok(())
@@ -181,6 +188,14 @@ fn run_resume(a: ResumeArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()
     job.run(&device, Some(run.state), out)
 }
 
+fn run_sft(a: SftArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()> {
+    let (device, label) = open(inv.device)?;
+    let SftRun { gpt, tokenizer, data, config, state } = prepare_sft(&a, out)?;
+    writeln!(out, "GPU: {label}")?;
+    let job = TrainJob { gpt, tokenizer, data, config, dir: a.out, log_interval: a.log_interval };
+    job.run(&device, state, out)
+}
+
 /// A training run, fresh or resumed. `gpt` is the host copy used for checkpoints.
 struct TrainJob {
     gpt: Gpt<f32>,
@@ -199,7 +214,7 @@ impl TrainJob {
         }
         writeln!(out, "products: f32, optimizer: AdamW")?;
         let (train_set, val_set) = self.data.split(0.9)?;
-        let fingerprint = DataFingerprint::new(self.data.tokens());
+        let fingerprint = fingerprint(&self.data);
         let tokens_per_step = (self.config.batch_size * self.config.grad_accum * self.gpt.config().block_size) as f64;
         let start = Instant::now();
         let mut last_log = (start, resume.as_ref().map_or(0, |s| s.step));
@@ -242,10 +257,12 @@ impl TrainJob {
         if last.step + 1 < self.config.steps {
             writeln!(
                 out,
-                "STOP: training state saved after step {} of {} in {:.1?}; continue with: rustgpt-vk train --resume {} --data FILE",
+                "STOP: training state saved after step {} of {} in {:.1?}; continue with: rustgpt-vk {} --resume {} --data FILE",
                 last.step + 1,
                 self.config.steps,
                 start.elapsed(),
+                // only fine-tuning has a mask
+                if self.data.mask().is_some() { "sft" } else { "train" },
                 self.dir.display()
             )?;
             return Ok(());

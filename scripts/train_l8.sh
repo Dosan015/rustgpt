@@ -34,6 +34,8 @@ EMBD="${EMBD:-512}"
 HEADS="${HEADS:-8}"
 BLOCK="${BLOCK:-512}"
 VOCAB="${VOCAB:-8192}"
+TOKENIZER="${TOKENIZER:-bpe}"
+PRETOKENIZER="${PRETOKENIZER:-space}"   # words needs TOKENIZER=byte-bpe or unigram
 DROPOUT="${DROPOUT:-0.1}"
 # one step = BATCH × ACCUM sequences = 8192 tokens; ≈ 2700 steps per epoch of ≈ 22M tokens,
 # 10800 steps ≈ 4 epochs ≈ 110 hours at ≈ 215 tokens/s on the CPU, ≈ 23 hours at ≈ 1100 on the iGPU
@@ -47,6 +49,7 @@ EVAL_EVERY="${EVAL_EVERY:-100}"
 SAVE_EVERY="${SAVE_EVERY:-25}"   # ≈ 15 minutes
 LOG_EVERY="${LOG_EVERY:-5}"
 SEED="${SEED:-1}"
+BATTERY_STOP="${BATTERY_STOP:-0}"   # vk: stop cleanly when the battery discharges to this percentage (0 = off)
 
 case "$BACKEND" in
     vk) BIN="$ROOT/target/release/rustgpt-vk"; CRATE=rust-vulkan ;;
@@ -117,7 +120,7 @@ start() {
     setsid nohup "$ROOT/scripts/train_l8.sh" run >/dev/null 2>&1 < /dev/null &
     sleep 2
     if running; then
-        echo "training runs in the background. Follow: $0 log   Stop: $0 stop"
+        echo "training runs in the background. Follow: ${SELF:-$0} log   Stop: ${SELF:-$0} stop"
     else
         echo "training did not start; see $LOG"; tail -n 5 "$LOG" 2>/dev/null; exit 1
     fi
@@ -129,7 +132,7 @@ stop() {
     if [[ "$BACKEND" == vk && -d "$MODEL" ]]; then
         touch "$MODEL/STOP"
         for _ in $(seq 60); do running || break; sleep 1; done
-        if ! running; then rm -f "$MODEL/STOP"; echo "stopped. Continue with: $0 start"; return; fi
+        if ! running; then rm -f "$MODEL/STOP"; echo "stopped. Continue with: ${SELF:-$0} start"; return; fi
         rm -f "$MODEL/STOP"
     fi
     # otherwise (rustgpt, which has no STOP file) stop the process that holds the lock
@@ -138,7 +141,7 @@ stop() {
     kill -TERM $pids 2>/dev/null || true
     for _ in $(seq 20); do running || break; sleep 0.5; done
     if running; then echo "still running (pids $pids)"; exit 1; fi
-    echo "stopped. Continue with: $0 start"
+    echo "stopped. Continue with: ${SELF:-$0} start"
 }
 
 uninstall() {
@@ -146,6 +149,21 @@ uninstall() {
     rm -f "$UNIT_FILE"
     systemctl --user daemon-reload
     echo "removed $UNIT (the model and its checkpoint are kept)"
+}
+
+# asks for a clean stop (the STOP file) when a discharging battery reaches BATTERY_STOP percent
+battery_guard() {
+    local b
+    while sleep 30; do
+        for b in /sys/class/power_supply/BAT* /sys/class/power_supply/BMBT; do
+            [[ -r "$b/capacity" && "$(cat "$b/status")" == Discharging ]] || continue
+            if [[ "$(cat "$b/capacity")" -le "$BATTERY_STOP" && -d "$MODEL" ]]; then
+                say "battery at $(cat "$b/capacity")%: stopping; plug in and continue with start"
+                touch "$MODEL/STOP"
+                return
+            fi
+        done
+    done
 }
 
 run() {
@@ -170,15 +188,19 @@ run() {
         args=(train --resume "$MODEL" --data "$DATA" --log "$LOG_EVERY")
     else
         say "starting $MODEL ($BACKEND): $LAYERS layers, D=$EMBD, T=$BLOCK, vocab $VOCAB, $STEPS steps of $BATCH x $ACCUM sequences"
-        args=(train --data "$DATA" --out "$MODEL" --arch llama --tokenizer bpe --vocab-size "$VOCAB"
+        args=(train --data "$DATA" --out "$MODEL" --arch llama --tokenizer "$TOKENIZER" --vocab-size "$VOCAB"
             --layers "$LAYERS" --embd "$EMBD" --heads "$HEADS" --block "$BLOCK" --dropout "$DROPOUT"
             --batch "$BATCH" --grad-accum "$ACCUM" --steps "$STEPS" --lr "$LR" --min-lr "$MIN_LR"
             --warmup "$WARMUP" --eval-interval "$EVAL_EVERY" --save-interval "$SAVE_EVERY"
             --log "$LOG_EVERY" --seed "$SEED")
+        [[ "$PRETOKENIZER" == space ]] || args+=(--pretokenizer "$PRETOKENIZER")
     fi
     local code=0
     [[ "$BACKEND" == cpu ]] && args+=(--threads "$THREADS")
+    local guard=""
+    if [[ "$BACKEND" == vk && "$BATTERY_STOP" -gt 0 ]]; then battery_guard 9>&- & guard=$!; fi
     "$BIN" "${args[@]}" 2>&1 | tee -a "$LOG" || code=$?
+    [[ -z "$guard" ]] || kill "$guard" 2>/dev/null || true
     say "$(basename "$BIN") stopped (exit code $code)"
     exit "$code"
 }

@@ -174,6 +174,18 @@ cmd.submit()?;
 - Бір көбейтіндіге бөлек submit баяу (Fedora-да токенге 75–86 мс, CPU 55 мс): пайда бүкіл токен бір `Commands` batch-ында жүргенде ғана.
 - Тесттер: Adreno 512 мен lavapipe-те 48/48. `vk_q8_gemv`-тің `Ops` бағаны 64/4ft-пен бірдей жылдамдықта.
 
+## v0.11.0 — `rustgpt-vk sft`
+
+```sh
+rustgpt-vk sft --model models/nano-mix --data data/kk/chat/chat.jsonl --out models/nano-mix-chat --steps 10000
+rustgpt-vk sft --resume models/nano-mix-chat --data data/kk/chat/chat.jsonl     # STOP-тан кейін
+rustgpt chat --model models/nano-mix-chat
+```
+
+- Флагтар мен файлдар `rustgpt sft`-тікі. Loss тек жауаптарға есептеледі.
+- `Ops::targets(ids, vocab, ignore)` → `Targets`, `Ops::cross_entropy_ignoring`: өткізілген жолдың loss-ы мен градиенті 0, қалғандары маскасыз ядромен бит-бітімен. `GpuModel::{loss, forward_backward}` `dataset::IGNORE`-ды өткізіп, қалғанының орташасын алады.
+- Fedora, Nano (6.92M, B8 T256, сөздік 4099): ≈ 8 200 токен/с.
+
 ## v0.10.0 — CPU көшірмесінсіз жүктеу (`GpuQwen3`)
 
 Модельдің салмақтары енді `GpuQwen3`-те, KV кэш пен уақытша буферлер `GpuDecoder`-де. `GpuQwen3::load` `.rglm` файлын тензор-тензорлап оқып, бірден GPU-ға жүктейді. Host-та тек ендіру кестесі қалады (әр токенге бір жолы оқылады). Бұрын `GpuDecoder` толық CPU `Qwen3`-ті қарызға алатын, сондықтан модель жадта екі рет тұратын.

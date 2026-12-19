@@ -119,6 +119,35 @@ fn growing_the_vocabulary_keeps_the_model_and_adds_mean_tokens() {
     }
 }
 
+/// Every trained target must have its whole question in the window, however long the replies.
+#[test]
+fn chat_windows_always_contain_the_question() {
+    let t = chat_tokenizer();
+    let ids = t.chat_ids().unwrap();
+    let conversations: Vec<_> = (0..40).map(|i| vec![Message::user("ab"), Message::assistant("ca ".repeat(1 + i % 30))]).collect();
+    let data = chat_dataset(&t, &conversations).unwrap();
+    assert_eq!(data.starts().unwrap().len(), 40);
+    let (train, val) = data.split(0.8).unwrap();
+    let mut rng = Rng::new(3);
+    for part in [&data, &train, &val] {
+        assert!(part.starts().unwrap().iter().all(|&s| part.tokens()[s] == ids.user));
+        for _ in 0..50 {
+            let b = part.random_batch(4, 16, &mut rng).unwrap();
+            for (x, y) in b.inputs.chunks(16).zip(b.targets.chunks(16)) {
+                assert_eq!(x[0], ids.user, "windows begin at a conversation");
+                assert!(y.iter().any(|&t| t != IGNORE));
+            }
+        }
+    }
+    let plain = || TokenDataset::new((0..10).collect());
+    for bad in [vec![], vec![3, 3], vec![4, 2], vec![10]] {
+        assert!(matches!(plain().with_starts(bad), Err(Error::Config(_))));
+    }
+    let late = plain().with_starts(vec![8]).unwrap();
+    assert!(matches!(late.random_batch(1, 4, &mut rng), Err(Error::Data(_))));
+    assert_eq!(late.random_batch(2, 1, &mut rng).unwrap().inputs, [8, 8]);
+}
+
 #[test]
 fn the_loss_skips_ignored_targets() {
     let gpt = Gpt::<f64>::new(GptConfig { arch: Architecture::Llama, ..GptConfig::tiny(6, 8) }).unwrap();

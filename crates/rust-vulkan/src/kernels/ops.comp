@@ -288,7 +288,8 @@ void main() {
 
 #elif defined(CROSS_ENTROPY)
 // Per row of v logits: loss = logsumexp − logit[target]; the logits are replaced by the
-// gradient (softmax − one_hot(target)) · grad_scale.
+// gradient (softmax − one_hot(target)) · grad_scale. A row whose target is 0xffffffff is
+// skipped: loss 0 and a zero gradient.
 layout(std430, binding = 0) buffer L { float logits[]; };
 layout(std430, binding = 1) readonly buffer T { uint targets[]; };
 layout(std430, binding = 2) writeonly buffer O { float losses[]; };
@@ -297,6 +298,7 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
         uint base = row * p.v, target = targets[row];
+        bool skip = target == 0xffffffffu;
         float m = uintBitsToFloat(0xff800000u);
         for (uint j = tid; j < p.v; j += WG) m = logits[base + j] > m ? logits[base + j] : m;
         m = row_max(m);
@@ -306,15 +308,15 @@ void main() {
             sum += exp_cpu(shifted);
         }
         float total = row_sum(sum);
-        float picked = logits[base + target];
+        float picked = logits[base + (skip ? 0u : target)];
         memoryBarrierBuffer();
         barrier();
-        if (tid == 0u) losses[row] = m + log(total) - picked;
+        if (tid == 0u) losses[row] = skip ? 0.0 : m + log(total) - picked;
         float inv = 1.0 / total;
         for (uint j = tid; j < p.v; j += WG) {
             precise float shifted = logits[base + j] - m;
             float prob = exp_cpu(shifted) * inv;
-            logits[base + j] = (prob - (j == target ? 1.0 : 0.0)) * p.grad_scale;
+            logits[base + j] = skip ? 0.0 : (prob - (j == target ? 1.0 : 0.0)) * p.grad_scale;
         }
         memoryBarrierBuffer();
         barrier();

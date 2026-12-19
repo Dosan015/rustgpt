@@ -253,7 +253,7 @@ The starting loss is at the random-guess level: 8.37 ≈ ln 4096 = 8.32. The lin
 - **Stop and resume.** Training can be stopped at any step and continued later. In RustGPT a resumed run is bit-identical to an uninterrupted one: the optimiser's state and the random generator's state are saved in `train_state.bin` too.
 
 :::why What nats/char means
-Loss is computed per *token*, and each tokenizer's tokens have different lengths. For a fair comparison we divide the total error by the number of *characters*: this is **nats/char** (`rustgpt eval --text`). Nano: 1.55. Our 46-million-parameter model (trained on a GPU): ≈ 0.83. The best ready-made Kazakh model, Qwen3.5-4B-Kazakh: 0.595. (They were tested on different texts, so this is only a rough comparison.)
+Loss is computed per *token*, and each tokenizer's tokens have different lengths. For a fair comparison we divide the total error by the number of *characters*: this is **nats/char** (`rustgpt eval --text`). Nano: 1.55 (a version trained for 7 times more steps: 1.25). Our 46-million-parameter model (trained on a GPU): ≈ 0.83. The best ready-made Kazakh model, Qwen3.5-4B-Kazakh: 0.595. (They were tested on different texts, so this is only a rough comparison.)
 
 ## Transformer: tokens "pay attention" to each other {#transformer}
 
@@ -353,6 +353,10 @@ Making a chat model takes a second stage, **SFT** (supervised fine-tuning, `rust
 - The error is computed **only on the answer** (a mask): the model learns to answer, not to predict the question.
 
 In RustGPT we ran SFT on the phone with 61 691 Kazakh conversations. The val loss on the replies fell 3.95 → 3.41 in 800 steps (81 min), and to 3.26 after 600 more. The model learned the chat format: it answers and stops at `<|end|>`. But the content is still weak: "What is inflation?" → "Жүкен жоспарлау - бұл пикцияда қолданылатын архитектура…" (grammatical-looking nonsense). The format comes from SFT; the knowledge comes from the base model. A 7-million-parameter base model knows little.
+
+Later we trained the Nano that had been trained for longer on all the conversations on the laptop's graphics for 10 000 steps (41 minutes). The sentences were fluent, but the reply did not fit the question: asked about inflation, it wrote about climate. The cause was a bug in our code. The model reads text through windows of 256 tokens, and we cut each window at a random place. Most of the text is in long replies, so a window often began in the middle of one: for 84% of the tokens it learned from, the question was not fully visible.
+
+After the fix every window begins at the start of a conversation. To check, we had the model predict the replies of 400 conversations after their own question and after someone else's. The difference between the two shows how much the model uses the question: it grew from 0.083 to 0.209. Now it writes a poem when asked for a poem and gives a list when asked for advice. But its facts are still wrong: 7 million parameters know little. To look for other bugs we compared the whole chain again with an independently written calculation: the tokenizer, the model, the graphics card and the text generation all agreed. One more observation: the chat-trained model became worse at predicting plain text (on wiki 1.25 → 1.59 nats/char). Forgetting the old while learning the new is typical of neural networks.
 
 ## Running large ready-made models {#llm}
 
@@ -737,7 +741,7 @@ None of the kernels uses `atomicAdd` (an operation where many threads add into o
 
 ## Inside rust-vulkan: any graphics card {#inside-vulkan}
 
-`rust-vulkan` is for non-NVIDIA cards (the Fedora laptop's Intel UHD, the phone's Adreno 512): 22 files, about 6 400 lines (850 of them GLSL kernels), 57 tests. It has two programs: `rustgpt-vk` (training) and `rustllm-vk` (running large models).
+`rust-vulkan` is for non-NVIDIA cards (the Fedora laptop's Intel UHD, the phone's Adreno 512): 22 files, about 6 400 lines (850 of them GLSL kernels), 60 tests. It has two programs: `rustgpt-vk` (training, chat training) and `rustllm-vk` (running large models).
 
 ### How it differs from CUDA
 
@@ -779,6 +783,8 @@ The project started in early December 2026 with a matrix library. Two weeks late
 
 | Date | What was done | Result |
 | --- | --- | --- |
+| 2026-12-18 | Chat training (SFT) now runs on the laptop's built-in graphics | 10 000 steps in 41 minutes; a bug in the training windows was found and fixed: the model uses the question 2.5 times more |
+| 2026-12-18 | Training Nano for longer on the laptop's built-in graphics: 5600 steps instead of 800, 40M characters of mixed text | 21 minutes; error on wiki 1.552 → 1.251, on web 1.561 → 1.289 nats/char |
 | 2026-12-18 | This explainer was expanded: every topic with the Nano model's real numbers | Nano's real predictions, its parameter breakdown, the training log; the insides of every crate in sections of their own |
 | 2026-12-18 | Base model compared on wiki, web and a mix of the two | The mix is best on the average of both tests |
 | 2026-12-17 | Faster training on the phone, chat (SFT) | ≈ 300 → ≈ 480 tokens/s on the phone; the Nano model learned the chat format |
@@ -808,6 +814,8 @@ The pure models lead on their own text but fall behind on the other one. The web
 The difference shows in the models' predictions too, as in the "Алматы — Қазақстанның ең үлкен" example. The wiki model's first guess is « хатшысы» ("secretary", from lists of officials in Wikipedia), while the mix model ranks geographic words such as « оңтүстік» ("south") and « Қазақстан» high.
 
 Each model was trained only once, but the differences are larger than the random variation measured before (0.01–0.02).
+
+**Follow-up: training for longer.** We trained the same model on the laptop's built-in graphics for 5600 steps on a 40M-character mix (about one full pass over the text). It took 21 minutes. The error fell from 1.552 to 1.251 on wiki and from 1.561 to 1.289 on web, about 18% lower. Both the number of steps and the amount of text grew, so this test does not show how much each contributed. The model now builds connected sentences but still invents facts: it continued "Қазақстан Республикасының астанасы —" ("The capital of the Republic of Kazakhstan is") with "the Graora river".
 
 **Next step:** train the full mix (40M characters) longer on the Fedora laptop (5600 steps). The data is ready. After that a chat SFT can be done on top of that base model.
 

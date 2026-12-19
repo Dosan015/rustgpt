@@ -307,7 +307,7 @@ v0.1.0 deliberately had no arithmetic.
   or dropout; one `Commands` batch per step; `Ops::refill_tokens`). Matches the CPU f64 `Gpt` (logits/loss < 1e-5, gradients < 2e-4).
   `vk_train_bench` (fwd + bwd, CPU 2 threads interleaved): 4L D128 7.8×, 8L D256 7.5×, L8 46.3M 1168 vs 222 tokens/s (5.2×).
 - `rust-vulkan` v0.4.0 (V4, 2026-12-15): `train` (rust-cuda's single-GPU loop, `GpuAdamW`; AdamW only, no MoE), `rustgpt-vk train [--resume]
-  [--device N] | devices` (`src/cli.rs`, STOP file), `Error::Gpt`, `Ops::dropout` (rust-cuda's splitmix64 mask in `uvec2` arithmetic, same
+  [--device N] | devices` (`src/cli.rs`, STOP file; `sft` since v0.11.0), `Error::Gpt`, `Ops::dropout` (rust-cuda's splitmix64 mask in `uvec2` arithmetic, same
   `site_seed`s and sites; `GpuModel::forward_backward(…, seed)`). `train_state.bin` unchanged: all three binaries continue each other's runs.
   Fedora `train`: 4L D256 6.3× the CPU (9.0 vs 57.0 s), L8 46.3M ≈ 1095 tokens/s (CPU ≈ 222).
 - `rust-vulkan` v0.5.0 (2026-12-15): Vulkan 1.1 / SPIR-V 1.3 so the phone's Adreno 512 runs it (`RUST_VULKAN_LIBRARY=/system/lib64/libvulkan.so`,
@@ -375,7 +375,19 @@ v0.1.0 deliberately had no arithmetic.
   (`CHAT_TOKENS` after the base vocabulary; text never encodes to them; `vocab.json` `{"type":"chat","base":…}`), `Gpt::with_vocab_size`
   (new rows/columns = mean), `chat` module, `rustgpt sft --model|--resume`, `rustgpt chat`. Data: `scripts/chat_kk.py` (61 691 conversations,
   `data/kk/chat/`). Phone: Nano wiki base + 800 SFT steps (81 min), reply val 3.95 → 3.41; follows the chat format, content weak. A further 600 steps from it (`nano-chat-s2`, lr 3e-4 → 5e-5, 63 min): val 3.26, but `val` is 8 random batches (noise ≈ ±0.1) and replies show no clear gain; a fixed chat val set is still missing.
+  Nano base on the Fedora iGPU (2026-12-18, `models/nano-mix`, `data/kk/mix/train-40m.txt`, recipe in `data/kk/mix/RUN.txt`): 5600 steps, 21 min, 9.2K
+  tokens/s, held-out wiki 1.251 / web 1.289 nats/char (phone, 800 steps: 1.552 / 1.561).
   `scripts/fineweb_kk.py`: FineWeb-2 kaz_Cyrl streamed and filtered, `data/kk/web/train.txt` 500M chars (needs pyarrow).
+- `rust-vulkan` v0.11.0 / `rust-gpt` v0.17.0 (2026-12-18, user: "SFT-ті iGPU-да жүргізуді баста"): `rustgpt-vk sft --model | --resume` (STOP file too),
+  `Ops::{targets, refill_targets, cross_entropy_ignoring}` + `Targets` (row target `u32::MAX` = skipped; kept rows keep their bits), `GpuModel` skips `IGNORE`
+  and averages over the kept targets; `rust_gpt::cli::{prepare_sft, SftRun, fingerprint}` are shared. Workspace test (694) / clippy / doc clean on Fedora.
+  v0.17.0 fixes a C1 bug (the user suspected it): SFT windows started anywhere in the packed stream, so only 16% of the trained reply tokens had their question
+  in the 256-token window. `TokenDataset::with_starts` (set by `chat_dataset`, part of `fingerprint`) starts every SFT window at a conversation; keep it so.
+  10 000 steps (41 min, 8.2K tokens/s): own-question gain on 400 held-out conversations 0.083 (`nano-mix-chat`, old) → 0.209 nats/token (`nano-mix-chat-v2`), own loss
+  3.395 → 3.133. Replies fit the kind of question better; facts stay wrong. Judge chat models by this own-vs-other-question loss, not by the logged val alone.
+- 23M base on the iGPU (started 2026-12-18, user: "иә, 25M базаны iGPU-да оқытуды баста"): `scripts/train_25m.sh start|stop|log|status` (wraps `train_l8.sh`, which gained
+  `TOKENIZER`, `PRETOKENIZER` and `BATTERY_STOP`, a clean stop on low battery) → `models/kk-25m`, 8L D448 T512, `data/kk/mix/train-130m.txt` (36.67M tokens, recipe in
+  `data/kk/mix/RUN-130m.txt`, `scripts/clean_corpus.py`). 8000 steps ≈ 3.5 h. When done: `eval --text` on both vals, SFT, own-question gain against `nano-mix-chat-v2`.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -396,7 +408,7 @@ cargo bench -p rust-math                     # std-only bench, prints timings (a
 RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda  # GPU machine; elsewhere the GPU tests skip
 RUST_VULKAN_REQUIRED=1 cargo test -p rust-vulkan   # Fedora iGPU; add VK_LOADER_DRIVERS_SELECT='*lvp*' for Mesa's CPU device
 cargo run -p rust-vulkan --release --example vk_info      # also: vk_gemm_bench [-- --gpu-only] [M K N ...], vk_train_bench [-- --gpu-only]
-cargo run -p rust-vulkan --release --bin rustgpt-vk -- help   # iGPU training (Llama, AdamW), same files as rustgpt
+cargo run -p rust-vulkan --release --bin rustgpt-vk -- help   # iGPU training and sft (Llama, AdamW), same files as rustgpt
 cargo run -p rust-vulkan --release --bin rustllm-vk -- help   # rustllm generate/chat on a Vulkan GPU (Qwen3/Llama Q8)
 cargo run -p rust-cuda --release --example gpu_info
 cargo run -p rust-cuda --release --bin rustgpt-gpu -- help   # GPU training (Llama), same files as rustgpt

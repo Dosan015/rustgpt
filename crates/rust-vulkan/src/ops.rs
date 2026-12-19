@@ -209,6 +209,38 @@ impl RopeTables {
     }
 }
 
+/// Targets of the cross-entropy on the device, some of them skipped (see [`Ops::targets`]).
+pub struct Targets {
+    ids: Buffer<u32>,
+    vocab: usize,
+    kept: usize,
+}
+
+/// The id the kernel reads as "skip this row"; never a class (`vocab <= u32::MAX`).
+const SKIPPED: u32 = u32::MAX;
+
+impl Targets {
+    /// Number of targets, skipped ones included.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Always `false` (there is at least one target).
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The vocabulary size the targets were checked against.
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    /// Number of targets that are not skipped.
+    pub fn kept(&self) -> usize {
+        self.kept
+    }
+}
+
 /// Token ids on the device (all `< vocab`), with the index the embedding's backward pass
 /// needs: the distinct ids and, for each, the rows holding it in ascending order.
 pub struct Tokens {
@@ -722,6 +754,42 @@ impl Ops {
         tokens.positions.copy_from_host(&order)
     }
 
+    /// Uploads cross-entropy targets: ids `< vocab`, or `ignore` for rows to skip (as
+    /// `rust_grad::loss::cross_entropy_ignoring`).
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `ids` is empty, another id is `>= vocab`, or the vocabulary does
+    /// not fit in `u32`; [`Error::Vulkan`] if the buffer cannot be allocated.
+    pub fn targets(&self, ids: &[usize], vocab: usize, ignore: usize) -> Result<Targets> {
+        if ids.is_empty() {
+            return Err(Error::Config("targets: no ids".into()));
+        }
+        u32_of("targets: vocabulary", vocab)?;
+        let mut targets = Targets { ids: self.device.alloc(ids.len())?, vocab, kept: 0 };
+        self.refill_targets(&mut targets, ids, ignore)?;
+        Ok(targets)
+    }
+
+    /// Replaces the ids of `targets` by `ids` (as many, of the same vocabulary) without
+    /// allocating. Batches recorded but not yet submitted read the new ids.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if the count differs or an id other than `ignore` is
+    /// `>= targets.vocab()`.
+    pub fn refill_targets(&self, targets: &mut Targets, ids: &[usize], ignore: usize) -> Result<()> {
+        let vocab = targets.vocab;
+        if ids.len() != targets.len() {
+            return Err(Error::Config(format!("refill_targets: {} ids for {} targets", ids.len(), targets.len())));
+        }
+        if let Some(&bad) = ids.iter().find(|&&id| id >= vocab && id != ignore) {
+            return Err(Error::Config(format!("targets: id {bad} is outside the vocabulary of {vocab}")));
+        }
+        let as_u32: Vec<u32> = ids.iter().map(|&id| if id == ignore { SKIPPED } else { id as u32 }).collect();
+        targets.ids.copy_from_host(&as_u32)?;
+        targets.kept = as_u32.iter().filter(|&&id| id != SKIPPED).count();
+        Ok(())
+    }
+
     fn check_embedding(op: &str, table: usize, tokens: &Tokens, rows: usize, d: usize) -> Result<()> {
         if d == 0 || tokens.vocab.checked_mul(d) != Some(table) || tokens.len().checked_mul(d) != Some(rows) {
             return Err(Error::Config(format!("{op}: the table must be [{}, {d}] and the rows [{}, {d}], got {table} and {rows} elements", tokens.vocab, tokens.len())));
@@ -896,11 +964,25 @@ impl Ops {
     /// [`Error::Config`] if the shapes do not match (`v` must be the targets' vocabulary) or
     /// a buffer belongs to another device.
     pub fn cross_entropy(&self, cmd: &mut Commands, logits: &Buffer<f32>, targets: &Tokens, losses: &Buffer<f32>, grad_scale: f32) -> Result<()> {
-        let (n, v) = (targets.len(), targets.vocab);
+        self.record_cross_entropy(cmd, logits, &targets.ids, targets.vocab, losses, grad_scale)
+    }
+
+    /// [`Ops::cross_entropy`] that skips the ignored rows of `targets`: their loss and their
+    /// gradient are 0, the other rows get the same bits as without skipping. Pass
+    /// `1 / targets.kept()` as `grad_scale` for the mean over the other rows.
+    ///
+    /// # Errors
+    /// As [`Ops::cross_entropy`].
+    pub fn cross_entropy_ignoring(&self, cmd: &mut Commands, logits: &Buffer<f32>, targets: &Targets, losses: &Buffer<f32>, grad_scale: f32) -> Result<()> {
+        self.record_cross_entropy(cmd, logits, &targets.ids, targets.vocab, losses, grad_scale)
+    }
+
+    fn record_cross_entropy(&self, cmd: &mut Commands, logits: &Buffer<f32>, targets: &Buffer<u32>, v: usize, losses: &Buffer<f32>, grad_scale: f32) -> Result<()> {
+        let n = targets.len();
         if n.checked_mul(v) != Some(logits.len()) || losses.len() != n {
             return Err(Error::Config(format!("cross_entropy: logits of {} and losses of {} elements for {n} targets of a vocabulary of {v}", logits.len(), losses.len())));
         }
-        cmd.dispatch(self.cross_entropy.get(&self.device)?, row_groups(n), &[logits.arg(), targets.ids.arg(), losses.arg(), u32_of("cross_entropy", n)?.into(), u32_of("cross_entropy", v)?.into(), grad_scale.into()])
+        cmd.dispatch(self.cross_entropy.get(&self.device)?, row_groups(n), &[logits.arg(), targets.arg(), losses.arg(), u32_of("cross_entropy", n)?.into(), u32_of("cross_entropy", v)?.into(), grad_scale.into()])
     }
 
     /// Records one AdamW update of parameter `p` with gradient `g` and moments `m`, `v`, as

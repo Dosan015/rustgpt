@@ -84,4 +84,4 @@ pub use driver::DeviceCopy;
 pub use error::{Error, Result};
 pub use kernel::{Commands, Kernel, KernelArg, Scalar};
 pub use model::GpuModel;
-pub use ops::{AdamWStep, Gemm, Ops, Q8Vector, Q8Weights, RopeTables, Tokens, GEMM_TILE, Q8_BLOCK};
+pub use ops::{AdamWStep, Gemm, Ops, Q8Vector, Q8Weights, RopeTables, Targets, Tokens, GEMM_TILE, Q8_BLOCK};

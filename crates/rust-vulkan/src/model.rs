@@ -18,8 +18,9 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::kernel::Commands;
-use crate::ops::{Gemm, Ops, RopeTables, Tokens};
+use crate::ops::{Gemm, Ops, RopeTables, Targets, Tokens};
 use crate::{Buffer, Device};
+use rust_gpt::dataset::IGNORE;
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition, ROPE_THETA};
 use rust_grad::nn::{Module, Rope};
 use rust_math::Tensor;
@@ -103,7 +104,7 @@ pub struct GpuModel {
     acts: Option<Acts>,
     training: bool,
     tokens: Option<Tokens>,
-    targets: Option<Tokens>,
+    targets: Option<Targets>,
     /// Whether the activations hold a forward pass whose backward pass is pending.
     ready: bool,
     /// Dropout seed of the last forward pass (the backward pass reuses its masks).
@@ -391,17 +392,25 @@ impl GpuModel {
     }
 
     /// Records the forward pass, the logits and the loss: leaves the losses in `acts.losses`
-    /// and the gradient of the logits (scaled by `grad_scale`) in `acts.logits`.
+    /// (0 where the target is [`IGNORE`]) and the gradient of their mean over the other
+    /// targets, times `grad_scale`, in `acts.logits`.
     fn record_forward_loss(&mut self, cmd: &mut Commands, ids: &[usize], targets: &[usize], batch: usize, grad_scale: f32, seed: u64) -> Result<()> {
         if targets.len() != ids.len() {
             return Err(Error::Config(format!("{} targets for {} inputs", targets.len(), ids.len())));
         }
-        Self::fill(&self.ops, &mut self.targets, targets, self.config.vocab_size)?;
+        match &mut self.targets {
+            Some(t) if t.len() == targets.len() => self.ops.refill_targets(t, targets, IGNORE)?,
+            slot => {
+                *slot = None;
+                *slot = Some(self.ops.targets(targets, self.config.vocab_size, IGNORE)?);
+            }
+        }
         self.record_forward(cmd, ids, batch, seed)?;
         let a = self.acts.as_ref().expect("allocated");
         let (n, d, v) = (ids.len(), self.config.n_embd, self.config.vocab_size);
         self.ops.gemm(cmd, &Gemm::new(n, v, d), &a.xf, &self.params[self.params.len() - 1], &a.logits)?;
-        self.ops.cross_entropy(cmd, &a.logits, self.targets.as_ref().expect("filled"), &a.losses, grad_scale)?;
+        let targets = self.targets.as_ref().expect("filled");
+        self.ops.cross_entropy_ignoring(cmd, &a.logits, targets, &a.losses, grad_scale / targets.kept().max(1) as f32)?;
         self.ready = true;
         Ok(())
     }
@@ -477,25 +486,27 @@ impl GpuModel {
         ops.embedding_backward(cmd, &a.dx, tokens.as_ref().expect("set by the forward pass"), &grads[0], d)
     }
 
-    /// Submits `cmd` and returns the mean of the losses it computed.
+    /// Submits `cmd` and returns the mean of the losses it computed over the targets that are
+    /// not skipped (0 if all are).
     fn submit_for_loss(&mut self, cmd: Commands) -> Result<f64> {
         self.gpu_time = cmd.submit()?;
         let losses = self.acts.as_ref().expect("allocated").losses.download()?;
-        Ok(losses.iter().map(|&l| l as f64).sum::<f64>() / losses.len() as f64)
+        Ok(losses.iter().map(|&l| l as f64).sum::<f64>() / self.targets.as_ref().map_or(1, |t| t.kept().max(1)) as f64)
     }
 
     /// One training step's work: the forward pass, the mean cross-entropy of `targets` (one
-    /// per id) and its gradient times `grad_scale`, added to [`GpuModel::gradients`]. `ids`
+    /// per id; those equal to [`IGNORE`] are skipped and the mean runs over the others, as in
+    /// `Gpt::loss`) and its gradient times `grad_scale`, added to [`GpuModel::gradients`]. `ids`
     /// holds `batch` sequences of equal length; `seed` draws the dropout masks (training mode
     /// only). Returns the mean loss; waits for the device.
     ///
     /// # Errors
     /// [`Error::Config`] if the lengths do not match, the sequences are longer than
-    /// `block_size`, or an id is outside the vocabulary; [`Error::Vulkan`] if the batch fails.
+    /// `block_size`, or an id (an input, or a target other than [`IGNORE`]) is outside the
+    /// vocabulary; [`Error::Vulkan`] if the batch fails.
     pub fn forward_backward(&mut self, ids: &[usize], targets: &[usize], batch: usize, grad_scale: f32, seed: u64) -> Result<f64> {
         let mut cmd = self.ops.device().commands()?;
-        let n = ids.len().max(1) as f32;
-        self.record_forward_loss(&mut cmd, ids, targets, batch, grad_scale / n, seed)?;
+        self.record_forward_loss(&mut cmd, ids, targets, batch, grad_scale, seed)?;
         self.record_backward(&mut cmd)?;
         self.submit_for_loss(cmd)
     }

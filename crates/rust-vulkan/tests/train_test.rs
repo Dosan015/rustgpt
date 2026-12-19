@@ -242,6 +242,13 @@ fn parses_the_command_line() {
     assert!(config_error("train --data d.txt --arch llama --norm post"));
     assert!(config_error("train --data d.txt --arch llama --experts 4"));
     assert!(config_error("train --data d.txt --arch llama --optimizer muon"));
+    let inv = cli::parse(&args("sft --model m --data c.jsonl --steps 7 --device 1")).unwrap();
+    assert_eq!(inv.device, Some(1));
+    let Command::Sft(a) = inv.command else { panic!() };
+    assert_eq!(a.train.unwrap().steps, 7);
+    assert!(matches!(cli::parse(&args("sft --resume m --data c.jsonl")).unwrap().command, Command::Sft(_)));
+    assert!(config_error("sft --model m --data c.jsonl --optimizer muon"));
+    assert!(config_error("chat --model m"));
     assert!(config_error("generate --model m --prompt x"));
     assert!(config_error("tokenize --model m --text x"));
     assert!(config_error("train --data d.txt --arch llama --device"));
@@ -340,6 +347,51 @@ fn command_line_trains_saves_and_resumes_bit_identically() {
     let r = cli::run(cli::parse(&args(&format!("train --resume {} --data {}", part.display(), corpus.display()))).unwrap(), &mut again);
     assert!(matches!(r, Err(Error::Gpt(_))));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// train → sft on the GPU → chat on the CPU: the model answers what it was taught; a stopped
+/// run resumes bit for bit, and only on the same conversations.
+#[test]
+fn fine_tunes_for_chat_and_resumes_bit_identically() {
+    if device().is_none() {
+        return;
+    }
+    let dir = temp_dir("sft");
+    let vk = |line: &str| {
+        let mut out = Vec::new();
+        cli::run(cli::parse(&args(line)).unwrap(), &mut out).map(|()| String::from_utf8(out).unwrap())
+    };
+    let (corpus, base, data) = (dir.join("corpus.txt"), dir.join("base"), dir.join("chat.jsonl"));
+    std::fs::write(&corpus, "ab cd xy zz ".repeat(40)).unwrap();
+    vk(&format!("train --data {} --out {} --arch llama --steps 20 --batch 4 --block 32 --layers 1 --heads 2 --embd 32 --dropout 0 --warmup 2 --lr 0.01", corpus.display(), base.display())).unwrap();
+    let lines = [("ab", "cd"), ("xy", "zz")].map(|(q, a)| format!(r#"{{"messages":[{{"role":"user","content":"{q}"}},{{"role":"assistant","content":"{a}"}}]}}"#));
+    std::fs::write(&data, format!("{}\n", lines.join("\n")).repeat(30)).unwrap();
+    let sft = |out: &std::path::Path| {
+        format!("sft --model {} --data {} --out {} --steps 150 --batch 8 --lr 0.01 --min-lr 0.001 --warmup 10 --eval-interval 50 --log 50", base.display(), data.display(), out.display())
+    };
+    let full = dir.join("full");
+    let log = vk(&sft(&full)).unwrap();
+    assert!(log.contains("60 conversations →") && log.contains("GPU:") && log.contains("saved to"), "{log}");
+    let chat = rust_gpt::cli::ChatArgs { model: full.clone(), tokens: 6, sampler: rust_gpt::sampling::Sampler::greedy(), seed: 1 };
+    let mut out = Vec::new();
+    rust_gpt::cli::run_chat(chat, &mut std::io::Cursor::new("ab\n/clear\nxy\n/exit\n"), &mut out).unwrap();
+    let transcript = String::from_utf8(out).unwrap();
+    assert!(transcript.contains("> cd\n") && transcript.contains("> zz\n"), "{transcript}");
+
+    let stopped = dir.join("stopped");
+    std::fs::create_dir_all(&stopped).unwrap();
+    std::fs::write(stopped.join(cli::STOP_FILE), "").unwrap();
+    let log = vk(&sft(&stopped)).unwrap();
+    assert!(log.contains("after step 1 of 150") && log.contains("rustgpt-vk sft --resume"), "{log}");
+    assert!(matches!(vk(&sft(&stopped)), Err(Error::Gpt(rust_gpt::Error::Config(_)))), "an unfinished run is not overwritten");
+    let other = dir.join("other.jsonl");
+    std::fs::write(&other, lines[0].clone() + "\n").unwrap();
+    assert!(matches!(vk(&format!("sft --resume {} --data {}", stopped.display(), other.display())), Err(Error::Gpt(rust_gpt::Error::Data(_)))));
+    let log = vk(&format!("sft --resume {} --data {}", stopped.display(), data.display())).unwrap();
+    assert!(log.contains("resuming at step 1 of 150"), "{log}");
+    let load = |d: &std::path::Path| cpu_weights(&checkpoint::load::<f32>(d).unwrap().0);
+    assert_eq!(load(&stopped), load(&full));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn dummy_state(gpt: &Gpt<f32>) -> TrainState<f32> {

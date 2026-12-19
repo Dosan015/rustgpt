@@ -135,7 +135,9 @@ pub fn load_conversations(path: impl AsRef<Path>) -> Result<Vec<Vec<Message>>> {
 }
 
 /// All conversations back to back as one masked token stream (see
-/// [`TokenDataset::with_mask`]); encoded on [`rust_math::parallel`]'s threads, in order.
+/// [`TokenDataset::with_mask`]) whose training windows begin at conversations (see
+/// [`TokenDataset::with_starts`]), so every trained reply has its question in the window;
+/// encoded on [`rust_math::parallel`]'s threads, in order.
 ///
 /// # Errors
 /// As [`encode_conversation`].
@@ -149,13 +151,16 @@ pub fn chat_dataset(tokenizer: &AnyTokenizer, conversations: &[Vec<Message>]) ->
             *slot = Some(encode_conversation(tokenizer, &conversations[k * per + i]));
         }
     });
-    let (mut tokens, mut mask) = (Vec::new(), Vec::new());
+    let (mut tokens, mut mask, mut starts) = (Vec::new(), Vec::new(), Vec::new());
     for part in parts {
         let (t, m) = part.expect("every conversation is encoded")?;
+        if !t.is_empty() {
+            starts.push(tokens.len());
+        }
         tokens.extend(t);
         mask.extend(m);
     }
-    TokenDataset::with_mask(tokens, mask)
+    TokenDataset::with_mask(tokens, mask)?.with_starts(starts)
 }
 
 /// Generates the assistant's reply to `prompt` (from [`reply_prompt`]): samples until

@@ -697,24 +697,49 @@ pub fn resume_tokens(a: &ResumeArgs, tokenizer: &AnyTokenizer, out: &mut dyn Wri
 }
 
 /// The data identity stored with a run: the tokens, and for a masked dataset also the mask
-/// (unmasked runs keep the fingerprint of earlier versions).
-fn fingerprint(data: &TokenDataset) -> DataFingerprint {
+/// and the window starts (so a run from before v0.17.0, with windows anywhere, is refused)
+/// (unmasked runs keep the fingerprint of earlier versions). Also used by `rustgpt-vk`.
+pub fn fingerprint(data: &TokenDataset) -> DataFingerprint {
     match data.mask() {
         None => DataFingerprint::new(data.tokens()),
         Some(mask) => {
-            let marked: Vec<usize> = data.tokens().iter().zip(mask).map(|(&t, &m)| if m { t } else { t | 1 << 62 }).collect();
+            let mut marked: Vec<usize> = data.tokens().iter().zip(mask).map(|(&t, &m)| if m { t } else { t | 1 << 62 }).collect();
+            for &s in data.starts().unwrap_or_default() {
+                marked[s] |= 1 << 61;
+            }
             DataFingerprint::new(&marked)
         }
     }
 }
 
-fn run_sft(a: SftArgs, out: &mut dyn Write) -> Result<()> {
+/// A fine-tuning run ready to train (see [`prepare_sft`]).
+pub struct SftRun {
+    /// The model, with rows for the chat tokens.
+    pub gpt: Gpt<f32>,
+    /// Its tokenizer, with the chat tokens.
+    pub tokenizer: AnyTokenizer,
+    /// The encoded conversations; only the replies are targets.
+    pub data: TokenDataset,
+    /// Training hyper-parameters.
+    pub config: TrainConfig,
+    /// Where an unfinished run continues (`None` for a fresh one).
+    pub state: Option<TrainState<f32>>,
+}
+
+/// Loads the model (or the unfinished run) and the conversations of `rustgpt sft`, adds the
+/// chat tokens if the model has none, and reports both to `out`. Also used by `rustgpt-vk`.
+///
+/// # Errors
+/// [`Error::Config`] if `a.out` holds an unfinished run that is not being resumed or a fresh
+/// run has no training configuration, [`Error::Data`] if a resumed run was started on other
+/// data; loading, encoding and I/O errors.
+pub fn prepare_sft(a: &SftArgs, out: &mut dyn Write) -> Result<SftRun> {
     let conversations = crate::chat::load_conversations(&a.data)?;
     let (gpt, tokenizer, config, resume) = match &a.start {
         SftStart::Model(dir) => {
             if checkpoint::has_training(&a.out) {
                 return Err(Error::Config(format!(
-                    "{0} holds an unfinished run: continue it with `rustgpt sft --resume {0}`, or choose another --out",
+                    "{0} holds an unfinished run: continue it with `sft --resume {0}`, or choose another --out",
                     a.out.display()
                 )));
             }
@@ -725,7 +750,7 @@ fn run_sft(a: SftArgs, out: &mut dyn Write) -> Result<()> {
                 let tokenizer = tokenizer.with_chat_tokens();
                 (gpt.with_vocab_size(tokenizer.vocab_size())?, tokenizer)
             };
-            (gpt, tokenizer, a.train.clone().expect("a fresh run has a training configuration"), None)
+            (gpt, tokenizer, a.train.clone().ok_or_else(|| Error::Config("sft: a fresh run needs a training configuration".into()))?, None)
         }
         SftStart::Resume(dir) => {
             let run = checkpoint::load_training::<f32>(dir)?;
@@ -759,6 +784,11 @@ fn run_sft(a: SftArgs, out: &mut dyn Write) -> Result<()> {
         }
         None => None,
     };
+    Ok(SftRun { gpt, tokenizer, data, config, state })
+}
+
+fn run_sft(a: SftArgs, out: &mut dyn Write) -> Result<()> {
+    let SftRun { gpt, tokenizer, data, config, state } = prepare_sft(&a, out)?;
     let job = TrainJob { gpt, tokenizer, data, config, dir: a.out, log_interval: a.log_interval };
     job.run(state, out)
 }

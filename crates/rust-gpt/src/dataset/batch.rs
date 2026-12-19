@@ -26,12 +26,13 @@ pub struct Batch {
 pub struct TokenDataset {
     tokens: Vec<usize>,
     mask: Option<Vec<bool>>,
+    starts: Option<Vec<usize>>,
 }
 
 impl TokenDataset {
     /// Wraps a token stream; every token is a training target.
     pub fn new(tokens: Vec<usize>) -> Self {
-        Self { tokens, mask: None }
+        Self { tokens, mask: None, starts: None }
     }
 
     /// Wraps a token stream in which only tokens with `mask[i] == true` are training
@@ -44,7 +45,25 @@ impl TokenDataset {
         if mask.len() != tokens.len() {
             return Err(Error::Config(format!("{} mask entries for {} tokens", mask.len(), tokens.len())));
         }
-        Ok(Self { tokens, mask: Some(mask) })
+        Ok(Self { tokens, mask: Some(mask), starts: None })
+    }
+
+    /// Makes [`TokenDataset::random_batch`] begin every window at one of `starts` (the first
+    /// tokens of the documents) instead of anywhere. Chat fine-tuning needs this: a window
+    /// cut out of the middle of a long reply would train the reply without its question.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `starts` is empty, not strictly ascending, or reaches past the end.
+    pub fn with_starts(self, starts: Vec<usize>) -> Result<Self> {
+        if starts.is_empty() || starts.windows(2).any(|w| w[0] >= w[1]) || starts.last().is_some_and(|&s| s >= self.len()) {
+            return Err(Error::Config(format!("window starts must be ascending positions below {}", self.len())));
+        }
+        Ok(Self { starts: Some(starts), ..self })
+    }
+
+    /// The window starts given to [`TokenDataset::with_starts`], if any.
+    pub fn starts(&self) -> Option<&[usize]> {
+        self.starts.as_deref()
     }
 
     /// The mask given to [`TokenDataset::with_mask`], if any.
@@ -68,6 +87,7 @@ impl TokenDataset {
     }
 
     /// Splits into `(first, rest)` at `fraction` of the tokens (e.g. 0.9 for train/validation).
+    /// Each part keeps the window starts that lie in it.
     ///
     /// # Errors
     /// [`Error::Config`] unless `0 < fraction < 1`.
@@ -76,7 +96,7 @@ impl TokenDataset {
             return Err(Error::Config(format!("split fraction must be in (0, 1), got {fraction}")));
         }
         let at = (self.len() as f64 * fraction).round() as usize;
-        let part = |r: std::ops::Range<usize>| Self { tokens: self.tokens[r.clone()].to_vec(), mask: self.mask.as_ref().map(|m| m[r].to_vec()) };
+        let part = |r: std::ops::Range<usize>| Self { tokens: self.tokens[r.clone()].to_vec(), mask: self.mask.as_ref().map(|m| m[r.clone()].to_vec()), starts: self.starts.as_ref().map(|s| s.iter().filter(|s| r.contains(s)).map(|s| s - r.start).collect()) };
         Ok((part(0..at), part(at..self.len())))
     }
 
@@ -104,16 +124,26 @@ impl TokenDataset {
         }
     }
 
-    /// Samples `batch_size` windows at uniformly random positions (with replacement).
+    /// Samples `batch_size` windows at uniformly random positions (with replacement), or at
+    /// random [`TokenDataset::with_starts`] positions if the dataset has them.
     ///
     /// # Errors
     /// * [`Error::Config`] if a size is 0.
-    /// * [`Error::Data`] if the dataset has `<= block_size` tokens.
+    /// * [`Error::Data`] if the dataset has `<= block_size` tokens, or no window start is
+    ///   followed by that many.
     pub fn random_batch(&self, batch_size: usize, block_size: usize, rng: &mut Rng) -> Result<Batch> {
         let windows = self.check(batch_size, block_size)?;
         let mut batch = Batch { inputs: Vec::new(), targets: Vec::new(), batch_size, block_size };
+        // starts are ascending: those with a whole window after them come first
+        let starts = self.starts.as_ref().map(|s| &s[..s.partition_point(|&s| s < windows)]);
+        if starts.is_some_and(<[usize]>::is_empty) {
+            return Err(Error::Data(format!("no document is followed by {block_size} tokens")));
+        }
         for _ in 0..batch_size {
-            let start = rng.gen_range(windows)?;
+            let start = match starts {
+                None => rng.gen_range(windows)?,
+                Some(s) => s[rng.gen_range(s.len())?],
+            };
             self.window(start, block_size, &mut batch);
         }
         Ok(batch)
