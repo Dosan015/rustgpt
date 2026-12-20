@@ -599,6 +599,8 @@ cargo run -p rust-vulkan --release --bin rustgpt-vk -- train --data data/small.t
 cargo run -p rust-vulkan --release --bin rustgpt-vk -- train --resume models/vk-test --data data/small.txt
 cargo run -p rust-vulkan --release --bin rustgpt-vk -- sft --model models/nano-mix --data data/kk/chat/chat.jsonl \
     --out models/nano-mix-chat-v2 --steps 10000          <span class="c"># чатқа үйрету, ≈ 41 мин</span>
+python3 scripts/english_corpus.py stories TinyStoriesV2-GPT4-train.txt TinyStoriesV2-GPT4-valid.txt data/en/stories   <span class="c"># ағылшынша ертегілер, 40M таңба (Hugging Face: roneneldan/TinyStories)</span>
+python3 scripts/english_corpus.py simplewiki simple.parquet data/en/simplewiki   <span class="c"># қарапайым ағылшынша Уикипедия (pyarrow керек)</span>
 python3 scripts/own_corpus.py data/kk/own2 scripts/own_corpus_more.txt   <span class="c"># кеңейтілген нұсқасы: әр жауапқа 10–15 сұрақ</span>
 python3 scripts/own_corpus.py data/kk/own   <span class="c"># қолдан жазылған шағын корпус және 286 сұрақтық тексеру</span>
 target/release/rustgpt-vk train --data data/kk/own/train.jsonl --special on --tokenizer unigram --pretokenizer words --vocab-size 1024 \

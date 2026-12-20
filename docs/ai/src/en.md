@@ -785,6 +785,7 @@ The project started in early December 2026 with a matrix library. Two weeks late
 
 | Date | What was done | Result |
 | --- | --- | --- |
+| 2026-12-20 | The same tiny model (6.9M parameters) was trained on two small English corpora: children's stories (TinyStories) and Wikipedia in simple English, 40M characters each | 21 minutes each. Error on unseen text: 0.608 nats/char on stories, 1.221 on Wikipedia. The stories model writes correct sentences but muddles the plot |
 | 2026-12-20 | Kazakh Wikipedia was processed again: in the old file some articles had lost their first paragraph; now every text starts with its title | 88.5 thousand clean articles of 129 thousand (69.6M characters); few are in plain language: 653 articles pass the strict filter |
 | 2026-12-19 | Every "why/how" and small-talk answer of the small corpus got 10–15 differently worded questions instead of 3 (96 answers, 489K characters); the tiny model was trained from scratch in 4 minutes | Reworded "why/how" questions 6/18 → 15/18, small talk 4/10 → 9/10 (same number of steps). On the test of the new topics 49/136 |
 | 2026-12-19 | The same small corpus was taught to the 23M-parameter model that had already read a lot of Kazakh (8 minutes) | Not what we expected: 193/286 of the reworded questions right, against 218/286 for the tiny model trained from scratch; "why/how" 6/18 for both. But this model has not fully learnt the corpus yet (224/286) |
@@ -833,6 +834,15 @@ Each model was trained only once, but the differences are larger than the random
 **A larger model.** Next we trained a model with 23M parameters (Nano has 6.9M) for 8000 steps on a 123M-character mix: about one full pass over the text, ≈ 3.3 hours. The error fell from 1.251 to 1.143 on wiki (9%) and from 1.289 to 1.131 on web (12%). The model, the text and the piece it sees at once (512 tokens instead of 256) all grew, so the share of each is unknown. It still invents facts: it continued "Қазақстан Республикасының астанасы —" ("The capital of the Republic of Kazakhstan is") with "a representative of the world's largest international summit".
 
 **The larger model's chat.** We taught this model to chat on 61,691 conversations (5000 steps, 2 hours 9 minutes). To check whether it uses the question, we let it predict 400 replies it had never seen, first after their own question and then after a different one. A large gap means the model really looks at the question. The gap is 0.116 nats/char for the Nano chat model and 0.136 for the larger one: a small gain. Its replies are fluent but still wrong: asked "Қазақстанның астанасы қай қала?" ("Which city is the capital of Kazakhstan?"), it lists countries and cities. Chat training also made it forget part of what the base model knew: the error rose from 1.143 to 1.381 on wiki and from 1.131 to 1.319 on web.
+
+**English test: how simple the text is.** We trained Nano with exactly the same settings (5600 steps, 21 minutes) on two English corpora of 40M characters each. The first is TinyStories, short children's stories written by an AI: it has only about 13 thousand different words. The second is Wikipedia in simple English: 176 thousand different words. Error on unseen text (nats/char):
+
+| Model | On stories | On simple Wikipedia |
+| --- | --- | --- |
+| Stories model | 0.608 | 2.545 |
+| Wikipedia model | 1.351 | 1.221 |
+
+The stories model predicts its own kind of text twice as well, but does badly on the other kind. It continued "Once upon a time, there was a little dog" with "named Spot. Spot loved to play with his ball every day". The sentences are correct, but the plot gets muddled: a moment later a tree has "a hurt wing". The Wikipedia model invents facts, like the Kazakh one: "Water is the largest inland South America". So a model this small masters only narrow, simple text. The Kazakh and English errors cannot be compared directly: both the language and the texts differ. Each model was trained only once.
 
 **Next step:** teach the extended small corpus for longer to the 23M-parameter model that has read a lot of Kazakh, and check whether it does better on the test of the new topics (now 49/136).
 

@@ -401,6 +401,9 @@ v0.1.0 deliberately had no arithmetic.
   `models/kk-25m` on it (300 steps B8 T512, 8 min, `models/kk-25m-own`): seen 224, test 193/286, no better (why/how 6/18 again), but it had not learnt the corpus fully. 10–15 wordings per
   answer (`scripts/own_corpus_more.txt` → `data/kk/own2`, no sums, `models/own2-1800`, equal steps): why/how 6/18 → 15/18, small talk 4/10 → 9/10, but 49/136 on `test-new.jsonl`, the
   cleaner test (the extra questions were written with the old test known). Next (proposed): SFT of `models/kk-25m` on own2.
+- English corpora on the iGPU (2026-12-20): `scripts/english_corpus.py` → `data/en/{stories,simplewiki}` (TinyStories V2, Simple English Wikipedia, 40M chars each), nano-mix's settings, 21 min
+  each: `models/nano-en-stories` 0.608 nats/char on its own val (2.545 on the other), `models/nano-en-simplewiki` 1.221 (1.351). The stories model writes correct sentences with muddled plots;
+  the wiki one invents facts like `nano-mix`. Do not compare nats/char across languages. One seed.
 - `crates/rust-gpt/examples/chat_gain.rs` (2026-12-19): reply loss after the own vs another question on 400 held-out conversations; use it to judge chat models. `nano-mix-chat` gain
   0.130, `-v2` 0.317 nats/token (a different selection from the earlier 0.083/0.209: do not mix them).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
