@@ -251,6 +251,8 @@ impl<T: Float> Var<T> {
     /// # Errors
     /// * [`MathError::ShapeMismatch`] if `seed` has a different shape.
     /// * [`MathError::InvalidArgument`] if `self` does not require a gradient.
+    /// * [`MathError::DimensionMismatch`] if an operation's backward rule does not return
+    ///   exactly one gradient per input.
     /// * Any error raised by an operation's backward rule.
     pub fn backward_with(&self, seed: Tensor<T>) -> Result<()> {
         let shape = self.shape();
@@ -272,6 +274,10 @@ impl<T: Float> Var<T> {
             let parent_values: Vec<Ref<'_, Tensor<T>>> = var.0.parents.iter().map(Var::value).collect();
             let inputs: Vec<&Tensor<T>> = parent_values.iter().map(|r| &**r).collect();
             let input_grads = backward(&grad, &inputs, &var.value())?;
+            // `zip` below would silently drop the surplus of the longer side.
+            if input_grads.len() != inputs.len() {
+                return Err(MathError::DimensionMismatch { expected: inputs.len(), found: input_grads.len() });
+            }
             for (parent, g) in var.0.parents.iter().zip(input_grads) {
                 if !parent.requires_grad() {
                     continue;
@@ -334,5 +340,49 @@ impl<T: Float> fmt::Debug for Var<T> {
             .field("requires_grad", &self.requires_grad())
             .field("is_leaf", &self.is_leaf())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vector(values: &[f64]) -> Tensor<f64> {
+        Tensor::new([values.len()], values.to_vec()).unwrap()
+    }
+
+    /// An operation with two inputs whose backward rule returns `grads`, whatever their number.
+    fn two_input_op(grads: Vec<Tensor<f64>>) -> (Var<f64>, Var<f64>, Var<f64>) {
+        let a = Var::param(vector(&[1.0, 2.0]));
+        let b = Var::param(vector(&[3.0, 4.0]));
+        let value = a.value().add(&b.value()).unwrap();
+        let out = Var::from_op(value, vec![a.clone(), b.clone()], move |_, _, _| Ok(grads.clone()));
+        (a, b, out)
+    }
+
+    #[test]
+    fn too_few_gradients_are_an_error() {
+        let (a, b, out) = two_input_op(vec![vector(&[5.0, 6.0])]);
+        let result = out.backward_with(vector(&[1.0, 1.0]));
+        assert_eq!(result, Err(MathError::DimensionMismatch { expected: 2, found: 1 }));
+        assert_eq!(a.grad(), None);
+        assert_eq!(b.grad(), None);
+    }
+
+    #[test]
+    fn too_many_gradients_are_an_error() {
+        let (a, b, out) = two_input_op(vec![vector(&[5.0, 6.0]), vector(&[7.0, 8.0]), vector(&[9.0, 10.0])]);
+        let result = out.backward_with(vector(&[1.0, 1.0]));
+        assert_eq!(result, Err(MathError::DimensionMismatch { expected: 2, found: 3 }));
+        assert_eq!(a.grad(), None);
+        assert_eq!(b.grad(), None);
+    }
+
+    #[test]
+    fn one_gradient_per_input_reaches_every_input() {
+        let (a, b, out) = two_input_op(vec![vector(&[5.0, 6.0]), vector(&[7.0, 8.0])]);
+        assert_eq!(out.backward_with(vector(&[1.0, 1.0])), Ok(()));
+        assert_eq!(a.grad(), Some(vector(&[5.0, 6.0])));
+        assert_eq!(b.grad(), Some(vector(&[7.0, 8.0])));
     }
 }

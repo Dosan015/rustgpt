@@ -785,6 +785,7 @@ The project started in early December 2026 with a matrix library. Two weeks late
 
 | Date | What was done | Result |
 | --- | --- | --- |
+| 2026-12-20 | A safeguard was added to the code that computes gradients: if an operation does not return exactly one gradient (the numbers that say which way to change a weight) per input, training stops with an error | Before, a missing or extra gradient was silently ignored; 3 new tests now check this. Computed results did not change |
 | 2026-12-20 | The extended small corpus was taught to the 23M-parameter model that has read a lot of Kazakh (24 minutes) | 60/136 correct on the test of new topics, against 49/136 for the tiny model trained from scratch; 224/248 on the older test (without sums), against 231/248. It forgot part of its base knowledge |
 | 2026-12-20 | The largest model trained on the laptop (46M parameters, L8) is finished: trained in sittings since 6 December, the last part on the integrated graphics | Error on unseen text: 1.084 nats/char on Wikipedia, 1.105 on web text; the 23M-parameter model gets 1.163 and 1.133 on the same texts. Its facts are still wrong |
 | 2026-12-20 | Writing with bf16 weights is now faster on the laptop's processor too (with AVX2 instructions) | The 46M-parameter model writes a token in 6.5 ms instead of 9.3, the 23M one in 3.6 instead of 5.0; the text does not change |
