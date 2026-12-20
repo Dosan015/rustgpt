@@ -980,6 +980,7 @@ cargo run -p rust-grad --release --example bigram</pre></div>
 <div class="table-wrap"><table>
 <thead><tr><th>Date</th><th>What was done</th><th>Result</th></tr></thead>
 <tbody>
+<tr><td>2026-12-20</td><td>The program now reads the Llama 2 tokenizer (SentencePiece). With it we measured a ready-made English model, Karpathy&#x27;s stories15M (15M parameters, trained on TinyStories), on our story text</td><td>stories15M 0.281 nats/char, our stories model 0.608: theirs is 2.2 times more accurate. Its stories stay coherent from start to end</td></tr>
 <tr><td>2026-12-20</td><td>The same tiny model (6.9M parameters) was trained on two small English corpora: children&#x27;s stories (TinyStories) and Wikipedia in simple English, 40M characters each</td><td>21 minutes each. Error on unseen text: 0.608 nats/char on stories, 1.221 on Wikipedia. The stories model writes correct sentences but muddles the plot</td></tr>
 <tr><td>2026-12-20</td><td>Kazakh Wikipedia was processed again: in the old file some articles had lost their first paragraph; now every text starts with its title</td><td>88.5 thousand clean articles of 129 thousand (69.6M characters); few are in plain language: 653 articles pass the strict filter</td></tr>
 <tr><td>2026-12-19</td><td>Every &quot;why/how&quot; and small-talk answer of the small corpus got 10–15 differently worded questions instead of 3 (96 answers, 489K characters); the tiny model was trained from scratch in 4 minutes</td><td>Reworded &quot;why/how&quot; questions 6/18 → 15/18, small talk 4/10 → 9/10 (same number of steps). On the test of the new topics 49/136</td></tr>
@@ -1070,6 +1071,15 @@ cargo run -p rust-grad --release --example bigram</pre></div>
 </tbody>
 </table></div>
 <p>The stories model predicts its own kind of text twice as well, but does badly on the other kind. It continued &quot;Once upon a time, there was a little dog&quot; with &quot;named Spot. Spot loved to play with his ball every day&quot;. The sentences are correct, but the plot gets muddled: a moment later a tree has &quot;a hurt wing&quot;. The Wikipedia model invents facts, like the Kazakh one: &quot;Water is the largest inland South America&quot;. So a model this small masters only narrow, simple text. The Kazakh and English errors cannot be compared directly: both the language and the texts differ. Each model was trained only once.</p>
+<p><strong>Against a ready-made English model.</strong> To tell whether our result is good or bad, an English model must be compared with an English model. We took Karpathy&#x27;s stories15M: it was also trained on TinyStories and has 15M parameters, 2.2 times ours. There was one obstacle. This model cuts text into pieces in a way our program did not know: a tokenizer called SentencePiece. In it the space between words becomes the mark <code>▁</code>, and a letter missing from the vocabulary falls apart into bytes. We wrote this method in Rust and checked it against an independent version written in Python: the tokens were equal on all 30 texts. Then we measured both models on one text that we built: 507 stories, 399 thousand characters. The error is counted per character, so models with different tokenizers can be compared this way.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Model</th><th>Parameters</th><th>Error on the story text (nats/char)</th></tr></thead>
+<tbody>
+<tr><td>stories15M (Karpathy)</td><td>15M</td><td>0.281</td></tr>
+<tr><td>Our stories model</td><td>6.9M</td><td>0.608</td></tr>
+</tbody>
+</table></div>
+<p>In our measurement stories15M gave an error of 1.060 nats per token. Karpathy reports 1.072 for this model on his page. The two numbers are close, which shows the measurement is right. Its text really is good. It continued &quot;Once upon a time, there was a little dog&quot; with &quot;named Spot. Spot loved to play outside in the sun. One day, Spot saw a big, red ball in the yard…&quot; and carried the plot to its end without muddling it. Our model is 2.2 times worse. Possible reasons: it is smaller, and we trained it for 21 minutes on only a small part of the stories (40M characters), while stories15M was trained longer. How much text it was trained on is not published, though. One caution: we cannot be fully sure that stories15M never saw our test stories in training.</p>
 <p><strong>Next step:</strong> teach the extended small corpus for longer to the 23M-parameter model that has read a lot of Kazakh, and check whether it does better on the test of the new topics (now 49/136).</p>
 </section>
 <section id="glossary">

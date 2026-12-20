@@ -316,3 +316,28 @@ fn quantized_targets() {
     assert_eq!(StoredDType::Q4.byte_len(&[2, 64]), Some(64 + 16));
     assert_eq!(StoredDType::Q4.byte_len(&[]), None);
 }
+
+/// PyTorch saves a tensor shared by two names once and records `"removed": "kept"` in
+/// `__metadata__` (tied embeddings in llama2.c-stories15M): both names are stored.
+#[test]
+fn shared_tensors_are_stored_under_both_names() {
+    let dir = TempDir::new("rglm-shared");
+    let path = dir.join("model.safetensors");
+    let head = [1.0f32, 2.0, 3.0, 4.0];
+    write_safetensors(
+        &path,
+        &[T { name: "lm_head.weight", dtype: "F32", shape: vec![2, 2], data: f32s(&head) }, T { name: "norm", dtype: "F32", shape: vec![2], data: f32s(&[1.0, 1.0]) }],
+        &[("model.embed_tokens.weight", "lm_head.weight"), ("format", "pt"), ("other", "missing.tensor")],
+    );
+    let out = dir.join("m.rglm");
+    let report = convert(&Checkpoint::open(&path).unwrap(), &out, &Options::default()).unwrap();
+    assert_eq!((report.tensors, report.elements), (3, 10));
+    let m = Rglm::open(&out).unwrap();
+    let names: Vec<_> = m.tensors().iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["lm_head.weight", "model.embed_tokens.weight", "norm"], "name order");
+    assert_eq!(m.read_f32("model.embed_tokens.weight").unwrap(), head);
+    assert_eq!(m.read_f32("lm_head.weight").unwrap(), head);
+    // a skipped name is not added back
+    let skip = Options { skip_prefixes: vec!["model.".into()], ..Options::default() };
+    assert_eq!(convert(&Checkpoint::open(&path).unwrap(), &out, &skip).unwrap().tensors, 2);
+}

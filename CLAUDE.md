@@ -401,6 +401,12 @@ v0.1.0 deliberately had no arithmetic.
   `models/kk-25m` on it (300 steps B8 T512, 8 min, `models/kk-25m-own`): seen 224, test 193/286, no better (why/how 6/18 again), but it had not learnt the corpus fully. 10–15 wordings per
   answer (`scripts/own_corpus_more.txt` → `data/kk/own2`, no sums, `models/own2-1800`, equal steps): why/how 6/18 → 15/18, small talk 4/10 → 9/10, but 49/136 on `test-new.jsonl`, the
   cleaner test (the extra questions were written with the old test known). Next (proposed): SFT of `models/kk-25m` on own2.
+- `rust-llm` v0.17.0 (2026-12-20, user: "SentencePiece жасап … тексеріп көрейік"): SentencePiece BPE in Hugging Face's form (Llama 2: `Prepend`+`Replace` `▁`
+  normaliser, no pre-tokenizer, characters with `<0xXX>` byte fallback, decoder strips one space and gives one U+FFFD per bad byte token;
+  `Tokenizer::is_sentencepiece`), checked on the real vocabulary against `tests/fixtures/gen_llama2_fixtures.py` (`RUSTLLM_LLAMA2_DIR`, `--check` also compares
+  `tokenizers`/`sentencepiece` when installed; not yet run). `convert` stores PyTorch's deduplicated tensors (`__metadata__` `"removed": "kept"`) under both names.
+  `rustllm perplexity --documents`: documents after BOS, pieces of context/2, nats/char as `rustgpt eval --text`. Phone: `Xenova/llama2.c-stories15M` (f32) on the
+  TinyStories V2 val (`english_corpus.py`, 507 stories, md5 97ca2597…) 1.060 nats/token (Karpathy: 1.072), **0.281 nats/char** vs `nano-en-stories` 0.608; 21 min at 4 threads.
 - English corpora on the iGPU (2026-12-20): `scripts/english_corpus.py` → `data/en/{stories,simplewiki}` (TinyStories V2, Simple English Wikipedia, 40M chars each), nano-mix's settings, 21 min
   each: `models/nano-en-stories` 0.608 nats/char on its own val (2.545 on the other), `models/nano-en-simplewiki` 1.221 (1.351). The stories model writes correct sentences with muddled plots;
   the wiki one invents facts like `nano-mix`. Do not compare nats/char across languages. One seed.

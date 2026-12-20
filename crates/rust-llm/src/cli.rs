@@ -42,7 +42,7 @@ USAGE:
   rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
                [--repeat-penalty F] [--repeat-window N] [--presence-penalty F] [--seed N] [--threads N]
-  rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--threads N]
+  rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--documents] [--threads N]
   rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--repeat-penalty F] [--presence-penalty F] [--temperature F]
                [--top-k N] [--top-p F] [--seed N] [--threads N] [--verbose]
@@ -86,7 +86,10 @@ tokenize encodes text with a tokenizer.json, a model directory, or an .rglm file
 perplexity measures how well a model predicts a text: the text is cut into windows of
          --context tokens (default 256), each predicted from its own start; reports
          the mean negative log-likelihood (nats) and exp of it. --max-tokens limits
-         the tokens scored (default all).
+         the tokens scored (default all). --documents scores each document (separated
+         by a blank line) on its own after the BOS token (else \"\\n\"), in pieces of
+         --context/2 tokens after the previous tokens, and also reports nats/char, as
+         rustgpt eval --text does (comparable across tokenizers).
 eval     asks every question of a JSONL file (one new conversation each, greedy unless
          --temperature is given, no thinking) and counts the correct replies: a reply must contain one of the
          item's \"answers\" (at the start of a word, any case) and none of its \"reject\"
@@ -235,6 +238,8 @@ pub enum Command {
         adapter: Option<PathBuf>,
         /// Output vocabulary file.
         vocab: Option<PathBuf>,
+        /// Score documents (separated by blank lines) one by one and report nats/char.
+        documents: bool,
     },
     /// Train a LoRA adapter.
     Finetune(FinetuneArgs),
@@ -695,6 +700,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
         }
         "perplexity" => {
             let (mut model, mut file, mut context, mut max_tokens, mut threads, mut adapter, mut vocab) = (None, None, 256, None, 1, None, None);
+            let mut documents = false;
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
@@ -707,6 +713,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--threads" => threads = count(value()?)?,
                     "--adapter" => adapter = Some(PathBuf::from(value()?)),
                     "--vocab" => vocab = Some(PathBuf::from(value()?)),
+                    "--documents" => documents = true,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for perplexity"))),
                 }
             }
@@ -715,7 +722,10 @@ pub fn parse(args: &[String]) -> Result<Command> {
             }
             let model = model.ok_or_else(|| Error::Config("perplexity needs --model".into()))?;
             let file = file.ok_or_else(|| Error::Config("perplexity needs --file".into()))?;
-            Ok(Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab })
+            if documents && max_tokens.is_some() {
+                return Err(Error::Config("--documents scores whole documents: leave out --max-tokens".into()));
+            }
+            Ok(Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab, documents })
         }
         "eval" => {
             let mut a = EvalArgs::new("", "");
@@ -930,10 +940,13 @@ pub fn run_with(cmd: Command, out: &mut dyn Write, backend: &dyn Backend) -> Res
         Command::Chat(a) => chat_with(&a, &mut std::io::stdin().lock(), out, backend)?,
         Command::Finetune(a) => finetune(&a, out)?,
         Command::Eval(a) => eval(&a, out)?,
-        Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab } => {
+        Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab, documents } => {
             rust_math::parallel::set_num_threads(threads);
             let tok = Tokenizer::from_model_path(&model)?;
             let m = load_model(&Rglm::open(&model)?, adapter.as_deref(), vocab.as_deref())?;
+            if documents {
+                return document_perplexity(&tok, &m, &std::fs::read_to_string(file)?, context, out);
+            }
             let mut ids = tok.encode(&std::fs::read_to_string(file)?, AddedTokens::AsText);
             // With a BOS token (Llama) every window starts with it and all its text tokens
             // are scored; without, the first token of each window is not scored.
@@ -1093,6 +1106,61 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write, backend: &dyn Backend) -> Res
         ids.len(),
         produced as f64 / took.max(1e-9)
     );
+    Ok(())
+}
+
+/// `perplexity --documents`: each document (text between blank lines) after the BOS token
+/// (else `"\n"`), in pieces of `context / 2` tokens, each piece after up to `context` tokens
+/// in all, as `rust_gpt::eval::evaluate_text` scores (`rustgpt eval --text`).
+fn document_perplexity(tok: &Tokenizer, m: &Qwen3, text: &str, context: usize, out: &mut dyn Write) -> Result<()> {
+    let opening: Vec<u32> = match tok.bos_token() {
+        Some(id) => vec![id],
+        None => tok.encode("\n", AddedTokens::AsText),
+    };
+    let vocab = m.config().vocab_size;
+    let (mut nll, mut scored, mut outside, mut chars, mut docs) = (0.0f64, 0usize, 0usize, 0usize, 0usize);
+    let start_time = std::time::Instant::now();
+    let text = text.replace("\r\n", "\n");
+    for doc in text.split("\n\n").map(|d| d.trim_matches('\n')).filter(|d| !d.is_empty()) {
+        let ids = tok.encode(doc, AddedTokens::AsText);
+        docs += 1;
+        chars += doc.chars().count();
+        let step = (context / 2).max(1);
+        let mut start = 0;
+        while start < ids.len() {
+            let end = (start + step).min(ids.len());
+            let before: &[u32] = if start == 0 { &opening } else { &ids[start.saturating_sub(context - (end - start))..start] };
+            let input: Vec<u32> = before.iter().chain(&ids[start..end]).copied().collect();
+            let logits = m.forward_all(&input, &mut m.new_cache())?;
+            for i in before.len()..input.len() {
+                let row = &logits[(i - 1) * vocab..i * vocab];
+                let target = input[i] as usize;
+                if row[target] == f32::NEG_INFINITY {
+                    outside += 1;
+                    continue;
+                }
+                let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let lse = max + row.iter().map(|&l| (l as f64 - max).exp()).sum::<f64>().ln();
+                nll += lse - row[target] as f64;
+                scored += 1;
+            }
+            start = end;
+        }
+    }
+    if scored == 0 {
+        return Err(Error::Config("the text has no tokens to score".into()));
+    }
+    let skipped = if outside > 0 { format!(" ({outside} outside the output vocabulary, not scored: nats/char is too low)") } else { String::new() };
+    writeln!(
+        out,
+        "{docs} documents, {chars} chars, {scored} tokens scored{skipped} in {:.1?}: {:.4} nats/token (perplexity {:.3}), {:.4} nats/char ({:.4} bits/char), {:.3} chars/token",
+        start_time.elapsed(),
+        nll / scored as f64,
+        (nll / scored as f64).exp(),
+        nll / chars as f64,
+        nll / chars as f64 / std::f64::consts::LN_2,
+        chars as f64 / scored as f64
+    )?;
     Ok(())
 }
 

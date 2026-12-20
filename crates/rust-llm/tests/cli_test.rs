@@ -376,6 +376,11 @@ fn perplexity_command() {
     assert!(config_error("perplexity --model m --file f --context x").contains("whole number"));
     assert!(config_error("perplexity --model m --file f --fast").contains("unknown flag"));
     assert!(config_error("perplexity --model").contains("needs a value"));
+    let Command::Perplexity { documents, .. } = parse(&args("perplexity --model m --file f")).unwrap() else { panic!() };
+    assert!(!documents);
+    let Command::Perplexity { documents, .. } = parse(&args("perplexity --model m --file f --documents")).unwrap() else { panic!() };
+    assert!(documents);
+    assert!(config_error("perplexity --model m --file f --documents --max-tokens 5").contains("whole documents"));
 
     let dir = TempDir::new("cli-ppl");
     let m = tiny_model(&dir, &common::Spec::new().json());
@@ -403,6 +408,23 @@ fn perplexity_command() {
     assert!(run_ppl("--context 8 --max-tokens 5").unwrap().starts_with("5 tokens scored"));
     std::fs::write(&text, "h").unwrap();
     assert!(run_ppl("").unwrap().starts_with("1 tokens scored"), "one text token is enough after BOS");
+
+    // --documents: each document after BOS, every token scored, in pieces of context/2.
+    let docs = "hello world, hello\n\n\nworld hello\r\n\r\nhello world, hello world, hello world\n";
+    std::fs::write(&text, docs).unwrap();
+    let t = spec.load().unwrap();
+    let parts = ["hello world, hello", "world hello", "hello world, hello world, hello world"];
+    let tokens: usize = parts.iter().map(|p| t.encode(p, rust_llm::tokenizer::AddedTokens::AsText).len()).sum();
+    let chars: usize = parts.iter().map(|p| p.chars().count()).sum();
+    let report = run_ppl("--context 8 --documents").unwrap();
+    assert!(report.starts_with(&format!("3 documents, {chars} chars, {tokens} tokens scored")), "{report}");
+    assert!(report.contains("nats/char"), "{report}");
+    // nats/char is the per-token mean times tokens per char
+    let number = |key: &str| -> f64 { report.split(key).next().unwrap().rsplit(' ').next().unwrap().parse().unwrap() };
+    let (per_token, per_char) = (number(" nats/token"), number(" nats/char"));
+    assert!((per_char - per_token * tokens as f64 / chars as f64).abs() < 1e-3, "{report}");
+    std::fs::write(&text, "\n\n\n").unwrap();
+    assert!(matches!(run_ppl("--documents"), Err(Error::Config(e)) if e.contains("no tokens")));
 }
 
 #[test]

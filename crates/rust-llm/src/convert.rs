@@ -81,6 +81,8 @@ fn stored_type(source: DType, target: Target, shape: &[usize], name: &str, q4: &
 }
 
 /// Converts `checkpoint` to an `.rglm` file at `output`. Tensors are stored in name order.
+/// A tensor that PyTorch saved once for two names (a `__metadata__` entry `"removed":
+/// "kept"`, as for tied embeddings) is stored under both.
 ///
 /// # Errors
 /// * [`Error::Config`] if a tensor that is not skipped has a non-float dtype, if every
@@ -111,6 +113,21 @@ pub fn convert(checkpoint: &Checkpoint, output: &Path, options: &Options) -> Res
         let tensor = RglmTensor { name: info.name.clone(), dtype, shape: info.shape.clone(), offset: 0, len, checksum: 0 };
         plan.push((file, info, tensor));
     }
+    // PyTorch drops shared tensors when saving and records `"removed": "kept"` in
+    // `__metadata__` (llama2.c-stories15M keeps only `lm_head.weight` of the tied pair):
+    // store the kept tensor under the removed name too, so loaders find both.
+    for file in checkpoint.files() {
+        for (alias, target) in file.metadata() {
+            let Some(info) = file.get(target) else { continue };
+            if checkpoint.get(alias).is_some() || skip(alias) || skip(target) || plan.iter().any(|p| p.2.name == *alias) {
+                continue;
+            }
+            let dtype = stored_type(info.dtype, options.target, &info.shape, alias, &options.q4);
+            let len = dtype.byte_len(&info.shape).ok_or_else(|| Error::Config(format!("tensor {alias:?} is too large")))?;
+            plan.push((file, info, RglmTensor { name: alias.clone(), dtype, shape: info.shape.clone(), offset: 0, len, checksum: 0 }));
+        }
+    }
+    plan.sort_by(|x, y| x.2.name.cmp(&y.2.name));
     if plan.is_empty() {
         return Err(Error::Config("no tensors left to convert".into()));
     }

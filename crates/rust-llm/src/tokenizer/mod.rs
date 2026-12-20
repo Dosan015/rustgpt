@@ -1,5 +1,6 @@
 //! Hugging Face `tokenizer.json` tokenizers: byte-level BPE with the Qwen, Llama 3 or
-//! Qwen3.5 pre-tokenizer.
+//! Qwen3.5 pre-tokenizer, and SentencePiece BPE as Hugging Face converts it (Llama 2 and
+//! llama2.c's models, [`Tokenizer::is_sentencepiece`]).
 //!
 //! Encoding follows the Hugging Face pipeline:
 //! 1. added tokens matched on the raw text (`<|im_start|>`, …: `normalized: false`) are
@@ -13,10 +14,17 @@
 //!
 //! Both cuts take the leftmost match, and the longest one at that position.
 //!
-//! Only the configurations Qwen2/Qwen3, Llama 3 and Qwen3.5 use are accepted; anything else (a
-//! different pre-tokenizer pattern, byte fallback, an unknown-token, a post-processor that
-//! does more than put one token first, …) is rejected with [`Error::Config`] instead of
-//! being tokenized differently.
+//! SentencePiece files differ in steps 2–4: the normaliser writes every space as `▁` and
+//! puts one `▁` in front of each piece, there is no pre-tokenizer (the whole piece is one
+//! BPE word), the symbols are characters, and a character outside the vocabulary falls back
+//! to its UTF-8 bytes as `<0xXX>` tokens. Decoding turns `▁` back into spaces, joins byte
+//! tokens (an invalid UTF-8 run becomes one U+FFFD per byte, as Hugging Face's
+//! `ByteFallback` decoder does) and strips one leading space.
+//!
+//! Only the configurations Qwen2/Qwen3, Llama 3, Qwen3.5 and Llama 2 use are accepted; anything
+//! else (a different pre-tokenizer pattern, byte fallback without the SentencePiece
+//! normaliser, a post-processor that does more than put one token first, …) is rejected
+//! with [`Error::Config`] instead of being tokenized differently.
 //!
 //! [`Tokenizer::encode`] never adds that first token (Llama 3's `<|begin_of_text|>`), like
 //! `add_special_tokens = False`; [`Tokenizer::encode_document`] does.
@@ -58,6 +66,27 @@ pub enum AddedTokens {
     /// Control tokens are encoded as ordinary text (for untrusted user input): only added
     /// tokens that are vocabulary words (`normalized` and not `special`) are recognised.
     AsText,
+}
+
+/// How text becomes BPE symbols, and token strings bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    /// GPT-2's byte-level alphabet after this pre-tokenizer.
+    ByteLevel(Pattern),
+    /// SentencePiece: `▁` for spaces, characters with `<0xXX>` byte fallback.
+    SentencePiece,
+}
+
+/// The SentencePiece word boundary, `▁` (U+2581).
+const SPACE_MARK: char = '\u{2581}';
+
+/// The byte of a `<0xXX>` byte-fallback token, recognised as Hugging Face's decoder does.
+fn byte_token(token: &str) -> Option<u8> {
+    if token.len() == 6 && token.starts_with("<0x") && token.ends_with('>') {
+        u8::from_str_radix(&token[3..5], 16).ok()
+    } else {
+        None
+    }
 }
 
 /// A trie node: the sorted outgoing bytes and their nodes, and the token ending here.
@@ -137,7 +166,7 @@ pub struct Tokenizer {
     normalized_trie: Trie,
     nfc: bool,
     ignore_merges: bool,
-    pattern: Pattern,
+    scheme: Scheme,
     /// The token the post-processor puts before every text.
     bos: Option<u32>,
 }
@@ -199,25 +228,47 @@ impl Tokenizer {
     /// * [`Error::Config`] for a configuration this crate does not implement.
     pub fn from_json(text: &str) -> Result<Self> {
         let root = json::parse(text).map_err(|e| malformed(format!("not valid JSON: {e}")))?;
-        let nfc = match root.get("normalizer") {
-            None | Some(Json::Null) => false,
-            Some(n) if type_of(n) == Some("NFC") => true,
+        let (nfc, sentencepiece) = match root.get("normalizer") {
+            None | Some(Json::Null) => (false, false),
+            Some(n) if type_of(n) == Some("NFC") => (true, false),
+            Some(n) if is_sentencepiece_normalizer(n) => (false, true),
             Some(n) => return Err(unsupported(format!("normalizer {n}"))),
         };
-        let pattern = check_pre_tokenizer(root.get("pre_tokenizer"))?;
-        match root.get("decoder") {
-            Some(d) if type_of(d) == Some("ByteLevel") => {}
-            other => return Err(unsupported(format!("decoder {}", other.map_or("null".into(), Json::to_string)))),
+        let scheme = if sentencepiece {
+            if !matches!(root.get("pre_tokenizer"), None | Some(Json::Null)) {
+                return Err(unsupported(format!("pre_tokenizer {} with the SentencePiece normalizer", root.get("pre_tokenizer").expect("set"))));
+            }
+            Scheme::SentencePiece
+        } else {
+            Scheme::ByteLevel(check_pre_tokenizer(root.get("pre_tokenizer"))?)
+        };
+        let decoder_ok = match root.get("decoder") {
+            Some(d) if sentencepiece => is_sentencepiece_decoder(d),
+            Some(d) => type_of(d) == Some("ByteLevel"),
+            None => false,
+        };
+        if !decoder_ok {
+            return Err(unsupported(format!("decoder {}", root.get("decoder").map_or("null".into(), Json::to_string))));
         }
         let bos_name = post_processor_prefix(root.get("post_processor"))?;
         let model = root.get("model").ok_or_else(|| malformed("missing \"model\"".into()))?;
         if type_of(model) != Some("BPE") {
             return Err(unsupported(format!("model type {:?}", type_of(model))));
         }
-        for key in ["dropout", "unk_token", "continuing_subword_prefix", "end_of_word_suffix", "byte_fallback"] {
+        // SentencePiece needs byte fallback; its unknown token is never produced then (every
+        // byte has a token) and only has to exist.
+        let unset_keys: &[&str] = if sentencepiece {
+            &["dropout", "continuing_subword_prefix", "end_of_word_suffix", "ignore_merges"]
+        } else {
+            &["dropout", "unk_token", "continuing_subword_prefix", "end_of_word_suffix", "byte_fallback"]
+        };
+        for key in unset_keys {
             if !is_unset(model.get(key)) {
                 return Err(unsupported(format!("model.{key} = {}", model.get(key).expect("set"))));
             }
+        }
+        if sentencepiece && !matches!(model.get("byte_fallback"), Some(Json::Bool(true))) {
+            return Err(unsupported("the SentencePiece normalizer without model.byte_fallback".into()));
         }
         let ignore_merges = matches!(model.get("ignore_merges"), Some(Json::Bool(true)));
 
@@ -275,14 +326,24 @@ impl Tokenizer {
             return Err(malformed(format!("the {len} ids are not exactly 0..{len}")));
         }
 
-        // id → bytes: BPE tokens through the byte-level alphabet, added tokens as UTF-8.
+        // id → bytes: BPE tokens through the byte-level alphabet (SentencePiece: `▁` is a
+        // space, `<0xXX>` one byte), added tokens as UTF-8.
         let inverse = byte_level::char_to_byte();
         let mut bytes = vec![Vec::new(); len];
         let mut special = vec![false; len];
         for (token, &id) in &vocab {
-            let decoded: Option<Vec<u8>> =
-                token.chars().map(|c| inverse.get(c as usize).copied().flatten()).collect();
-            bytes[id as usize] = decoded.ok_or_else(|| malformed(format!("token {token:?} is not in the byte-level alphabet")))?;
+            bytes[id as usize] = if sentencepiece {
+                byte_token(token).map_or_else(|| token.replace(SPACE_MARK, " ").into_bytes(), |b| vec![b])
+            } else {
+                let decoded: Option<Vec<u8>> = token.chars().map(|c| inverse.get(c as usize).copied().flatten()).collect();
+                decoded.ok_or_else(|| malformed(format!("token {token:?} is not in the byte-level alphabet")))?
+            };
+        }
+        if let Some(unk) = model.get("unk_token").filter(|u| !is_unset(Some(u))) {
+            match unk.as_str() {
+                Some(name) if vocab.contains_key(name) => {}
+                _ => return Err(malformed(format!("model.unk_token {unk} is not in the vocabulary"))),
+            }
         }
         for a in &added {
             bytes[a.id as usize] = a.content.as_bytes().to_vec();
@@ -290,7 +351,8 @@ impl Tokenizer {
         }
         let mut byte_ids = [0u32; 256];
         for (b, c) in byte_level::byte_to_char().into_iter().enumerate() {
-            byte_ids[b] = *vocab.get(&c.to_string()).ok_or_else(|| malformed(format!("no token for byte {b:#04x} ({c:?})")))?;
+            let name = if sentencepiece { format!("<0x{b:02X}>") } else { c.to_string() };
+            byte_ids[b] = *vocab.get(&name).ok_or_else(|| malformed(format!("no token for byte {b:#04x} ({name:?})")))?;
         }
 
         let raw = model.get("merges").and_then(Json::as_array).ok_or_else(|| malformed("model.merges is not an array".into()))?;
@@ -321,7 +383,7 @@ impl Tokenizer {
         let byte_chars = byte_level::byte_to_char();
         let trie = |normalized: bool| Trie::new(added.iter().enumerate().filter(|(_, a)| a.normalized == normalized).map(|(i, a)| (i, a.content.as_str())));
         let (raw_trie, normalized_trie) = (trie(false), trie(true));
-        Ok(Self { vocab, bytes, special, merges, byte_ids, byte_chars, added, raw_trie, normalized_trie, nfc, ignore_merges, pattern, bos })
+        Ok(Self { vocab, bytes, special, merges, byte_ids, byte_chars, added, raw_trie, normalized_trie, nfc, ignore_merges, scheme, bos })
     }
 
     /// Number of token ids (`0..len`).
@@ -332,6 +394,11 @@ impl Tokenizer {
     /// Whether there are no tokens (never true for a loaded tokenizer).
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    /// Whether this is a SentencePiece tokenizer (Llama 2): see the [module](self) notes.
+    pub fn is_sentencepiece(&self) -> bool {
+        self.scheme == Scheme::SentencePiece
     }
 
     /// The token put before every text by Hugging Face's `tokenizer(text)` (Llama 3's
@@ -390,7 +457,11 @@ impl Tokenizer {
         if text.is_empty() {
             return;
         }
-        let normalized = if self.nfc { nfc(text) } else { std::borrow::Cow::Borrowed(text) };
+        let normalized = match self.scheme {
+            Scheme::SentencePiece => std::borrow::Cow::Owned(format!("{SPACE_MARK}{}", text.replace(' ', "\u{2581}"))),
+            Scheme::ByteLevel(_) if self.nfc => nfc(text),
+            Scheme::ByteLevel(_) => std::borrow::Cow::Borrowed(text),
+        };
         let allow = |i: usize| added == AddedTokens::Recognise || !self.added[i].special;
         let mut rest: &str = &normalized;
         while let Some((pos, len, index)) = self.normalized_trie.find(rest, allow) {
@@ -404,7 +475,24 @@ impl Tokenizer {
     /// Pre-tokenizes and merges already normalised text.
     fn encode_normalized(&self, text: &str, ids: &mut Vec<u32>) {
         let mut symbols = Vec::new();
-        for piece in pretokenize::split_with(text, self.pattern) {
+        let pattern = match self.scheme {
+            Scheme::ByteLevel(pattern) => pattern,
+            Scheme::SentencePiece => {
+                // One word: characters, or their bytes when the vocabulary lacks them.
+                let mut buf = [0u8; 4];
+                for c in text.chars() {
+                    let s = c.encode_utf8(&mut buf);
+                    match self.vocab.get(s as &str) {
+                        Some(&id) => symbols.push(id),
+                        None => symbols.extend(s.bytes().map(|b| self.byte_ids[b as usize])),
+                    }
+                }
+                bpe::merge(&mut symbols, &self.merges);
+                ids.extend_from_slice(&symbols);
+                return;
+            }
+        };
+        for piece in pretokenize::split_with(text, pattern) {
             if self.ignore_merges {
                 let chars: String = piece.bytes().map(|b| self.byte_chars[b as usize]).collect();
                 if let Some(&id) = self.vocab.get(&chars) {
@@ -419,20 +507,75 @@ impl Tokenizer {
         }
     }
 
-    /// Decodes ids to text. Byte sequences that are not valid UTF-8 become U+FFFD.
+    /// Decodes ids to text. Byte sequences that are not valid UTF-8 become U+FFFD
+    /// (SentencePiece: one per byte token of an invalid run, and one leading space is
+    /// stripped, as Hugging Face's decoder does).
     ///
     /// # Errors
     /// [`Error::Config`] for an id outside `0..len`.
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> Result<String> {
         let mut out = Vec::new();
+        let mut run = Vec::new(); // SentencePiece: pending byte tokens
+        let flush = |run: &mut Vec<u8>, out: &mut Vec<u8>| {
+            match std::str::from_utf8(run) {
+                Ok(s) => out.extend_from_slice(s.as_bytes()),
+                Err(_) => out.extend("\u{FFFD}".repeat(run.len()).bytes()),
+            }
+            run.clear();
+        };
         for &id in ids {
             let b = self.token_bytes(id).ok_or_else(|| Error::Config(format!("token id {id} is outside the vocabulary ({})", self.len())))?;
-            if !(skip_special && self.is_special(id)) {
-                out.extend_from_slice(b);
+            if skip_special && self.is_special(id) {
+                continue;
+            }
+            if self.scheme == Scheme::SentencePiece {
+                if b.len() == 1 && self.byte_ids[b[0] as usize] == id {
+                    run.push(b[0]);
+                    continue;
+                }
+                flush(&mut run, &mut out);
+            }
+            out.extend_from_slice(b);
+        }
+        if self.scheme == Scheme::SentencePiece {
+            flush(&mut run, &mut out);
+            if out.first() == Some(&b' ') {
+                out.remove(0);
             }
         }
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
+}
+
+/// Whether `n` is Llama 2's normalizer: `Sequence[Prepend("▁"), Replace(" " → "▁")]`.
+fn is_sentencepiece_normalizer(n: &Json) -> bool {
+    let mark = SPACE_MARK.to_string();
+    let Some([prepend, replace]) = n.get("normalizers").and_then(Json::as_array).filter(|_| type_of(n) == Some("Sequence")) else {
+        return false;
+    };
+    type_of(prepend) == Some("Prepend")
+        && prepend.get("prepend").and_then(Json::as_str) == Some(&mark)
+        && type_of(replace) == Some("Replace")
+        && replace.get("pattern").and_then(|p| p.get("String")).and_then(Json::as_str) == Some(" ")
+        && replace.get("content").and_then(Json::as_str) == Some(&mark)
+}
+
+/// Whether `d` is Llama 2's decoder: `Sequence[Replace("▁" → " "), ByteFallback, Fuse,
+/// Strip(" ", 1, 0)]`.
+fn is_sentencepiece_decoder(d: &Json) -> bool {
+    let mark = SPACE_MARK.to_string();
+    let Some([replace, fallback, fuse, strip]) = d.get("decoders").and_then(Json::as_array).filter(|_| type_of(d) == Some("Sequence")) else {
+        return false;
+    };
+    type_of(replace) == Some("Replace")
+        && replace.get("pattern").and_then(|p| p.get("String")).and_then(Json::as_str) == Some(&mark)
+        && replace.get("content").and_then(Json::as_str) == Some(" ")
+        && type_of(fallback) == Some("ByteFallback")
+        && type_of(fuse) == Some("Fuse")
+        && type_of(strip) == Some("Strip")
+        && strip.get("content").and_then(Json::as_str) == Some(" ")
+        && strip.get("start").and_then(Json::as_usize) == Some(1)
+        && strip.get("stop").and_then(Json::as_usize) == Some(0)
 }
 
 /// Accepts exactly the Qwen or Llama 3 pre-tokenizer: the split pattern, then byte-level

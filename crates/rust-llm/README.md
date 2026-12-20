@@ -7,6 +7,13 @@
 - `examples/kk_eval_test.jsonl`: 141 сұрақ (алғашқы 41-і `kk_eval.jsonl`), тек өлшеу үшін. `examples/kk_eval_dev.jsonl`: 48 сұрақ, оқыту үшін.
 - Qwen3-1.7B Q8 (телефон): test **51/141**; есеп 18/19, тіл 1/14, мәдениет 0/8; қазақша 122/122.
 
+## v0.17.0 — Llama 2 SentencePiece
+
+- **`tokenizer`**: Hugging Face түріндегі SentencePiece BPE (Llama 2, llama2.c): бос орын `▁`, алдына бір `▁`, pre-tokenizer жоқ, сөздікте жоқ таңба `<0xXX>` байттарға бөлінеді; декодер бір бос орынды алады, жарамсыз байттың әрқайсысы U+FFFD. `Tokenizer::is_sentencepiece`. Нақты сөздікте Python эталонымен (`tests/fixtures/gen_llama2_fixtures.py`) 30 мәтінде сәйкес (`RUSTLLM_LLAMA2_DIR`).
+- **`convert`**: PyTorch бір рет сақтаған ортақ тензорды (`__metadata__`: `"removed": "kept"`, мысалы tied embedding) екі атпен де жазады.
+- **`rustllm perplexity --documents`**: құжаттар (бос жолмен бөлінген) бөлек, BOS-тан кейін, `--context/2` бөліктермен; nats/char-ды да береді (`rustgpt eval --text` сияқты, токенизаторлар арасында салыстыруға болады).
+- `Xenova/llama2.c-stories15M` TinyStories V2 val-да (507 ертегі): 1.060 nats/token, 0.281 nats/char.
+
 ## v0.16.0 — backend модельді өзі жүктейді
 
 `session::Backend::load(file, adapter, vocab)` енді `Box<dyn Model>`-ді қайтарады. `Model`-де `config()` пен `engine(context)` бар. Бұрын backend `Qwen3`-ті алатын, сондықтан GPU-ға модельдің CPU көшірмесі де керек болатын. `Qwen3` өзі `Model`-ді жүзеге асырады. `session::load_qwen3` — CPU-дың жүктеуі (адаптер мен шығыс сөздігі). `ChatSession::with_engine` енді `&Qwen3Config` алады. Басқа қозғалтқыштарға арналған `qwen3::read_matrix`, `qwen3::read_vector` және `Qwen3Config::from_rglm` функциялары қосылды. `rustllm`-нің шығысы өзгерген жоқ.

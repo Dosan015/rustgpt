@@ -785,6 +785,7 @@ The project started in early December 2026 with a matrix library. Two weeks late
 
 | Date | What was done | Result |
 | --- | --- | --- |
+| 2026-12-20 | The program now reads the Llama 2 tokenizer (SentencePiece). With it we measured a ready-made English model, Karpathy's stories15M (15M parameters, trained on TinyStories), on our story text | stories15M 0.281 nats/char, our stories model 0.608: theirs is 2.2 times more accurate. Its stories stay coherent from start to end |
 | 2026-12-20 | The same tiny model (6.9M parameters) was trained on two small English corpora: children's stories (TinyStories) and Wikipedia in simple English, 40M characters each | 21 minutes each. Error on unseen text: 0.608 nats/char on stories, 1.221 on Wikipedia. The stories model writes correct sentences but muddles the plot |
 | 2026-12-20 | Kazakh Wikipedia was processed again: in the old file some articles had lost their first paragraph; now every text starts with its title | 88.5 thousand clean articles of 129 thousand (69.6M characters); few are in plain language: 653 articles pass the strict filter |
 | 2026-12-19 | Every "why/how" and small-talk answer of the small corpus got 10–15 differently worded questions instead of 3 (96 answers, 489K characters); the tiny model was trained from scratch in 4 minutes | Reworded "why/how" questions 6/18 → 15/18, small talk 4/10 → 9/10 (same number of steps). On the test of the new topics 49/136 |
@@ -843,6 +844,15 @@ Each model was trained only once, but the differences are larger than the random
 | Wikipedia model | 1.351 | 1.221 |
 
 The stories model predicts its own kind of text twice as well, but does badly on the other kind. It continued "Once upon a time, there was a little dog" with "named Spot. Spot loved to play with his ball every day". The sentences are correct, but the plot gets muddled: a moment later a tree has "a hurt wing". The Wikipedia model invents facts, like the Kazakh one: "Water is the largest inland South America". So a model this small masters only narrow, simple text. The Kazakh and English errors cannot be compared directly: both the language and the texts differ. Each model was trained only once.
+
+**Against a ready-made English model.** To tell whether our result is good or bad, an English model must be compared with an English model. We took Karpathy's stories15M: it was also trained on TinyStories and has 15M parameters, 2.2 times ours. There was one obstacle. This model cuts text into pieces in a way our program did not know: a tokenizer called SentencePiece. In it the space between words becomes the mark `▁`, and a letter missing from the vocabulary falls apart into bytes. We wrote this method in Rust and checked it against an independent version written in Python: the tokens were equal on all 30 texts. Then we measured both models on one text that we built: 507 stories, 399 thousand characters. The error is counted per character, so models with different tokenizers can be compared this way.
+
+| Model | Parameters | Error on the story text (nats/char) |
+| --- | --- | --- |
+| stories15M (Karpathy) | 15M | 0.281 |
+| Our stories model | 6.9M | 0.608 |
+
+In our measurement stories15M gave an error of 1.060 nats per token. Karpathy reports 1.072 for this model on his page. The two numbers are close, which shows the measurement is right. Its text really is good. It continued "Once upon a time, there was a little dog" with "named Spot. Spot loved to play outside in the sun. One day, Spot saw a big, red ball in the yard…" and carried the plot to its end without muddling it. Our model is 2.2 times worse. Possible reasons: it is smaller, and we trained it for 21 minutes on only a small part of the stories (40M characters), while stories15M was trained longer. How much text it was trained on is not published, though. One caution: we cannot be fully sure that stories15M never saw our test stories in training.
 
 **Next step:** teach the extended small corpus for longer to the 23M-parameter model that has read a lot of Kazakh, and check whether it does better on the test of the new topics (now 49/136).
 
