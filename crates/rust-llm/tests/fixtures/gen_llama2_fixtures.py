@@ -5,7 +5,8 @@ llama2_tokens.jsonl: [text, "recognise" | "as_text", ids...] from a plain-Python
 reimplementation: added tokens cut out first (recognise only), then per piece "▁" + text with
 spaces as "▁", characters (or their <0xXX> byte tokens when not in the vocabulary), and
 GPT-2's classic BPE loop. With --check, also compares with the `tokenizers` and
-`sentencepiece` packages when they are installed (not project dependencies).
+`sentencepiece` packages when they are installed (not project dependencies; `tokenizers` < 1:
+version 1.0 has no `Tokenizer.encode`).
 
     python3 gen_llama2_fixtures.py /path/to/llama2.c-stories15M [--check]
 """
@@ -97,7 +98,10 @@ if "--check" in sys.argv[2:]:
         for text in TEXTS:
             got = hf.encode(text, add_special_tokens=False).ids
             assert got == encode(text, True), (text, got, encode(text, True))
-            assert hf.decode(got, skip_special_tokens=False) == text, text
+            # as in llama2_tokenizer_test.rs: a piece after an added token gets its own "▁", and a
+            # "▁" in the text decodes as a space, so only other texts come back unchanged
+            if not added_re.search(text) and "▁" not in text:
+                assert hf.decode(got, skip_special_tokens=False) == text, text
         print("tokenizers: all equal")
     except ImportError:
         print("tokenizers: not installed")

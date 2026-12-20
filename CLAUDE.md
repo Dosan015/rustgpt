@@ -26,7 +26,7 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.24.0 is done (v0.24.0: `bf16` module and `blas::row_product_bf16`, NEON kernel, bits of `row_product` on the widened matrix; v0.23.0: NEON `simd::row_product` and `blas::row_product`, one-row products split into column blocks across threads, same bits; v0.22.1: row bands of ≥ 64 rows (`parallel::MIN_BAND_ROWS`), same bits; v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.24.1 is done (v0.24.1: AVX2 `simd::row_product_bf16`; v0.24.0: `bf16` module and `blas::row_product_bf16`, NEON kernel, bits of `row_product` on the widened matrix; v0.23.0: NEON `simd::row_product` and `blas::row_product`, one-row products split into column blocks across threads, same bits; v0.22.1: row bands of ≥ 64 rows (`parallel::MIN_BAND_ROWS`), same bits; v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
@@ -69,6 +69,8 @@ v0.1.0 deliberately had no arithmetic.
   `scripts/train_l8.sh` (start/stop/log/status/install) trains L8 in daily sittings; `docs/guide` documents it. Since 2026-12-15
   `BACKEND=vk` (default) runs `rustgpt-vk` on the iGPU and `stop` uses the STOP file; `BACKEND=cpu` runs `rustgpt`. The CPU run
   `models/l8-llama-50m` (step 500, val 5.476) was continued on the iGPU on 2026-12-15.
+- L8 finished 2026-12-20 (`models/l8-llama-50m`, 10 800 steps): unseen text (documents sharing 13 words with its training part removed: 103 of the 268 in `data/kk/val.txt`, so
+  never score L8 on that whole file) wiki 1.0835 / web 1.1048 nats/char; kk-25m 1.1630 / 1.1327, nano-mix 1.2431 / 1.2920 on the same texts. Its BPE alphabet lacks "—" (`unknown token`).
 - `rust-gpt` v0.8.0: `tokenizer::encode_parallel` (texts ≥ 8 MB split only where a new pre-tokenizer piece starts, so ids equal the
   single-threaded ones for any thread count; also piece counting and the character set) and `token_cache` (`--cache DIR|off`,
   default `<corpus>.cache`: trained tokenizer + u32 tokens keyed by a text hash; entries are validated and rebuilt if damaged,
@@ -400,11 +402,12 @@ v0.1.0 deliberately had no arithmetic.
   test 218/286 (definitions, plurals, opposites 144/145; why/how 6/18, greetings 2/10, new sums 5/38). SFT of
   `models/kk-25m` on it (300 steps B8 T512, 8 min, `models/kk-25m-own`): seen 224, test 193/286, no better (why/how 6/18 again), but it had not learnt the corpus fully. 10–15 wordings per
   answer (`scripts/own_corpus_more.txt` → `data/kk/own2`, no sums, `models/own2-1800`, equal steps): why/how 6/18 → 15/18, small talk 4/10 → 9/10, but 49/136 on `test-new.jsonl`, the
-  cleaner test (the extra questions were written with the old test known). Next (proposed): SFT of `models/kk-25m` on own2.
+  cleaner test (the extra questions were written with the old test known). SFT of `models/kk-25m` on own2 (2026-12-20, 900 steps, 24 min, `models/kk-25m-own2`):
+  test-new 60/136 (from scratch 49), test without sums 224/248 (231), seen 245/248; wrong answers are memorised answers to other questions; it forgets the base (wiki 1.163 → 1.503). One seed. Next: not decided.
 - `rust-llm` v0.17.0 (2026-12-20, user: "SentencePiece жасап … тексеріп көрейік"): SentencePiece BPE in Hugging Face's form (Llama 2: `Prepend`+`Replace` `▁`
   normaliser, no pre-tokenizer, characters with `<0xXX>` byte fallback, decoder strips one space and gives one U+FFFD per bad byte token;
   `Tokenizer::is_sentencepiece`), checked on the real vocabulary against `tests/fixtures/gen_llama2_fixtures.py` (`RUSTLLM_LLAMA2_DIR`, `--check` also compares
-  `tokenizers`/`sentencepiece` when installed; not yet run). `convert` stores PyTorch's deduplicated tensors (`__metadata__` `"removed": "kept"`) under both names.
+  `tokenizers`/`sentencepiece` when installed: all equal on 2026-12-20, needs `tokenizers` < 1). `convert` stores PyTorch's deduplicated tensors (`__metadata__` `"removed": "kept"`) under both names.
   `rustllm perplexity --documents`: documents after BOS, pieces of context/2, nats/char as `rustgpt eval --text`. Phone: `Xenova/llama2.c-stories15M` (f32) on the
   TinyStories V2 val (`english_corpus.py`, 507 stories, md5 97ca2597…) 1.060 nats/token (Karpathy: 1.072), **0.281 nats/char** vs `nano-en-stories` 0.608; 21 min at 4 threads.
 - English corpora on the iGPU (2026-12-20): `scripts/english_corpus.py` → `data/en/{stories,simplewiki}` (TinyStories V2, Simple English Wikipedia, 40M chars each), nano-mix's settings, 21 min
@@ -746,8 +749,8 @@ The user works on two machines.
   as bf16 (embeddings, norms, biases stay `T`), `rustgpt generate|chat|eval --weights bf16` (eval rounds in place with
   `round_linear_weights_to_bf16`). The bf16 product must keep the bits of `row_product` on the widened matrix (tests in
   `parallel_test`, `decoder_test`); when the decoder's linear layers change, update `with_bf16_weights` and
-  `round_linear_weights_to_bf16` together. Only aarch64 has a bf16 kernel; elsewhere tiles are widened on the stack
-  (correct, 2–4× slower than f32 on the phone): an AVX2 kernel must be written and tested on Fedora.
+  `round_linear_weights_to_bf16` together. aarch64 (NEON) and x86_64 (AVX2, v0.24.1) have a bf16 kernel; elsewhere tiles are widened
+  on the stack. Fedora, 2 threads: L8 46M 9.3 → 6.5 ms/token, 23M 5.0 → 3.6, same text as the old bf16 path.
   Phone, Nano: 4 threads 5.0–5.3 → 3.0 ms/token, 1 thread 9.3 → 5.3; Kazakh val nats/char unchanged (1.5520/1.5614).
   The decoder's attention runs one head per task on threads once 2·(pos+1)·d ≥ 2¹⁴ (`MIN_PARALLEL_ATTENTION`); each head
   has its own scratch in `heads`, so bits do not depend on the thread count (`threaded_attention_keeps_the_bits`).

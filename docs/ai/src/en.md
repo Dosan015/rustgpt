@@ -646,7 +646,7 @@ This path runs on `Var`s, so `backward` gives the gradients of all 6.9 million w
 
 Generating text needs no gradients, but the `Var` graph still costs time and memory. So `decoder.rs` writes the very same model **a second time** on plain lists of numbers: no graph, no new memory at each step, with a KV cache. The two paths must predict the same: a test compares them in f64 to 10⁻¹². If the model's maths changes, the decoder has to change with it, and the test does not let that rule be broken.
 
-On the phone, generation speed is limited by reading the weights from memory: every token reads all of the model's weights once. So the decoder can keep the weights as **bf16** (2 bytes instead of 4, `--weights bf16`). The arithmetic itself stays in f32. Nano writes 1.7 times faster, and the prediction quality (nats/char) is unchanged to four digits.
+On the phone, generation speed is limited by reading the weights from memory: every token reads all of the model's weights once. So the decoder can keep the weights as **bf16** (2 bytes instead of 4, `--weights bf16`). The arithmetic itself stays in f32. Nano writes 1.7 times faster, and the prediction quality (nats/char) is unchanged to four digits. It helps on the laptop's processor too: the 46M-parameter model writes 1.4 times faster.
 
 ### The training loop and resuming to the bit
 
@@ -785,6 +785,9 @@ The project started in early December 2026 with a matrix library. Two weeks late
 
 | Date | What was done | Result |
 | --- | --- | --- |
+| 2026-12-20 | The extended small corpus was taught to the 23M-parameter model that has read a lot of Kazakh (24 minutes) | 60/136 correct on the test of new topics, against 49/136 for the tiny model trained from scratch; 224/248 on the older test (without sums), against 231/248. It forgot part of its base knowledge |
+| 2026-12-20 | The largest model trained on the laptop (46M parameters, L8) is finished: trained in sittings since 6 December, the last part on the integrated graphics | Error on unseen text: 1.084 nats/char on Wikipedia, 1.105 on web text; the 23M-parameter model gets 1.163 and 1.133 on the same texts. Its facts are still wrong |
+| 2026-12-20 | Writing with bf16 weights is now faster on the laptop's processor too (with AVX2 instructions) | The 46M-parameter model writes a token in 6.5 ms instead of 9.3, the 23M one in 3.6 instead of 5.0; the text does not change |
 | 2026-12-20 | The program now reads the Llama 2 tokenizer (SentencePiece). With it we measured a ready-made English model, Karpathy's stories15M (15M parameters, trained on TinyStories), on our story text | stories15M 0.281 nats/char, our stories model 0.608: theirs is 2.2 times more accurate. Its stories stay coherent from start to end |
 | 2026-12-20 | The same tiny model (6.9M parameters) was trained on two small English corpora: children's stories (TinyStories) and Wikipedia in simple English, 40M characters each | 21 minutes each. Error on unseen text: 0.608 nats/char on stories, 1.221 on Wikipedia. The stories model writes correct sentences but muddles the plot |
 | 2026-12-20 | Kazakh Wikipedia was processed again: in the old file some articles had lost their first paragraph; now every text starts with its title | 88.5 thousand clean articles of 129 thousand (69.6M characters); few are in plain language: 653 articles pass the strict filter |
@@ -834,6 +837,16 @@ Each model was trained only once, but the differences are larger than the random
 
 **A larger model.** Next we trained a model with 23M parameters (Nano has 6.9M) for 8000 steps on a 123M-character mix: about one full pass over the text, ≈ 3.3 hours. The error fell from 1.251 to 1.143 on wiki (9%) and from 1.289 to 1.131 on web (12%). The model, the text and the piece it sees at once (512 tokens instead of 256) all grew, so the share of each is unknown. It still invents facts: it continued "Қазақстан Республикасының астанасы —" ("The capital of the Republic of Kazakhstan is") with "a representative of the world's largest international summit".
 
+**The largest model (L8).** It has 46M parameters and 12 layers. It was trained on Wikipedia only (96.5M characters): 10,800 steps, about four passes over the whole text. The laptop is switched off every day, so training was spread over several days. To compare the three models fairly, we removed from the test texts the articles L8 had read: 103 of 268 turned out to be such. Error on the remaining text (nats/char):
+
+| Model | Parameters | Wikipedia | Web |
+| --- | --- | --- | --- |
+| L8 | 46M | 1.084 | 1.105 |
+| The previous larger model | 23M | 1.163 | 1.133 |
+| Nano | 6.9M | 1.243 | 1.292 |
+
+L8 is the most accurate on both texts. But its training text, tokenizer and number of passes differ too, so how much of the gain comes from size is unknown. Its vocabulary lacks some rare characters (such as "—"), and they were left out of the measurement, which may help L8 slightly. Its facts are still wrong: it continued "The capital of the Republic of Kazakhstan" with just "is", and never named the city.
+
 **The larger model's chat.** We taught this model to chat on 61,691 conversations (5000 steps, 2 hours 9 minutes). To check whether it uses the question, we let it predict 400 replies it had never seen, first after their own question and then after a different one. A large gap means the model really looks at the question. The gap is 0.116 nats/char for the Nano chat model and 0.136 for the larger one: a small gain. Its replies are fluent but still wrong: asked "Қазақстанның астанасы қай қала?" ("Which city is the capital of Kazakhstan?"), it lists countries and cities. Chat training also made it forget part of what the base model knew: the error rose from 1.143 to 1.381 on wiki and from 1.131 to 1.319 on web.
 
 **English test: how simple the text is.** We trained Nano with exactly the same settings (5600 steps, 21 minutes) on two English corpora of 40M characters each. The first is TinyStories, short children's stories written by an AI: it has only about 13 thousand different words. The second is Wikipedia in simple English: 176 thousand different words. Error on unseen text (nats/char):
@@ -854,7 +867,9 @@ The stories model predicts its own kind of text twice as well, but does badly on
 
 In our measurement stories15M gave an error of 1.060 nats per token. Karpathy reports 1.072 for this model on his page. The two numbers are close, which shows the measurement is right. Its text really is good. It continued "Once upon a time, there was a little dog" with "named Spot. Spot loved to play outside in the sun. One day, Spot saw a big, red ball in the yard…" and carried the plot to its end without muddling it. Our model is 2.2 times worse. Possible reasons: it is smaller, and we trained it for 21 minutes on only a small part of the stories (40M characters), while stories15M was trained longer. How much text it was trained on is not published, though. One caution: we cannot be fully sure that stories15M never saw our test stories in training.
 
-**Next step:** teach the extended small corpus for longer to the 23M-parameter model that has read a lot of Kazakh, and check whether it does better on the test of the new topics (now 49/136).
+**The small corpus and the larger model.** We taught the extended small corpus to the 23M-parameter model that has read a lot of Kazakh (900 steps, 24 minutes). On the test of new topics it answered 60 of 136 questions exactly; the tiny model trained from scratch had answered 49. On the older test it was slightly lower instead: 224/248, against 231/248 for the tiny model. So reading a lot beforehand helped only a little on new topics. When it is wrong, the model gives another answer it has memorised: asked "Why do the seasons change?", it answered about a cat. It also forgot part of its base knowledge: its error on Wikipedia rose from 1.163 to 1.503. The test was run only once.
+
+**The next step** is not chosen yet. Two problems are open: teaching without making the model forget its base knowledge, and more variety in the answers.
 
 ## Glossary {#glossary}
 

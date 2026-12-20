@@ -595,8 +595,70 @@ unsafe fn axpy_bf16_neon<const D: usize>(a: &[f32], b: &[u16], b_at: usize, ldb:
     }
 }
 
+/// AVX2 `row_product_bf16`: the walk of [`row_product`] (8 rows of `B` at a time) with every
+/// `bf16` value widened in a register, so the same FMAs in the same order.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn row_product_bf16(a: &[f32], b: &[u16], b_at: usize, ldb: usize, depth: usize, width: usize, out: &mut [f32]) -> bool {
+    if depth == 0 || width == 0 {
+        return true;
+    }
+    assert!(avx2_available(), "AVX2 and FMA are required");
+    assert!(depth <= a.len() && width <= out.len(), "row out of bounds");
+    assert!(b_at + (depth - 1) * ldb + width <= b.len(), "row out of bounds");
+    assert!(width.is_multiple_of(16) && ldb >= width, "rows of B must hold `width` values");
+    let mut step = 0;
+    // SAFETY: the CPU supports AVX2 and FMA, and the bounds required by `axpy_bf16_avx2` hold
+    // for every `step + D <= depth` (all checked above).
+    unsafe {
+        while step + 8 <= depth {
+            axpy_bf16_avx2::<8>(a, b, b_at, ldb, step, width, out);
+            step += 8;
+        }
+        while step < depth {
+            axpy_bf16_avx2::<1>(a, b, b_at, ldb, step, width, out);
+            step += 1;
+        }
+    }
+    true
+}
+
+/// `out[..width] += Σ_{d<D} a[step + d] · widen(B[step + d, ..width])`, in increasing `d`.
+///
+/// # Safety
+/// The CPU must support AVX2 and FMA; `step + D <= depth`, `width` is a multiple of 8, and
+/// the bounds checked in [`row_product_bf16`] hold.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_bf16_avx2<const D: usize>(a: &[f32], b: &[u16], b_at: usize, ldb: usize, step: usize, width: usize, out: &mut [f32]) {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm256_castsi256_ps, _mm256_cvtepu16_epi32, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps,
+        _mm256_slli_epi32, _mm256_storeu_ps,
+    };
+
+    // SAFETY: a offsets are `step + d < depth <= a.len()`, b offsets `b_at + (step + d)·ldb + j + 7`
+    // with `j + 7 < width` (within the checked bound), out lanes `j + 7 < width <= out.len()`.
+    // Borrows are valid, `out` is exclusive, and the loads and stores accept unaligned addresses.
+    unsafe {
+        let o = out.as_mut_ptr();
+        let av: [_; D] = std::array::from_fn(|d| _mm256_set1_ps(*a.as_ptr().add(step + d)));
+        let rows: [_; D] = std::array::from_fn(|d| b.as_ptr().add(b_at + (step + d) * ldb));
+        let mut j = 0;
+        while j < width {
+            let mut acc = _mm256_loadu_ps(o.add(j));
+            for d in 0..D {
+                // bf16 → f32: the 16 bits become the upper half of the f32 (exact)
+                let wide = _mm256_cvtepu16_epi32(_mm_loadu_si128(rows[d].add(j).cast()));
+                acc = _mm256_fmadd_ps(av[d], _mm256_castsi256_ps(_mm256_slli_epi32::<16>(wide)), acc);
+            }
+            _mm256_storeu_ps(o.add(j), acc);
+            j += 8;
+        }
+    }
+}
+
 /// No `bf16` row kernel on this target: the caller widens tiles for the `f32` kernels.
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon"))))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn row_product_bf16(_: &[f32], _: &[u16], _: usize, _: usize, _: usize, _: usize, _: &mut [f32]) -> bool {
     false

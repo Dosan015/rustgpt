@@ -506,7 +506,7 @@ scripts/train_l8.sh log      <span class="c"># логты тікелей көр�
 scripts/train_l8.sh status   <span class="c"># нешінші қадам, соңғы val, жүріп тұр ма</span>
 scripts/train_l8.sh stop     <span class="c"># тоқтату; келесі start сол жерден жалғастырады</span>
 scripts/train_l8.sh install  <span class="c"># әр кіргенде өзі басталсын (systemd --user)</span></pre></div>
-<p>Әдепкі бойынша скрипт ноутбуктың GPU-ында <code>rustgpt-vk</code>-пен оқытады (CPU-дан ≈ 5 есе жылдам, 10 800 қадам ≈ 23 сағ). CPU-да оқыту үшін: <code>BACKEND=cpu scripts/train_l8.sh start</code>. Екеуі бір checkpoint-ты қолданады, сондықтан бір жүгірісті CPU-да бастап, GPU-да жалғастыруға болады (және керісінше). GPU-да <code>stop</code> STOP файлын жасайды: ағымдағы қадамнан кейін күй сақталып, ештеңе жоғалмайды.</p>
+<p>Әдепкі бойынша скрипт ноутбуктың GPU-ында <code>rustgpt-vk</code>-пен оқытады (CPU-дан ≈ 5 есе жылдам, 10 800 қадам ≈ 23 сағ). CPU-да оқыту үшін: <code>BACKEND=cpu scripts/train_l8.sh start</code>. <b>Нәтижесі (2026-12-20, 10 800 қадам бітті):</b> көрмеген мәтінде Уики 1.084, веб 1.105 nats/char (23M модель сол мәтіндерде: 1.163 / 1.133). Бұл модельдің сөздігінде «—» таңбасы жоқ: бастауда дефис қолданыңыз, әйтпесе <code>unknown token</code> қатесі шығады. Екі нұсқа бір checkpoint-ты қолданады, сондықтан бір жүгірісті CPU-да бастап, GPU-да жалғастыруға болады (және керісінше). GPU-да <code>stop</code> STOP файлын жасайды: ағымдағы қадамнан кейін күй сақталып, ештеңе жоғалмайды.</p>
 <p>Қысқа команда үшін <code>~/.bashrc</code>-ке: <code>alias train='$HOME/projects/vibe-coding/rustgpt/scripts/train_l8.sh'</code>. Сонда <code>train start</code>, <code>train status</code>.</p>
 <p><b>23M базалық модель</b> (8 қабат, D=448, T=512; iGPU-да ≈ 3.5 сағ): <code>scripts/train_25m.sh start</code>, сондай-ақ <code>stop</code>, <code>log</code>, <code>status</code>. Бұл — <code>train_l8.sh</code>-тың басқа баптаулары. Батарея 20%-ға түссе (<code>BATTERY_STOP=20</code>, 0 = өшірулі), оқыту күйін сақтап, өзі тоқтайды; ноутбукты қуатқа қосып, қайта <code>start</code> беріңіз. Нәтижесі (2026-12-19): Уики 1.143, веб 1.131 nats/char (Nano: 1.251 / 1.289).</p>
 <p>Корпустарды қайталаусыз біріктіру: <code>python3 scripts/clean_corpus.py IN.txt OUT.txt --exclude VAL.txt [...]</code>. Басқа файлмен 13 сөздік ортақ тізбегі бар құжат тасталады, сондықтан val мәтіні оқытуға түспейді.</p>
@@ -530,6 +530,7 @@ scripts/train_l8.sh install  <span class="c"># әр кіргенде өзі ба
 <div class="note tip"><strong>Қайталаулар</strong>
 Шағын модельдер төмен temperature-де бір сөзді қайталайды (қазақ моделі t=0.5-те «министрлік, Президент» сөздерін қайталады). Temperature-ді 0.8–0.9-ға көтеріп, <code>--top-p 0.9</code> қосып көріңіз.</div>
 <p>Генерация KV cache пен арнайы <code>Decoder</code> арқылы жүреді: алдыңғы токендердің есептеулері қайта қолданылады. Сондықтан ол оқытудан әлдеқайда жылдам (шағын модельде 12–13 мың токен/с). Контекст <code>--block</code>-тан ұзарса, ең ескі токендер терезеден шығып қалады.</p>
+<p><code>--weights bf16</code> (<code>generate</code>, <code>chat</code>): салмақтар жадта екі есе аз орын алады. Ноутбукта (AVX2, rust-math v0.24.1) 46M модель 9.3 орнына 6.5 мс/токен, 23M модель 5.0 орнына 3.6 мс/токен жазады; телефонда Nano 1.7 есе жылдам. Телефондағы тексеруде сапа (nats/char) төрт таңбаға дейін өзгермеді.</p>
 <h3>Модельді бағалау (<code>rustgpt eval</code>, v0.9.0)</h3>
 <p>val loss тек бір корпус пен бір токенизатор ішінде салыстырылады. Модельдерді өзара (басқа сөздікпен, басқа деректермен, сырттағы модельдермен) салыстыру үшін ортақ тест керек:</p>
 <div class="code"><pre>./target/release/rustgpt eval --model models/kk \
@@ -605,6 +606,9 @@ python3 scripts/own_corpus.py data/kk/own2 scripts/own_corpus_more.txt   <span c
 python3 scripts/own_corpus.py data/kk/own   <span class="c"># қолдан жазылған шағын корпус және 286 сұрақтық тексеру</span>
 target/release/rustgpt-vk train --data data/kk/own/train.jsonl --special on --tokenizer unigram --pretokenizer words --vocab-size 1024 \
   --arch llama --layers 4 --embd 256 --heads 4 --block 128 --batch 16 --steps 800 --lr 2e-3 --min-lr 2e-4 --warmup 50 --out models/own-s1   <span class="c"># ≈ 2 минут</span>
+grep '"source": "chat"' data/kk/own2/train.jsonl &gt; data/kk/own2/chat.jsonl
+target/release/rustgpt-vk sft --model models/kk-25m --data data/kk/own2/chat.jsonl --out models/kk-25m-own2 --steps 900 --batch 8 \
+  --lr 3e-4 --min-lr 3e-5 --warmup 30 --seed 1   <span class="c"># 23M базаны шағын корпусқа үйрету, ≈ 24 минут (жаңа тақырып тесті 60/136)</span>
 cargo run -p rust-gpt --release --example answer_eval -- models/own-s1 data/kk/own/seen.jsonl data/kk/own/test.jsonl   <span class="c"># дәл жауаптардың саны</span>
 cargo run -p rust-gpt --release --example chat_gain -- data/kk/chat/chat.jsonl 400 models/nano-mix-chat-v2   <span class="c"># модель сұрақты пайдалана ма: жауаптың loss-ы өз сұрағымен және бөтен сұрақпен</span>
 cargo run -p rust-gpt --release --bin rustgpt -- chat --model models/nano-mix-chat-v2
