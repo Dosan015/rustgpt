@@ -42,11 +42,14 @@
 //! v0.10.0 limits the output: [`vocab`] chooses the tokens a corpus uses, and
 //! [`qwen3::Qwen3::set_output_vocab`] multiplies only their rows of the output table.
 //!
-//! The `rustllm` binary exposes `convert`, `mix`, `calibrate`, `quantize`, `vocab`,
+//! v0.18.0 measures speed: [`bench`](mod@bench) times prefill, decode and sampling (`rustllm bench`).
+//!
+//! The `rustllm` binary exposes `bench`, `convert`, `mix`, `calibrate`, `quantize`, `vocab`,
 //! `inspect`, `tokenize`, `generate`, `chat`, `perplexity`, `finetune` and `eval` ([`cli`]).
 
 #![warn(missing_docs)]
 
+pub mod bench;
 pub mod calibrate;
 pub mod checkpoint;
 pub mod cli;

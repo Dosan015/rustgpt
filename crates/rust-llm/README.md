@@ -7,6 +7,14 @@
 - `examples/kk_eval_test.jsonl`: 141 сұрақ (алғашқы 41-і `kk_eval.jsonl`), тек өлшеу үшін. `examples/kk_eval_dev.jsonl`: 48 сұрақ, оқыту үшін.
 - Qwen3-1.7B Q8 (телефон): test **51/141**; есеп 18/19, тіл 1/14, мәдениет 0/8; қазақша 122/122.
 
+## v0.18.0 — `rustllm bench`, ағындағы attention, bf16 KV (SPEC §5h)
+
+- **`bench`** (`rustllm bench`, `rustllm-vk bench`): prefill (TTFT), декод (контекст `C`-дан кейін), сэмплер уақыты, peak RSS (`VmHWM`), KV жады, температура, CPU жиілігі; ағын сандары әр раундта кезектеседі. Телефон, 1.7B mixed, baseline: декод 5.23 ток/с (4 ағын), контекст 512-де 2.06; prefill 128 токен 7.18 ток/с.
+- **Attention ағындарда**: бір query head — бір тапсырма (`MIN_PARALLEL_ATTENTION`), биттер ағын санына тәуелсіз. 4 ағын, контекст 512: 378 → 238 мс/токен.
+- **`KvCache::reserve`** (`CpuEngine::with_context`): кэш өскенде қайта бөлінбейді; биттер бірдей.
+- **`KvPrecision::Bf16`** (`Qwen3::set_kv_precision`, `Model::set_kv_precision`, `bench`/`perplexity --kv-cache bf16`): тәжірибе, әдепкісі f32. KV жартысы; GPU backend бас тартады. Телефон, 1.7B mixed, 3 веб құжат (3953 токен): 1.2257 → 1.2259 nats/char; peak RSS −50 МБ (544 позиция).
+- `Matrix::matmul`: ақырсыз активация енді panic емес, NaN шығарады (сэмплер оны қате етіп қайтарады).
+
 ## v0.17.0 — Llama 2 SentencePiece
 
 - **`tokenizer`**: Hugging Face түріндегі SentencePiece BPE (Llama 2, llama2.c): бос орын `▁`, алдына бір `▁`, pre-tokenizer жоқ, сөздікте жоқ таңба `<0xXX>` байттарға бөлінеді; декодер бір бос орынды алады, жарамсыз байттың әрқайсысы U+FFFD. `Tokenizer::is_sentencepiece`. Нақты сөздікте Python эталонымен (`tests/fixtures/gen_llama2_fixtures.py`) 30 мәтінде сәйкес (`RUSTLLM_LLAMA2_DIR`).

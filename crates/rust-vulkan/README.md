@@ -174,6 +174,10 @@ cmd.submit()?;
 - Бір көбейтіндіге бөлек submit баяу (Fedora-да токенге 75–86 мс, CPU 55 мс): пайда бүкіл токен бір `Commands` batch-ында жүргенде ғана.
 - Тесттер: Adreno 512 мен lavapipe-те 48/48. `vk_q8_gemv`-тің `Ops` бағаны 64/4ft-пен бірдей жылдамдықта.
 
+## v0.13.0 — prompt-та head жоқ, `rustllm-vk bench`
+
+`GpuDecoder::advance(token)` токеннің кілттері мен мәндерін ғана сақтайды: output head есептелмейді, logits оқылмайды. `rustllm-vk` prompt-тың соңғысынан басқа токендерін осымен өткізеді; кэштің биттері `forward`-тағыдай (`advance_stores_the_bits_of_forward`). Adreno 512, 1.7B Q8, 32 токен prompt: 19.96 → 15.28 с. `rustllm-vk bench` — `rustllm bench`-тің GPU нұсқасы (bf16 KV-дан бас тартады).
+
 ## v0.12.0 — `train --special on`, `--phrases N`
 
 Корпус пен токенизаторды `rust_gpt::cli::training_corpus` дайындайды (rust-gpt v0.19.0), сондықтан флагтар `rustgpt train`-дегідей. GPU коды өзгерген жоқ.

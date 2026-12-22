@@ -14,7 +14,7 @@ use crate::finetune::data::parse_examples;
 use crate::finetune::trainer::{state_path, Event, SavedRun, TrainOptions, Trainer};
 use crate::finetune::{Base, LoraSpec};
 use crate::generation::GenerationConfig;
-use crate::qwen3::{LoraTarget, Qwen3};
+use crate::qwen3::{KvPrecision, LoraTarget, Qwen3};
 use crate::session::{Backend, ChatOptions, ChatSession, Cpu, Finish};
 use crate::tokenizer::chat::{ChatTemplate, Message, Role};
 use crate::tokenizer::{AddedTokens, Tokenizer};
@@ -43,6 +43,7 @@ USAGE:
                [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
                [--repeat-penalty F] [--repeat-window N] [--presence-penalty F] [--seed N] [--threads N]
   rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--documents] [--threads N]
+                     [--kv-cache f32|bf16]
   rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--repeat-penalty F] [--presence-penalty F] [--temperature F]
                [--top-k N] [--top-p F] [--seed N] [--threads N] [--verbose]
@@ -51,6 +52,9 @@ USAGE:
                    [--max-len N] [--micro-tokens N] [--eval-interval N] [--save-interval N]
                    [--template qwen3|farabi|llama3|qwen3.5] [--seed N] [--threads N]
   rustllm finetune --resume ADAPTER --model FILE.rglm --data FILE.json [--threads N] …
+  rustllm bench --model FILE.rglm [--prompts LIST] [--contexts LIST] [--tokens N] [--repeat N]
+                [--threads LIST] [--text FILE] [--temperature F] [--top-k N] [--top-p F] [--vocab FILE]
+                [--kv-cache f32|bf16]
   rustllm help
 
 convert  reads a Hugging Face checkpoint (a .safetensors file, or a directory with
@@ -125,6 +129,17 @@ finetune trains a LoRA adapter; the model itself stays as it is. --data is JSON 
          --max-len N: longest example in tokens (default 256)
          --micro-tokens N: most tokens computed together (default 256; bounds the memory)
          --valid N: examples held out for validation (default 64)
+bench    measures speed and memory: prefill rows run --prompts LIST
+         tokens (default 128,512) through a fresh cache and time the call (the time to first
+         token); decode rows fill the cache with --contexts LIST tokens (default 0,1024),
+         then time --tokens N greedy steps (default 32) and the sampler on each step's logits
+         (default temperature 0.7, top-p 0.8, the recommended chat setting). Every setting
+         runs once per round, --repeat N rounds (default 3), each thread count of --threads
+         LIST (default 1,4) in turn. Prompt tokens come from --text FILE (default: a built-in
+         Kazakh text, repeated). Prints one tab-separated row per measurement with the peak
+         memory, temperature and CPU clocks, then the medians.
+--kv-cache bf16 (bench, perplexity; CPU only): keys and values are stored as bf16, rounded
+         once: half the cache memory, slightly different results (f32 is the default).
 generate, chat, perplexity and eval use an adapter with --adapter FILE, and produce only the
 tokens of a vocab file with --vocab FILE (fewer bytes read per token). perplexity then
 does not score tokens outside it, and says how many there were.
@@ -137,6 +152,8 @@ pub const MODEL_FILES: [&str; 5] =
 /// A parsed command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
+    /// Measure speed and memory.
+    Bench(BenchArgs),
     /// Convert a checkpoint to `.rglm`.
     Convert {
         /// Checkpoint file or directory.
@@ -240,6 +257,8 @@ pub enum Command {
         vocab: Option<PathBuf>,
         /// Score documents (separated by blank lines) one by one and report nats/char.
         documents: bool,
+        /// How the KV cache stores keys and values.
+        kv: KvPrecision,
     },
     /// Train a LoRA adapter.
     Finetune(FinetuneArgs),
@@ -326,6 +345,37 @@ impl EvalArgs {
         }
     }
 }
+
+/// Options of `bench`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchArgs {
+    /// The `.rglm` model.
+    pub model: PathBuf,
+    /// The measurements.
+    pub plan: crate::bench::BenchPlan,
+    /// Text for the prompt tokens (else [`BENCH_TEXT`], repeated).
+    pub text: Option<PathBuf>,
+    /// Output vocabulary file.
+    pub vocab: Option<PathBuf>,
+    /// How the KV cache stores keys and values.
+    pub kv: KvPrecision,
+}
+
+/// `--kv-cache f32|bf16`.
+fn kv_precision(s: &str) -> Result<KvPrecision> {
+    match s {
+        "f32" => Ok(KvPrecision::F32),
+        "bf16" => Ok(KvPrecision::Bf16),
+        other => Err(Error::Config(format!("--kv-cache is f32 or bf16, not {other:?}"))),
+    }
+}
+
+/// The default prompt text of `bench`: plain Kazakh prose, repeated as needed.
+pub const BENCH_TEXT: &str = "Қазақстан — Орталық Азиядағы мемлекет. Елдің астанасы — Астана, ең ірі қаласы — Алматы. \
+Жері кең, далалары мен таулары көп, өзендері мен көлдері де аз емес. Халқы әртүрлі ұлттардан тұрады, \
+мемлекеттік тілі — қазақ тілі. Қазақ тілі түркі тілдерінің қыпшақ тобына жатады. Ел экономикасында \
+мұнай, газ, металдар және ауыл шаруашылығы маңызды орын алады. Мектептерде балалар ана тілін, \
+математиканы, тарихты және жаратылыстану пәндерін оқиды. ";
 
 /// Options of `generate`.
 #[derive(Debug, Clone, PartialEq)]
@@ -698,9 +748,50 @@ pub fn parse(args: &[String]) -> Result<Command> {
             }
             Ok(Command::Chat(a))
         }
+        "bench" => {
+            let mut plan = crate::bench::BenchPlan {
+                prompts: vec![128, 512],
+                contexts: vec![0, 1024],
+                tokens: 32,
+                repeat: 3,
+                threads: vec![1, 4],
+                sampler: Sampler::top_p(0.8, 0.7),
+            };
+            let (mut model, mut text, mut vocab, mut kv) = (None, None, None, KvPrecision::F32);
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
+                let number = |s: String| s.parse::<f64>().map_err(|_| Error::Config(format!("{flag} needs a number, not {s:?}")));
+                let count = |s: String| s.parse::<usize>().map_err(|_| Error::Config(format!("{flag} needs a whole number, not {s:?}")));
+                let list = |s: String| -> Result<Vec<usize>> {
+                    if s.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    s.split(',').map(|v| v.trim().parse::<usize>().map_err(|_| Error::Config(format!("{flag} needs comma-separated whole numbers, not {s:?}")))).collect()
+                };
+                match flag.as_str() {
+                    "--model" => model = Some(PathBuf::from(value()?)),
+                    "--prompts" => plan.prompts = list(value()?)?,
+                    "--contexts" => plan.contexts = list(value()?)?,
+                    "--tokens" => plan.tokens = count(value()?)?,
+                    "--repeat" => plan.repeat = count(value()?)?,
+                    "--threads" => plan.threads = list(value()?)?,
+                    "--text" => text = Some(PathBuf::from(value()?)),
+                    "--temperature" => plan.sampler.temperature = number(value()?)?,
+                    "--top-k" => plan.sampler.top_k = Some(count(value()?)?).filter(|&k| k > 0),
+                    "--top-p" => plan.sampler.top_p = Some(number(value()?)?),
+                    "--vocab" => vocab = Some(PathBuf::from(value()?)),
+                    "--kv-cache" => kv = kv_precision(&value()?)?,
+                    other => return Err(Error::Config(format!("unknown flag {other:?} for bench"))),
+                }
+            }
+            plan.validate()?;
+            let model = model.ok_or_else(|| Error::Config("bench needs --model".into()))?;
+            Ok(Command::Bench(BenchArgs { model, plan, text, vocab, kv }))
+        }
         "perplexity" => {
             let (mut model, mut file, mut context, mut max_tokens, mut threads, mut adapter, mut vocab) = (None, None, 256, None, 1, None, None);
-            let mut documents = false;
+            let (mut documents, mut kv) = (false, KvPrecision::F32);
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
@@ -714,6 +805,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--adapter" => adapter = Some(PathBuf::from(value()?)),
                     "--vocab" => vocab = Some(PathBuf::from(value()?)),
                     "--documents" => documents = true,
+                    "--kv-cache" => kv = kv_precision(&value()?)?,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for perplexity"))),
                 }
             }
@@ -725,7 +817,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
             if documents && max_tokens.is_some() {
                 return Err(Error::Config("--documents scores whole documents: leave out --max-tokens".into()));
             }
-            Ok(Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab, documents })
+            Ok(Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab, documents, kv })
         }
         "eval" => {
             let mut a = EvalArgs::new("", "");
@@ -937,13 +1029,15 @@ pub fn run_with(cmd: Command, out: &mut dyn Write, backend: &dyn Backend) -> Res
         }
         Command::Inspect { path, tensors } => inspect(&path, tensors, out)?,
         Command::Generate(a) => generate(&a, out, backend)?,
+        Command::Bench(a) => bench(&a, out, backend)?,
         Command::Chat(a) => chat_with(&a, &mut std::io::stdin().lock(), out, backend)?,
         Command::Finetune(a) => finetune(&a, out)?,
         Command::Eval(a) => eval(&a, out)?,
-        Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab, documents } => {
+        Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab, documents, kv } => {
             rust_math::parallel::set_num_threads(threads);
             let tok = Tokenizer::from_model_path(&model)?;
-            let m = load_model(&Rglm::open(&model)?, adapter.as_deref(), vocab.as_deref())?;
+            let mut m = load_model(&Rglm::open(&model)?, adapter.as_deref(), vocab.as_deref())?;
+            m.set_kv_precision(kv);
             if documents {
                 return document_perplexity(&tok, &m, &std::fs::read_to_string(file)?, context, out);
             }
@@ -1048,6 +1142,48 @@ fn detect_template(path: &Path) -> Result<ChatTemplate> {
         return ChatTemplate::detect(|name| file.meta(name));
     }
     Ok(ChatTemplate::default())
+}
+
+fn bench(a: &BenchArgs, out: &mut dyn Write, backend: &dyn Backend) -> Result<()> {
+    use crate::bench;
+    let start = std::time::Instant::now();
+    let file = Rglm::open(&a.model)?;
+    let tok = Tokenizer::from_model_path(&a.model)?;
+    let mut model = backend.load(&file, None, a.vocab.as_deref())?;
+    model.set_kv_precision(a.kv)?;
+    let c = model.config();
+    if tok.len() > c.vocab_size {
+        return Err(Error::Config(format!("the tokenizer has {} tokens but the model only {} embeddings", tok.len(), c.vocab_size)));
+    }
+    let loaded = start.elapsed();
+    let text = match &a.text {
+        Some(path) => std::fs::read_to_string(path)?,
+        None => BENCH_TEXT.to_string(),
+    };
+    let need = a.plan.prompt_tokens_needed();
+    let mut ids = tok.encode_document(&text);
+    if ids.is_empty() {
+        return Err(Error::Config("the prompt text is empty".into()));
+    }
+    if a.text.is_none() {
+        let once = tok.encode(&text, AddedTokens::AsText);
+        while ids.len() < need {
+            ids.extend_from_slice(&once);
+        }
+    }
+    let kv = bench::kv_bytes_per_position(c) / if a.kv == KvPrecision::Bf16 { 2 } else { 1 };
+    writeln!(out, "# {}; {} at load, threads per row {:?}; loaded in {loaded:.1?}; rss {}; simd {}", a.model.display(), backend.describe(), a.plan.threads, bench::current_rss().map_or("-".into(), |b| format!("{:.0} MB", b as f64 / 1e6)), rust_math::simd::backend())?;
+    let contexts: Vec<String> = a.plan.contexts.iter().map(|&n| format!("{n}: {:.1} MB", (n.max(1) + a.plan.tokens) as f64 * kv as f64 / 1e6)).collect();
+    writeln!(out, "# {:?} KV cache {:.1} KB per position; decode rows hold {}", a.kv, kv as f64 / 1e3, if contexts.is_empty() { "-".into() } else { contexts.join(", ") })?;
+    writeln!(out, "# sampler {:?}; {} rounds; peak memory reset per row: {}", a.plan.sampler, a.plan.repeat, bench::reset_peak_rss())?;
+    writeln!(out, "{}", bench::HEADER)?;
+    let rows = a.plan.run(model.as_ref(), &ids, tok.len(), &mut |r| {
+        writeln!(out, "{}", bench::format_row(r))?;
+        out.flush()?;
+        Ok(())
+    })?;
+    write!(out, "{}", bench::summary(&rows))?;
+    Ok(())
 }
 
 fn generate(a: &GenerateArgs, out: &mut dyn Write, backend: &dyn Backend) -> Result<()> {

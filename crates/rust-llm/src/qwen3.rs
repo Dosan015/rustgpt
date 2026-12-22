@@ -404,7 +404,7 @@ impl Matrix {
     /// count.
     ///
     /// One token (generation) is a matrix–vector product on the stored weights (`Q8`
-    /// with 8-bit activations). Several tokens (a prompt) convert each block of rows to
+    /// with 8-bit activations; a non-finite input then makes every output NaN). Several tokens (a prompt) convert each block of rows to
     /// `f32` once and multiply it with all tokens through `rust_math`'s blocked GEMM.
     pub fn matmul(&self, xs: &[f32], out: &mut [f32]) {
         let (rows, cols) = (self.rows(), self.cols());
@@ -414,7 +414,12 @@ impl Matrix {
         if t == 1 {
             if let Self::Q8(_) | Self::Q4(_) = self {
                 let (mut q, mut s) = (Vec::new(), Vec::new());
-                quantize_q8(xs, &mut q, &mut s).expect("activations are finite and a multiple of 32 wide");
+                // Widths are multiples of 32 (checked at load), so only a non-finite input
+                // fails: it gives NaN outputs, as an `f32` product would, not a panic.
+                if quantize_q8(xs, &mut q, &mut s).is_err() {
+                    out.fill(f32::NAN);
+                    return;
+                }
                 for_each_chunk(out, ROWS_PER_TASK, |ci, chunk| {
                     let first = ci * ROWS_PER_TASK;
                     match self {
@@ -506,6 +511,96 @@ impl Matrix {
             Self::Bf16 { data, cols, .. } => dot_bf16(&data[r * cols..(r + 1) * cols], x),
             Self::Q8(_) | Self::Q4(_) => unreachable!("quantised rows go through matvec_rows"),
         }
+    }
+}
+
+/// Smallest attention (multiply-adds of scores and weighted values over all heads) that is
+/// split across threads, one query head per task.
+const MIN_PARALLEL_ATTENTION: usize = 1 << 14;
+
+/// A stored key/value element: `f32`, or `bf16` widened on the fly.
+trait KvElem: Copy + Send + Sync {
+    /// `q · row` with [`dot`]'s summation order.
+    fn dot(q: &[f32], row: &[Self]) -> f32;
+    /// `out += w · row`, element by element.
+    fn axpy(out: &mut [f32], w: f32, row: &[Self]);
+}
+
+impl KvElem for f32 {
+    fn dot(q: &[f32], row: &[f32]) -> f32 {
+        dot(q, row)
+    }
+    fn axpy(out: &mut [f32], w: f32, row: &[f32]) {
+        for (o, &v) in out.iter_mut().zip(row) {
+            *o += w * v;
+        }
+    }
+}
+
+impl KvElem for u16 {
+    fn dot(q: &[f32], row: &[u16]) -> f32 {
+        dot_bf16(row, q)
+    }
+    fn axpy(out: &mut [f32], w: f32, row: &[u16]) {
+        for (o, &v) in out.iter_mut().zip(row) {
+            *o += w * rust_math::bf16::to_f32(v);
+        }
+    }
+}
+
+/// The sizes of one attention call.
+#[derive(Clone, Copy)]
+struct HeadShape {
+    /// New rows (queries).
+    t: usize,
+    /// Positions before them.
+    start: usize,
+    nh: usize,
+    /// Query heads per key/value head.
+    group: usize,
+    hd: usize,
+    kv_width: usize,
+    scale: f32,
+}
+
+/// Causal softmax attention of `q` (`t × nh·hd`) over the cached `keys`/`values`
+/// (`(start + t) × kv_width`): per query head, `work` holds `start + t` scores, then the
+/// head's `t` outputs. Heads run on threads once the work is large enough.
+fn attend_heads<S: KvElem>(q: &[f32], keys: &[S], values: &[S], work: &mut [f32], sh: HeadShape) {
+    let HeadShape { t, start, nh, group, hd, kv_width, scale } = sh;
+    let most = start + t;
+    let chunk = most + t * hd;
+    let head_task = |head: usize, work: &mut [f32]| {
+        let (scores, outs) = work.split_at_mut(most);
+        let kvh = head / group;
+        for i in 0..t {
+            let visible = start + i + 1; // causal: positions 0..=start+i
+            let qh = &q[(i * nh + head) * hd..][..hd];
+            let scores = &mut scores[..visible];
+            for (p, s) in scores.iter_mut().enumerate() {
+                *s = S::dot(qh, &keys[p * kv_width + kvh * hd..][..hd]) * scale;
+            }
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - max).exp();
+                sum += *s;
+            }
+            let out = &mut outs[i * hd..][..hd];
+            out.fill(0.0);
+            for (p, &w) in scores.iter().enumerate() {
+                S::axpy(out, w, &values[p * kv_width + kvh * hd..][..hd]);
+            }
+            let inv = 1.0 / sum;
+            out.iter_mut().for_each(|o| *o *= inv);
+        }
+    };
+    // multiply-adds of scores and weighted values over all heads and rows
+    let macs = 2 * nh * hd * (t * start + t * (t + 1) / 2);
+    if nh > 1 && macs >= MIN_PARALLEL_ATTENTION {
+        for_each_chunk(work, chunk, head_task);
+    } else {
+        work.chunks_mut(chunk).enumerate().for_each(|(h, w)| head_task(h, w));
     }
 }
 
@@ -774,6 +869,10 @@ const SAVED_STATES: usize = 2;
 pub struct KvCache {
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
+    /// With [`KvPrecision::Bf16`] the keys and values live here (`keys`/`values` stay empty).
+    keys16: Vec<Vec<u16>>,
+    values16: Vec<Vec<u16>>,
+    precision: KvPrecision,
     len: usize,
     /// Values per position in each of `keys` and `values`.
     width: usize,
@@ -781,9 +880,41 @@ pub struct KvCache {
     delta: Vec<DeltaState>,
     /// DeltaNet states after the last multi-token calls (prompts), oldest first.
     saved: Vec<(usize, Vec<DeltaState>)>,
+    /// Attention scratch, reused between calls: per query head its scores and outputs.
+    work: Vec<f32>,
+}
+
+/// How a [`KvCache`] stores keys and values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KvPrecision {
+    /// `f32`, as computed (the default; the reference bits).
+    #[default]
+    F32,
+    /// `bf16`, rounded once when stored: half the memory, slightly different results.
+    Bf16,
 }
 
 impl KvCache {
+    /// How keys and values are stored.
+    pub fn precision(&self) -> KvPrecision {
+        self.precision
+    }
+
+    /// Reserves room for `positions` positions in all, so the cache does not reallocate
+    /// (and copy itself) while it grows up to that.
+    pub fn reserve(&mut self, positions: usize) {
+        let want = positions.saturating_sub(self.len).saturating_mul(self.width);
+        self.keys.iter_mut().chain(self.values.iter_mut()).for_each(|v| v.reserve(want));
+        self.keys16.iter_mut().chain(self.values16.iter_mut()).for_each(|v| v.reserve(want));
+    }
+
+    /// Bytes the stored keys and values take now.
+    pub fn bytes(&self) -> usize {
+        let f: usize = self.keys.iter().chain(&self.values).map(Vec::len).sum();
+        let h: usize = self.keys16.iter().chain(&self.values16).map(Vec::len).sum();
+        4 * f + 2 * h
+    }
+
     /// Number of tokens processed so far.
     pub fn len(&self) -> usize {
         self.len
@@ -823,6 +954,7 @@ impl KvCache {
         };
         let n = keep * self.width;
         self.keys.iter_mut().chain(self.values.iter_mut()).for_each(|v| v.truncate(n));
+        self.keys16.iter_mut().chain(self.values16.iter_mut()).for_each(|v| v.truncate(n));
         self.len = keep;
         keep
     }
@@ -830,6 +962,7 @@ impl KvCache {
     /// Forgets everything (a new conversation).
     pub fn clear(&mut self) {
         self.keys.iter_mut().chain(self.values.iter_mut()).for_each(Vec::clear);
+        self.keys16.iter_mut().chain(self.values16.iter_mut()).for_each(Vec::clear);
         self.delta.iter_mut().for_each(DeltaState::reset);
         self.saved.clear();
         self.len = 0;
@@ -854,6 +987,8 @@ pub struct Qwen3 {
     pub(crate) inv_freq: Vec<f64>,
     /// The output vocabulary, if limited: sorted token ids and their rows of the output table.
     pub(crate) output: Option<(Vec<u32>, Matrix)>,
+    /// How new caches store keys and values.
+    pub(crate) kv_precision: KvPrecision,
 }
 
 impl std::fmt::Debug for Qwen3 {
@@ -976,7 +1111,7 @@ impl Qwen3 {
         let embed = matrix(&format!("{prefix}embed_tokens.weight"), c.vocab_size, d)?;
         let lm_head = if c.tie_word_embeddings { None } else { Some(matrix("lm_head.weight", c.vocab_size, d)?) };
         let inv_freq = c.inv_freq();
-        Ok(Self { norm: norm(&format!("{prefix}norm.weight"), d)?, config, embed, layers, lm_head, inv_freq, output: None })
+        Ok(Self { norm: norm(&format!("{prefix}norm.weight"), d)?, config, embed, layers, lm_head, inv_freq, output: None, kv_precision: KvPrecision::F32 })
     }
 
     /// Applies a LoRA adapter from now on, replacing any earlier one.
@@ -1104,7 +1239,32 @@ impl Qwen3 {
                 .collect(),
             None => Vec::new(),
         };
-        KvCache { keys: vec![Vec::new(); n], values: vec![Vec::new(); n], len: 0, width: c.num_kv_heads * c.head_dim, delta, saved: Vec::new() }
+        let (f, h) = match self.kv_precision {
+            KvPrecision::F32 => (n, 0),
+            KvPrecision::Bf16 => (0, n),
+        };
+        KvCache {
+            keys: vec![Vec::new(); f],
+            values: vec![Vec::new(); f],
+            keys16: vec![Vec::new(); h],
+            values16: vec![Vec::new(); h],
+            precision: self.kv_precision,
+            len: 0,
+            width: c.num_kv_heads * c.head_dim,
+            delta,
+            saved: Vec::new(),
+            work: Vec::new(),
+        }
+    }
+
+    /// How the caches made from now on ([`Qwen3::new_cache`]) store keys and values.
+    pub fn set_kv_precision(&mut self, precision: KvPrecision) {
+        self.kv_precision = precision;
+    }
+
+    /// How [`Qwen3::new_cache`] stores keys and values.
+    pub fn kv_precision(&self) -> KvPrecision {
+        self.kv_precision
     }
 
     /// Runs `tokens` (at positions `cache.len()..`) through the model, appends their keys
@@ -1149,7 +1309,7 @@ impl Qwen3 {
         if cache.len + tokens.len() > c.max_position_embeddings {
             return Err(Error::Config(format!("the context would exceed {} positions", c.max_position_embeddings)));
         }
-        if cache.keys.len() != c.num_layers {
+        if cache.keys.len().max(cache.keys16.len()) != c.num_layers {
             return Err(Error::Config("the cache belongs to another model".into()));
         }
         if cache.delta.len() != if c.delta_net.is_some() { c.num_layers } else { 0 } {
@@ -1267,36 +1427,28 @@ impl Qwen3 {
             }
             rope(&mut head[..rot], start + j / nkv, &self.inv_freq);
         }
-        let (keys, values) = (&mut cache.keys[li], &mut cache.values[li]);
-        keys.extend_from_slice(&k);
-        values.extend_from_slice(&v);
         let kv_width = nkv * hd;
         let scale = 1.0 / (hd as f32).sqrt();
+        // Per query head (one task each): scores for the most visible positions, then the
+        // outputs of all t rows. Heads are independent and each runs the same operations
+        // in the same order on any thread, so the bits do not depend on the thread count.
+        let most = start + t;
+        let chunk = most + t * hd;
+        cache.work.resize(nh * chunk, 0.0);
+        let shape = HeadShape { t, start, nh, group, hd, kv_width, scale };
+        if cache.precision == KvPrecision::Bf16 {
+            cache.keys16[li].extend(k.iter().map(|&x| rust_math::bf16::from_f32(x)));
+            cache.values16[li].extend(v.iter().map(|&x| rust_math::bf16::from_f32(x)));
+            attend_heads(&q, &cache.keys16[li], &cache.values16[li], &mut cache.work, shape);
+        } else {
+            cache.keys[li].extend_from_slice(&k);
+            cache.values[li].extend_from_slice(&v);
+            attend_heads(&q, &cache.keys[li], &cache.values[li], &mut cache.work, shape);
+        }
         let mut attn = vec![0.0f32; t * nh * hd];
-        let mut scores = Vec::new();
-        for i in 0..t {
-            let visible = start + i + 1; // causal: positions 0..=start+i
-            for head in 0..nh {
-                let kvh = head / group;
-                let qh = &q[(i * nh + head) * hd..][..hd];
-                scores.clear();
-                scores.extend((0..visible).map(|p| dot(qh, &keys[p * kv_width + kvh * hd..][..hd]) * scale));
-                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0f32;
-                for s in scores.iter_mut() {
-                    *s = (*s - max).exp();
-                    sum += *s;
-                }
-                let out = &mut attn[(i * nh + head) * hd..][..hd];
-                out.fill(0.0);
-                for (p, &w) in scores.iter().enumerate() {
-                    let vp = &values[p * kv_width + kvh * hd..][..hd];
-                    for (o, &vv) in out.iter_mut().zip(vp) {
-                        *o += w * vv;
-                    }
-                }
-                let inv = 1.0 / sum;
-                out.iter_mut().for_each(|o| *o *= inv);
+        for (head, w) in cache.work.chunks(chunk).enumerate() {
+            for (i, out) in w[most..].chunks_exact(hd).enumerate() {
+                attn[(i * nh + head) * hd..][..hd].copy_from_slice(out);
             }
         }
         if gated {

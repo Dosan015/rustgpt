@@ -409,6 +409,21 @@ impl<'m> GpuDecoder<'m> {
     /// [`Error::Config`] if `token` is outside the embedding table or the KV cache is full;
     /// [`Error::Vulkan`] if the device fails. Nothing is changed on error.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
+        Ok(self.run(token, true)?.expect("logits were asked for"))
+    }
+
+    /// Runs `token` like [`GpuDecoder::forward`] but only stores its keys and values: the
+    /// output head is not run and nothing is read back (prompt tokens before the last).
+    /// The cache gets the same bits as from `forward`.
+    ///
+    /// # Errors
+    /// As [`GpuDecoder::forward`].
+    pub fn advance(&mut self, token: u32) -> Result<()> {
+        self.run(token, false).map(|_| ())
+    }
+
+    /// One token through every layer; with `logits`, also the final norm and the head.
+    fn run(&mut self, token: u32, logits: bool) -> Result<Option<Vec<f32>>> {
         let (m, c) = (self.model, &self.model.config);
         if self.len == self.context {
             return Err(Error::Config(format!("GpuDecoder: the KV cache is full ({} positions)", self.context)));
@@ -420,13 +435,18 @@ impl<'m> GpuDecoder<'m> {
             self.record_layer(&mut cmd, layer, cache)?;
         }
         let (ops, s) = (m.ops, &self.s);
+        if !logits {
+            cmd.submit()?;
+            self.len += 1;
+            return Ok(None);
+        }
         ops.rms_norm(&mut cmd, &s.x, &m.norm, &s.h, &s.rstd, c.rms_norm_eps)?;
         ops.q8_quantize(&mut cmd, &s.h, &s.xd)?;
         ops.q8_matvec(&mut cmd, &m.head, &s.xd, &s.logits)?;
         cmd.submit()?;
         let kept = s.logits.download()?;
         self.len += 1;
-        Ok(match &m.head_ids {
+        Ok(Some(match &m.head_ids {
             None => kept,
             Some(ids) => {
                 let mut logits = vec![f32::NEG_INFINITY; c.vocab_size];
@@ -435,7 +455,7 @@ impl<'m> GpuDecoder<'m> {
                 }
                 logits
             }
-        })
+        }))
     }
 
     /// Records one layer for the token at position `self.len`.
@@ -515,8 +535,9 @@ impl rust_llm::session::Engine for GpuDecoder<'_> {
             )));
         }
         let llm = to_llm;
+        // tokens before the last need only their keys and values: no head, no read-back
         for &t in first {
-            GpuDecoder::forward(self, t).map_err(llm)?;
+            GpuDecoder::advance(self, t).map_err(llm)?;
         }
         GpuDecoder::forward(self, last).map_err(llm)
     }

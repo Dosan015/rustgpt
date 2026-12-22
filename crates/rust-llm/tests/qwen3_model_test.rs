@@ -206,6 +206,17 @@ fn matrix_and_dot() {
     }
     let a: Vec<f32> = (0..19).map(|i| i as f32).collect();
     assert_eq!(dot(&a, &a), (0..19).map(|i| (i * i) as f32).sum::<f32>(), "remainder lanes");
+    // a quantised matrix times a non-finite vector: NaN outputs, no panic
+    let w: Vec<f32> = (0..64).map(|i| i as f32 / 10.0).collect();
+    for m in [Matrix::Q8(rust_math::quant::Q8Matrix::quantize(&w, 2, 32).unwrap()), Matrix::Q4(rust_math::quant::Q4Matrix::quantize(&w, 2, 32).unwrap())] {
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut x = vec![1.0f32; 32];
+            x[5] = bad;
+            let mut out = vec![0.0; 2];
+            m.matmul(&x, &mut out);
+            assert!(out.iter().all(|v| v.is_nan()), "{out:?}");
+        }
+    }
 }
 
 #[test]
@@ -238,4 +249,70 @@ fn weights_are_readable_for_other_engines() {
     assert_eq!(row, data[3 * cols..4 * cols]);
     assert!(matches!(e.row(c.vocab_size, &mut row), Err(Error::Config(_))));
     assert!(matches!(e.row(0, &mut row[1..]), Err(Error::Config(_))));
+}
+
+/// Long enough for the attention to run on threads (one query head per task): the bits
+/// equal the single-threaded run, for a prompt and for a step after 255 positions.
+#[test]
+fn threaded_attention_keeps_the_bits() {
+    let dir = TempDir::new("qwen3-attn-threads");
+    let model = Qwen3::load(&Rglm::open(common::random_qwen3(&dir, "m", Target::Keep, false)).unwrap()).unwrap();
+    let prompt: Vec<u32> = (0..255u32).map(|i| (i * 37 + 11) % 264).collect();
+    let run = |threads: usize| {
+        rust_math::parallel::set_num_threads(threads);
+        let mut cache = model.new_cache();
+        let all = model.forward_all(&prompt, &mut cache).unwrap();
+        let step = model.forward(&[7], &mut cache).unwrap();
+        rust_math::parallel::set_num_threads(1);
+        (all, step)
+    };
+    let (one, four) = (run(1), run(4));
+    assert!(one.1.iter().all(|v| v.is_finite()));
+    assert_eq!(one, four);
+}
+
+/// A bf16 key/value cache: half the bytes, logits near the f32 cache's, the same bits for
+/// any thread count, and truncation works as with f32. A reserved cache keeps the f32 bits.
+#[test]
+fn bf16_kv_cache_and_reserve() {
+    use rust_llm::qwen3::KvPrecision;
+    let dir = TempDir::new("qwen3-kv-bf16");
+    let mut model = Qwen3::load(&Rglm::open(common::random_qwen3(&dir, "m", Target::Keep, false)).unwrap()).unwrap();
+    let prompt: Vec<u32> = (0..255u32).map(|i| (i * 37 + 11) % 264).collect();
+    let run = |model: &Qwen3, threads: usize, reserve: bool| {
+        rust_math::parallel::set_num_threads(threads);
+        let mut cache = model.new_cache();
+        if reserve {
+            cache.reserve(256);
+        }
+        let all = model.forward_all(&prompt[..200], &mut cache).unwrap();
+        let mut steps = Vec::new();
+        for &t in &prompt[200..] {
+            steps.extend(model.forward(&[t], &mut cache).unwrap());
+        }
+        rust_math::parallel::set_num_threads(1);
+        (all, steps, cache.bytes(), cache.precision())
+    };
+    let f32_run = run(&model, 1, false);
+    assert_eq!(run(&model, 1, true), f32_run, "reserving changes no bits");
+    assert_eq!(model.kv_precision(), KvPrecision::F32);
+    model.set_kv_precision(KvPrecision::Bf16);
+    let (one, four) = (run(&model, 1, true), run(&model, 4, false));
+    assert_eq!(one, four, "bf16: same bits for any thread count");
+    assert_eq!(one.3, KvPrecision::Bf16);
+    assert_eq!(2 * one.2, f32_run.2, "half the bytes");
+    let scale = f32_run.1.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let gap = one.1.iter().zip(&f32_run.1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(gap > 0.0 && gap < 0.05 * scale, "gap {gap}, scale {scale}");
+    // truncation: continuing after cutting back equals continuing from that point fresh
+    let mut cut = model.new_cache();
+    model.forward(&prompt[..20], &mut cut).unwrap();
+    model.forward(&prompt[20..30], &mut cut).unwrap();
+    assert_eq!(cut.truncate(20), 20);
+    let mut fresh = model.new_cache();
+    model.forward(&prompt[..20], &mut fresh).unwrap();
+    assert_eq!(model.forward(&[5], &mut cut).unwrap(), model.forward(&[5], &mut fresh).unwrap());
+    assert_eq!(cut.bytes(), fresh.bytes());
+    cut.clear();
+    assert_eq!((cut.len(), cut.bytes()), (0, 0));
 }

@@ -21,6 +21,7 @@ rustllm-vk — runs Qwen3 and Llama models on a Vulkan GPU (integrated GPUs too)
 USAGE:
   rustllm-vk generate --model FILE.rglm --prompt TEXT [options]   options as `rustllm generate`
   rustllm-vk chat --model FILE.rglm [options]                     options as `rustllm chat`
+  rustllm-vk bench --model FILE.rglm [options]                    options as `rustllm bench`
   rustllm-vk devices                                              list the Vulkan devices
   rustllm-vk help
 
@@ -41,7 +42,7 @@ replies can differ from `rustllm`'s after a near tie: both are the model's.";
 /// A parsed `rustllm-vk` command line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
-    /// `Command::Generate`, `Command::Chat` or `Command::Help`.
+    /// `Command::Generate`, `Command::Chat`, `Command::Bench` or `Command::Help`.
     pub command: Command,
     /// The device number (`None`: [`Device::best`]).
     pub device: Option<usize>,
@@ -54,8 +55,8 @@ pub struct Invocation {
 ///
 /// # Errors
 /// [`Error::Llm`] (`rust_llm::Error::Config`) for anything `rust_llm::cli::parse` rejects, a
-/// bad or repeated `--device`, a command other than `generate`, `chat`, `devices` and
-/// `help`, or an `--adapter`.
+/// bad or repeated `--device`, a command other than `generate`, `chat`, `bench`, `devices`
+/// and `help`, or an `--adapter`.
 pub fn parse(args: &[String]) -> Result<Invocation> {
     let config = |msg: String| Error::Llm(rust_llm::Error::Config(msg));
     if args.first().map(String::as_str) == Some("devices") {
@@ -82,9 +83,10 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
     let adapter = match &command {
         Command::Generate(a) => a.adapter.is_some(),
         Command::Chat(a) => a.adapter.is_some(),
+        Command::Bench(_) => false,
         Command::Help if device.is_none() => false,
         Command::Help => return Err(config("--device needs a command".into())),
-        _ => return Err(config("rustllm-vk only generates and chats; use rustllm for the other commands".into())),
+        _ => return Err(config("rustllm-vk only generates, chats and benchmarks; use rustllm for the other commands".into())),
     };
     if adapter {
         return Err(config("LoRA adapters run only on the CPU: use rustllm for --adapter".into()));
@@ -154,7 +156,7 @@ pub fn run(invocation: Invocation, out: &mut dyn Write) -> Result<()> {
         return Ok(());
     }
     match invocation.command {
-        command @ (Command::Generate(_) | Command::Chat(_)) => {
+        command @ (Command::Generate(_) | Command::Chat(_) | Command::Bench(_)) => {
             let gpu = Gpu::new(invocation.device)?;
             Ok(rust_llm::cli::run_with(command, out, &gpu)?)
         }

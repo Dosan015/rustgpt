@@ -96,6 +96,8 @@ fn parses_the_command_line() {
     assert_eq!(inv.command, rust_llm::cli::parse(&args("generate --model m.rglm --prompt hi --tokens 5")).unwrap());
     let inv = llm::parse(&args("chat --model m --vocab v.json")).unwrap();
     assert!(matches!(inv, Invocation { command: Command::Chat(_), device: None, list_devices: false }));
+    let inv = llm::parse(&args("bench --model m --prompts 8 --device 0")).unwrap();
+    assert!(matches!(inv, Invocation { command: Command::Bench(_), device: Some(0), list_devices: false }));
     assert!(llm::parse(&args("devices")).unwrap().list_devices);
     assert_eq!(llm::parse(&args("help")).unwrap().command, Command::Help);
     assert_eq!(llm::parse(&[]).unwrap().command, Command::Help);
@@ -104,7 +106,7 @@ fn parses_the_command_line() {
     assert!(config_error("chat --model m --device x").contains("device number"));
     assert!(config_error("chat --model m --device 0 --device 1").contains("twice"));
     assert!(config_error("help --device 0").contains("needs a command"));
-    assert!(config_error("perplexity --model m --file f").contains("only generates and chats"));
+    assert!(config_error("perplexity --model m --file f").contains("only generates, chats and benchmarks"));
     assert!(config_error("generate --model m --prompt p --adapter a").contains("adapter"));
     assert!(config_error("chat --model m --adapter a").contains("adapter"));
     assert!(config_error("chat --model m --fast").contains("unknown flag"));
@@ -136,6 +138,21 @@ fn generate_and_chat_match_the_cpu() {
         chat_with(&a, &mut &input[..], &mut on_cpu, &OneByOne).unwrap();
         assert_eq!(String::from_utf8(on_gpu).unwrap(), String::from_utf8(on_cpu).unwrap(), "tied {tied}");
     }
+}
+
+/// `bench` runs on the device (rows for every setting), and refuses a bf16 cache there.
+#[test]
+fn bench_runs_on_the_gpu() {
+    let Some(gpu) = gpu() else { return };
+    let dir = TempDir::new("vk-bench");
+    let m = random_qwen3(&dir, "m.rglm", Target::Q8, false);
+    let cmd = format!("bench --model {} --prompts 3 --contexts 0,4 --tokens 2 --repeat 1 --threads 1", m.display());
+    let mut out = Vec::new();
+    run_with(rust_llm::cli::parse(&args(&cmd)).unwrap(), &mut out, &gpu).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(text.lines().filter(|l| l.starts_with("prefill\t1\t1\t") || l.starts_with("decode\t1\t1\t")).count(), 3, "{text}");
+    let r = run_with(rust_llm::cli::parse(&args(&format!("{cmd} --kv-cache bf16"))).unwrap(), &mut Vec::new(), &gpu);
+    assert!(matches!(&r, Err(rust_llm::Error::Config(e)) if e.contains("f32 KV cache")), "{r:?}");
 }
 
 #[test]

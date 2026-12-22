@@ -249,3 +249,33 @@ fn loading_from_the_file_gives_the_bits_of_the_loaded_model() {
     assert!(matches!(GpuQwen3::load(&ops, &file, Some(&[])), Err(Error::Config(_))));
     assert!(matches!(GpuQwen3::load(&ops, &file, Some(&[VOCAB as u32])), Err(Error::Config(_))));
 }
+
+/// `advance` (no head, no read-back) leaves the cache with the bits of `forward`: the next
+/// logits are equal, also through the engine that `rustllm-vk` uses for prompts.
+#[test]
+fn advance_stores_the_bits_of_forward() {
+    use rust_llm::session::Engine;
+    let Some(ops) = ops() else { return };
+    let ids: Vec<u32> = (0..VOCAB as u32).filter(|i| i % 3 != 1).collect();
+    for (kind, vocab) in [(Kind::Qwen3Tied, None), (Kind::Llama, Some(&ids[..]))] {
+        let dir = TempDir::new(&format!("advance{}", kind as u8));
+        let mut cpu = model(&dir, kind, Target::Q8);
+        cpu.set_output_vocab(vocab).unwrap();
+        let weights = GpuQwen3::from_model(&ops, &cpu).unwrap();
+        let toks = tokens(12);
+        let (mut a, mut b, mut c) = (GpuDecoder::new(&weights, 16).unwrap(), GpuDecoder::new(&weights, 16).unwrap(), GpuDecoder::new(&weights, 16).unwrap());
+        let mut want = Vec::new();
+        for &t in &toks {
+            want = a.forward(t).unwrap();
+        }
+        for &t in &toks[..toks.len() - 1] {
+            b.advance(t).unwrap();
+        }
+        assert_eq!(b.len(), toks.len() - 1);
+        let got = b.forward(toks[toks.len() - 1]).unwrap();
+        let through_engine = Engine::forward(&mut c, &toks).unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "kind {}", kind as u8);
+        assert_eq!(bits(&through_engine), bits(&want), "kind {}", kind as u8);
+    }
+}

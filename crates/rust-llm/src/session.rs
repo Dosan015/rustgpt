@@ -12,7 +12,7 @@ use rust_math::Rng;
 
 use crate::generation::{penalize_presence, penalize_repetition};
 use crate::finetune::Adapter;
-use crate::qwen3::{KvCache, Qwen3, Qwen3Config};
+use crate::qwen3::{KvCache, KvPrecision, Qwen3, Qwen3Config};
 use crate::rglm::Rglm;
 use crate::vocab::OutputVocab;
 use crate::tokenizer::chat::{ChatTemplate, Message, Role};
@@ -45,6 +45,14 @@ impl<'m> CpuEngine<'m> {
     pub fn new(model: &'m Qwen3) -> Self {
         Self { model, cache: model.new_cache() }
     }
+
+    /// An engine whose empty cache already has room for `context` tokens (it does not
+    /// reallocate while it grows up to that; the memory is touched only as it fills).
+    pub fn with_context(model: &'m Qwen3, context: usize) -> Self {
+        let mut cache = model.new_cache();
+        cache.reserve(context);
+        Self { model, cache }
+    }
 }
 
 impl Engine for CpuEngine<'_> {
@@ -67,16 +75,33 @@ pub trait Model {
     /// # Errors
     /// [`Error::Config`] if the context is not supported; the backend's errors (memory).
     fn engine(&self, context: usize) -> Result<Box<dyn Engine + '_>>;
+
+    /// How the engines made from now on store keys and values.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if the backend does not support `precision` (by default only
+    /// [`KvPrecision::F32`] is).
+    fn set_kv_precision(&mut self, precision: KvPrecision) -> Result<()> {
+        match precision {
+            KvPrecision::F32 => Ok(()),
+            other => Err(Error::Config(format!("this backend keeps an f32 KV cache, not {other:?}"))),
+        }
+    }
 }
 
-/// The CPU model: [`CpuEngine`]s (`context` only bounds what callers feed).
+/// The CPU model: [`CpuEngine`]s whose caches reserve room for `context` tokens.
 impl Model for Qwen3 {
     fn config(&self) -> &Qwen3Config {
         Qwen3::config(self)
     }
 
-    fn engine(&self, _context: usize) -> Result<Box<dyn Engine + '_>> {
-        Ok(Box::new(CpuEngine::new(self)))
+    fn engine(&self, context: usize) -> Result<Box<dyn Engine + '_>> {
+        Ok(Box::new(CpuEngine::with_context(self, context)))
+    }
+
+    fn set_kv_precision(&mut self, precision: KvPrecision) -> Result<()> {
+        Qwen3::set_kv_precision(self, precision);
+        Ok(())
     }
 }
 

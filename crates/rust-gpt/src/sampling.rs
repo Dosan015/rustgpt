@@ -68,9 +68,95 @@ impl Sampler {
 
     /// Returns the probabilities the sampler would draw from (zero for filtered-out tokens).
     ///
+    /// Bit for bit [`Sampler::probabilities_reference`], without sorting the whole
+    /// vocabulary: see [`Sampler::sample`].
+    ///
     /// # Errors
     /// As [`Sampler::validate`]; [`Error::Config`] for empty or NaN logits.
     pub fn probabilities<T: Float>(&self, logits: &[T]) -> Result<Vec<f64>> {
+        let mut probs = vec![0.0; logits.len()];
+        for (i, p) in self.kept(logits)? {
+            probs[i] = p;
+        }
+        Ok(probs)
+    }
+
+    /// The tokens with their probabilities, by ascending id: exactly the non-zero entries of
+    /// [`Sampler::probabilities_reference`] (and any it computes as zero), in less time.
+    ///
+    /// Candidates are sorted by descending logit (ties: lower id first), and the reference
+    /// sums their weights `exp((l − max)/T)` in that order, starting from the largest, 1.
+    /// A weight below 2⁻⁵³ (logit more than 40·T below the largest) is under half an ulp of
+    /// any sum ≥ 1, so adding it changes nothing: only the logits within 40·T of the largest
+    /// are sorted, the rest keep their weights unsorted. Top-p ends among the sorted ones
+    /// unless its mass is not reached there; then the reference itself runs.
+    fn kept<T: Float>(&self, logits: &[T]) -> Result<Vec<(usize, f64)>> {
+        self.validate()?;
+        if logits.is_empty() {
+            return Err(Error::Config("no logits to sample from".into()));
+        }
+        let x = |i: usize| logits[i].to_f64();
+        if logits.iter().any(|v| v.to_f64().is_nan()) {
+            return Err(Error::Config("logits contain NaN".into()));
+        }
+        let n = logits.len();
+        if self.temperature == 0.0 {
+            let best = (0..n).fold(0, |b, i| if x(i) > x(b) { i } else { b });
+            return Ok(vec![(best, 1.0)]);
+        }
+        // descending logit (f64::total_cmp), then ascending id: the reference's order
+        let key = |&i: &usize| {
+            let b = x(i).to_bits() as i64;
+            (std::cmp::Reverse(b ^ ((((b >> 63) as u64) >> 1) as i64)), i)
+        };
+        let max = (0..n).map(x).fold(f64::NEG_INFINITY, f64::max);
+        let cut = max - 40.0 * self.temperature;
+        let (mut head, mut tail): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| x(i) >= cut);
+        if let Some(k) = self.top_k.filter(|&k| k < n) {
+            if k <= head.len() {
+                if k < head.len() {
+                    head.select_nth_unstable_by_key(k - 1, key);
+                    head.truncate(k);
+                }
+                tail.clear();
+            } else {
+                let rest = k - head.len();
+                if rest < tail.len() {
+                    tail.select_nth_unstable_by_key(rest - 1, key);
+                    tail.truncate(rest);
+                }
+            }
+        }
+        head.sort_unstable_by_key(key);
+        let top = x(head[0]);
+        let weight = |i: usize| ((x(i) - top) / self.temperature).exp();
+        let weights: Vec<f64> = head.iter().map(|&i| weight(i)).collect();
+        let total: f64 = weights.iter().sum();
+        let mut kept: Vec<(usize, f64)> = match self.top_p {
+            Some(p) => {
+                let mut mass = 0.0;
+                let Some(end) = weights.iter().position(|w| {
+                    mass += w / total;
+                    mass >= p
+                }) else {
+                    let probs = self.probabilities_reference(logits)?;
+                    return Ok(probs.into_iter().enumerate().filter(|&(_, p)| p != 0.0).collect());
+                };
+                let kept_total: f64 = weights[..=end].iter().sum();
+                head[..=end].iter().zip(&weights).map(|(&i, &w)| (i, w / kept_total)).collect()
+            }
+            None => head.iter().zip(&weights).map(|(&i, &w)| (i, w / total)).chain(tail.iter().map(|&i| (i, weight(i) / total))).collect(),
+        };
+        kept.sort_unstable_by_key(|&(i, _)| i);
+        Ok(kept)
+    }
+
+    /// [`Sampler::probabilities`] the straightforward way (every logit copied to `f64`, all
+    /// candidates sorted): the reference its faster path must equal bit for bit.
+    ///
+    /// # Errors
+    /// As [`Sampler::validate`]; [`Error::Config`] for empty or NaN logits.
+    pub fn probabilities_reference<T: Float>(&self, logits: &[T]) -> Result<Vec<f64>> {
         self.validate()?;
         if logits.is_empty() {
             return Err(Error::Config("no logits to sample from".into()));
@@ -117,10 +203,11 @@ impl Sampler {
     /// # Errors
     /// As [`Sampler::probabilities`].
     pub fn sample<T: Float>(&self, logits: &[T], rng: &mut Rng) -> Result<usize> {
-        let probs = self.probabilities(logits)?;
+        // the reference walks all ids in order; only the kept ones have p > 0
+        let kept = self.kept(logits)?;
         let mut r = rng.next_f64();
         let mut last = 0;
-        for (i, &p) in probs.iter().enumerate() {
+        for &(i, p) in &kept {
             if p > 0.0 {
                 last = i;
                 if r < p {

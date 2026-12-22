@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use common::{f32s, u16s, write_safetensors, TempDir, T};
 use rust_llm::cli::{parse, run, Command, USAGE};
 use rust_llm::convert::Target;
+use rust_llm::qwen3::KvPrecision;
 use rust_llm::rglm::Rglm;
 use rust_llm::Error;
 
@@ -381,6 +382,11 @@ fn perplexity_command() {
     let Command::Perplexity { documents, .. } = parse(&args("perplexity --model m --file f --documents")).unwrap() else { panic!() };
     assert!(documents);
     assert!(config_error("perplexity --model m --file f --documents --max-tokens 5").contains("whole documents"));
+    let Command::Perplexity { kv, .. } = parse(&args("perplexity --model m --file f")).unwrap() else { panic!() };
+    assert_eq!(kv, KvPrecision::F32);
+    let Command::Perplexity { kv, .. } = parse(&args("perplexity --model m --file f --kv-cache bf16")).unwrap() else { panic!() };
+    assert_eq!(kv, KvPrecision::Bf16);
+    assert!(config_error("perplexity --model m --file f --kv-cache f16").contains("f32 or bf16"));
 
     let dir = TempDir::new("cli-ppl");
     let m = tiny_model(&dir, &common::Spec::new().json());
@@ -700,4 +706,55 @@ fn eval_end_to_end() {
     let r = run_eval(&keep);
     assert!(matches!(&r, Err(Error::Format(e)) if e.starts_with(&format!("{}: line 1: ", questions.display()))), "{r:?}");
     assert!(matches!(run_eval(&|a| a.file = dir.join("nope")), Err(Error::Io(_))));
+}
+
+#[test]
+fn parses_bench() {
+    use rust_gpt::sampling::Sampler;
+    let Command::Bench(a) = parse(&args("bench --model m")).unwrap() else { panic!() };
+    assert_eq!(a.model, PathBuf::from("m"));
+    assert_eq!((a.plan.prompts.clone(), a.plan.contexts.clone(), a.plan.tokens, a.plan.repeat, a.plan.threads.clone()), (vec![128, 512], vec![0, 1024], 32, 3, vec![1, 4]));
+    assert_eq!(a.plan.sampler, Sampler::top_p(0.8, 0.7));
+    assert_eq!((a.text, a.vocab, a.kv), (None, None, KvPrecision::F32));
+    let cmd = "bench --model m --prompts 8,16 --contexts 0 --tokens 5 --repeat 2 --threads 2 --text t.txt --temperature 1 --top-k 20 --top-p 0.9 --vocab v.json --kv-cache bf16";
+    let Command::Bench(a) = parse(&args(cmd)).unwrap() else { panic!() };
+    assert_eq!((a.plan.prompts.clone(), a.plan.contexts.clone(), a.plan.tokens, a.plan.repeat, a.plan.threads.clone()), (vec![8, 16], vec![0], 5, 2, vec![2]));
+    assert_eq!(a.plan.sampler, Sampler { temperature: 1.0, top_k: Some(20), top_p: Some(0.9) });
+    assert_eq!((a.text, a.vocab, a.kv), (Some(PathBuf::from("t.txt")), Some(PathBuf::from("v.json")), KvPrecision::Bf16));
+    // an empty list leaves out that kind of row; --top-k 0 removes the limit
+    let empty: Vec<String> = ["bench", "--model", "m", "--prompts", "", "--top-k", "0"].map(String::from).to_vec();
+    let Command::Bench(a) = parse(&empty).unwrap() else { panic!() };
+    assert!(a.plan.prompts.is_empty());
+    assert_eq!(a.plan.sampler.top_k, None);
+    assert!(config_error("bench").contains("--model"));
+    assert!(config_error("bench --model m --threads 0").contains("--threads"));
+    assert!(config_error("bench --model m --prompts 0").contains("at least 1"));
+    assert!(config_error("bench --model m --repeat 0").contains("at least 1"));
+    assert!(config_error("bench --model m --tokens 0").contains("at least 1"));
+    assert!(config_error("bench --model m --prompts 1,x").contains("comma-separated"));
+    assert!(config_error("bench --model m --top-p 2").contains("top_p"));
+    assert!(config_error("bench --model m --kv-cache f16").contains("f32 or bf16"));
+    assert!(config_error("bench --model m --fast").contains("unknown flag"));
+    assert!(config_error("bench --model").contains("needs a value"));
+}
+
+#[test]
+fn bench_end_to_end() {
+    let dir = TempDir::new("cli-bench");
+    let m = tiny_model(&dir, &common::Spec::new().json());
+    for kv in ["f32", "bf16"] {
+        let cmd = format!("bench --model {} --prompts 3 --contexts 0,4 --tokens 2 --repeat 2 --threads 1,2 --kv-cache {kv}", m.display());
+        let mut out = Vec::new();
+        run(parse(&args(&cmd)).unwrap(), &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        // 2 rounds × 2 thread counts × (1 prefill + 2 decode rows), then 2 × 3 summary rows
+        assert_eq!(text.lines().filter(|l| l.starts_with("prefill\t") || l.starts_with("decode\t")).count(), 12 + 6, "{text}");
+        assert!(text.contains(rust_llm::bench::HEADER), "{text}");
+        assert!(text.contains(&format!("{} KV cache", if kv == "f32" { "F32" } else { "Bf16" })), "{text}");
+    }
+    // the GPU-style default refuses a bf16 cache
+    let backend = Counting::default();
+    let cmd = format!("bench --model {} --prompts 3 --contexts 0 --tokens 1 --repeat 1 --threads 1 --kv-cache bf16", m.display());
+    let r = rust_llm::cli::run_with(parse(&args(&cmd)).unwrap(), &mut Vec::new(), &backend);
+    assert!(matches!(&r, Err(Error::Config(e)) if e.contains("f32 KV cache")), "{r:?}");
 }

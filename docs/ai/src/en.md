@@ -658,7 +658,7 @@ All three programs understand this file: `rustgpt` (the processor), `rustgpt-gpu
 
 ## Inside rust-llm: running other people's large models {#inside-llm}
 
-`rust-llm` is the crate that runs open models trained by others (Qwen3, Llama 3, Qwen3.5): 29 files, about 13 000 lines (4 600 of them generated Unicode tables), 154 tests. Its program is `rustllm`: `convert`, `inspect`, `tokenize`, `generate`, `chat`, `perplexity`, `eval`, `finetune`, `quantize`, `calibrate`, `mix`, `vocab`.
+`rust-llm` is the crate that runs open models trained by others (Qwen3, Llama 3, Qwen3.5): 30 files, about 14 000 lines (4 600 of them generated Unicode tables), 160 tests. Its program is `rustllm`: `bench`, `convert`, `inspect`, `tokenize`, `generate`, `chat`, `perplexity`, `eval`, `finetune`, `quantize`, `calibrate`, `mix`, `vocab`.
 
 ### From file to model
 
@@ -676,6 +676,7 @@ All three programs understand this file: `rustgpt` (the processor), `rustgpt-gpu
 | `finetune/` | LoRA: training an adapter |
 | `mix.rs`, `calibrate.rs` | Mixed and calibrated Q4 |
 | `vocab.rs` | Narrowing the output vocabulary |
+| `bench.rs` | Measuring speed and memory (`rustllm bench`) |
 
 The main rule: **every file is checked completely before use**. Sizes in the header are compared with the file's length, and every tensor's position is checked. If a file says "this is 100 GB", the program does not believe it: it reports an error before asking for any memory. On the phone a model can be larger than memory, so weights are read piece by piece. An output file is first written under a `.tmp` name and renamed only when complete: if something interrupts it, no half-written file is left.
 
@@ -698,6 +699,14 @@ The maths is checked against an independent reference written with numpy in f64 
 ### The session: remembering the conversation
 
 `ChatSession` keeps the conversation history in the KV cache. When a new question comes, it does not recompute the whole history: it compares the tokens in the cache with the new history and computes only the difference. The rule: `cached` always equals the tokens in the cache, also after an error. A session runs on the processor (`CpuEngine`) and on a graphics card (`GpuDecoder`) alike: the `Engine` trait presents both the same way.
+
+### Measuring speed: `rustllm bench`
+
+`rustllm bench` measures one model again and again under the same conditions: the time to read a prompt (time to first token), the time to write one token with `C` tokens in the cache, the time to choose the next token, the peak memory, and the processor's temperature and clock. 1 thread and 4 threads are measured in turn. The phone switches between two speeds (the same program wrote a token in 609 ms and in 910 ms), so the old and the new program are run in turn and compared only within one round.
+
+Attention is split into "heads" that do not depend on each other. Now each head is computed on its own core. Each head's sums run in the same order whatever the number of cores, so the result is bit for bit the same.
+
+To choose the next token, all 151 936 tokens used to be sorted. Now only the tokens not too far below the most likely one are sorted. The others weigh so little that adding them does not change the sum even in its last bit: the result is bit for bit the old one, but 10 times faster.
 
 ### finetune: training LoRA in Rust
 
@@ -785,6 +794,7 @@ The project started in early December 2026 with a matrix library. Two weeks late
 
 | Date | What was done | Result |
 | --- | --- | --- |
+| 2026-12-22 | A full audit of the project; the improvement plan is in SPEC §5h. First steps: `rustllm bench`, a tool that measures speed; splitting the model's "attention" across several cores, one head per core; choosing the next token (sampling) without sorting the whole vocabulary; on the phone's graphics chip, skipping the vocabulary scores for every prompt token but the last; reserving room in the KV cache, and an experiment that stores it at half precision (bf16) | Phone, Qwen3-1.7B: one token after a 512-token text in 238 ms instead of 378 (4 cores); choosing it in 4.5 ms instead of 45.9; a 32-token prompt on the graphics chip in 15.28 s instead of 19.96. In all three the result is bit for bit the old one (tests). The bf16 cache saved 50 MB of memory (544 tokens); its effect on quality is tiny: on 3 web texts the error is 1.2259 instead of 1.2257 nats/char (the default stays f32). The measurements showed that the phone reads even a short prompt more slowly than it writes tokens: that is the next target |
 | 2026-12-22 | Equal weight per token now also in training on the phone's/laptop's graphics chip (`rustgpt-vk`). The "10 broken steps in a row" counter is now reset only by a normal (not NaN) step: a step with no tokens to learn from is skipped but also resets it. A skipped step still moves the learning-rate schedule and the step number, on purpose: training keeps its planned length, and resuming does not repeat the skipped batches. `rustgpt-gpu` (NVIDIA) still averages the parts the old way | On the graphics chip two parts of 100 + 10 tokens give the same AdamW step as one batch (equal loss, gradient norm 0.8493568 and 0.8493568). With equal token counts the result is bit for bit the old one (test). 5 NaN → empty step → 5 NaN no longer stops training (before, it stopped at the 10th). Tests passed on the phone's Adreno graphics chip |
 | 2026-12-22 | When the gradient is accumulated in parts (grad-accum), every token now has the same weight: a part weighs as many as the tokens it trains on. The NaN/infinity guard was added to the GPU training programs too (`rustgpt-vk`, `rustgpt-gpu`) | Two parts of 100 and 10 tokens now give the gradient of one batch (norm 0.423, before 1.089). With equal token counts in the parts the result is bit for bit the old one (new test). The NaN test passed on the phone's graphics chip |
 | 2026-12-22 | The formula that measures the error (cross-entropy) became robust to large numbers; training no longer lets NaN/infinite values (a "broken" result of a calculation) into the weights: such a step is skipped, and 10 in a row stop training | Adding 10 000 to every logit used to give an f32 error of 0.00045, now below 0.000001. A new test found a flaw: when the gradient is accumulated in 2 parts (grad-accum) and the parts have different masks, tokens are weighted unequally (100 and 10 tokens: gradient norm 1.089, vs 0.423 in one batch). Fixed the same day (row above) |
