@@ -58,7 +58,8 @@ pub trait Optimizer<T: Float> {
 /// Prevents a single bad batch from blowing up training.
 ///
 /// # Errors
-/// [`MathError::InvalidArgument`] if `max_norm` is negative or not finite.
+/// [`MathError::InvalidArgument`] if `max_norm` is negative or not finite, or if a gradient
+/// holds NaN or ±∞ (the norm is not finite); the gradients are then left as they are.
 pub fn clip_grad_norm<T: Float>(params: &[Var<T>], max_norm: T) -> Result<T> {
     check_non_negative("max_norm", max_norm)?;
     let total: f64 = params
@@ -67,6 +68,9 @@ pub fn clip_grad_norm<T: Float>(params: &[Var<T>], max_norm: T) -> Result<T> {
         .map(|g| g.iter().map(|&x| x.to_f64() * x.to_f64()).sum::<f64>())
         .sum::<f64>()
         .sqrt();
+    if !total.is_finite() {
+        return Err(MathError::InvalidArgument { reason: format!("clip_grad_norm: the gradient norm is {total}") });
+    }
     let max = max_norm.to_f64();
     if total > max {
         let scale = T::from_f64(max / (total + 1e-12));

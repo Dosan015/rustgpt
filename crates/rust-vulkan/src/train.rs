@@ -12,7 +12,7 @@
 
 use rust_gpt::dataset::TokenDataset;
 use rust_gpt::model::GptConfig;
-use rust_gpt::trainer::{OptimizerKind, StepLog, TrainConfig, TrainState};
+use rust_gpt::trainer::{non_finite_error, OptimizerKind, StepLog, TrainConfig, TrainState, MAX_NON_FINITE_STEPS};
 use rust_grad::optim::{AdamWState, OptimizerState};
 use rust_math::{Rng, RngState, Tensor};
 
@@ -149,8 +149,12 @@ pub fn evaluate(model: &mut GpuModel, data: &TokenDataset, batch_size: usize, ba
 /// back as `resume`, with a model holding the saved weights, continues **bit-identically**
 /// on the same device. Returns the logs of the steps run by this call.
 ///
+/// A step whose loss or gradient norm is NaN or ±∞ is skipped (`StepLog::skipped`): no
+/// clipping, no AdamW step, the gradients are cleared.
+///
 /// # Errors
-/// * [`Error::Gpt`] for an invalid configuration and dataset errors.
+/// * [`Error::Gpt`] for an invalid configuration and dataset errors, and (`Data`) after
+///   `MAX_NON_FINITE_STEPS` skipped steps in a row; `on_save` is not called for that end.
 /// * [`Error::Config`] for Muon (not on Vulkan yet), or a `resume` state that is complete or
 ///   does not fit the model.
 /// * Model errors, and any error returned by `on_save`.
@@ -213,6 +217,8 @@ pub fn train_resumable_until(
     // as the CPU: the loss gradient is scaled by T::from_f64(1 / grad_accum)
     let grad_scale = if config.grad_accum == 1 { 1.0 } else { (1.0 / config.grad_accum as f64) as f32 };
     let mut logs = Vec::with_capacity(config.steps - first);
+    // non-finite steps in a row (not saved: a resumed run starts again from 0)
+    let mut non_finite = 0;
     model.set_training(true);
     model.zero_grad()?;
     for step in first..config.steps {
@@ -223,29 +229,41 @@ pub fn train_resumable_until(
             train_loss += model.forward_backward(&b.inputs, &b.targets, b.batch_size, grad_scale, masks.next_u64())?;
         }
         let train_loss = train_loss / config.grad_accum as f64;
+        // the norm is reduced on the device (`sum_squares`); a NaN/±∞ gradient makes it non-finite
         let total = model.gradient_norm()?;
+        // as the CPU trainer: a non-finite loss or norm skips the step (no clipping, no AdamW
+        // step, gradients cleared); MAX_NON_FINITE_STEPS in a row end training
+        let skipped = !(train_loss.is_finite() && total.is_finite());
         let grad_norm = match config.grad_clip {
             // clip_grad_norm with max_norm = T::from_f64(c): the threshold, the factor and the
             // returned norm are rounded to f32
-            Some(c) => {
+            Some(c) if !skipped => {
                 let max = f64::from(c as f32);
                 if total > max {
                     model.scale_gradients((max / (total + 1e-12)) as f32)?;
                 }
                 f64::from(total as f32)
             }
-            None => total,
+            _ => total,
         };
-        opt.step(model, lr as f32, config.weight_decay as f32)?;
+        if skipped {
+            non_finite += 1;
+        } else {
+            non_finite = 0;
+            opt.step(model, lr as f32, config.weight_decay as f32)?;
+        }
         model.zero_grad()?;
         let last = step + 1 == config.steps;
         let val_loss = match val {
             Some(v) if (step + 1) % config.eval_interval == 0 || last => Some(evaluate(model, v, config.batch_size, config.eval_batches, &mut rng)?),
             _ => None,
         };
-        let log = StepLog { step, train_loss, val_loss, learning_rate: lr, grad_norm, expert_imbalance: None };
+        let log = StepLog { step, train_loss, val_loss, learning_rate: lr, grad_norm, expert_imbalance: None, skipped };
         on_step(&log);
         logs.push(log);
+        if non_finite >= MAX_NON_FINITE_STEPS {
+            return Err(Error::Gpt(non_finite_error(step, train_loss, grad_norm)));
+        }
         let stopping = !last && stop();
         if !last && (stopping || config.save_interval.is_some_and(|n| (step + 1) % n == 0)) {
             let state = TrainState { step: step + 1, rng: rng.state(), optimizer: OptimizerState::AdamW(opt.state(model)?), dropout: dropout_states(&masks, count) };

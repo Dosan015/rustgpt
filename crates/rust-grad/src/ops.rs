@@ -986,9 +986,10 @@ fn softmax_row<T: Float>(row: &[T], out: &mut [T]) {
 fn log_softmax_row<T: Float>(row: &[T], out: &mut [T]) {
     let max = row_max(row);
     let total = exp_shifted(row, max, out);
-    let lse = max + T::from_f64(total.ln());
+    // `(v − max) − ln Σ`, not `v − (max + ln Σ)`: that sum is rounded at the magnitude of `max`
+    let log_sum = T::from_f64(total.ln());
     for (o, &v) in out.iter_mut().zip(row) {
-        *o = v - lse;
+        *o = (v - max) - log_sum;
     }
 }
 

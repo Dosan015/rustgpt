@@ -319,7 +319,12 @@ impl Trainer {
             loss += f64::from(part.item()?);
             part.backward()?;
         }
-        let grad_norm = f64::from(clip_grad_norm(&self.params, self.options.clip as f32)?);
+        // `clip_grad_norm` refuses a NaN/±∞ norm (`InvalidArgument`; `clip` itself was validated)
+        let grad_norm = match clip_grad_norm(&self.params, self.options.clip as f32) {
+            Ok(norm) => f64::from(norm),
+            Err(rust_math::MathError::InvalidArgument { .. }) => f64::NAN,
+            Err(e) => return Err(e.into()),
+        };
         if !loss.is_finite() || !grad_norm.is_finite() {
             return Err(Error::Config(format!("training diverged at step {} (loss {loss}, gradient norm {grad_norm})", self.step + 1)));
         }

@@ -14,7 +14,7 @@
 
 use rust_gpt::dataset::TokenDataset;
 use rust_gpt::model::GptConfig;
-use rust_gpt::trainer::{max_imbalance, orthogonal_parameters, OptimizerKind, StepLog, TrainConfig, TrainState};
+use rust_gpt::trainer::{max_imbalance, non_finite_error, orthogonal_parameters, OptimizerKind, StepLog, TrainConfig, TrainState, MAX_NON_FINITE_STEPS};
 use rust_gpt::transformer::update_bias;
 use rust_grad::optim::{muon_scale, AdamWState, MuonState, OptimizerState, NS_COEFFICIENTS, NS_EPS, NS_STEPS};
 use rust_math::{MathError, Rng, RngState, Tensor};
@@ -386,8 +386,12 @@ pub fn evaluate(model: &mut GpuModel, data: &TokenDataset, batch_size: usize, ba
 /// that state back as `resume`, with a model holding the saved weights, continues
 /// **bit-identically** on the GPU. Returns the logs of the steps run by this call.
 ///
+/// A step whose loss or gradient norm is NaN or ±∞ is skipped (`StepLog::skipped`): no
+/// clipping, no optimiser step, the gradients are cleared, the expert biases stay.
+///
 /// # Errors
-/// * `Error::Gpt` for an invalid configuration and dataset errors.
+/// * `Error::Gpt` for an invalid configuration and dataset errors, and (`Data`) after
+///   `MAX_NON_FINITE_STEPS` skipped steps in a row; `on_save` is not called for that end.
 /// * `Error::Config` for a `resume` state that is complete or does not fit the model.
 /// * Model errors, and any error returned by `on_save`.
 pub fn train_resumable(
@@ -508,6 +512,8 @@ fn train_replicas(
     // as the CPU: the loss gradient is scaled by T::from_f64(1 / grad_accum)
     let grad_scale = if config.grad_accum == 1 { 1.0 } else { (1.0 / config.grad_accum as f64) as f32 };
     let mut logs = Vec::with_capacity(config.steps - first);
+    // non-finite steps in a row (not saved: a resumed run starts again from 0)
+    let mut non_finite = 0;
     for r in replicas.iter_mut() {
         r.set_training(true);
         r.zero_grad()?;
@@ -522,12 +528,16 @@ fn train_replicas(
             batches.iter().map(|(b, seed)| MicroBatch { ids: &b.inputs, targets: &b.targets, batch: b.batch_size, seed: *seed }).collect();
         let losses = parallel::step(replicas, comm.as_deref_mut(), &micro, grad_scale)?;
         let train_loss = losses.iter().fold(0.0, |acc, l| acc + l) / config.grad_accum as f64;
-        // every replica holds the same sum: one norm decides for all
+        // every replica holds the same sum: one norm decides for all. It is reduced on the
+        // device (`sum_squares`); a NaN/±∞ gradient makes it non-finite
         let total = replicas[0].gradient_norm()?;
+        // as the CPU trainer: a non-finite loss or norm skips the step (no clipping, no
+        // optimiser step, gradients cleared); MAX_NON_FINITE_STEPS in a row end training
+        let skipped = !(train_loss.is_finite() && total.is_finite());
         let grad_norm = match config.grad_clip {
             // clip_grad_norm with max_norm = T::from_f64(c): the threshold, the factor and the
             // returned norm are rounded to f32
-            Some(c) => {
+            Some(c) if !skipped => {
                 let max = f64::from(c as f32);
                 if total > max {
                     let alpha = (max / (total + 1e-12)) as f32;
@@ -535,10 +545,17 @@ fn train_replicas(
                 }
                 f64::from(total as f32)
             }
-            None => total,
+            _ => total,
         };
+        if skipped {
+            non_finite += 1;
+        } else {
+            non_finite = 0;
+        }
         for (r, opt) in replicas.iter_mut().zip(&mut opts) {
-            opt.step(r, lr as f32, config.weight_decay as f32)?;
+            if !skipped {
+                opt.step(r, lr as f32, config.weight_decay as f32)?;
+            }
             r.zero_grad()?;
         }
         // a mixture of experts: the step's load over all replicas, and (as the CPU trainer,
@@ -550,14 +567,15 @@ fn train_replicas(
             }
         }
         let rate = replicas[0].config().moe.map_or(0.0, |m| m.bias_rate);
-        if rate > 0.0 {
+        // a skipped step's loads must not move the routing biases (as the CPU trainer)
+        if rate > 0.0 && !skipped {
             let mut biases = replicas[0].expert_biases().to_vec();
             for (b, l) in biases.iter_mut().zip(&loads) {
                 update_bias(b, l, rate);
             }
             replicas.iter_mut().try_for_each(|r| r.set_expert_biases(&biases))?;
         }
-        let expert_imbalance = max_imbalance(&loads);
+        let expert_imbalance = if skipped { None } else { max_imbalance(&loads) };
         let last = step + 1 == config.steps;
         let val_loss = match val {
             Some(v) if (step + 1) % config.eval_interval == 0 || last => {
@@ -565,9 +583,12 @@ fn train_replicas(
             }
             _ => None,
         };
-        let log = StepLog { step, train_loss, val_loss, learning_rate: lr, grad_norm, expert_imbalance };
+        let log = StepLog { step, train_loss, val_loss, learning_rate: lr, grad_norm, expert_imbalance, skipped };
         on_step(&log);
         logs.push(log);
+        if non_finite >= MAX_NON_FINITE_STEPS {
+            return Err(Error::Gpt(non_finite_error(step, train_loss, grad_norm)));
+        }
         let stopping = !last && stop();
         if !last && (stopping || config.save_interval.is_some_and(|n| (step + 1) % n == 0)) {
             let state = TrainState { step: step + 1, rng: rng.state(), optimizer: opts[0].state(&replicas[0])?, dropout: dropout_states(&masks, count) };

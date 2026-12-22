@@ -968,6 +968,15 @@ impl TrainJob {
             checkpoint::save_training(&self.dir, &self.gpt, &self.tokenizer, &self.config, fingerprint, state)
         };
         let logs = train_resumable(&self.gpt, &train_set, Some(&val_set), &self.config, resume, |log| {
+            if log.skipped {
+                if let Err(e) = writeln!(
+                    out,
+                    "warning: step {} skipped (loss {}, |g| {}: not finite, or no trained target); no update",
+                    log.step, log.train_loss, log.grad_norm
+                ) {
+                    write_err.get_or_insert(e);
+                }
+            }
             if log.step % self.log_interval == 0 || log.val_loss.is_some() {
                 let val = log.val_loss.map_or(String::new(), |v| format!("  val {v:.4}"));
                 let moe = log.expert_imbalance.map_or(String::new(), |m| format!("  experts max/mean {m:.2}"));

@@ -16,7 +16,8 @@ use crate::var::Var;
 /// * [`MathError::OutOfBounds`] if a target is `>= classes`.
 ///
 /// One fused op, equal bit for bit to `logits.log_softmax(1)?.pick(targets)?.mean()?.neg()`
-/// (forward and backward): it keeps only each row's `ln Σ eˣ` instead of the `[n, classes]`
+/// (forward and backward): log-probabilities are `(x − max) − ln Σ e^(x − max)`, so a large
+/// common offset of a row's logits changes nothing. It keeps only each row's max and `ln Σ` instead of the `[n, classes]`
 /// log-probabilities, and large inputs are split across [`rust_math::parallel`]'s threads by
 /// whole rows, so the bits do not depend on the thread count.
 pub fn cross_entropy<T: Float>(logits: &Var<T>, targets: &[usize]) -> Result<Var<T>> {
@@ -55,8 +56,10 @@ fn fused_cross_entropy<T: Float>(logits: &Var<T>, targets: &[usize], ignore: Opt
     if let Some((r, &i)) = targets.iter().enumerate().find(|&(_, &i)| i >= c && !skip(i)) {
         return Err(MathError::OutOfBounds { index: vec![r, i], shape: x.shape().clone() });
     }
-    // per row: (ln Σ eˣ, log-probability of the target)
-    let mut rows = vec![(T::ZERO, T::ZERO); n];
+    // per row: (max, ln Σ e^(x − max), log-probability of the target). The log-probability is
+    // `(x − max) − ln Σ`, never `x − (max + ln Σ)`: the sum `max + ln Σ` would be rounded at the
+    // magnitude of `max`, which loses the result when every logit carries a large common offset.
+    let mut rows = vec![(T::ZERO, T::ZERO, T::ZERO); n];
     let xs = x.as_slice();
     for_each_row_task(&mut rows, c, |r0, part| {
         let mut scratch = vec![T::ZERO; c];
@@ -68,18 +71,18 @@ fn fused_cross_entropy<T: Float>(logits: &Var<T>, targets: &[usize], ignore: Opt
             let xr = &xs[r * c..(r + 1) * c];
             let max = row_max(xr);
             let total = exp_shifted(xr, max, &mut scratch);
-            let lse = max + T::from_f64(total.ln());
-            *row = (lse, xr[targets[r]] - lse);
+            let log_sum = T::from_f64(total.ln());
+            *row = (max, log_sum, (xr[targets[r]] - max) - log_sum);
         }
     });
-    let kept: Vec<T> = rows.iter().zip(targets).filter(|&(_, &t)| !skip(t)).map(|(&(_, y), _)| y).collect();
+    let kept: Vec<T> = rows.iter().zip(targets).filter(|&(_, &t)| !skip(t)).map(|(&(_, _, y), _)| y).collect();
     let count = kept.len();
     let value = if count == 0 {
         Tensor::new(Shape::Scalar, vec![T::ZERO])?
     } else {
         -&Tensor::new(Shape::Scalar, vec![Tensor::new([count], kept)?.mean()])?
     };
-    let lse: Vec<T> = rows.into_iter().map(|(l, _)| l).collect();
+    let shift: Vec<(T, T)> = rows.into_iter().map(|(m, l, _)| (m, l)).collect();
     let targets = targets.to_vec();
     drop(x);
     Ok(Var::from_op(value, vec![logits.clone()], move |g, inp, _| {
@@ -98,8 +101,9 @@ fn fused_cross_entropy<T: Float>(logits: &Var<T>, targets: &[usize], ignore: Opt
                 // log_softmax's backward sums the row of that gradient in f64: one non-zero
                 let total = if gm != T::ZERO { gm.to_f64() } else { (0..c).map(|j| if j == t { gm.to_f64() } else { 0.0 }).sum::<f64>() };
                 let total = T::from_f64(total);
+                let (max, log_sum) = shift[r];
                 for (o, &v) in d.iter_mut().zip(&xs[r * c..(r + 1) * c]) {
-                    *o = v - lse[r];
+                    *o = (v - max) - log_sum;
                 }
                 exp_slice(d);
                 for (j, o) in d.iter_mut().enumerate() {
