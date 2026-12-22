@@ -221,8 +221,9 @@ pub struct StepLog {
     pub skipped: bool,
 }
 
-/// [`train_resumable`] stops with an error after this many skipped steps in a row (steps
-/// whose loss or gradient norm is NaN or ±∞), without handing out a [`TrainState`].
+/// [`train_resumable`] stops with an error after this many non-finite steps in a row (steps
+/// whose loss or gradient norm is NaN or ±∞; a skipped step without trained targets breaks
+/// the run), without handing out a [`TrainState`] for the step that caused the stop.
 pub const MAX_NON_FINITE_STEPS: usize = 10;
 
 /// The error that ends training after [`MAX_NON_FINITE_STEPS`] non-finite steps in a row at
@@ -230,7 +231,7 @@ pub const MAX_NON_FINITE_STEPS: usize = 10;
 pub fn non_finite_error(step: usize, train_loss: f64, grad_norm: f64) -> Error {
     Error::Data(format!(
         "training stopped at step {step}: {MAX_NON_FINITE_STEPS} steps in a row had a non-finite loss or gradient norm \
-         (last: loss {train_loss}, gradient norm {grad_norm}); no training state was saved"
+         (last: loss {train_loss}, gradient norm {grad_norm}); the state of the step that caused the stop was not saved"
     ))
 }
 
@@ -278,7 +279,7 @@ pub fn train<T: Float>(
 /// # Errors
 /// * [`Error::Config`] for an invalid configuration, or a `resume` state that is already
 ///   complete or does not fit the model.
-/// * [`Error::Data`] after [`MAX_NON_FINITE_STEPS`] skipped steps in a row (NaN or ±∞ loss
+/// * [`Error::Data`] after [`MAX_NON_FINITE_STEPS`] non-finite steps in a row (NaN or ±∞ loss
 ///   or gradient norm); `on_save` is not called for that run's end.
 /// * Dataset and model errors, and any error returned by `on_save`.
 ///
@@ -289,7 +290,11 @@ pub fn train<T: Float>(
 ///
 /// A step without trained targets, or whose loss or gradient norm is not finite, is skipped: the optimiser does not step
 /// (parameters and its state stay unchanged), the gradients are cleared, and the log has
-/// `skipped` set. The count of skipped steps in a row is not saved in [`TrainState`].
+/// `skipped` set. The learning-rate schedule and [`TrainState::step`] still move on past a
+/// skipped step, on purpose: a run keeps its planned length and its schedule, and resuming
+/// does not repeat the skipped batches. Only a finite step (a step without trained targets
+/// included) resets the count of non-finite steps in a row; that count is not saved in
+/// [`TrainState`].
 pub fn train_resumable<T: Float>(
     gpt: &Gpt<T>,
     train: &TokenDataset,
@@ -321,7 +326,7 @@ pub fn train_resumable<T: Float>(
     }
     let block = gpt.config().block_size;
     let mut logs = Vec::with_capacity(config.steps - first);
-    // skipped steps in a row; not part of `TrainState`, so a resumed run starts again from 0
+    // non-finite steps in a row; not part of `TrainState`, so a resumed run starts again from 0
     let mut non_finite = 0;
     gpt.set_training(true);
     for step in first..config.steps {
@@ -379,10 +384,9 @@ pub fn train_resumable<T: Float>(
         // a step without a single trained target has nothing to learn from: skipped too
         let skipped = !finite || total_valid == 0;
         let opt = any.optimizer();
+        // only a finite step (also a skipped one without trained targets) ends a non-finite run
+        non_finite = if finite { 0 } else { non_finite + 1 };
         let expert_imbalance = if skipped {
-            if !finite {
-                non_finite += 1;
-            }
             opt.zero_grad();
             // this step's expert loads must not move the routing biases
             for m in gpt.moe_layers() {
@@ -390,7 +394,6 @@ pub fn train_resumable<T: Float>(
             }
             None
         } else {
-            non_finite = 0;
             opt.step()?;
             opt.zero_grad();
             max_imbalance(&gpt.balance_experts())

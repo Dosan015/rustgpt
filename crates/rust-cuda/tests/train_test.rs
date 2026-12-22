@@ -530,37 +530,51 @@ fn dummy_state(gpt: &Gpt<f32>) -> TrainState<f32> {
     }
 }
 
-/// As the CPU trainer: a NaN loss/gradient skips the step (weights and AdamW moments stay),
-/// and `MAX_NON_FINITE_STEPS` in a row end training without a state for that end.
+/// As the CPU trainer: after three real steps (non-zero m/v), a NaN loss/gradient skips the
+/// step (weights, AdamW's step count and moments stay), and `MAX_NON_FINITE_STEPS` in a row
+/// end training without a state for that end.
 #[test]
 fn non_finite_steps_are_skipped_and_stop_training() {
     let Some(dev) = device() else { return };
     let (train, val) = data();
-    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(model_config(0.0)).unwrap()).unwrap();
-    // poison one output weight: every loss is NaN
-    let last = gpu.parameters().len() - 1;
-    let mut w = gpu.parameters()[last].download().unwrap();
-    w[3] = f32::NAN;
-    gpu.set_parameter(last, &w).unwrap();
-    let before: Vec<Vec<u32>> = weights(&gpu).iter().map(|p| p.iter().map(|v| v.to_bits()).collect()).collect();
+    let bits = |gpu: &GpuModel| -> Vec<Vec<u32>> { weights(gpu).iter().map(|p| p.iter().map(|v| v.to_bits()).collect()).collect() };
     for clip in [Some(1.0), None] {
-        let config = TrainConfig { save_interval: Some(1), ..train_config(30, clip) };
+        let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(model_config(0.0)).unwrap()).unwrap();
+        // three ordinary steps, stopped at the first save
+        let config = TrainConfig { save_interval: Some(3), ..train_config(30, clip) };
+        let mut saved = None;
+        let r = train_resumable(&mut gpu, &train, Some(&val), &config, None, |_| {}, |_, s| {
+            saved = Some(s.clone());
+            Err(Error::Config("stop here".into()))
+        });
+        assert!(matches!(r, Err(Error::Config(m)) if m == "stop here"), "{clip:?}");
+        let state = saved.unwrap();
+        let OptimizerState::AdamW(a) = &state.optimizer else { panic!("AdamW expected") };
+        assert_eq!(a.steps, 3);
+        assert!(a.moments.iter().all(|m| m.as_ref().is_some_and(|(m, v)| m.iter().any(|&x| x != 0.0) && v.iter().any(|&x| x != 0.0))), "{clip:?}: m and v set");
+
+        // poison one output weight: every later loss is NaN
+        let last = gpu.parameters().len() - 1;
+        let mut w = gpu.parameters()[last].download().unwrap();
+        w[3] = f32::NAN;
+        gpu.set_parameter(last, &w).unwrap();
+        let before = bits(&gpu);
+        let config = TrainConfig { save_interval: Some(1), ..config };
         let (mut logs, mut states) = (Vec::<StepLog>::new(), Vec::<TrainState<f32>>::new());
-        let r = train_resumable(&mut gpu, &train, Some(&val), &config, None, |l| logs.push(l.clone()), |_, s| {
+        let r = train_resumable(&mut gpu, &train, Some(&val), &config, Some(state.clone()), |l| logs.push(l.clone()), |_, s| {
             states.push(s.clone());
             Ok(())
         });
         let Err(Error::Gpt(rust_gpt::Error::Data(msg))) = r else { panic!("{clip:?}: {r:?}") };
-        assert!(msg.contains("non-finite"), "{msg}");
+        assert!(msg.contains("non-finite") && msg.contains("was not saved"), "{msg}");
         assert_eq!(logs.len(), trainer::MAX_NON_FINITE_STEPS);
         assert!(logs.iter().all(|l| l.skipped && !l.train_loss.is_finite()), "{clip:?}");
         assert_eq!(states.len(), trainer::MAX_NON_FINITE_STEPS - 1, "no state for the stop itself");
-        for s in &states {
-            let OptimizerState::AdamW(a) = &s.optimizer else { panic!("AdamW expected") };
-            assert_eq!(a.steps, 0, "{clip:?}: no optimiser step");
-            assert!(a.moments.iter().flatten().all(|(m, v)| m.iter().chain(v.iter()).all(|&x| x == 0.0)), "{clip:?}: m and v stay zero");
+        for (i, s) in states.iter().enumerate() {
+            // the schedule position moves on (on purpose); the optimiser does not
+            assert_eq!(s.step, 4 + i);
+            assert_eq!(s.optimizer, state.optimizer, "{clip:?}: AdamW step count and m/v must not change");
         }
-        let after: Vec<Vec<u32>> = weights(&gpu).iter().map(|p| p.iter().map(|v| v.to_bits()).collect()).collect();
-        assert_eq!(after, before, "{clip:?}: parameters must not change");
+        assert_eq!(bits(&gpu), before, "{clip:?}: parameters must not change");
     }
 }

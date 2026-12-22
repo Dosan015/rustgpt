@@ -387,11 +387,12 @@ pub fn evaluate(model: &mut GpuModel, data: &TokenDataset, batch_size: usize, ba
 /// **bit-identically** on the GPU. Returns the logs of the steps run by this call.
 ///
 /// A step whose loss or gradient norm is NaN or ±∞ is skipped (`StepLog::skipped`): no
-/// clipping, no optimiser step, the gradients are cleared, the expert biases stay.
+/// clipping, no optimiser step, the gradients are cleared, the expert biases stay. The schedule
+/// and `TrainState::step` still move on (on purpose, as on the CPU).
 ///
 /// # Errors
 /// * `Error::Gpt` for an invalid configuration and dataset errors, and (`Data`) after
-///   `MAX_NON_FINITE_STEPS` skipped steps in a row; `on_save` is not called for that end.
+///   `MAX_NON_FINITE_STEPS` non-finite steps in a row; `on_save` is not called for that end.
 /// * `Error::Config` for a `resume` state that is complete or does not fit the model.
 /// * Model errors, and any error returned by `on_save`.
 pub fn train_resumable(

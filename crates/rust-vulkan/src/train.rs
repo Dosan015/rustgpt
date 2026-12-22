@@ -10,7 +10,7 @@
 //! generator, the same counter-based masks), so with the same weights and state the two GPU
 //! trainers drop the same elements.
 
-use rust_gpt::dataset::TokenDataset;
+use rust_gpt::dataset::{TokenDataset, IGNORE};
 use rust_gpt::model::GptConfig;
 use rust_gpt::trainer::{non_finite_error, OptimizerKind, StepLog, TrainConfig, TrainState, MAX_NON_FINITE_STEPS};
 use rust_grad::optim::{AdamWState, OptimizerState};
@@ -149,12 +149,18 @@ pub fn evaluate(model: &mut GpuModel, data: &TokenDataset, batch_size: usize, ba
 /// back as `resume`, with a model holding the saved weights, continues **bit-identically**
 /// on the same device. Returns the logs of the steps run by this call.
 ///
-/// A step whose loss or gradient norm is NaN or ±∞ is skipped (`StepLog::skipped`): no
-/// clipping, no AdamW step, the gradients are cleared.
+/// With `grad_accum > 1` every trained target weighs `1 / total` (`total` = the step's targets
+/// other than `IGNORE` over all micro-batches), as in one batch of them all, and the logged
+/// loss is the per-target mean; with equal counts this is plain averaging, bit for bit.
+///
+/// A step whose loss or gradient norm is NaN or ±∞, or that has no trained target, is skipped
+/// (`StepLog::skipped`): no clipping, no AdamW step, the gradients are cleared. The schedule
+/// and `TrainState::step` still move on (on purpose, as on the CPU). Only a finite step resets
+/// the count of non-finite steps in a row.
 ///
 /// # Errors
 /// * [`Error::Gpt`] for an invalid configuration and dataset errors, and (`Data`) after
-///   `MAX_NON_FINITE_STEPS` skipped steps in a row; `on_save` is not called for that end.
+///   `MAX_NON_FINITE_STEPS` non-finite steps in a row; `on_save` is not called for that end.
 /// * [`Error::Config`] for Muon (not on Vulkan yet), or a `resume` state that is complete or
 ///   does not fit the model.
 /// * Model errors, and any error returned by `on_save`.
@@ -214,8 +220,6 @@ pub fn train_resumable_until(
         }
     };
     let block = model.config().block_size;
-    // as the CPU: the loss gradient is scaled by T::from_f64(1 / grad_accum)
-    let grad_scale = if config.grad_accum == 1 { 1.0 } else { (1.0 / config.grad_accum as f64) as f32 };
     let mut logs = Vec::with_capacity(config.steps - first);
     // non-finite steps in a row (not saved: a resumed run starts again from 0)
     let mut non_finite = 0;
@@ -223,17 +227,38 @@ pub fn train_resumable_until(
     model.zero_grad()?;
     for step in first..config.steps {
         let lr = config.learning_rate_at(step);
-        let mut train_loss = 0.0;
-        for _ in 0..config.grad_accum {
-            let b = train.random_batch(config.batch_size, block, &mut rng)?;
-            train_loss += model.forward_backward(&b.inputs, &b.targets, b.batch_size, grad_scale, masks.next_u64())?;
+        // as the CPU trainer: all micro-batches first (the batch generator is used in the same
+        // order), so every trained target weighs 1 / total_valid, as in one large batch
+        let batches = (0..config.grad_accum).map(|_| train.random_batch(config.batch_size, block, &mut rng)).collect::<rust_gpt::Result<Vec<_>>>()?;
+        let valid: Vec<usize> = batches.iter().map(|b| b.targets.iter().filter(|&&t| t != IGNORE).count()).collect();
+        let total_valid: usize = valid.iter().sum();
+        let equal = valid.iter().all(|&v| v == valid[0]);
+        let (mut train_loss, mut weighted_loss) = (0.0, 0.0);
+        if total_valid > 0 {
+            for (b, &v) in batches.iter().zip(&valid) {
+                // the model divides grad_scale by the batch's kept targets: each target gets
+                // 1 / total_valid. With equal counts v / total_valid is exactly 1 / grad_accum
+                // (one correctly rounded division of the same value), the old scale bit for bit
+                let grad_scale = (v as f64 / total_valid as f64) as f32;
+                let l = model.forward_backward(&b.inputs, &b.targets, b.batch_size, grad_scale, masks.next_u64())?;
+                train_loss += l;
+                weighted_loss += l * v as f64;
+            }
         }
-        let train_loss = train_loss / config.grad_accum as f64;
+        // the per-target mean of the step; with equal counts the old mean of micro-batch means
+        let train_loss = match (total_valid, equal) {
+            (0, _) => 0.0,
+            (_, true) => train_loss / config.grad_accum as f64,
+            (_, false) => weighted_loss / total_valid as f64,
+        };
         // the norm is reduced on the device (`sum_squares`); a NaN/±∞ gradient makes it non-finite
-        let total = model.gradient_norm()?;
-        // as the CPU trainer: a non-finite loss or norm skips the step (no clipping, no AdamW
-        // step, gradients cleared); MAX_NON_FINITE_STEPS in a row end training
-        let skipped = !(train_loss.is_finite() && total.is_finite());
+        // (0 without a trained target: nothing was accumulated since the last `zero_grad`)
+        let total = if total_valid == 0 { 0.0 } else { model.gradient_norm()? };
+        // as the CPU trainer: a non-finite loss or norm, or a step without trained targets, is
+        // skipped (no clipping, no AdamW step, gradients cleared); MAX_NON_FINITE_STEPS
+        // non-finite steps in a row end training
+        let finite = train_loss.is_finite() && total.is_finite();
+        let skipped = !finite || total_valid == 0;
         let grad_norm = match config.grad_clip {
             // clip_grad_norm with max_norm = T::from_f64(c): the threshold, the factor and the
             // returned norm are rounded to f32
@@ -246,10 +271,9 @@ pub fn train_resumable_until(
             }
             _ => total,
         };
-        if skipped {
-            non_finite += 1;
-        } else {
-            non_finite = 0;
+        // only a finite step (also a skipped one without trained targets) ends a non-finite run
+        non_finite = if finite { 0 } else { non_finite + 1 };
+        if !skipped {
             opt.step(model, lr as f32, config.weight_decay as f32)?;
         }
         model.zero_grad()?;

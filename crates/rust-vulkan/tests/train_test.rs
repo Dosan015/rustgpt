@@ -403,37 +403,215 @@ fn dummy_state(gpt: &Gpt<f32>) -> TrainState<f32> {
     }
 }
 
-/// As the CPU trainer: a NaN loss/gradient skips the step (weights and AdamW moments stay),
-/// and `MAX_NON_FINITE_STEPS` in a row end training without a state for that end.
-#[test]
-fn non_finite_steps_are_skipped_and_stop_training() {
-    let Some(dev) = device() else { return };
-    let (train, val) = data();
-    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(model_config(0.0)).unwrap()).unwrap();
-    // poison one output weight: every loss is NaN
+fn poison_head(gpu: &mut GpuModel) {
     let last = gpu.parameters().len() - 1;
     let mut w = gpu.parameters()[last].download().unwrap();
     w[3] = f32::NAN;
     gpu.set_parameter(last, &w).unwrap();
-    let before: Vec<Vec<u32>> = weights(&gpu).iter().map(|p| p.iter().map(|v| v.to_bits()).collect()).collect();
+}
+
+fn bits(gpu: &GpuModel) -> Vec<Vec<u32>> {
+    weights(gpu).iter().map(|p| p.iter().map(|v| v.to_bits()).collect()).collect()
+}
+
+/// As the CPU trainer: after three real steps (non-zero m/v), a NaN loss/gradient skips the
+/// step (weights, AdamW's step count and moments stay), and `MAX_NON_FINITE_STEPS` in a row
+/// end training without a state for that end.
+#[test]
+fn non_finite_steps_are_skipped_and_stop_training() {
+    let Some(dev) = device() else { return };
+    let (train, val) = data();
     for clip in [Some(1.0), None] {
-        let config = TrainConfig { save_interval: Some(1), ..train_config(30, clip) };
+        let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(model_config(0.0)).unwrap()).unwrap();
+        // three ordinary steps, stopped at the first save
+        let config = TrainConfig { save_interval: Some(3), ..train_config(30, clip) };
+        let mut saved = None;
+        let r = train_resumable(&mut gpu, &train, Some(&val), &config, None, |_| {}, |_, s| {
+            saved = Some(s.clone());
+            Err(Error::Config("stop here".into()))
+        });
+        assert!(matches!(r, Err(Error::Config(m)) if m == "stop here"), "{clip:?}");
+        let state = saved.unwrap();
+        let OptimizerState::AdamW(a) = &state.optimizer else { panic!("AdamW expected") };
+        assert_eq!(a.steps, 3);
+        assert!(a.moments.iter().all(|m| m.as_ref().is_some_and(|(m, v)| m.iter().any(|&x| x != 0.0) && v.iter().any(|&x| x != 0.0))), "{clip:?}: m and v set");
+
+        poison_head(&mut gpu);
+        let before = bits(&gpu);
+        let config = TrainConfig { save_interval: Some(1), ..config };
         let (mut logs, mut states) = (Vec::<StepLog>::new(), Vec::<TrainState<f32>>::new());
-        let r = train_resumable(&mut gpu, &train, Some(&val), &config, None, |l| logs.push(l.clone()), |_, s| {
+        let r = train_resumable(&mut gpu, &train, Some(&val), &config, Some(state.clone()), |l| logs.push(l.clone()), |_, s| {
             states.push(s.clone());
             Ok(())
         });
         let Err(Error::Gpt(rust_gpt::Error::Data(msg))) = r else { panic!("{clip:?}: {r:?}") };
-        assert!(msg.contains("non-finite"), "{msg}");
+        assert!(msg.contains("non-finite") && msg.contains("was not saved"), "{msg}");
         assert_eq!(logs.len(), trainer::MAX_NON_FINITE_STEPS);
         assert!(logs.iter().all(|l| l.skipped && !l.train_loss.is_finite()), "{clip:?}");
+        assert_eq!(logs.iter().map(|l| l.step).collect::<Vec<_>>(), (3..3 + trainer::MAX_NON_FINITE_STEPS).collect::<Vec<_>>());
         assert_eq!(states.len(), trainer::MAX_NON_FINITE_STEPS - 1, "no state for the stop itself");
-        for s in &states {
-            let OptimizerState::AdamW(a) = &s.optimizer else { panic!("AdamW expected") };
-            assert_eq!(a.steps, 0, "{clip:?}: no optimiser step");
-            assert!(a.moments.iter().flatten().all(|(m, v)| m.iter().chain(v.iter()).all(|&x| x == 0.0)), "{clip:?}: m and v stay zero");
+        for (i, s) in states.iter().enumerate() {
+            // the schedule position moves on (on purpose); the optimiser does not
+            assert_eq!(s.step, 4 + i);
+            assert_eq!(s.optimizer, state.optimizer, "{clip:?}: AdamW step count and m/v must not change");
         }
-        let after: Vec<Vec<u32>> = weights(&gpu).iter().map(|p| p.iter().map(|v| v.to_bits()).collect()).collect();
-        assert_eq!(after, before, "{clip:?}: parameters must not change");
+        assert_eq!(bits(&gpu), before, "{clip:?}: parameters must not change");
+    }
+}
+
+/// Two windows of `block + 1` tokens: A at 0 trains its first `a_kept` targets, B at
+/// `block + 1` its first `b_kept`.
+fn two_windows(block: usize, a_kept: usize, b_kept: usize) -> TokenDataset {
+    let tokens: Vec<usize> = (0..2 * (block + 1)).map(|i| (i * 7 + i * i / 11) % 24).collect();
+    let mut mask = vec![false; tokens.len()];
+    mask[1..=a_kept].fill(true);
+    mask[block + 2..=block + 1 + b_kept].fill(true);
+    TokenDataset::with_mask(tokens, mask).unwrap().with_starts(vec![0, block + 1]).unwrap()
+}
+
+/// The first seed whose draws (`draws` batches of `batch_size`, in the trainer's order) hold
+/// both windows.
+fn seed_drawing_both(data: &TokenDataset, block: usize, batch_size: usize, draws: usize) -> u64 {
+    (0..1000u64)
+        .find(|&s| {
+            let mut rng = Rng::new(s);
+            let firsts: Vec<usize> = (0..draws).flat_map(|_| data.random_batch(batch_size, block, &mut rng).unwrap().inputs.chunks(block).map(|w| w[0]).collect::<Vec<_>>()).collect();
+            firsts.contains(&data.tokens()[0]) && firsts.contains(&data.tokens()[block + 1])
+        })
+        .unwrap()
+}
+
+type Tensors = Vec<Vec<f32>>;
+
+/// One AdamW step of the Vulkan trainer (no clipping): its log, weights and AdamW's m/v.
+fn one_step(dev: &Device, gpt: &Gpt<f32>, data: &TokenDataset, batch_size: usize, grad_accum: usize, seed: u64) -> (StepLog, Tensors, Tensors, Tensors) {
+    let mut gpu = GpuModel::new(dev, gpt).unwrap();
+    let config = TrainConfig { batch_size, grad_accum, warmup_steps: 0, seed, save_interval: Some(1), ..train_config(2, None) };
+    let (mut logs, mut state) = (Vec::new(), None);
+    let r = train_resumable(&mut gpu, data, None, &config, None, |l| logs.push(l.clone()), |_, s| {
+        state = Some(s.clone());
+        Err(Error::Config("stop".into()))
+    });
+    assert!(matches!(r, Err(Error::Config(m)) if m == "stop"));
+    let OptimizerState::AdamW(adam) = state.unwrap().optimizer else { panic!("AdamW expected") };
+    assert_eq!(adam.steps, 1);
+    let (m, v) = adam.moments.iter().map(|x| {
+        let (m, v) = x.as_ref().expect("moments");
+        (m.as_slice().to_vec(), v.as_slice().to_vec())
+    }).unzip();
+    (logs.remove(0), weights(&gpu), m, v)
+}
+
+/// Element-wise `|a - b| <= rel · max |a|` per tensor.
+fn assert_close(what: &str, a: &[Vec<f32>], b: &[Vec<f32>], rel: f32) {
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let scale = x.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(f32::MIN_POSITIVE);
+        for (j, (p, q)) in x.iter().zip(y).enumerate() {
+            assert!((p - q).abs() <= rel * scale, "{what} {i}[{j}]: {p:e} vs {q:e} (scale {scale:e})");
+        }
+    }
+}
+
+/// As the CPU's `trainer_masked_accum_weighting`: micro-batches of 100 and 10 trained targets
+/// make the AdamW step of one batch of all 110 (weights, m, v, loss, gradient norm), each
+/// target weighted 1/110.
+#[test]
+fn masked_accum_weighs_every_target_equally() {
+    let Some(dev) = device() else { return };
+    let block = 128;
+    let data = two_windows(block, 100, 10);
+    let gpt = Gpt::<f32>::new(GptConfig { block_size: block, ..model_config(0.0) }).unwrap();
+    let (one_log, one_w, one_m, one_v) = one_step(&dev, &gpt, &data, 2, 1, seed_drawing_both(&data, block, 2, 1));
+    let (acc_log, acc_w, acc_m, acc_v) = one_step(&dev, &gpt, &data, 1, 2, seed_drawing_both(&data, block, 1, 2));
+    eprintln!("one batch: loss {} norm {}; accumulated: loss {} norm {}", one_log.train_loss, one_log.grad_norm, acc_log.train_loss, acc_log.grad_norm);
+    assert!((acc_log.train_loss - one_log.train_loss).abs() <= 1e-5 * one_log.train_loss, "{acc_log:?} vs {one_log:?}");
+    assert!((acc_log.grad_norm - one_log.grad_norm).abs() <= 1e-4 * one_log.grad_norm, "{acc_log:?} vs {one_log:?}");
+    assert_close("m", &acc_m, &one_m, 1e-4);
+    assert_close("v", &acc_v, &one_v, 1e-4);
+    // AdamW's first step is ≈ lr · g / (|g| + ε): where |g| ≈ ε an f32 rounding difference of g
+    // moves the weight by a visible part of lr (Adreno: 4e-4 · lr), so weights get 1e-2 · lr
+    let lr = train_config(2, None).learning_rate as f32;
+    for (i, (x, y)) in acc_w.iter().zip(&one_w).enumerate() {
+        for (j, (p, q)) in x.iter().zip(y).enumerate() {
+            assert!((p - q).abs() <= 1e-2 * lr, "weight {i}[{j}]: {p:e} vs {q:e}");
+        }
+    }
+}
+
+/// With equal trained-target counts (no mask) the token-weighted loop is the old one bit for
+/// bit: an independent copy of the old loop (grad_scale 1 / grad_accum, mean of micro-batch
+/// means) gives the same logs and weights, dropout included.
+#[test]
+fn equal_counts_keep_the_old_bits() {
+    let Some(dev) = device() else { return };
+    // rust_vulkan::train's seed of the dropout-mask generator (part of the saved-state format)
+    const DROPOUT_STREAM: u64 = 0x6a09_e667_f3bc_c908;
+    let (train, _) = data();
+    let gpt = Gpt::<f32>::new(model_config(0.1)).unwrap();
+    for (grad_accum, clip) in [(2, Some(0.5)), (3, None), (1, Some(1.0))] {
+        let config = TrainConfig { grad_accum, ..train_config(4, clip) };
+        let mut new = GpuModel::new(&dev, &gpt).unwrap();
+        let logs = train_resumable(&mut new, &train, None, &config, None, |_| {}, |_, _| Ok(())).unwrap();
+
+        let mut old = GpuModel::new(&dev, &gpt).unwrap();
+        let mut opt = GpuAdamW::new(&old).unwrap();
+        let mut rng = Rng::new(config.seed);
+        let mut masks = Rng::new(gpt.config().seed ^ DROPOUT_STREAM);
+        let scale = if grad_accum == 1 { 1.0 } else { (1.0 / grad_accum as f64) as f32 };
+        old.set_training(true);
+        old.zero_grad().unwrap();
+        for (step, log) in logs.iter().enumerate() {
+            let lr = config.learning_rate_at(step);
+            let mut loss = 0.0;
+            for _ in 0..grad_accum {
+                let b = train.random_batch(config.batch_size, 16, &mut rng).unwrap();
+                loss += old.forward_backward(&b.inputs, &b.targets, b.batch_size, scale, masks.next_u64()).unwrap();
+            }
+            assert_eq!(log.train_loss.to_bits(), (loss / grad_accum as f64).to_bits(), "accum {grad_accum} step {step}: loss");
+            let total = old.gradient_norm().unwrap();
+            let norm = match clip {
+                Some(c) => {
+                    let max = f64::from(c as f32);
+                    if total > max {
+                        old.scale_gradients((max / (total + 1e-12)) as f32).unwrap();
+                    }
+                    f64::from(total as f32)
+                }
+                None => total,
+            };
+            assert_eq!(log.grad_norm.to_bits(), norm.to_bits(), "accum {grad_accum} step {step}: norm");
+            opt.step(&old, lr as f32, config.weight_decay as f32).unwrap();
+            old.zero_grad().unwrap();
+        }
+        assert_eq!(bits(&new), bits(&old), "accum {grad_accum}: weights");
+    }
+}
+
+/// Only a finite step resets the count of non-finite steps in a row: 5 NaN steps, a step
+/// without trained targets (skipped, but finite), then 5 more NaN steps do not stop training.
+#[test]
+fn a_finite_masked_step_resets_the_non_finite_count() {
+    let Some(dev) = device() else { return };
+    let block = 16;
+    let data = two_windows(block, block, 0);
+    let pattern: Vec<bool> = (0..11).map(|i| i != 5).collect();
+    let seed = (0..1_000_000u64)
+        .find(|&s| {
+            let mut rng = Rng::new(s);
+            pattern.iter().all(|&a| (data.random_batch(1, block, &mut rng).unwrap().inputs[0] == data.tokens()[0]) == a)
+        })
+        .unwrap();
+    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(model_config(0.0)).unwrap()).unwrap();
+    poison_head(&mut gpu);
+    let config = TrainConfig { batch_size: 1, grad_accum: 1, warmup_steps: 0, seed, ..train_config(pattern.len(), Some(1.0)) };
+    let logs = train_resumable(&mut gpu, &data, None, &config, None, |_| {}, |_, _| Ok(())).expect("5 + 5 non-finite steps must not stop training");
+    assert_eq!(logs.len(), pattern.len());
+    for (l, &a) in logs.iter().zip(&pattern) {
+        assert!(l.skipped, "step {}", l.step);
+        if a {
+            assert!(!l.train_loss.is_finite(), "step {}", l.step);
+        } else {
+            assert_eq!((l.train_loss, l.grad_norm), (0.0, 0.0), "step {}", l.step);
+        }
     }
 }
