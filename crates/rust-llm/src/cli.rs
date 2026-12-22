@@ -16,6 +16,8 @@ use crate::finetune::{Base, LoraSpec};
 use crate::generation::GenerationConfig;
 use crate::qwen3::{KvPrecision, LoraTarget, Qwen3};
 use crate::session::{Backend, ChatOptions, ChatSession, Cpu, Finish};
+use crate::session::CpuEngine;
+use crate::speculative::{decode, DecodeSetup, DraftStats, Drafter, ModelDraft, PromptLookup};
 use crate::tokenizer::chat::{ChatTemplate, Message, Role};
 use crate::tokenizer::{AddedTokens, Tokenizer};
 use crate::vocab::{choose, Limit, TokenCounts};
@@ -38,15 +40,18 @@ USAGE:
   rustllm inspect PATH [--tensors]
   rustllm tokenize --tokenizer PATH (--text TEXT | --file FILE) [--chat] [--plain] [--ids]
   rustllm generate --model FILE.rglm --prompt TEXT [--chat] [--think] [--tokens N]
-                   [--temperature F] [--top-k N] [--top-p F] [--seed N] [--threads N]
+                   [--temperature F] [--top-k N] [--top-p F] [--seed N] [--threads N] [--draft N]
+                   [--draft-model FILE.rglm]
   rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
                [--repeat-penalty F] [--repeat-window N] [--presence-penalty F] [--seed N] [--threads N]
+               [--draft N] [--draft-model FILE.rglm]
   rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--documents] [--threads N]
                      [--kv-cache f32|bf16]
   rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--repeat-penalty F] [--presence-penalty F] [--temperature F]
-               [--top-k N] [--top-p F] [--seed N] [--threads N] [--verbose]
+               [--top-k N] [--top-p F] [--seed N] [--threads N] [--verbose] [--draft N]
+               [--draft-model FILE.rglm]
   rustllm finetune --model FILE.rglm --data FILE.json --out ADAPTER [--steps N] [--batch N]
                    [--rank N] [--alpha F] [--targets LIST] [--lr F] [--warmup N] [--valid N]
                    [--max-len N] [--micro-tokens N] [--eval-interval N] [--save-interval N]
@@ -118,6 +123,14 @@ chat     holds a conversation: reads messages from standard input, one per line 
          --presence-penalty F: subtracted from the logit of every token already in the
          reply (default 1, 0 = none; Qwen3.5-Kazakh's authors use 1.5 with temperature 1)
          --template: needed only if the model's own chat template is not recognised
+--draft N (generate, chat, eval): speculative decoding. When the last 3 or 2 tokens occurred
+         earlier in the context, the up to N (1-11) tokens that followed are checked in one
+         call, and the ones the model would have chosen itself are kept. On Q8/Q4 weights
+         the text is exactly the text without --draft (same seed); faster where replies
+         repeat the context. Not for Qwen3.5 (DeltaNet layers).
+--draft-model FILE.rglm: the drafts are the greedy choices of a smaller model with the same
+         tokenizer (e.g. Qwen3-0.6B for Qwen3-1.7B), run on the CPU; --draft N (default 4)
+         tokens per step. The text stays the same.
 finetune trains a LoRA adapter; the model itself stays as it is. --data is JSON or JSONL with
          instruction/input/output, messages, or text records. The run is saved to
          ADAPTER.state every --save-interval steps (default 25): after an interruption,
@@ -323,6 +336,10 @@ pub struct EvalArgs {
     pub vocab: Option<PathBuf>,
     /// Print whole replies, not just their start.
     pub verbose: bool,
+    /// Most draft tokens of speculative decoding (0 = off; see [`crate::speculative`]).
+    pub draft: usize,
+    /// A smaller model with the same tokenizer that makes the drafts (else the context).
+    pub draft_model: Option<PathBuf>,
 }
 
 impl EvalArgs {
@@ -342,6 +359,8 @@ impl EvalArgs {
             adapter: None,
             vocab: None,
             verbose: false,
+            draft: 0,
+            draft_model: None,
         }
     }
 }
@@ -400,6 +419,10 @@ pub struct GenerateArgs {
     pub adapter: Option<PathBuf>,
     /// Output vocabulary file.
     pub vocab: Option<PathBuf>,
+    /// Most draft tokens of speculative decoding (0 = off; see [`crate::speculative`]).
+    pub draft: usize,
+    /// A smaller model with the same tokenizer that makes the drafts (else the context).
+    pub draft_model: Option<PathBuf>,
 }
 
 /// Options of `chat`. `None` takes the model's `generation_config.json`, or else a default.
@@ -437,6 +460,10 @@ pub struct ChatArgs {
     pub adapter: Option<PathBuf>,
     /// Output vocabulary file.
     pub vocab: Option<PathBuf>,
+    /// Most draft tokens of speculative decoding (0 = off; see [`crate::speculative`]).
+    pub draft: usize,
+    /// A smaller model with the same tokenizer that makes the drafts (else the context).
+    pub draft_model: Option<PathBuf>,
 }
 
 impl ChatArgs {
@@ -459,6 +486,8 @@ impl ChatArgs {
             threads: rust_math::parallel::DEFAULT_THREADS,
             adapter: None,
             vocab: None,
+            draft: 0,
+            draft_model: None,
         }
     }
 
@@ -674,6 +703,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 threads: rust_math::parallel::DEFAULT_THREADS,
                 adapter: None,
                 vocab: None,
+                draft: 0,
+                draft_model: None,
             };
             let (mut model, mut prompt) = (None, None);
             let mut it = rest.iter();
@@ -693,6 +724,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--threads" => a.threads = count(value()?)?,
                     "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
                     "--vocab" => a.vocab = Some(PathBuf::from(value()?)),
+                    "--draft" => a.draft = count(value()?)?,
+                    "--draft-model" => a.draft_model = Some(PathBuf::from(value()?)),
                     "--seed" => a.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for generate"))),
                 }
@@ -703,6 +736,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 return Err(Error::Config("--think needs --chat".into()));
             }
             a.sampler.validate().map_err(|e| Error::Config(e.to_string()))?;
+            check_draft(&mut a.draft, a.draft_model.is_some())?;
             Ok(Command::Generate(a))
         }
         "chat" => {
@@ -729,6 +763,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--threads" => a.threads = count(value()?)?,
                     "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
                     "--vocab" => a.vocab = Some(PathBuf::from(value()?)),
+                    "--draft" => a.draft = count(value()?)?,
+                    "--draft-model" => a.draft_model = Some(PathBuf::from(value()?)),
                     "--seed" => a.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for chat"))),
                 }
@@ -746,6 +782,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
             if a.tokens == 0 || a.context <= a.tokens {
                 return Err(Error::Config("--tokens must be at least 1 and less than --context".into()));
             }
+            check_draft(&mut a.draft, a.draft_model.is_some())?;
             Ok(Command::Chat(a))
         }
         "bench" => {
@@ -843,6 +880,8 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--adapter" => a.adapter = Some(PathBuf::from(value()?)),
                     "--vocab" => a.vocab = Some(PathBuf::from(value()?)),
                     "--verbose" => a.verbose = true,
+                    "--draft" => a.draft = count(value()?)?,
+                    "--draft-model" => a.draft_model = Some(PathBuf::from(value()?)),
                     other => return Err(Error::Config(format!("unknown flag {other:?} for eval"))),
                 }
             }
@@ -858,6 +897,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 return Err(Error::Config(format!("--presence-penalty must be finite, not {}", a.presence_penalty)));
             }
             a.sampler.validate().map_err(|e| Error::Config(e.to_string()))?;
+            check_draft(&mut a.draft, a.draft_model.is_some())?;
             Ok(Command::Eval(a))
         }
         "finetune" => {
@@ -1210,37 +1250,56 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write, backend: &dyn Backend) -> Res
     if ids.is_empty() {
         return Err(Error::Config("the prompt is empty".into()));
     }
+    if a.draft > 0 && model.config().delta_net.is_some() {
+        return Err(Error::Config("speculative decoding does not support models with DeltaNet layers (Qwen3.5)".into()));
+    }
     let stops = generation_config(&file)?.stop_tokens(&tok);
     let start = std::time::Instant::now();
+    let draft_model = a.draft_model.as_deref().map(|p| load_draft(p, &file, a.vocab.as_deref())).transpose()?;
     let mut engine = model.engine(ids.len() + a.tokens)?;
     let loaded = loaded + start.elapsed();
     let start = std::time::Instant::now();
-    let mut logits = engine.forward(&ids)?;
+    let logits = engine.forward(&ids)?;
     let prefill = start.elapsed();
     let mut rng = Rng::new(a.seed);
     let mut stream = Utf8Stream::new();
     let start = std::time::Instant::now();
-    let mut produced = 0;
-    while produced < a.tokens {
-        // Only real tokens can be sampled (the table may be padded past the vocabulary).
-        let next = a.sampler.sample(&logits[..tok.len()], &mut rng).map_err(|e| Error::Config(e.to_string()))? as u32;
-        if stops.contains(&next) {
-            break;
-        }
+    let setup = DecodeSetup { vocab: tok.len(), max_tokens: a.tokens, stops: &stops };
+    let mut lookup = PromptLookup::new(a.draft);
+    let mut from_model = match &draft_model {
+        Some(m) => Some(ModelDraft::new(Box::new(CpuEngine::with_context(m, ids.len() + a.tokens)), a.draft, tok.len())?),
+        None => None,
+    };
+    let drafter: Option<&mut dyn Drafter> = match &mut from_model {
+        Some(m) => Some(m),
+        None if a.draft > 0 => Some(&mut lookup),
+        None => None,
+    };
+    let mut choose = |logits: &mut [f32], _: &[u32]| -> Result<u32> { Ok(a.sampler.sample(logits, &mut rng).map_err(|e| Error::Config(e.to_string()))? as u32) };
+    let mut on_token = |next: u32| -> Result<()> {
         write!(out, "{}", stream.push(tok.token_bytes(next).unwrap_or_default()))?;
         out.flush()?;
-        produced += 1;
-        if produced < a.tokens {
-            logits = engine.forward(&[next])?;
-        }
-    }
+        Ok(())
+    };
+    let mut cached = ids.clone();
+    let (produced, _, drafts) = if a.tokens == 0 {
+        (Vec::new(), Finish::Length, DraftStats::default())
+    } else {
+        decode(engine.as_mut(), &mut cached, logits, &setup, drafter, &mut choose, &mut on_token)?
+    };
+    let produced = produced.len();
     writeln!(out, "{}", stream.finish())?;
     let took = start.elapsed().as_secs_f64();
     eprintln!(
-        "[{}; loaded in {loaded:.1?}; prompt {} tokens in {prefill:.2?}; {produced} tokens in {took:.2}s, {:.2} tokens/s]",
+        "[{}; loaded in {loaded:.1?}; prompt {} tokens in {prefill:.2?}; {produced} tokens in {took:.2}s, {:.2} tokens/s{}]",
         backend.describe(),
         ids.len(),
-        produced as f64 / took.max(1e-9)
+        produced as f64 / took.max(1e-9),
+        if drafts.drafted > 0 {
+            format!("; {} of {} draft tokens kept in {} calls, drafting {:.2?}", drafts.accepted, drafts.drafted, drafts.calls, drafts.drafting)
+        } else {
+            String::new()
+        }
     );
     Ok(())
 }
@@ -1388,8 +1447,13 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
         presence_penalty: a.presence_penalty as f32,
         stops: generation_config(&file)?.stop_tokens(&tok),
         seed: a.seed,
+        draft: a.draft,
     };
+    let draft_model = a.draft_model.as_deref().map(|p| load_draft(p, &file, a.vocab.as_deref())).transpose()?;
     let mut session = ChatSession::new(&model, &tok, options)?;
+    if let Some(m) = &draft_model {
+        session.set_draft_engine(Box::new(CpuEngine::with_context(m, context)))?;
+    }
     let s = &a.sampler;
     writeln!(
         out,
@@ -1405,9 +1469,15 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
     )?;
     let start = std::time::Instant::now();
     let mut tally = Tally::default();
+    let (mut drafts, mut produced) = (DraftStats::default(), 0);
     for (n, item) in items.iter().enumerate() {
         session.clear();
         let reply = session.reply(&item.question, &mut |_| Ok(()))?;
+        drafts.drafted += reply.drafts.drafted;
+        drafts.accepted += reply.drafts.accepted;
+        drafts.calls += reply.drafts.calls;
+        drafts.drafting += reply.drafts.drafting;
+        produced += reply.tokens;
         let verdict = item.judge(&reply.text);
         tally.add(item, &verdict);
         let language = if verdict.kazakh == Some(false) { " [not Kazakh]" } else { "" };
@@ -1423,6 +1493,13 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
         out.flush()?;
     }
     write!(out, "{tally}")?;
+    if a.draft > 0 {
+        writeln!(
+            out,
+            "drafts: {} of {} tokens kept; {produced} tokens in {} model calls; drafting {:.1?}",
+            drafts.accepted, drafts.drafted, drafts.calls, drafts.drafting
+        )?;
+    }
     writeln!(out, "took {:.1?}", start.elapsed())?;
     Ok(())
 }
@@ -1476,9 +1553,14 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
         presence_penalty: a.presence_penalty as f32,
         stops: config.stop_tokens(&tok),
         seed: a.seed,
+        draft: a.draft,
     };
     let engine = model.engine(a.context)?;
+    let draft_model = a.draft_model.as_deref().map(|p| load_draft(p, &file, a.vocab.as_deref())).transpose()?;
     let mut session = ChatSession::with_engine(model.config(), &tok, options, engine)?;
+    if let Some(m) = &draft_model {
+        session.set_draft_engine(Box::new(CpuEngine::with_context(m, a.context)))?;
+    }
     eprintln!(
         "[loaded in {:.1?}; {}; {template:?} template; temperature {}, top-k {}, top-p {}, repeat penalty {repetition_penalty}, presence penalty {}; /help]",
         start.elapsed(),
@@ -1518,8 +1600,9 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
             Ok(r) => {
                 writeln!(out, "\n")?;
                 let dropped = if r.dropped_messages > 0 { format!("; {} old messages dropped", r.dropped_messages) } else { String::new() };
+                let drafts = if r.drafts.drafted > 0 { format!("; {} of {} draft tokens kept", r.drafts.accepted, r.drafts.drafted) } else { String::new() };
                 eprintln!(
-                    "[prompt {} tokens ({} cached) in {:.2?}; {} tokens, {:.2} tokens/s{}{dropped}]",
+                    "[prompt {} tokens ({} cached) in {:.2?}; {} tokens, {:.2} tokens/s{}{drafts}{dropped}]",
                     r.prompt_tokens,
                     r.reused_tokens,
                     r.prefill,
@@ -1532,6 +1615,31 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
             Err(e) => return Err(e),
         }
     }
+}
+
+/// `--draft N`: 0 (off) or a valid draft length; a draft model alone drafts
+/// [`DEFAULT_MODEL_DRAFT`] tokens.
+fn check_draft(draft: &mut usize, model: bool) -> Result<()> {
+    if *draft == 0 && model {
+        *draft = DEFAULT_MODEL_DRAFT;
+    }
+    if *draft > 0 {
+        crate::speculative::PromptLookup::new(*draft).validate()?;
+    }
+    Ok(())
+}
+
+/// Draft tokens per step with `--draft-model` and no `--draft`.
+pub const DEFAULT_MODEL_DRAFT: usize = 4;
+
+/// The draft model of `--draft-model` (on the CPU, with the checked model's output
+/// vocabulary); its tokenizer must be the checked model's.
+fn load_draft(path: &Path, checked: &Rglm, vocab: Option<&Path>) -> Result<Qwen3> {
+    let file = Rglm::open(path)?;
+    if file.meta("tokenizer.json") != checked.meta("tokenizer.json") {
+        return Err(Error::Config(format!("{}: the draft model's tokenizer is not the model's", path.display())));
+    }
+    load_model(&file, None, vocab)
 }
 
 /// One message: a line, joined with the next while it ends in a backslash. `None` at the

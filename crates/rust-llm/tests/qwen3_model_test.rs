@@ -316,3 +316,41 @@ fn bf16_kv_cache_and_reserve() {
     cut.clear();
     assert_eq!((cut.len(), cut.bytes()), (0, 0));
 }
+
+/// Prompts of up to 12 tokens on `Q8` weights, 24 on `Q4` (8-bit activations, each weight row
+/// read once for all tokens) give, bit for bit, the logits of feeding the tokens one at a
+/// time, for any thread count; longer prompts (f32 GEMM) stay close.
+#[test]
+fn short_quantized_prompts_equal_token_by_token() {
+    for (target, most) in [(Target::Q8, 12), (Target::Q4, 24)] {
+        let dir = TempDir::new("qwen3-short-prompt");
+        let model = Qwen3::load(&Rglm::open(common::random_qwen3(&dir, "m", target, false)).unwrap()).unwrap();
+        let prompt: Vec<u32> = (0..90u32).map(|i| (i * 37 + 11) % 264).collect();
+        let v = model.config().vocab_size;
+        let mut cache = model.new_cache();
+        let mut one_by_one = Vec::new();
+        for &t in &prompt {
+            one_by_one.extend(model.forward(&[t], &mut cache).unwrap());
+        }
+        for threads in [1, 4] {
+            rust_math::parallel::set_num_threads(threads);
+            // 2, 3, …, 8 and 12 tokens after a cached start, and the longest quantised prompt
+            let mut cache = model.new_cache();
+            let mut at = 0;
+            for n in [1, 2, 3, 4, 5, 6, 7, 8, 1, 12] {
+                let all = model.forward_all(&prompt[at..at + n], &mut cache).unwrap();
+                assert!(all == one_by_one[at * v..(at + n) * v], "{target:?}: {n} tokens at {at}, {threads} threads");
+                at += n;
+            }
+            // the last token's logits only (a `q4` file keeps its output table in 8 bits,
+            // so all rows of a long prompt would go through GEMM there)
+            let last = model.forward(&prompt[at..at + most], &mut cache).unwrap();
+            assert!(last == one_by_one[(at + most - 1) * v..(at + most) * v], "{target:?}: {most} tokens, {threads} threads");
+            // longer prompts convert the weights to f32: not the same bits, but close
+            let all = model.forward_all(&prompt[..most + 1], &mut model.new_cache()).unwrap();
+            let gap = all.iter().zip(&one_by_one[..(most + 1) * v]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(gap > 0.0 && gap < 0.5, "{target:?}: {gap}");
+            rust_math::parallel::set_num_threads(1);
+        }
+    }
+}

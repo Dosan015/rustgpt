@@ -41,6 +41,7 @@ fn options() -> ChatOptions {
         presence_penalty: 0.0,
         stops: Vec::new(),
         seed: 1,
+        draft: 0,
     }
 }
 

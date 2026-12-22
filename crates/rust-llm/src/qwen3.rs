@@ -404,8 +404,11 @@ impl Matrix {
     /// count.
     ///
     /// One token (generation) is a matrix–vector product on the stored weights (`Q8`
-    /// with 8-bit activations; a non-finite input then makes every output NaN). Several tokens (a prompt) convert each block of rows to
-    /// `f32` once and multiply it with all tokens through `rust_math`'s blocked GEMM.
+    /// with 8-bit activations; a non-finite input then makes every output NaN). Up to
+    /// 12 tokens on `Q8` weights (24 on `Q4`) take the same path, reading each weight
+    /// row once for all of them, with the bits of one token at a time. Longer prompts (and
+    /// several tokens on `f32`/`bf16` weights) convert each block of rows to `f32` once and
+    /// multiply it with all tokens through `rust_math`'s blocked GEMM.
     pub fn matmul(&self, xs: &[f32], out: &mut [f32]) {
         let (rows, cols) = (self.rows(), self.cols());
         let t = xs.len() / cols;
@@ -438,6 +441,10 @@ impl Matrix {
             }
             return;
         }
+        if matches!(self, Self::Q8(_)) && t <= Q8_TOKENS || matches!(self, Self::Q4(_)) && t <= Q4_TOKENS {
+            self.matmul_quantized(xs, t, out);
+            return;
+        }
         // Xᵀ (cols × t), shared by all tasks.
         let mut xt = vec![0.0f32; cols * t];
         for (j, x) in xs.chunks_exact(cols).enumerate() {
@@ -466,6 +473,44 @@ impl Matrix {
         for (r, outs) in by_row.chunks_exact(t).enumerate() {
             for (j, &v) in outs.iter().enumerate() {
                 out[j * rows + r] = v;
+            }
+        }
+    }
+
+    /// A few tokens times a `Q8`/`Q4` matrix: every token is quantised to 8 bits as in the
+    /// one-token product, and each weight row is read once for all of them
+    /// (`matvec_rows_multi`). Every output has the bits of the one-token product; a token
+    /// with a non-finite input gets NaN outputs.
+    fn matmul_quantized(&self, xs: &[f32], t: usize, out: &mut [f32]) {
+        let (rows, cols) = (self.rows(), self.cols());
+        let (mut q, mut s) = (Vec::with_capacity(t * cols), Vec::with_capacity(t * cols / 32));
+        let (mut qi, mut si) = (Vec::new(), Vec::new());
+        let mut bad = vec![false; t];
+        for (x, b) in xs.chunks_exact(cols).zip(&mut bad) {
+            // Widths are multiples of 32 (checked at load), so only a non-finite input fails.
+            if quantize_q8(x, &mut qi, &mut si).is_err() {
+                *b = true;
+                qi.clear();
+                qi.resize(cols, 0);
+                si.clear();
+                si.resize(cols / 32, 0.0);
+            }
+            q.extend_from_slice(&qi);
+            s.extend_from_slice(&si);
+        }
+        let mut by_row = vec![0.0f32; rows * t];
+        for_each_chunk(&mut by_row, ROWS_PER_TASK * t, |ci, chunk| {
+            let first = ci * ROWS_PER_TASK;
+            match self {
+                Self::Q8(m) => m.matvec_rows_multi(first, &q, &s, chunk),
+                Self::Q4(m) => m.matvec_rows_multi(first, &q, &s, chunk),
+                _ => unreachable!(),
+            }
+            .expect("shapes checked at load");
+        });
+        for (r, outs) in by_row.chunks_exact(t).enumerate() {
+            for (j, &v) in outs.iter().enumerate() {
+                out[j * rows + r] = if bad[j] { f32::NAN } else { v };
             }
         }
     }
@@ -606,6 +651,16 @@ fn attend_heads<S: KvElem>(q: &[f32], keys: &[S], values: &[S], work: &mut [f32]
 
 /// Rows of a matrix per parallel task (matrix–vector products).
 const ROWS_PER_TASK: usize = 16;
+
+/// Most tokens multiplied with a `Q8` matrix on its stored weights (8-bit activations, the
+/// bits of one token at a time); longer prompts convert the weights to `f32` for GEMM.
+/// Fedora (AVX2, 2 threads, Qwen3-1.7B Q8): 12 tokens 31.6 vs GEMM 25.1 tokens/s, 16 tokens
+/// 35.4 vs 35.2.
+const Q8_TOKENS: usize = 12;
+
+/// [`Q8_TOKENS`] for `Q4` matrices, whose conversion to `f32` costs more. Fedora (Qwen3-1.7B
+/// Q4): 24 tokens 30.5 vs GEMM 26.5 tokens/s, 32 tokens 28.3 vs 34.5.
+const Q4_TOKENS: usize = 24;
 
 /// Rows of a matrix per parallel task (matrix products: larger blocks keep GEMM efficient).
 const GEMM_ROWS_PER_TASK: usize = 64;

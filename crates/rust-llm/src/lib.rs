@@ -44,6 +44,9 @@
 //!
 //! v0.18.0 measures speed: [`bench`](mod@bench) times prefill, decode and sampling (`rustllm bench`).
 //!
+//! v0.20.0 adds [`speculative`] decoding with drafts looked up in the context (`--draft N`):
+//! on `Q8`/`Q4` weights the output equals plain decoding.
+//!
 //! The `rustllm` binary exposes `bench`, `convert`, `mix`, `calibrate`, `quantize`, `vocab`,
 //! `inspect`, `tokenize`, `generate`, `chat`, `perplexity`, `finetune` and `eval` ([`cli`]).
 
@@ -65,6 +68,7 @@ pub mod rglm;
 pub mod qwen3;
 pub mod safetensors;
 pub mod session;
+pub mod speculative;
 pub mod tokenizer;
 pub mod unicode;
 pub mod vocab;

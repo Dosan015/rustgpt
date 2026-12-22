@@ -210,6 +210,28 @@ fn tokenize_from_json_directory_and_rglm() {
 }
 
 #[test]
+fn parses_draft() {
+    let Command::Generate(a) = parse(&args("generate --model m --prompt p")).unwrap() else { panic!() };
+    assert_eq!(a.draft, 0);
+    let Command::Generate(a) = parse(&args("generate --model m --prompt p --draft 4")).unwrap() else { panic!() };
+    assert_eq!(a.draft, 4);
+    let Command::Chat(a) = parse(&args("chat --model m --draft 11")).unwrap() else { panic!() };
+    assert_eq!(a.draft, 11);
+    let Command::Eval(a) = parse(&args("eval --model m --file f --draft 1")).unwrap() else { panic!() };
+    assert_eq!(a.draft, 1);
+    let Command::Chat(a) = parse(&args("chat --model m --draft 0")).unwrap() else { panic!() };
+    assert_eq!(a.draft, 0);
+    // a draft model alone drafts 4 tokens; with --draft N it drafts N
+    let Command::Chat(a) = parse(&args("chat --model m --draft-model s.rglm")).unwrap() else { panic!() };
+    assert_eq!((a.draft, a.draft_model.as_deref()), (rust_llm::cli::DEFAULT_MODEL_DRAFT, Some(std::path::Path::new("s.rglm"))));
+    let Command::Generate(a) = parse(&args("generate --model m --prompt p --draft-model s --draft 7")).unwrap() else { panic!() };
+    assert_eq!((a.draft, a.draft_model.is_some()), (7, true));
+    let Command::Eval(a) = parse(&args("eval --model m --file f --draft-model s")).unwrap() else { panic!() };
+    assert_eq!(a.draft, 4);
+    assert!(config_error("chat --model m --draft-model").contains("needs a value"));
+}
+
+#[test]
 fn parses_generate() {
     use rust_llm::cli::GenerateArgs;
     let Command::Generate(a) = parse(&args("generate --model m.rglm --prompt hi")).unwrap() else { panic!() };
@@ -226,6 +248,8 @@ fn parses_generate() {
             threads: 2,
             adapter: None,
             vocab: None,
+            draft: 0,
+            draft_model: None,
         }
     );
     let cmd = "generate --model m --prompt p --chat --think --tokens 5 --temperature 0.7 --top-k 40 --top-p 0.9 --seed 3 --threads 4";
@@ -279,6 +303,10 @@ fn generate_end_to_end() {
     // the tiny tokenizer has no <|im_end|>, so generation always runs to --tokens
     let one = format!("generate --model {} --prompt hello --tokens 1", m.display());
     generate(&one).unwrap();
+    // speculative decoding runs (this model's f32 weights do not promise the same bits)
+    let drafted = format!("generate --model {} --prompt hello --tokens 12 --draft 5", m.display());
+    assert!(generate(&drafted).unwrap().ends_with('\n'));
+    generate(&format!("{drafted} --tokens 0")).unwrap();
     // an empty prompt, and a tokenizer larger than the model
     let empty = format!("generate --model {} --prompt", m.display());
     assert!(parse(&args(&empty)).is_err());
@@ -289,6 +317,11 @@ fn generate_end_to_end() {
     let m2 = tiny_model(&dir2, &big.json());
     let r = generate(&format!("generate --model {} --prompt hi", m2.display()));
     assert!(matches!(&r, Err(Error::Config(e)) if e.contains("embeddings")), "{r:?}");
+    // a draft model: the same file works; another tokenizer is refused
+    let own = format!("generate --model {} --prompt hello --tokens 12 --draft-model {}", m.display(), m.display());
+    assert!(generate(&own).unwrap().ends_with('\n'));
+    let r = generate(&format!("generate --model {} --prompt hello --draft-model {}", m.display(), m2.display()));
+    assert!(matches!(&r, Err(Error::Config(e)) if e.contains("tokenizer")), "{r:?}");
 }
 
 /// A backend that counts the tokens its engines run and records the contexts asked for.
@@ -486,6 +519,10 @@ fn parses_chat() {
         ("chat --model m --presence-penalty inf", "finite"),
         ("chat --model m --tokens 0", "at least 1"),
         ("chat --model m --tokens 50 --context 50", "less than"),
+        ("chat --model m --draft x", "whole number"),
+        ("chat --model m --draft 12", "draft"),
+        ("generate --model m --prompt p --draft 12", "draft"),
+        ("eval --model m --file f --draft 99", "draft"),
     ] {
         assert!(config_error(cmd).contains(needle), "{cmd}");
     }

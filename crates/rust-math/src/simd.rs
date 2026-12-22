@@ -10,6 +10,9 @@
 //! of `Q8_0`/`Q4_0` rows use NEON widening multiplies (`smull` + `sadalp`; the CPUs this
 //! was written on have no `sdot`), and on `x86_64` with AVX2 they use sign extension and
 //! `pmaddwd`. Integer sums are exact, so the results are identical to the portable code.
+//! On `x86_64` one weight row can also be multiplied with several vectors at once
+//! (`rows_dot_quant_multi`, each weight block loaded once for up to four vectors), with the
+//! bits of one vector at a time.
 //!
 //! `f64` always uses the portable kernel.
 //!
@@ -833,6 +836,142 @@ unsafe fn row_dot_avx2<const PACKED: bool>(a: *const u8, a_scales: &[f32], b: &[
         }
     }
     (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
+/// Quantised rows times `t` `Q8_0` vectors stored one after another in `xs`, AVX2:
+/// `out[i · t + j] = row(i) · x_j` with `row(i)` giving row `i`'s quants and scales. The
+/// vectors are widened to `i16` once; each weight block is loaded and widened once for up
+/// to four vectors, and every vector then gets exactly the operations of
+/// [`row_dot_quant`] (same exact integer sums, same lane additions), so every output has
+/// its bits. Returns `false` without AVX2 or with SIMD disabled.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn rows_dot_quant_multi<'a>(row: impl Fn(usize) -> (crate::quant::QuantRow<'a>, &'a [f32]), xs: &[i8], xs_scales: &[f32], t: usize, out: &mut [f32]) -> bool {
+    use crate::quant::QuantRow;
+    if !enabled() {
+        return false;
+    }
+    assert!(t > 0 && out.len().is_multiple_of(t) && xs.len().is_multiple_of(32 * t), "block lengths");
+    let n = xs.len() / (32 * t);
+    assert!(xs_scales.len() == n * t, "block lengths");
+    let wide: Vec<i16> = xs.iter().map(|&v| i16::from(v)).collect();
+    for (i, o) in out.chunks_exact_mut(t).enumerate() {
+        let (a, a_scales) = row(i);
+        assert!(a_scales.len() == n, "block lengths");
+        let (ptr, packed) = match a {
+            QuantRow::Q8(q) => {
+                assert!(q.len() == 32 * n, "block lengths");
+                (q.as_ptr().cast::<u8>(), false)
+            }
+            QuantRow::Q4(p) => {
+                assert!(p.len() == 16 * n, "block lengths");
+                (p.as_ptr(), true)
+            }
+        };
+        let mut j = 0;
+        while j < t {
+            let g = (t - j).min(4);
+            let (x, s, o) = (&wide[32 * n * j..32 * n * (j + g)], &xs_scales[n * j..n * (j + g)], &mut o[j..j + g]);
+            // SAFETY: `enabled()` implies AVX2 and FMA; `a` holds n blocks (asserted above)
+            // and `x`, `s`, `o` hold exactly `g` vectors, scale rows and outputs.
+            unsafe {
+                match (packed, g) {
+                    (false, 4) => row_dot_avx2_multi::<false, 4>(ptr, a_scales, x, s, o),
+                    (false, 3) => row_dot_avx2_multi::<false, 3>(ptr, a_scales, x, s, o),
+                    (false, 2) => row_dot_avx2_multi::<false, 2>(ptr, a_scales, x, s, o),
+                    (false, _) => row_dot_avx2_multi::<false, 1>(ptr, a_scales, x, s, o),
+                    (true, 4) => row_dot_avx2_multi::<true, 4>(ptr, a_scales, x, s, o),
+                    (true, 3) => row_dot_avx2_multi::<true, 3>(ptr, a_scales, x, s, o),
+                    (true, 2) => row_dot_avx2_multi::<true, 2>(ptr, a_scales, x, s, o),
+                    (true, _) => row_dot_avx2_multi::<true, 1>(ptr, a_scales, x, s, o),
+                }
+            }
+            j += g;
+        }
+    }
+    true
+}
+
+/// The body of [`rows_dot_quant_multi`] for one row and `T` vectors (`xs` already widened).
+///
+/// # Safety
+/// The CPU must support AVX2; with `n = a_scales.len()`, `a` must be valid for reads of
+/// `32 n` bytes (`16 n` if `PACKED`), `xs` must hold `32 n T` values, `xs_scales` `n T` and
+/// `out` `T`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn row_dot_avx2_multi<const PACKED: bool, const T: usize>(a: *const u8, a_scales: &[f32], xs: &[i16], xs_scales: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::{
+        __m128, __m128i, __m256i, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_cvtepi8_epi16, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_madd_epi16, _mm_add_epi32, _mm_add_ps, _mm_and_si128, _mm_cvtepi32_ps, _mm_cvtsi128_si32,
+        _mm_hadd_epi32, _mm_loadu_ps, _mm_loadu_si128, _mm_mul_ps, _mm_set1_epi8, _mm_setzero_ps, _mm_setzero_si128, _mm_srli_epi16,
+        _mm_storeu_ps, _mm_sub_epi8,
+    };
+    let n = a_scales.len();
+    let cols = 32 * n;
+    // SAFETY: block k < n of the row and of vector j < T is in bounds by the caller's
+    // promise; scales are read at k .. k + 4 only for k + 4 ≤ n. All loads may be unaligned.
+    unsafe {
+        let widen = |k: usize| -> (__m256i, __m256i) {
+            let (a0, a1) = if PACKED {
+                let bytes = _mm_loadu_si128(a.add(16 * k).cast());
+                let (low, eight) = (_mm_set1_epi8(0x0F), _mm_set1_epi8(8));
+                let high = _mm_and_si128(_mm_srli_epi16::<4>(bytes), low);
+                (_mm_sub_epi8(_mm_and_si128(bytes, low), eight), _mm_sub_epi8(high, eight))
+            } else {
+                let pa = a.add(32 * k).cast::<__m128i>();
+                (_mm_loadu_si128(pa), _mm_loadu_si128(pa.add(1)))
+            };
+            (_mm256_cvtepi8_epi16(a0), _mm256_cvtepi8_epi16(a1))
+        };
+        let block = |w: (__m256i, __m256i), j: usize, k: usize| -> __m128i {
+            let pb = xs.as_ptr().add(j * cols + 32 * k).cast::<__m256i>();
+            let s0 = _mm256_madd_epi16(w.0, _mm256_loadu_si256(pb));
+            let s1 = _mm256_madd_epi16(w.1, _mm256_loadu_si256(pb.add(1)));
+            let s = _mm256_add_epi32(s0, s1);
+            _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s))
+        };
+        let mut total: [__m128; T] = [_mm_setzero_ps(); T];
+        let mut k = 0;
+        while k + 4 <= n {
+            let (w0, w1) = (widen(k), widen(k + 1));
+            let mut low: [__m128i; T] = [_mm_setzero_si128(); T];
+            for (j, l) in low.iter_mut().enumerate() {
+                *l = _mm_hadd_epi32(block(w0, j, k), block(w1, j, k + 1));
+            }
+            let (w2, w3) = (widen(k + 2), widen(k + 3));
+            let sa = _mm_loadu_ps(a_scales.as_ptr().add(k));
+            for (j, tot) in total.iter_mut().enumerate() {
+                let sums = _mm_hadd_epi32(low[j], _mm_hadd_epi32(block(w2, j, k + 2), block(w3, j, k + 3)));
+                let scales = _mm_mul_ps(sa, _mm_loadu_ps(xs_scales.as_ptr().add(j * n + k)));
+                *tot = _mm_add_ps(*tot, _mm_mul_ps(_mm_cvtepi32_ps(sums), scales));
+            }
+            k += 4;
+        }
+        let mut lanes = [[0.0f32; 4]; T];
+        for (l, tot) in lanes.iter_mut().zip(&total) {
+            _mm_storeu_ps(l.as_mut_ptr(), *tot);
+        }
+        while k < n {
+            let w = widen(k);
+            for (j, l) in lanes.iter_mut().enumerate() {
+                let s = block(w, j, k);
+                let s = _mm_hadd_epi32(s, s);
+                let sum = _mm_cvtsi128_si32(_mm_hadd_epi32(s, s));
+                l[k % 4] += sum as f32 * (a_scales[k] * xs_scales[j * n + k]);
+            }
+            k += 1;
+        }
+        for (o, l) in out.iter_mut().zip(&lanes) {
+            *o = (l[0] + l[1]) + (l[2] + l[3]);
+        }
+    }
+}
+
+/// No multi-vector kernel on this target yet: the caller runs [`row_dot_quant`] per row and
+/// vector (same bits).
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn rows_dot_quant_multi<'a>(_: impl Fn(usize) -> (crate::quant::QuantRow<'a>, &'a [f32]), _: &[i8], _: &[f32], _: usize, _: &mut [f32]) -> bool {
+    false
 }
 
 #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]

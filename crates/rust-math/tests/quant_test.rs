@@ -313,3 +313,66 @@ fn matrix_parts_are_readable() {
     assert_eq!(m.quants(), q.as_slice());
     assert_eq!(m.scales(), s.as_slice());
 }
+
+#[test]
+fn multi_vector_products_equal_one_vector_at_a_time() {
+    use rust_math::quant::Q4Matrix;
+    use rust_math::simd::set_enabled;
+    let mut rng = Rng::new(20);
+    // every block count (the kernels take four blocks at a time) and token counts across
+    // the groups of four, extreme bytes included
+    for blocks in [1, 3, 4, 5, 8, 9] {
+        let (rows, cols) = (7, blocks * BLOCK);
+        let mut w = random(rows * cols, 21 + blocks as u64, 2.0);
+        w[0] = -2.0;
+        w[1] = 2.0;
+        let q8 = Q8Matrix::quantize(&w, rows, cols).unwrap();
+        let q4 = Q4Matrix::quantize(&w, rows, cols).unwrap();
+        for t in 1..=9 {
+            let mut xq: Vec<i8> = (0..t * cols).map(|_| (rng.next_f64() * 256.0) as u8 as i8).collect();
+            xq[..BLOCK].fill(-128);
+            let xs: Vec<f32> = random(t * blocks, 30 + t as u64, 1.0).iter().map(|v| v.abs()).collect();
+            for enabled in [true, false] {
+                set_enabled(enabled);
+                for first in [0, 2] {
+                    let n = rows - first;
+                    let (mut m8, mut m4) = (vec![0.0f32; n * t], vec![0.0f32; n * t]);
+                    q8.matvec_rows_multi(first, &xq, &xs, &mut m8).unwrap();
+                    q4.matvec_rows_multi(first, &xq, &xs, &mut m4).unwrap();
+                    for j in 0..t {
+                        let (x, s) = (&xq[j * cols..(j + 1) * cols], &xs[j * blocks..(j + 1) * blocks]);
+                        let (mut o8, mut o4) = (vec![0.0f32; n], vec![0.0f32; n]);
+                        q8.matvec_rows(first, x, s, &mut o8).unwrap();
+                        q4.matvec_rows(first, x, s, &mut o4).unwrap();
+                        for i in 0..n {
+                            assert_eq!(m8[i * t + j].to_bits(), o8[i].to_bits(), "q8 blocks {blocks} t {t} row {i} vector {j} simd {enabled}");
+                            assert_eq!(m4[i * t + j].to_bits(), o4[i].to_bits(), "q4 blocks {blocks} t {t} row {i} vector {j} simd {enabled}");
+                        }
+                    }
+                }
+                set_enabled(true);
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_vector_product_errors() {
+    use rust_math::quant::Q4Matrix;
+    let (rows, cols) = (4, 2 * BLOCK);
+    let w = random(rows * cols, 40, 1.0);
+    let q8 = Q8Matrix::quantize(&w, rows, cols).unwrap();
+    let q4 = Q4Matrix::quantize(&w, rows, cols).unwrap();
+    let (mut xq, mut xs) = (Vec::new(), Vec::new());
+    quantize_q8(&random(3 * cols, 41, 1.0), &mut xq, &mut xs).unwrap();
+    let mut out = vec![0.0f32; 2 * 3];
+    // no rows asked: nothing to do
+    q8.matvec_rows_multi(4, &xq, &xs, &mut []).unwrap();
+    assert!(matches!(q8.matvec_rows_multi(3, &xq, &xs, &mut out), Err(MathError::OutOfBounds { .. })));
+    assert!(matches!(q4.matvec_rows_multi(3, &xq, &xs, &mut out), Err(MathError::OutOfBounds { .. })));
+    assert!(matches!(q8.matvec_rows_multi(0, &[], &[], &mut out), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(q8.matvec_rows_multi(0, &xq[..cols + BLOCK], &xs[..3], &mut out), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(q4.matvec_rows_multi(0, &xq, &xs[..5], &mut out), Err(MathError::DimensionMismatch { .. })));
+    assert!(matches!(q8.matvec_rows_multi(0, &xq, &xs, &mut out[..5]), Err(MathError::DimensionMismatch { .. })));
+    q4.matvec_rows_multi(2, &xq, &xs, &mut out).unwrap();
+}

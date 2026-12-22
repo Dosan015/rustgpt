@@ -92,6 +92,42 @@ fn row_dot(a: QuantRow<'_>, a_scales: &[f32], b: &[i8], b_scales: &[f32]) -> f32
     (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
 }
 
+/// Quantised rows times `t` `Q8_0` vectors stored one after another in `xs` (each
+/// `cols` quants, scales likewise in `xs_scales`): `out[i · t + j]` gets exactly
+/// [`row_dot`] of `row(i)` with vector `j`. The SIMD kernels read each weight block once
+/// for several vectors.
+fn rows_dot_multi<'a>(row: impl Fn(usize) -> (QuantRow<'a>, &'a [f32]), cols: usize, xs: &[i8], xs_scales: &[f32], t: usize, out: &mut [f32]) {
+    if crate::simd::rows_dot_quant_multi(&row, xs, xs_scales, t, out) {
+        return;
+    }
+    let n = cols / BLOCK;
+    for (i, o) in out.chunks_exact_mut(t).enumerate() {
+        let (a, a_scales) = row(i);
+        for (j, v) in o.iter_mut().enumerate() {
+            *v = row_dot(a, a_scales, &xs[j * cols..(j + 1) * cols], &xs_scales[j * n..(j + 1) * n]);
+        }
+    }
+}
+
+/// Validates the arguments of a `matvec_rows_multi` and returns the number of vectors.
+fn check_multi(rows: usize, cols: usize, first: usize, xs: &[i8], xs_scales: &[f32], out: &[f32]) -> Result<usize> {
+    if xs.is_empty() || !xs.len().is_multiple_of(cols) {
+        return Err(MathError::DimensionMismatch { expected: cols, found: xs.len() });
+    }
+    let t = xs.len() / cols;
+    if xs_scales.len() != xs.len() / BLOCK {
+        return Err(MathError::DimensionMismatch { expected: xs.len() / BLOCK, found: xs_scales.len() });
+    }
+    if !out.len().is_multiple_of(t) {
+        return Err(MathError::DimensionMismatch { expected: t, found: out.len() });
+    }
+    let n = out.len() / t;
+    if n > 0 && first + n > rows {
+        return Err(MathError::OutOfBounds { index: vec![first + n - 1], shape: crate::Shape::Matrix(rows, cols) });
+    }
+    Ok(t)
+}
+
 /// A row-major matrix of `Q8_0` rows (`cols` a multiple of [`BLOCK`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Q8Matrix {
@@ -229,6 +265,24 @@ impl Q8Matrix {
         }
         for (i, o) in out.iter_mut().enumerate() {
             *o = row_dot(QuantRow::Q8(self.row_quants(first + i)), self.row_scales(first + i), x, x_scales);
+        }
+        Ok(())
+    }
+
+    /// Rows `first .. first + n` times `t` quantised vectors stored one after another in
+    /// `xs` (`t · cols` quants, `t · cols / BLOCK` scales), with `n = out.len() / t`:
+    /// `out[i · t + j] = row(first + i) · x_j`, bit for bit what [`Q8Matrix::matvec_rows`]
+    /// gives for each vector alone. Each weight row is read once for all `t` vectors, so a
+    /// few tokens cost little more than one.
+    ///
+    /// # Errors
+    /// [`MathError::OutOfBounds`] if the rows run past the matrix;
+    /// [`MathError::DimensionMismatch`] if `xs` is empty or not a whole number of rows, its
+    /// scales have the wrong length, or `out.len()` is not a multiple of `t`.
+    pub fn matvec_rows_multi(&self, first: usize, xs: &[i8], xs_scales: &[f32], out: &mut [f32]) -> Result<()> {
+        let t = check_multi(self.rows, self.cols, first, xs, xs_scales, out)?;
+        if !out.is_empty() {
+            rows_dot_multi(|i| (QuantRow::Q8(self.row_quants(first + i)), self.row_scales(first + i)), self.cols, xs, xs_scales, t, out);
         }
         Ok(())
     }
@@ -488,6 +542,29 @@ impl Q4Matrix {
         for (i, o) in out.iter_mut().enumerate() {
             let (packed, scales) = self.row(first + i);
             *o = row_dot(QuantRow::Q4(packed), scales, x, x_scales);
+        }
+        Ok(())
+    }
+
+    /// [`Q8Matrix::matvec_rows_multi`] for `Q4_0` rows: `out[i · t + j] = row(first + i) · x_j`,
+    /// bit for bit what [`Q4Matrix::matvec_rows`] gives for each vector alone.
+    ///
+    /// # Errors
+    /// As [`Q8Matrix::matvec_rows_multi`].
+    pub fn matvec_rows_multi(&self, first: usize, xs: &[i8], xs_scales: &[f32], out: &mut [f32]) -> Result<()> {
+        let t = check_multi(self.rows, self.cols, first, xs, xs_scales, out)?;
+        if !out.is_empty() {
+            rows_dot_multi(
+                |i| {
+                    let (packed, scales) = self.row(first + i);
+                    (QuantRow::Q4(packed), scales)
+                },
+                self.cols,
+                xs,
+                xs_scales,
+                t,
+                out,
+            );
         }
         Ok(())
     }
