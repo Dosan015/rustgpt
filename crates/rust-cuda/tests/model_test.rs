@@ -68,6 +68,16 @@ fn check_against_cpu(cfg: GptConfig, b: usize, t: usize) {
     }
 }
 
+
+/// Whether the device is older than `min`; then the test is skipped with `what` as the reason.
+fn older_than(info: &rust_cuda::DeviceInfo, min: (u32, u32), what: &str) -> bool {
+    let old = info.compute_capability < min;
+    if old {
+        eprintln!("skipped on {} ({}): {what} needs sm_{}{}+", info.sm(), info.name, min.0, min.1);
+    }
+    old
+}
+
 #[test]
 fn matches_the_cpu_model() {
     check_against_cpu(config(50, 16, 2, 2, 32, 0.0), 3, 11);
@@ -83,9 +93,10 @@ fn matches_the_cpu_model_with_more_heads_and_layers() {
 #[test]
 fn bf16_with_fused_attention_matches_the_cpu_model() {
     let Some(dev) = device() else { return };
-    if dev.info().compute_capability.0 < 8 {
+    if older_than(dev.info(), (8, 0), "the bf16 path (refusal checked)") {
         let gpt = Gpt::<f32>::new(config(20, 8, 1, 2, 32, 0.0)).unwrap();
-        assert!(matches!(GpuModel::new(&dev, &gpt).unwrap().set_bf16(true), Err(Error::Config(_))));
+        let err = GpuModel::new(&dev, &gpt).unwrap().set_bf16(true).unwrap_err();
+        assert!(matches!(&err, Error::Config(m) if m.contains("requires sm_80+ (this GPU: sm_")), "{err}");
         return;
     }
     for vocab in [97, 104] {
@@ -153,7 +164,7 @@ fn fp8_matches_the_cpu_model_and_the_bf16_path() {
     let cfg = config(104, 80, 2, 2, 128, 0.0);
     let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
     let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
-    if dev.info().compute_capability < (8, 9) {
+    if older_than(dev.info(), (8, 9), "the FP8 path (refusal checked)") {
         assert!(matches!(gpu.set_fp8(true), Err(Error::Config(_))));
         return;
     }
@@ -423,7 +434,7 @@ fn routing_biases_follow_the_cpu_model() {
 #[test]
 fn mixture_of_experts_on_the_bf16_path_matches_the_cpu_model() {
     let Some(dev) = device() else { return };
-    if dev.info().compute_capability.0 < 8 {
+    if older_than(dev.info(), (8, 0), "mixture of experts on the bf16 path") {
         return;
     }
     // all of 4, all of 3 (a router width that is not a multiple of 8) with α 0.5, top-2 of 5

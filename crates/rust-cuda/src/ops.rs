@@ -864,6 +864,13 @@ impl Ops {
         })
     }
 
+    /// The error for `feature` on a device older than `min`, whose kernels `Ops::new` did not
+    /// compile (they would not compile for it).
+    fn too_old(&self, feature: &str, min: (u32, u32)) -> Error {
+        let info = self.device.info();
+        info.require(feature, min).err().unwrap_or_else(|| Error::Config(format!("{feature}: its kernels are missing on this GPU ({})", info.sm())))
+    }
+
     /// The device the kernels run on.
     pub fn device(&self) -> &Device {
         &self.device
@@ -924,6 +931,13 @@ impl Ops {
     /// output in ascending k; for the same number of K splits they give the same bits.
     pub fn set_f32_pipeline(&self, on: bool) {
         self.f32_pipeline.set(on);
+    }
+
+    /// Whether f32 products can run on the cp.async kernels of `gemm_pipe.cu`: compiled
+    /// (compute capability 8.0 or newer) and allowed by [`Ops::set_f32_pipeline`]. Otherwise
+    /// they run on `gemm.cu`, which compiles for every supported GPU (sm_75 included).
+    pub fn has_f32_pipeline(&self) -> bool {
+        self.k.gemm_pipe.is_some() && self.f32_pipeline.get()
     }
 
     /// The cp.async kernel for the f32 product `g`, or `None` if it must use `gemm.cu`
@@ -1029,7 +1043,7 @@ impl Ops {
         let which = usize::from(g.trans_a) * 2 + usize::from(g.trans_b);
         let (kernel, tile, shared) = if g.bf16 {
             let Some(k) = &self.k.gemm_bf16 else {
-                return Err(Error::Config("bf16 GEMM needs compute capability 8.0 or newer".into()));
+                return Err(self.too_old("bf16 GEMM", (8, 0)));
             };
             (&k.staged[which], (TILE, TILE), 0)
         } else if let Some(plan) = self.f32_plan(g) {
@@ -1297,7 +1311,7 @@ impl Ops {
     /// the device has the bf16 kernels.
     fn check_bf16_operands(&self, g: &Gemm, a: &DeviceBuffer<Bf16>, b: &DeviceBuffer<Bf16>, c_len: usize) -> Result<()> {
         if self.k.gemm_bf16.is_none() {
-            return Err(Error::Config("bf16 GEMM needs compute capability 8.0 or newer".into()));
+            return Err(self.too_old("bf16 GEMM", (8, 0)));
         }
         g.check(a.len(), b.len(), c_len)?;
         if !(a.is_on(&self.device) && b.is_on(&self.device)) {
@@ -1339,7 +1353,7 @@ impl Ops {
     /// `Error::Driver` if the launch fails.
     pub fn to_bf16_block(&self, x: &DeviceBuffer<f32>, cols: usize, y: &mut DeviceBuffer<Bf16>, ld: usize, offset: usize) -> Result<()> {
         let Some(k) = &self.k.gemm_bf16 else {
-            return Err(Error::Config("bf16 conversion needs compute capability 8.0 or newer".into()));
+            return Err(self.too_old("bf16 conversion", (8, 0)));
         };
         let rows = rows_of("to_bf16_block", x.len(), cols)?;
         let end = (rows - 1).checked_mul(ld).and_then(|v| v.checked_add(offset + cols));
@@ -1360,7 +1374,7 @@ impl Ops {
     /// device; `Error::Driver` if the launch fails.
     pub fn to_bf16(&self, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<Bf16>) -> Result<()> {
         let Some(k) = &self.k.gemm_bf16 else {
-            return Err(Error::Config("bf16 conversion needs compute capability 8.0 or newer".into()));
+            return Err(self.too_old("bf16 conversion", (8, 0)));
         };
         same_len("to_bf16", x.len(), y.len())?;
         if !(x.is_on(&self.device) && y.is_on(&self.device)) {
@@ -1380,7 +1394,7 @@ impl Ops {
     /// The FP8 kernels, compiled on the first call.
     fn fp8(&self) -> Result<&Fp8Kernels> {
         if !self.has_fp8() {
-            return Err(Error::Config("FP8 needs compute capability 8.9 or newer".into()));
+            return Err(self.too_old("FP8", (8, 9)));
         }
         if let Some(k) = self.fp8.get() {
             return Ok(k);
@@ -2076,7 +2090,7 @@ impl Ops {
 
     fn flash_kernels<E: Activation>(&self, what: &str, dims: [usize; 3], p: f32) -> Result<&[Kernel]> {
         let Some(k) = &self.k.flash else {
-            return Err(Error::Config(format!("{what} needs compute capability 8.0 or newer")));
+            return Err(self.too_old(what, (8, 0)));
         };
         let [b, t, h] = dims;
         if b * t * h == 0 {

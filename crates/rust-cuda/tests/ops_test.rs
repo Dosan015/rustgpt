@@ -109,6 +109,16 @@ fn check_gemm(ops: &Ops, g: Gemm, seed: u64) {
     }
 }
 
+
+/// Whether the device is older than `min`; then the test is skipped with `what` as the reason.
+fn older_than(info: &rust_cuda::DeviceInfo, min: (u32, u32), what: &str) -> bool {
+    let old = info.compute_capability < min;
+    if old {
+        eprintln!("skipped on {} ({}): {what} needs sm_{}{}+", info.sm(), info.name, min.0, min.1);
+    }
+    old
+}
+
 #[test]
 fn gemm_matches_the_reference_in_every_layout() {
     let Some(ops) = ops() else { return };
@@ -151,7 +161,7 @@ fn pipelined_and_staged(ops: &Ops, g: &Gemm, seed: u64) -> (Vec<f32>, Vec<f32>, 
 #[test]
 fn pipelined_f32_gemm_matches_the_reference_and_the_staged_kernel() {
     let Some(ops) = ops() else { return };
-    if ops.device().info().compute_capability.0 < 8 {
+    if older_than(ops.device().info(), (8, 0), "the cp.async f32 GEMM (gemm_pipe.cu)") {
         return;
     }
     let ld = |v: usize| v.next_multiple_of(4);
@@ -224,8 +234,13 @@ fn gemm_splits_k_when_the_grid_is_small() {
 #[test]
 fn vectorised_split_reduction_gives_the_bits_of_the_scalar_one() {
     let Some(ops) = ops() else { return };
-    // the same split product into C with ldc = n (float4 reduction) and ldc = n + 1 (scalar)
-    for g in [Gemm::new(64, 96, 4100).trans_a(), Gemm::new(40, 48, 3000).batched(2).scale(2.0, 0.25), Gemm::new(64, 96, 4096).trans_a().bf16().accumulate()] {
+    // the same split product into C with ldc = n (float4 reduction) and ldc = n + 1 (scalar);
+    // the bf16 case only where the bf16 kernels exist (sm_80+)
+    let mut cases = vec![Gemm::new(64, 96, 4100).trans_a(), Gemm::new(40, 48, 3000).batched(2).scale(2.0, 0.25)];
+    if !older_than(ops.device().info(), (8, 0), "the bf16 case (gemm_bf16.cu)") {
+        cases.push(Gemm::new(64, 96, 4096).trans_a().bf16().accumulate());
+    }
+    for g in cases {
         assert!(ops.gemm_splits(&g) > 1, "{g:?}");
         let (a, b) = (up(&ops, &rand(g.batch * g.m * g.k, 1)), up(&ops, &rand(g.batch * g.k * g.n, 2)));
         let wide = Gemm { ldc: g.n, stride_c: g.m * g.n, ..g };
@@ -259,7 +274,7 @@ fn gemm_is_deterministic() {
 #[test]
 fn bf16_gemm_matches_the_reference_within_bf16_rounding() {
     let Some(ops) = ops() else { return };
-    if ops.device().info().compute_capability.0 < 8 {
+    if older_than(ops.device().info(), (8, 0), "the bf16 GEMM (refusal checked)") {
         let g = Gemm::new(4, 4, 4).bf16();
         let (a, b) = (up(&ops, &rand(16, 1)), up(&ops, &rand(16, 2)));
         let mut c = ops.device().alloc::<f32>(16).unwrap();
@@ -756,6 +771,7 @@ fn attention_reference(q: &[f32], k: &[f32], v: &[f32], d_o: &[f32], bh: usize, 
 fn flash_attention_matches_the_reference() {
     let Some(ops) = ops() else { return };
     if !ops.has_flash_attention() {
+        eprintln!("skipped on {}: fused attention (attention.cu) needs sm_80+", ops.device().info().sm());
         return;
     }
     let hd = rust_cuda::FLASH_HEAD_DIM;

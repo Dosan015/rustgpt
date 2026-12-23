@@ -290,6 +290,13 @@ v0.1.0 deliberately had no arithmetic.
   kernel; bf16 needs N % 8). Tests pass on 1 × L40S. Quality A/B not run (server shut down): plan in SPEC §5e A3.5.
 - Muon A/B (A1, 2026-12-15, sozkz50, unfinished): AdamW 10k full val 3.475 (0.797 nat/char, 300K tok/s); Muon ≈ 221K tok/s, stopped at
   step 2591 (log val at 2499: Muon 3.860 vs AdamW 3.885). The rest not measured; models were on the server only.
+- `rust-cuda` v0.21.0 (2026-12-23, phone, not yet run on a GPU): Colab Tesla T4 (sm_75) in f32. NVRTC gets `sm_XY` from the device's cc
+  (`DeviceInfo::arch_option`/`sm`); `Ops::new` compiles only `gemm.cu` and `ops.cu`+`moe.cu` below cc 8 (`gemm_pipe`, `gemm_bf16*`, `attention`
+  only on cc ≥ 8; FP8 lazily, cc ≥ 8.9). NVRTC 13.0 for sm_75: those two compile, the others fail (`cp.async`, `cvt.bf16x2`), so keep the
+  gates. `DeviceInfo::require` gives "X requires sm_80+ (this GPU: sm_75)"; the CLI logs `device: … (sm_XX), precision, GEMM, attention`
+  (`GpuModel::gemm_kernel`/`attention_kernel`). `scripts/colab_t4.sh` (env, build, GPU tests, 200-step f32 run on the repo's own text, bf16
+  refusal). On the phone NVRTC runs through a glibc C program built with Termux clang against `$PREFIX/glibc` (`ld.lld`, run with
+  `env -u LD_PRELOAD`); Python ctypes cannot load the glibc wheel.
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - `rust-vulkan` v0.1.0 (V1, SPEC §5g, 2026-12-15): Vulkan compute for GPUs without CUDA, first the Fedora laptop's Intel UHD (TGL GT2,

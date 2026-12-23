@@ -528,8 +528,8 @@ impl GpuModel {
     /// # Errors
     /// `Error::Config` if the device is older than compute capability 8.0.
     pub fn set_bf16(&mut self, on: bool) -> Result<()> {
-        if on && self.ops.device().info().compute_capability.0 < 8 {
-            return Err(Error::Config("bf16 products need compute capability 8.0 or newer".into()));
+        if on {
+            self.ops.device().info().require("the bf16 path", (8, 0))?;
         }
         self.bf16 = on;
         Ok(())
@@ -560,9 +560,7 @@ impl GpuModel {
     /// `Error::Config` if the device is older than compute capability 8.9.
     pub fn set_fp8(&mut self, on: bool) -> Result<()> {
         if on {
-            if !self.ops.has_fp8() {
-                return Err(Error::Config("FP8 products need compute capability 8.9 or newer".into()));
-            }
+            self.ops.device().info().require("the FP8 path", (8, 9))?;
             self.set_bf16(true)?;
         }
         self.fp8 = on;
@@ -590,6 +588,30 @@ impl GpuModel {
     /// Whether products use bf16 tensor cores.
     pub fn bf16(&self) -> bool {
         self.bf16
+    }
+
+    /// The kernel file that runs the blocks' matrix products, for the log: `gemm.cu` (f32 on
+    /// a GPU without cp.async, e.g. sm_75), `gemm_pipe.cu` (f32, sm_80+), `gemm_bf16.cu`
+    /// (bf16 products staged from f32 activations), `gemm_bf16_cp.cu` (bf16 activations) or
+    /// `gemm_fp8.cu`.
+    pub fn gemm_kernel(&self) -> &'static str {
+        if self.uses_fp8() {
+            "gemm_fp8.cu"
+        } else if self.uses_bf16_activations() {
+            "gemm_bf16_cp.cu"
+        } else if self.bf16 {
+            "gemm_bf16.cu"
+        } else if self.ops.has_f32_pipeline() {
+            "gemm_pipe.cu"
+        } else {
+            "gemm.cu"
+        }
+    }
+
+    /// The attention kernels, for the log: `attention.cu` (fused, [`GpuModel::uses_flash`]) or
+    /// the unfused products with `causal_softmax`.
+    pub fn attention_kernel(&self) -> &'static str {
+        if self.uses_flash() { "attention.cu (fused)" } else { "unfused (gemm + causal_softmax)" }
     }
 
     /// Training mode (dropout on) or evaluation mode.

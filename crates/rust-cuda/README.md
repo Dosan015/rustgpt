@@ -12,11 +12,22 @@ RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен**
 | NVRTC, `libnvrtc.so` | **бөлек орнату керек**: `sudo apt install cuda-nvrtc-13-2` (NVIDIA apt репозиторийі) | `cargo run -p rust-cuda --release --example gpu_info` |
 | Linux x86_64, glibc ≥ 2.34 | Ubuntu 22.04+, Debian 12+, RHEL 9+ | `ldd --version` |
 | Compute capability 8.0+ (bf16, fused attention) | A10G, A100, L40S, H100, RTX 30xx/40xx | `gpu_info` |
+| Compute capability 7.5 (тек f32) | Tesla T4 (Colab), RTX 20xx | `bash scripts/colab_t4.sh` |
 
 - Драйвер NVRTC-тен ескі болмауы керек: CUDA 13 үшін драйвер 580+ қажет. Драйвер ескі болса, NVRTC 12.x орнатыңыз (`cuda-nvrtc-12-8`).
 - NVRTC-ті іздеу реті: `RUST_CUDA_NVRTC` (толық жол), `$CUDA_HOME/lib64`, `$CUDA_PATH/lib64`, `/usr/local/cuda/lib64`, содан кейін жүйедегі `libnvrtc.so`, `.so.13`, `.so.12`.
 - Жаңа машинада бәрін бір командамен тексеруге болады: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
 - Генерация үшін керек `rustgpt` бинарына CUDA мүлдем қажет емес.
+
+## v0.21.0 — Colab T4 (sm_75)
+
+T4-те (compute capability 7.5) `rustgpt-gpu train` f32 режимінде жұмыс істеуі керек. Ядроларға тиіспедік, тек хост жағы өзгерді.
+
+- NVRTC архитектураны құрылғының cc-сінен алады (`DeviceInfo::arch_option`, T4-те `sm_75`), қатаң жазылған sm_86/89 жоқ. `Ops::new` cc < 8-де тек `gemm.cu` мен `ops.cu`+`moe.cu`-ды компиляциялайды. `gemm_pipe.cu`, `gemm_bf16*.cu`, `attention.cu` cc ≥ 8-де ғана компиляцияланады, FP8 бірінші шақырғанда және cc ≥ 8.9-да ғана. NVRTC 13.0-мен sm_75-ке тексерілді (телефонда, 2026-12-23): алғашқы екеуі компиляцияланады, қалғандары `cp.async`/`cvt.bf16x2` қатесімен құлайды, сондықтан шектеу міндетті.
+- Ескі GPU-да sm80+ мүмкіндігі сұралса, түсінікті қате шығады: `the bf16 path requires sm_80+ (this GPU: sm_75)` (`DeviceInfo::require`, `DeviceInfo::sm`). `--precision` берілмесе, T4-те f32 таңдалады (бұрынғыдай).
+- Іске қосқанда бір жол лог: `device: Tesla T4 (sm_75), precision: f32, GEMM: gemm.cu, attention: unfused (gemm + causal_softmax)` (`GpuModel::gemm_kernel`, `attention_kernel`, `Ops::has_f32_pipeline`).
+- Тесттер: sm80+ тесттері cc < 8-де себебін жазып skip болады. `vectorised_split_reduction…` тестінің bf16 жағдайы T4-те құлайтын еді, енді ол тек sm_80+-те іске қосылады.
+- `scripts/colab_t4.sh`: орта, `cargo build --release`, GPU тесттері, 200 қадамдық f32 оқыту (корпус — репоның өз мәтіні), bf16-дан бас тартуды тексеру. Әр қадам алдыңғысы құласа да орындалады. Colab-та әлі іске қосылған жоқ.
 
 ## v0.20.0 — `train --special on`, `--phrases N`
 

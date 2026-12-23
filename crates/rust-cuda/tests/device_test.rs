@@ -311,3 +311,31 @@ fn errors_display() {
     assert!(Error::Compile { log: "l".into() }.to_string().ends_with("l"));
     assert!(Error::Config("c".into()).to_string().contains("invalid"));
 }
+
+/// No GPU needed: the architecture name and the refusal of features a device is too old for
+/// (a Tesla T4 is sm_75; the bf16/cp.async kernels need sm_80, FP8 sm_89).
+#[test]
+fn architecture_requirements_name_both_architectures() {
+    let t4 = rust_cuda::DeviceInfo {
+        ordinal: 0,
+        name: "Tesla T4".into(),
+        compute_capability: (7, 5),
+        total_memory: 15 << 30,
+        multiprocessors: 40,
+        max_threads_per_block: 1024,
+        max_shared_per_block: 48 << 10,
+        max_shared_per_block_optin: 64 << 10,
+        warp_size: 32,
+        memory_clock_khz: 5_001_000,
+        memory_bus_bits: 256,
+    };
+    assert_eq!(t4.sm(), "sm_75");
+    assert_eq!(t4.arch_option(), "--gpu-architecture=sm_75");
+    assert!(t4.require("f32 training", (7, 5)).is_ok());
+    let err = t4.require("the bf16 path", (8, 0)).unwrap_err();
+    assert!(matches!(&err, Error::Config(m) if m == "the bf16 path requires sm_80+ (this GPU: sm_75)"), "{err}");
+    let l40s = rust_cuda::DeviceInfo { compute_capability: (8, 9), name: "NVIDIA L40S".into(), ..t4 };
+    assert_eq!(l40s.sm(), "sm_89");
+    assert!(l40s.require("the bf16 path", (8, 0)).is_ok() && l40s.require("the FP8 path", (8, 9)).is_ok());
+    assert!(rust_cuda::DeviceInfo { compute_capability: (8, 6), ..l40s }.require("the FP8 path", (8, 9)).is_err());
+}

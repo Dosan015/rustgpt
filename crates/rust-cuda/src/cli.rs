@@ -244,6 +244,16 @@ impl TrainJob {
         }
         model.set_bf16_gradients(inv.bf16_gradients)?;
         let first = &model.replicas()[0];
+        let mut kinds: Vec<String> = devices.iter().map(|d| format!("{} ({})", d.info().name, d.info().sm())).collect();
+        kinds.dedup();
+        writeln!(
+            out,
+            "device: {}, precision: {}, GEMM: {}, attention: {}",
+            kinds.join(", "),
+            if first.uses_fp8() { "fp8" } else if first.bf16() { "bf16" } else { "f32" },
+            first.gemm_kernel(),
+            first.attention_kernel()
+        )?;
         writeln!(
             out,
             "products: {}, attention: {}, optimizer: {}{}",

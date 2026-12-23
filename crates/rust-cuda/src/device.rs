@@ -42,7 +42,24 @@ impl DeviceInfo {
 
     /// The NVRTC architecture option for this device, e.g. `--gpu-architecture=sm_86`.
     pub fn arch_option(&self) -> String {
-        format!("--gpu-architecture=sm_{}{}", self.compute_capability.0, self.compute_capability.1)
+        format!("--gpu-architecture={}", self.sm())
+    }
+
+    /// The architecture name, e.g. "sm_75" for a Tesla T4.
+    pub fn sm(&self) -> String {
+        format!("sm_{}{}", self.compute_capability.0, self.compute_capability.1)
+    }
+
+    /// `Ok` if the device has at least compute capability `min`.
+    ///
+    /// # Errors
+    /// `Error::Config` "`feature` requires sm_XY+ (this GPU: sm_AB)" on an older device.
+    pub fn require(&self, feature: &str, min: (u32, u32)) -> Result<()> {
+        if self.compute_capability >= min {
+            Ok(())
+        } else {
+            Err(Error::Config(format!("{feature} requires sm_{}{}+ (this GPU: {})", min.0, min.1, self.sm())))
+        }
     }
 }
 
