@@ -2,16 +2,33 @@
 //! activations (RMSNorm, dropout, cross-entropy, fused attention). Each bf16 kernel computes
 //! what its f32 counterpart computes on the same rounded inputs, so the results are checked
 //! bit for bit: f32 outputs equal the f32 kernel's, bf16 outputs equal its values rounded.
-//! Without CUDA (or below compute capability 8.0) the tests skip, unless
-//! `RUST_CUDA_REQUIRED=1`.
+//! Each test asks for the kernel module it runs (`Needs`): the bf16 RMSNorm, dropout and
+//! cross-entropy of `ops.cu` run everywhere; the bf16 GEMMs and conversions (`gemm_bf16.cu`)
+//! and the fused attention (`attention.cu`) need compute capability 8.0 and skip, saying why,
+//! below it (also with `RUST_CUDA_REQUIRED=1`, which only makes a missing CUDA fail).
 
 use rust_cuda::{Bf16, Device, DeviceBuffer, Epilogue, Error, Gemm, Ops, Output, RmsBackward};
 use rust_grad::nn::Rope;
 use rust_math::Rng;
 use std::sync::OnceLock;
 
-/// Kernels on a device with bf16 tensor cores, or `None` (skipped).
-fn ops() -> Option<Ops> {
+/// The kernel module a test runs, and so the oldest device it runs on (`Ops::new` compiles
+/// only what the device can build).
+#[derive(Clone, Copy)]
+enum Needs {
+    /// `ops.cu`: the bf16 forms of RMSNorm, dropout and cross-entropy round with the portable
+    /// `bf16_rn`, so they run on every device (a T4, sm_75, too).
+    OpsCu,
+    /// `gemm_bf16.cu`: bf16 `mma.sync` (m16n8k16) and `cp.async`, sm_80+. It also holds the
+    /// staged bf16 GEMM (`Gemm::bf16()` on f32 operands), `to_bf16` and `to_bf16_block`.
+    GemmBf16,
+    /// `attention.cu`: the fused attention on bf16 `mma.sync`, sm_80+.
+    Attention,
+}
+
+/// Kernels for a test that needs `needs`, or `None` (skipped, saying why). Without CUDA the
+/// test fails under `RUST_CUDA_REQUIRED=1`; a device too old for `needs` always skips.
+fn ops(needs: Needs) -> Option<Ops> {
     let skip = |msg: String| {
         if std::env::var("RUST_CUDA_REQUIRED").as_deref() == Ok("1") {
             panic!("{msg}");
@@ -21,21 +38,34 @@ fn ops() -> Option<Ops> {
         None
     };
     match Device::new(0) {
-        Ok(d) if d.info().compute_capability.0 >= 8 => Some(Ops::new(&d).unwrap()),
-        Ok(d) => {
-            // below 8.0 the bf16 entry points refuse
-            let ops = Ops::new(&d).unwrap();
-            let x = d.alloc::<f32>(8).unwrap();
-            let mut y = d.alloc::<Bf16>(8).unwrap();
-            let err = ops.to_bf16(&x, &mut y).unwrap_err();
-            assert!(matches!(&err, Error::Config(m) if m.contains("requires sm_80+ (this GPU: sm_")), "{err}");
-            // every test says so (colab_t4.sh counts skipped tests by this line)
-            eprintln!("skipped on {} ({}): the bf16 kernels need sm_80+", d.info().sm(), d.info().name);
-            None
-        }
+        Ok(d) => Some(Ops::new(&d).unwrap()).filter(|ops| !lacks(ops, needs)),
         Err(Error::Unavailable(msg)) => skip(msg),
         Err(e) => panic!("{e}"),
     }
+}
+
+/// Whether the device is too old for `needs`; then it prints why (colab_t4.sh counts skipped
+/// tests by this line), after checking that the entry points refuse with "... requires
+/// sm_80+ (this GPU: sm_XY)".
+fn lacks(ops: &Ops, needs: Needs) -> bool {
+    let d = ops.device();
+    let what = match needs {
+        Needs::OpsCu => return false,
+        Needs::GemmBf16 => "gemm_bf16.cu (bf16 mma.sync, cp.async)",
+        Needs::Attention => "attention.cu (bf16 mma.sync)",
+    };
+    if d.info().compute_capability >= (8, 0) {
+        assert!(ops.has_flash_attention());
+        return false;
+    }
+    // below 8.0 neither module is compiled, and their entry points refuse
+    assert!(!ops.has_flash_attention());
+    let x = d.alloc::<f32>(8).unwrap();
+    let mut y = d.alloc::<Bf16>(8).unwrap();
+    let err = ops.to_bf16(&x, &mut y).unwrap_err();
+    assert!(matches!(&err, Error::Config(m) if m.contains("requires sm_80+ (this GPU: sm_")), "{err}");
+    eprintln!("skipped on {} ({}): {what} needs sm_80+", d.info().sm(), d.info().name);
+    true
 }
 
 fn rand(n: usize, seed: u64) -> Vec<f32> {
@@ -80,19 +110,24 @@ fn bf16_conversion_rounds_to_nearest_even() {
     assert!(Bf16::from_f32(f32::NAN).to_f32().is_nan());
     assert_eq!(Bf16(0x3f80).to_f32(), 1.0);
 
-    let Some(ops) = ops() else { return };
+    // dropout without dropout is the same rounding: portable C (`bf16_rn` in ops.cu), so on
+    // every device
+    let Some(ops) = ops(Needs::OpsCu) else { return };
     let dev = ops.device();
     let mut x = rand(10_000, 1);
     x.extend(cases.iter().map(|c| c.0));
     x.push(f32::from_bits(1)); // subnormal
     let xd = dev.upload(&x).unwrap();
-    let mut y = dev.alloc::<Bf16>(x.len()).unwrap();
-    ops.to_bf16(&xd, &mut y).unwrap();
-    assert_eq!(y.download().unwrap(), to16(&x));
-    // dropout without dropout is the same rounding (portable C, not the cvt instruction)
     let mut z = dev.alloc::<Bf16>(x.len()).unwrap();
     ops.dropout(&xd, &mut z, 0.0, 9).unwrap();
     assert_eq!(z.download().unwrap(), to16(&x));
+    // to_bf16 (the cvt instruction) lives in gemm_bf16.cu
+    if lacks(&ops, Needs::GemmBf16) {
+        return;
+    }
+    let mut y = dev.alloc::<Bf16>(x.len()).unwrap();
+    ops.to_bf16(&xd, &mut y).unwrap();
+    assert_eq!(y.download().unwrap(), to16(&x));
     let mut short = dev.alloc::<Bf16>(3).unwrap();
     assert!(matches!(ops.to_bf16(&xd, &mut short), Err(Error::Config(_))));
 }
@@ -139,7 +174,7 @@ fn check_operands(ops: &Ops, g: Gemm, seed: u64) {
 
 #[test]
 fn bf16_operand_gemm_gives_the_bits_of_the_staged_kernel() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::GemmBf16) else { return };
     let mut seed = 1;
     // partial tiles in m and n, K steps of 32 with a partial last one, exact tiles
     for (m, n, k) in [(8, 8, 8), (136, 80, 40), (200, 264, 72), (256, 256, 64), (24, 512, 8)] {
@@ -168,7 +203,7 @@ fn bf16_operand_gemm_gives_the_bits_of_the_staged_kernel() {
 
 #[test]
 fn bf16_operand_epilogues_give_the_bits_of_the_staged_ones() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::GemmBf16) else { return };
     let dev = ops.device();
     // fused epilogues run unsplit: shapes whose staged product is not split
     for &(m, n, k) in &[(200, 336, 72), (256, 256, 64), (128, 64, 504)] {
@@ -228,7 +263,7 @@ fn bf16_operand_epilogues_give_the_bits_of_the_staged_ones() {
 /// rows, and nothing outside it is written. Other epilogues refuse an offset.
 #[test]
 fn swiglu_epilogues_at_a_row_offset_give_the_bits_of_a_separate_product() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::GemmBf16) else { return };
     let dev = ops.device();
     let (rows, n, k) = (300, 96, 64);
     for (o, c) in [(0, 300), (72, 100), (299, 1), (8, 7)] {
@@ -274,7 +309,7 @@ fn swiglu_epilogues_at_a_row_offset_give_the_bits_of_a_separate_product() {
 /// bits of per-expert products on the same rows (K < 512: none of them is split).
 #[test]
 fn grouped_expert_products_give_the_bits_of_per_expert_products() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::GemmBf16) else { return };
     let dev = ops.device();
     let (tokens, experts, top_k, d, f) = (400, 4, 2, 64, 72);
     let nk = tokens * top_k;
@@ -379,7 +414,7 @@ fn grouped_expert_products_give_the_bits_of_per_expert_products() {
 
 #[test]
 fn bf16_operand_gemm_rejects_bad_arguments() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::GemmBf16) else { return };
     let dev = ops.device();
     let a = dev.alloc::<Bf16>(1024).unwrap();
     let mut c = dev.alloc::<f32>(1024).unwrap();
@@ -401,7 +436,7 @@ fn bf16_operand_gemm_rejects_bad_arguments() {
 
 #[test]
 fn bf16_norm_dropout_and_loss_round_the_f32_results() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::OpsCu) else { return };
     let dev = ops.device();
     let (rows, d) = (37, 200);
     let x = dev.upload(&rand(rows * d, 1)).unwrap();
@@ -435,7 +470,7 @@ fn bf16_norm_dropout_and_loss_round_the_f32_results() {
 
 #[test]
 fn bf16_flash_attention_gives_the_rounded_bits_of_the_f32_kernels() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::Attention) else { return };
     let dev = ops.device();
     let hd = rust_cuda::FLASH_HEAD_DIM;
     for ([b, t, h], p, seed) in [([1, 150, 3], 0.0f32, 1u64), ([2, 65, 2], 0.1, 9)] {
@@ -474,7 +509,7 @@ fn bf16_flash_attention_gives_the_rounded_bits_of_the_f32_kernels() {
 
 #[test]
 fn packed_qkv_gemm_with_offsets_and_partial_rope_matches_separate_products() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::GemmBf16) else { return };
     let dev = ops.device();
     // x [b·t, d] · [wq | wk | wv] (one [d, 3d] matrix): RoPE on the first 2d columns only
     let (b, t, heads, hd, d) = (2, 70, 2, 64, 128);
@@ -520,7 +555,7 @@ fn packed_qkv_gemm_with_offsets_and_partial_rope_matches_separate_products() {
 
 #[test]
 fn bf16_swiglu_inputs_give_the_bits_of_rounded_f32_inputs() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::GemmBf16) else { return };
     let dev = ops.device();
     let (m, n, k) = (130, 192, 64);
     let g = Gemm::new(m, n, k);
@@ -552,7 +587,7 @@ fn bf16_swiglu_inputs_give_the_bits_of_rounded_f32_inputs() {
 
 #[test]
 fn to_bf16_block_writes_rounded_rows_into_a_wider_matrix() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::GemmBf16) else { return };
     let dev = ops.device();
     let (rows, cols, ld, offset) = (5, 24, 72, 32);
     let x = rand(rows * cols, 1);
@@ -574,7 +609,7 @@ fn to_bf16_block_writes_rounded_rows_into_a_wider_matrix() {
 
 #[test]
 fn packed_flash_attention_gives_the_bits_of_separate_buffers() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::Attention) else { return };
     let dev = ops.device();
     let hd = rust_cuda::FLASH_HEAD_DIM;
     let ([b, t, h], p, seed) = ([2, 75, 3], 0.1f32, 4u64);
@@ -614,7 +649,7 @@ fn packed_flash_attention_gives_the_bits_of_separate_buffers() {
 
 #[test]
 fn gemm_rms_backward_gives_the_bits_of_the_separate_ops() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::GemmBf16) else { return };
     let dev = ops.device();
     // (rows, d, k): split over K (slices summed in the norm's kernel), unsplit, a row width
     // without the one-pass kernel (d not a multiple of 4)
@@ -679,7 +714,7 @@ fn gemm_rms_backward_gives_the_bits_of_the_separate_ops() {
 
 #[test]
 fn gemm_rms_backward_rejects_bad_arguments() {
-    let Some(ops) = ops() else { return };
+    let Some(ops) = ops(Needs::GemmBf16) else { return };
     let dev = ops.device();
     let (rows, d, k) = (8, 16, 32);
     let (a16, b16) = (dev.upload(&to16(&rand(rows * k, 1))).unwrap(), dev.upload(&to16(&rand(d * k, 2))).unwrap());
