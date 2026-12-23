@@ -330,7 +330,12 @@ fn multi_vector_products_equal_one_vector_at_a_time() {
         let q4 = Q4Matrix::quantize(&w, rows, cols).unwrap();
         for t in 1..=9 {
             let mut xq: Vec<i8> = (0..t * cols).map(|_| (rng.next_f64() * 256.0) as u8 as i8).collect();
-            xq[..BLOCK].fill(-128);
+            if t % 2 == 1 {
+                xq[..BLOCK].fill(-128);
+            } else {
+                // no −128: the kernels may then add two products in 16 bits
+                xq.iter_mut().for_each(|v| *v = (*v).max(-127));
+            }
             let xs: Vec<f32> = random(t * blocks, 30 + t as u64, 1.0).iter().map(|v| v.abs()).collect();
             for enabled in [true, false] {
                 set_enabled(enabled);
@@ -352,6 +357,32 @@ fn multi_vector_products_equal_one_vector_at_a_time() {
                 }
                 set_enabled(true);
             }
+        }
+    }
+}
+
+/// The largest block sums, where a too narrow accumulator would wrap: weights and vectors all
+/// −128 (never written by `quantize_q8`, but accepted by `from_parts`), −127 and 127.
+#[test]
+fn multi_vector_products_are_exact_at_the_extremes() {
+    use rust_math::quant::Q4Matrix;
+    let (blocks, t) = (5, 4);
+    let cols = blocks * BLOCK;
+    let scales = vec![1.0f32; blocks];
+    for w in [-128i8, -127, 127] {
+        let q8 = Q8Matrix::from_parts(vec![w; cols], scales.clone(), 1, cols).unwrap();
+        for x in [-128i8, -127, 127] {
+            let mut out = vec![0.0f32; t];
+            q8.matvec_rows_multi(0, &vec![x; t * cols], &vec![1.0; t * blocks], &mut out).unwrap();
+            assert_eq!(out, vec![(cols as i32 * i32::from(w) * i32::from(x)) as f32; t], "q8 {w} · {x}");
+        }
+    }
+    for (byte, w) in [(0x00u8, -8i32), (0xFF, 7)] {
+        let q4 = Q4Matrix::from_parts(vec![byte; cols / 2], scales.clone(), 1, cols).unwrap();
+        for x in [-128i8, 127] {
+            let mut out = vec![0.0f32; t];
+            q4.matvec_rows_multi(0, &vec![x; t * cols], &vec![1.0; t * blocks], &mut out).unwrap();
+            assert_eq!(out, vec![(cols as i32 * w * i32::from(x)) as f32; t], "q4 {w} · {x}");
         }
     }
 }

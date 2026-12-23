@@ -8,7 +8,7 @@
 //! the sampled token. The first mismatch ends the step with the sampled token, and the cache
 //! is cut back to the tokens whose logits were used. So the output is the output of plain
 //! decoding whenever the verifying call gives each row the logits of one token at a time:
-//! on `Q8` weights with at most 12 tokens per call, on `Q4` with at most 24 (see
+//! on `Q8` weights with at most 12 tokens per call, on `Q4` with at most 24, on `aarch64` always (see
 //! [`Matrix::matmul`](crate::qwen3::Matrix::matmul)). For a deterministic draft this
 //! keeps a draft token with probability `p(token)`, which is what rejection sampling would
 //! give, so nothing is lost by sampling first.

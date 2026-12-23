@@ -20,7 +20,7 @@
 //! `bf16` or `f32` weights and `f32` arithmetic.
 //!
 //! v0.4.0 (stage L4) makes it fast: matrix products run on several threads
-//! (`rust_math::parallel`), prompts go through blocked GEMM, and weights can be stored as
+//! (`rust_math::parallel`), long prompts go through blocked GEMM, and weights can be stored as
 //! 8-bit (`Q8`) or 4-bit (`Q4`) blocks.
 //!
 //! v0.5.0 (stage L5) holds conversations: [`session`] keeps the messages and reuses the

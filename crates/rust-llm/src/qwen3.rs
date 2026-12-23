@@ -405,9 +405,9 @@ impl Matrix {
     ///
     /// One token (generation) is a matrix–vector product on the stored weights (`Q8`
     /// with 8-bit activations; a non-finite input then makes every output NaN). Up to
-    /// 12 tokens on `Q8` weights (24 on `Q4`) take the same path, reading each weight
-    /// row once for all of them, with the bits of one token at a time. Longer prompts (and
-    /// several tokens on `f32`/`bf16` weights) convert each block of rows to `f32` once and
+    /// 12 tokens on `Q8` weights (24 on `Q4`; any number on `aarch64`) take the same path,
+    /// reading each weight row once for several of them, with the bits of one token at a
+    /// time. Longer prompts (and several tokens on `f32`/`bf16` weights) convert each block of rows to `f32` once and
     /// multiply it with all tokens through `rust_math`'s blocked GEMM.
     pub fn matmul(&self, xs: &[f32], out: &mut [f32]) {
         let (rows, cols) = (self.rows(), self.cols());
@@ -441,8 +441,16 @@ impl Matrix {
             }
             return;
         }
-        if matches!(self, Self::Q8(_)) && t <= Q8_TOKENS || matches!(self, Self::Q4(_)) && t <= Q4_TOKENS {
-            self.matmul_quantized(xs, t, out);
+        let most = match self {
+            Self::Q8(_) => Q8_TOKENS,
+            Self::Q4(_) => Q4_TOKENS,
+            _ => 0,
+        };
+        // On `aarch64` GEMM never won on quantised weights (see `Q8_TOKENS`).
+        if t <= most || cfg!(target_arch = "aarch64") && most > 0 {
+            for (x, o) in xs.chunks(QUANT_GROUP * cols).zip(out.chunks_mut(QUANT_GROUP * rows)) {
+                self.matmul_quantized(x, x.len() / cols, o);
+            }
             return;
         }
         // Xᵀ (cols × t), shared by all tasks.
@@ -655,12 +663,18 @@ const ROWS_PER_TASK: usize = 16;
 /// Most tokens multiplied with a `Q8` matrix on its stored weights (8-bit activations, the
 /// bits of one token at a time); longer prompts convert the weights to `f32` for GEMM.
 /// Fedora (AVX2, 2 threads, Qwen3-1.7B Q8): 12 tokens 31.6 vs GEMM 25.1 tokens/s, 16 tokens
-/// 35.4 vs 35.2.
+/// 35.4 vs 35.2. On `aarch64` there is no limit (`matmul` skips it): on the phone (NEON, 4 threads) GEMM stays
+/// behind at every length measured (16 tokens 12.0 vs 3.7 tokens/s, 384 tokens 9.5 vs 5.9).
 const Q8_TOKENS: usize = 12;
 
 /// [`Q8_TOKENS`] for `Q4` matrices, whose conversion to `f32` costs more. Fedora (Qwen3-1.7B
 /// Q4): 24 tokens 30.5 vs GEMM 26.5 tokens/s, 32 tokens 28.3 vs 34.5.
 const Q4_TOKENS: usize = 24;
+
+/// Tokens per pass over a quantised matrix. On the phone 8 beat 16, 32 and all at once (384
+/// tokens, `Q8`, 4 threads: 9.5, 8.9, 7.9, 5.8 tokens/s): more vectors no longer fit in the
+/// caches next to the weights. Elsewhere one pass takes everything up to the limits above.
+const QUANT_GROUP: usize = if cfg!(target_arch = "aarch64") { 8 } else { 24 };
 
 /// Rows of a matrix per parallel task (matrix products: larger blocks keep GEMM efficient).
 const GEMM_ROWS_PER_TASK: usize = 64;

@@ -319,7 +319,8 @@ fn bf16_kv_cache_and_reserve() {
 
 /// Prompts of up to 12 tokens on `Q8` weights, 24 on `Q4` (8-bit activations, each weight row
 /// read once for all tokens) give, bit for bit, the logits of feeding the tokens one at a
-/// time, for any thread count; longer prompts (f32 GEMM) stay close.
+/// time, for any thread count; longer prompts (f32 GEMM) stay close, and on `aarch64` have the
+/// same bits too.
 #[test]
 fn short_quantized_prompts_equal_token_by_token() {
     for (target, most) in [(Target::Q8, 12), (Target::Q4, 24)] {
@@ -346,10 +347,18 @@ fn short_quantized_prompts_equal_token_by_token() {
             // so all rows of a long prompt would go through GEMM there)
             let last = model.forward(&prompt[at..at + most], &mut cache).unwrap();
             assert!(last == one_by_one[(at + most - 1) * v..(at + most) * v], "{target:?}: {most} tokens, {threads} threads");
-            // longer prompts convert the weights to f32: not the same bits, but close
-            let all = model.forward_all(&prompt[..most + 1], &mut model.new_cache()).unwrap();
-            let gap = all.iter().zip(&one_by_one[..(most + 1) * v]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(gap > 0.0 && gap < 0.5, "{target:?}: {gap}");
+            if cfg!(target_arch = "aarch64") {
+                // no limit here: whole prompts have the same bits, across groups of 8 tokens
+                for n in [most + 1, 64, prompt.len()] {
+                    let all = model.forward_all(&prompt[..n], &mut model.new_cache()).unwrap();
+                    assert!(all == one_by_one[..n * v], "{target:?}: {n} tokens, {threads} threads");
+                }
+            } else {
+                // longer prompts convert the weights to f32: not the same bits, but close
+                let all = model.forward_all(&prompt[..most + 1], &mut model.new_cache()).unwrap();
+                let gap = all.iter().zip(&one_by_one[..(most + 1) * v]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(gap > 0.0 && gap < 0.5, "{target:?}: {gap}");
+            }
             rust_math::parallel::set_num_threads(1);
         }
     }

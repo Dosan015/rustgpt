@@ -10,7 +10,7 @@
 //! of `Q8_0`/`Q4_0` rows use NEON widening multiplies (`smull` + `sadalp`; the CPUs this
 //! was written on have no `sdot`), and on `x86_64` with AVX2 they use sign extension and
 //! `pmaddwd`. Integer sums are exact, so the results are identical to the portable code.
-//! On `x86_64` one weight row can also be multiplied with several vectors at once
+//! On both, one weight row can also be multiplied with several vectors at once
 //! (`rows_dot_quant_multi`, each weight block loaded once for up to four vectors), with the
 //! bits of one vector at a time.
 //!
@@ -967,9 +967,176 @@ unsafe fn row_dot_avx2_multi<const PACKED: bool, const T: usize>(a: *const u8, a
     }
 }
 
-/// No multi-vector kernel on this target yet: the caller runs [`row_dot_quant`] per row and
+/// Quantised rows times `t` `Q8_0` vectors stored one after another in `xs`, NEON:
+/// `out[i · t + j] = row(i) · x_j` with `row(i)` giving row `i`'s quants and scales. Each
+/// weight block is loaded once for up to four vectors. The integer block sums are exact and
+/// the `f32` operations are those of [`row_dot_quant`] in the same order, so every output has
+/// its bits. Returns `false` with SIMD disabled.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(crate) fn rows_dot_quant_multi<'a>(row: impl Fn(usize) -> (crate::quant::QuantRow<'a>, &'a [f32]), xs: &[i8], xs_scales: &[f32], t: usize, out: &mut [f32]) -> bool {
+    use crate::quant::QuantRow;
+    if !enabled() {
+        return false;
+    }
+    assert!(t > 0 && out.len().is_multiple_of(t) && xs.len().is_multiple_of(32 * t), "block lengths");
+    let n = xs.len() / (32 * t);
+    assert!(xs_scales.len() == n * t, "block lengths");
+    // Two i8·i8 products fit in an i16 unless all four factors are −128. `quantize_q8` never
+    // writes −128, but a caller may pass it: then every product is widened on its own.
+    let pairs = xs.iter().fold(true, |ok, &v| ok & (v != i8::MIN));
+    for (i, o) in out.chunks_exact_mut(t).enumerate() {
+        let (a, a_scales) = row(i);
+        assert!(a_scales.len() == n, "block lengths");
+        let (ptr, kind) = match a {
+            QuantRow::Q8(q) => {
+                assert!(q.len() == 32 * n, "block lengths");
+                (q.as_ptr().cast::<u8>(), if pairs { Q8_PAIRS } else { Q8_ANY })
+            }
+            QuantRow::Q4(p) => {
+                assert!(p.len() == 16 * n, "block lengths");
+                (p.as_ptr(), Q4_PACKED)
+            }
+        };
+        let mut j = 0;
+        while j < t {
+            let g = (t - j).min(4);
+            let (x, s, o) = (&xs[32 * n * j..32 * n * (j + g)], &xs_scales[n * j..n * (j + g)], &mut o[j..j + g]);
+            // SAFETY: NEON is always present on this target; `a` holds n blocks (asserted
+            // above), `x`, `s`, `o` hold exactly `g` vectors, scale rows and outputs, and
+            // `Q8_PAIRS` is used only when no value of `xs` is −128.
+            unsafe {
+                match (kind, g) {
+                    (Q8_PAIRS, 4) => row_dot_neon_multi::<Q8_PAIRS, 4>(ptr, a_scales, x, s, o),
+                    (Q8_PAIRS, 3) => row_dot_neon_multi::<Q8_PAIRS, 3>(ptr, a_scales, x, s, o),
+                    (Q8_PAIRS, 2) => row_dot_neon_multi::<Q8_PAIRS, 2>(ptr, a_scales, x, s, o),
+                    (Q8_PAIRS, _) => row_dot_neon_multi::<Q8_PAIRS, 1>(ptr, a_scales, x, s, o),
+                    (Q4_PACKED, 4) => row_dot_neon_multi::<Q4_PACKED, 4>(ptr, a_scales, x, s, o),
+                    (Q4_PACKED, 3) => row_dot_neon_multi::<Q4_PACKED, 3>(ptr, a_scales, x, s, o),
+                    (Q4_PACKED, 2) => row_dot_neon_multi::<Q4_PACKED, 2>(ptr, a_scales, x, s, o),
+                    (Q4_PACKED, _) => row_dot_neon_multi::<Q4_PACKED, 1>(ptr, a_scales, x, s, o),
+                    (_, 4) => row_dot_neon_multi::<Q8_ANY, 4>(ptr, a_scales, x, s, o),
+                    (_, 3) => row_dot_neon_multi::<Q8_ANY, 3>(ptr, a_scales, x, s, o),
+                    (_, 2) => row_dot_neon_multi::<Q8_ANY, 2>(ptr, a_scales, x, s, o),
+                    (_, _) => row_dot_neon_multi::<Q8_ANY, 1>(ptr, a_scales, x, s, o),
+                }
+            }
+            j += g;
+        }
+    }
+    true
+}
+
+/// [`row_dot_neon_multi`] on `Q8_0` rows, any values.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const Q8_ANY: u8 = 0;
+/// [`row_dot_neon_multi`] on `Q8_0` rows and vectors without −128.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const Q8_PAIRS: u8 = 1;
+/// [`row_dot_neon_multi`] on packed `Q4_0` rows.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const Q4_PACKED: u8 = 2;
+
+/// The body of [`rows_dot_quant_multi`] for one row and `T` vectors. A block's 32 products are
+/// added in `i16` as far as they fit: four per lane for `Q4` (|sum| ≤ 4·8·128 = 2¹², and still
+/// ≤ 2¹⁴ after the two pairwise additions), two for [`Q8_PAIRS`] (≤ 2·128·127 < 2¹⁵), one for
+/// [`Q8_ANY`].
+///
+/// # Safety
+/// With `n = a_scales.len()`, `a` must be valid for reads of `32 n` bytes (`16 n` for
+/// [`Q4_PACKED`]), `xs` must hold `32 n T` values, `xs_scales` `n T` and `out` `T`.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+unsafe fn row_dot_neon_multi<const KIND: u8, const T: usize>(a: *const u8, a_scales: &[f32], xs: &[i8], xs_scales: &[f32], out: &mut [f32]) {
+    use std::arch::aarch64::{
+        float32x4_t, int32x4_t, int8x16_t, vaddq_f32, vaddvq_s32, vandq_u8, vcvtq_f32_s32, vdupq_n_f32, vdupq_n_s32, vdupq_n_s8,
+        vdupq_n_u8, vget_low_s8, vld1q_f32, vld1q_s8, vld1q_u8, vmlal_high_s8, vmlal_s8, vmulq_f32, vmull_high_s8, vmull_s8,
+        vpadalq_s16, vpaddlq_s16, vpaddq_s16, vpaddq_s32, vreinterpretq_s16_s32, vreinterpretq_s32_s16, vreinterpretq_s8_u8,
+        vshrq_n_u8, vst1q_f32, vsubq_s8,
+    };
+    let n = a_scales.len();
+    let cols = 32 * n;
+    // SAFETY: block k < n of the row and of vector j < T is in bounds by the caller's
+    // promise; scales are read at k .. k + 4 only for k + 4 ≤ n.
+    unsafe {
+        let load = |k: usize| -> (int8x16_t, int8x16_t) {
+            if KIND == Q4_PACKED {
+                let bytes = vld1q_u8(a.add(16 * k));
+                let eight = vdupq_n_s8(8);
+                (
+                    vsubq_s8(vreinterpretq_s8_u8(vandq_u8(bytes, vdupq_n_u8(0x0F))), eight),
+                    vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(bytes)), eight),
+                )
+            } else {
+                let pa = a.add(32 * k).cast::<i8>();
+                (vld1q_s8(pa), vld1q_s8(pa.add(16)))
+            }
+        };
+        // The partial sums of block k: eight i16 lanes for Q4, four i32 lanes for Q8.
+        let block = |w: (int8x16_t, int8x16_t), j: usize, k: usize| -> int32x4_t {
+            let pb = xs.as_ptr().add(j * cols + 32 * k);
+            let (b0, b1) = (vld1q_s8(pb), vld1q_s8(pb.add(16)));
+            let s0 = vmull_s8(vget_low_s8(w.0), vget_low_s8(b0));
+            if KIND == Q4_PACKED {
+                let s = vmlal_high_s8(s0, w.0, b0);
+                let s = vmlal_s8(s, vget_low_s8(w.1), vget_low_s8(b1));
+                vreinterpretq_s32_s16(vmlal_high_s8(s, w.1, b1))
+            } else if KIND == Q8_PAIRS {
+                let s1 = vmull_s8(vget_low_s8(w.1), vget_low_s8(b1));
+                vpadalq_s16(vpaddlq_s16(vmlal_high_s8(s0, w.0, b0)), vmlal_high_s8(s1, w.1, b1))
+            } else {
+                let s = vpadalq_s16(vpaddlq_s16(s0), vmull_high_s8(w.0, b0));
+                let s = vpadalq_s16(s, vmull_s8(vget_low_s8(w.1), vget_low_s8(b1)));
+                vpadalq_s16(s, vmull_high_s8(w.1, b1))
+            }
+        };
+        // Adds neighbouring lanes of two blocks' partial sums.
+        let pair = |x: int32x4_t, y: int32x4_t| -> int32x4_t {
+            if KIND == Q4_PACKED {
+                vreinterpretq_s32_s16(vpaddq_s16(vreinterpretq_s16_s32(x), vreinterpretq_s16_s32(y)))
+            } else {
+                vpaddq_s32(x, y)
+            }
+        };
+        // After two `pair`s: one i32 sum per block.
+        let finish = |x: int32x4_t| -> int32x4_t { if KIND == Q4_PACKED { vpaddlq_s16(vreinterpretq_s16_s32(x)) } else { x } };
+        let mut total: [float32x4_t; T] = [vdupq_n_f32(0.0); T];
+        let mut k = 0;
+        while k + 4 <= n {
+            let (w0, w1) = (load(k), load(k + 1));
+            let mut low: [int32x4_t; T] = [vdupq_n_s32(0); T];
+            for (j, l) in low.iter_mut().enumerate() {
+                *l = pair(block(w0, j, k), block(w1, j, k + 1));
+            }
+            let (w2, w3) = (load(k + 2), load(k + 3));
+            let sa = vld1q_f32(a_scales.as_ptr().add(k));
+            for (j, tot) in total.iter_mut().enumerate() {
+                let sums = finish(pair(low[j], pair(block(w2, j, k + 2), block(w3, j, k + 3))));
+                let scales = vmulq_f32(sa, vld1q_f32(xs_scales.as_ptr().add(j * n + k)));
+                *tot = vaddq_f32(*tot, vmulq_f32(vcvtq_f32_s32(sums), scales));
+            }
+            k += 4;
+        }
+        let mut lanes = [[0.0f32; 4]; T];
+        for (l, tot) in lanes.iter_mut().zip(&total) {
+            vst1q_f32(l.as_mut_ptr(), *tot);
+        }
+        while k < n {
+            let w = load(k);
+            for (j, l) in lanes.iter_mut().enumerate() {
+                let s = block(w, j, k);
+                let sum = if KIND == Q4_PACKED { vaddvq_s32(vpaddlq_s16(vreinterpretq_s16_s32(s))) } else { vaddvq_s32(s) };
+                l[k % 4] += sum as f32 * (a_scales[k] * xs_scales[j * n + k]);
+            }
+            k += 1;
+        }
+        for (o, l) in out.iter_mut().zip(&lanes) {
+            *o = (l[0] + l[1]) + (l[2] + l[3]);
+        }
+    }
+}
+
+/// No multi-vector kernel on this target: the caller runs [`row_dot_quant`] per row and
 /// vector (same bits).
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
 pub(crate) fn rows_dot_quant_multi<'a>(_: impl Fn(usize) -> (crate::quant::QuantRow<'a>, &'a [f32]), _: &[i8], _: &[f32], _: usize, _: &mut [f32]) -> bool {
     false
 }

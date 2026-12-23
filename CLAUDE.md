@@ -26,7 +26,7 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.25.0 is done (v0.25.0: `Q8Matrix`/`Q4Matrix::matvec_rows_multi`, AVX2 `simd::rows_dot_quant_multi`, bits of `matvec_rows` per vector; v0.24.1: AVX2 `simd::row_product_bf16`; v0.24.0: `bf16` module and `blas::row_product_bf16`, NEON kernel, bits of `row_product` on the widened matrix; v0.23.0: NEON `simd::row_product` and `blas::row_product`, one-row products split into column blocks across threads, same bits; v0.22.1: row bands of ≥ 64 rows (`parallel::MIN_BAND_ROWS`), same bits; v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.25.1 is done (v0.25.1: NEON `simd::rows_dot_quant_multi`; v0.25.0: `Q8Matrix`/`Q4Matrix::matvec_rows_multi`, AVX2 `simd::rows_dot_quant_multi`, bits of `matvec_rows` per vector; v0.24.1: AVX2 `simd::row_product_bf16`; v0.24.0: `bf16` module and `blas::row_product_bf16`, NEON kernel, bits of `row_product` on the widened matrix; v0.23.0: NEON `simd::row_product` and `blas::row_product`, one-row products split into column blocks across threads, same bits; v0.22.1: row bands of ≥ 64 rows (`parallel::MIN_BAND_ROWS`), same bits; v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
@@ -420,19 +420,25 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-llm` v0.19.0 / `rust-math` v0.25.0 (SPEC §5h P1-1, 2026-12-22, Fedora): `Matrix::matmul` runs prompts of ≤ 12 tokens on Q8 (`Q8_TOKENS`),
   ≤ 24 on Q4 (`Q4_TOKENS`) through `matvec_rows_multi` (8-bit activations, each weight row read once): logits equal token-by-token bit for bit
   (`short_quantized_prompts_equal_token_by_token`; keep it). Limits measured on Fedora (Q8 GEMM wins at 16, Q4 at ≈ 28–32). Fedora 1.7B, 2 threads:
-  Q8 2 tokens 4.4 → 17.1 tok/s, 8 tokens 17.4 → 30.8; the multi path is compute-bound at ≈ 30–32. **Open:** a NEON multi-vector kernel (aarch64 falls back
-  to the one-vector NEON kernel per token, same bits) and the phone measurement; then P1-2 (speculative decoding) can verify drafts with it.
+  Q8 2 tokens 4.4 → 17.1 tok/s, 8 tokens 17.4 → 30.8; the multi path is compute-bound at ≈ 30–32. The phone: v0.20.1 below.
+- `rust-llm` v0.20.1 / `rust-math` v0.25.1 (SPEC §5h P1-1 finished, 2026-12-23, phone): NEON multi-vector kernel (products summed in i16: four per lane on Q4,
+  two on Q8 when no vector value is −128, else the wider path; `examples/quant_multi`). On aarch64 `Matrix::matmul` never uses GEMM for Q8/Q4: groups of
+  `QUANT_GROUP` = 8 tokens (16, 32 and all at once were slower, GEMM too up to 384 tokens), so whole prompts have the token-by-token bits there; x86 keeps 12/24.
+  1.7B mixed, 4 threads, prefill tok/s: 2 tokens 0.42 → 9.25, 8 1.64 → 13.45, 32 5.02 → 12.54, 128 7.70 → 11.98, 512 6.10 → 8.28; decode unchanged (≈ 5.5).
+  Phone `perplexity` on Q8/Q4 now uses 8-bit activations (5.880 → 5.868 on 2000 tokens): do not compare closely with older phone numbers. `--draft 4` gains
+  little on the phone (rewrite 1.06–1.27×, `eval` 41 questions 1.11×; `--draft 8` 0.81–1.07×), replies identical; the cause is not profiled (guess: attention
+  and sampling are paid per token).
 - `rust-llm` v0.20.0 (SPEC §5h P1-2 step 1, 2026-12-22, Fedora): `speculative` (`PromptLookup`: latest earlier match of the last 3, else 2 tokens; `decode`,
   the one loop of `chat`/`generate`/`eval`), `--draft N` (≤ `MAX_DRAFT` = 11 so a verifying call stays ≤ 12 tokens), `Engine::forward_all` (default one
   by one), `ChatOptions::draft`, `Reply::drafts`. Each verified row is *sampled* as plain decoding would (same penalties, same rng draws in order) and a draft
   token is kept only if equal: on Q8/Q4 the output equals plain decoding for any sampler (`speculative_test`; mutations of the cut-back are caught). Keep it so.
   DeltaNet (Qwen3.5) refused. Fedora 1.7B Q8, 2 threads: kk rewrite 8.5 → 16.2 tok/s (d4) / 17.5 (d8), en 9.0 → 14.6, `eval` 41 questions 1.22× (61% kept),
-  all replies identical. Off by default (bf16/f32 weights are not bit-exact; the phone lacks the NEON multi kernel).
+  all replies identical. Off by default (bf16/f32 weights are not bit-exact).
   Draft model (same day): `Drafter` trait, `ModelDraft` (greedy drafts; its cache follows the context by common prefix, a DeltaNet draft refeeds from its saved
   state), `ChatSession::set_draft_engine`, `--draft-model FILE` (CPU, same `tokenizer.json` required, default `--draft 4`). Text still identical, but on Fedora
   1.7B Q8 + 0.6B Q8 gains nothing: kk rewrite 8.07 → 8.09 tok/s, en 8.65 → 8.94, 41 questions 208 → 247 s (0.6B alone 23.8 vs 9.0 tok/s; its output table is
   a large share; verification is compute-bound here; the draft model re-reads the prompt, 275 tokens 3.5 s). A 36K draft vocabulary barely helped (not added).
-  Recommend prompt lookup (`--draft 4`) on Fedora; a model draft may pay on memory-bound devices once the NEON multi kernel exists (not measured).
+  Recommend prompt lookup (`--draft 4`) on Fedora; a model draft on the phone is not measured.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
