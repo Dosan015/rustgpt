@@ -127,7 +127,7 @@ impl Sampler {
                 }
             }
         }
-        head.sort_unstable_by_key(key);
+        sort_descending(&mut head, &x);
         let top = x(head[0]);
         let weight = |i: usize| ((x(i) - top) / self.temperature).exp();
         let weights: Vec<f64> = head.iter().map(|&i| weight(i)).collect();
@@ -217,5 +217,31 @@ impl Sampler {
             }
         }
         Ok(last) // rounding left a sliver of mass: take the last kept token
+    }
+}
+
+
+/// Sorts `ids` by descending `x(id)` (`f64::total_cmp`), ties by ascending id: the order of
+/// the reference. When every value has zero in the low 29 bits of its `f64` bits (always for
+/// `f32` values widened to `f64`) and the ids fit in 29 bits, the ordered key without those
+/// bits (in it they depend only on the sign, which it keeps) and the id are packed into one
+/// `u64`, and plain integers are sorted: on the phone 150 000 Qwen3 logits took ≈ 6 ms
+/// instead of ≈ 23 ms through a key closure (an LSD radix sort was no faster there).
+fn sort_descending(ids: &mut [usize], x: &impl Fn(usize) -> f64) {
+    // ascending in this key = descending in f64::total_cmp
+    let key = |i: usize| {
+        let b = x(i).to_bits() as i64;
+        !((b ^ ((((b >> 63) as u64) >> 1) as i64)) as u64 ^ (1 << 63))
+    };
+    const LOW: u32 = 29;
+    let mask = (1u64 << LOW) - 1;
+    if ids.iter().all(|&i| i as u64 <= mask && x(i).to_bits() & mask == 0) {
+        let mut packed: Vec<u64> = ids.iter().map(|&i| (key(i) & !mask) | i as u64).collect();
+        packed.sort_unstable(); // packed values are distinct: unstable is exact
+        for (id, p) in ids.iter_mut().zip(&packed) {
+            *id = (p & mask) as usize;
+        }
+    } else {
+        ids.sort_unstable_by_key(|&i| (key(i), i));
     }
 }

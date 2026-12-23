@@ -169,6 +169,21 @@ fn lm_logits(rng: &mut Rng, n: usize, case: usize) -> Vec<f32> {
     v
 }
 
+/// `f64` logits that are not `f32` values (and repeats among them) take the fast path's
+/// general sort, not the packed one: still the reference's bits.
+#[test]
+fn full_precision_logits_equal_the_reference() {
+    let mut rng = Rng::new(5);
+    let samplers = [Sampler::top_p(0.8, 0.7), Sampler::top_p(1.0, 1.0), Sampler::temperature(0.3), Sampler::top_k(20, 0.7)];
+    for case in 0..7 {
+        let logits: Vec<f64> = lm_logits(&mut rng, 4096, case).iter().enumerate().map(|(i, &x)| f64::from(x) + (i % 7) as f64 * 1e-9).collect();
+        for s in &samplers {
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&s.probabilities(&logits).unwrap()), bits(&s.probabilities_reference(&logits).unwrap()), "case {case}, {s:?}");
+        }
+    }
+}
+
 /// The fast path gives the reference's bits: probabilities and draws, for every filter.
 #[test]
 fn probabilities_and_draws_equal_the_reference() {

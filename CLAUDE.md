@@ -446,6 +446,15 @@ v0.1.0 deliberately had no arithmetic.
   1.7B Q8 + 0.6B Q8 gains nothing: kk rewrite 8.07 → 8.09 tok/s, en 8.65 → 8.94, 41 questions 208 → 247 s (0.6B alone 23.8 vs 9.0 tok/s; its output table is
   a large share; verification is compute-bound here; the draft model re-reads the prompt, 275 tokens 3.5 s). A 36K draft vocabulary barely helped (not added).
   Recommend prompt lookup (`--draft 4`) on Fedora; a model draft on the phone is not measured.
+- `rust-llm` v0.21.0 (SPEC §5h P2-1, 2026-12-23, phone): one-token decode quantises each layer input once and runs q|k|v and gate|up in one
+  pool round each (`Matrix::matvec_stack`, 7 → 4 rounds per layer); buffers live in `KvCache` (`Scratch`; multi-token calls use their own and
+  free them). Same bits (`stacked_products_keep_each_matrix_bits`). Phone 1.7B mixed: decode speed unchanged (noise; memory-bound). The sampler
+  still takes ≈ 34 ms/token at context 0 (≈ 20% of a token): the next place to look.
+- `rust-gpt` v0.21.0 (2026-12-23, phone): short contexts put almost the whole vocabulary within 40·T of the max (1.7B: 142–152K of 151 936 in
+  4 of 9 samples) while top-p keeps 1–70, so the closure-key sort dominated. `sampling::sort_descending` packs the ordered f32 key and the id into
+  one `u64` (when every value has zero low 29 `f64` bits and ids < 2²⁹; else the old sort): 150K in ≈ 6–8 ms instead of 23–29; an LSD radix sort was
+  no faster on the phone (20–25 ms). Same bits; `full_precision_logits_equal_the_reference` covers the fallback (the f32 tests did not catch a first
+  version that silently always fell back: time it). Real 1.7B logits 34–37 → 19–21 ms/token; exp (8–10 ms) is now the largest part.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

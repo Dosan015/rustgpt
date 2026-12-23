@@ -363,3 +363,50 @@ fn short_quantized_prompts_equal_token_by_token() {
         }
     }
 }
+
+/// Stacked one-vector products (q|k|v, gate|up in the forward pass) give every part the
+/// bits of its own product, also where the threads' 16-row chunks straddle two parts, with
+/// mixed storage types and for any thread count; a non-finite input makes only the
+/// quantised parts NaN.
+#[test]
+fn stacked_products_keep_each_matrix_bits() {
+    use rust_math::quant::{Q4Matrix, Q8Matrix};
+    let cols = 64;
+    let values = |rows: usize, seed: usize| -> Vec<f32> { (0..rows * cols).map(|i| (((i * 7919 + seed * 104_729) % 2001) as f32 - 1000.0) / 997.0).collect() };
+    let bf16 = |v: Vec<f32>| v.iter().map(|x| (x.to_bits() >> 16) as u16).collect::<Vec<u16>>();
+    let parts = [
+        Matrix::Q4(Q4Matrix::quantize(&values(23, 1), 23, cols).unwrap()),
+        Matrix::Q8(Q8Matrix::quantize(&values(5, 2), 5, cols).unwrap()),
+        Matrix::F32 { data: values(40, 3), rows: 40, cols },
+        Matrix::Bf16 { data: bf16(values(9, 4)), rows: 9, cols },
+        Matrix::Q8(Q8Matrix::quantize(&values(48, 5), 48, cols).unwrap()),
+    ];
+    let refs: Vec<&Matrix> = parts.iter().collect();
+    let rows: usize = parts.iter().map(Matrix::rows).sum();
+    let mut x: Vec<f32> = (0..cols).map(|i| ((i * 31 % 17) as f32 - 8.0) / 5.0).collect();
+    for threads in [1, 4] {
+        rust_math::parallel::set_num_threads(threads);
+        for finite in [true, false] {
+            if !finite {
+                x[3] = f32::INFINITY;
+            }
+            let mut want = Vec::new();
+            for m in &parts {
+                let mut o = vec![0.0f32; m.rows()];
+                m.matmul(&x, &mut o);
+                want.extend(o);
+            }
+            let mut got = vec![0.0f32; rows];
+            Matrix::matvec_stack(&refs, &x, &mut got).unwrap();
+            assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "{threads} threads, finite {finite}");
+            if !finite {
+                assert!(got[..28].iter().all(|v| v.is_nan()) && got[rows - 48..].iter().all(|v| v.is_nan()));
+            }
+        }
+        rust_math::parallel::set_num_threads(1);
+    }
+    let mut out = vec![0.0f32; rows];
+    assert!(matches!(Matrix::matvec_stack(&[], &x, &mut out), Err(Error::Config(_))));
+    assert!(matches!(Matrix::matvec_stack(&refs, &x[..32], &mut out), Err(Error::Config(_))));
+    assert!(matches!(Matrix::matvec_stack(&refs, &x, &mut out[1..]), Err(Error::Config(_))));
+}

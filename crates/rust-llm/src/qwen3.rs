@@ -415,30 +415,7 @@ impl Matrix {
         debug_assert_eq!(xs.len(), t * cols);
         debug_assert_eq!(out.len(), t * rows);
         if t == 1 {
-            if let Self::Q8(_) | Self::Q4(_) = self {
-                let (mut q, mut s) = (Vec::new(), Vec::new());
-                // Widths are multiples of 32 (checked at load), so only a non-finite input
-                // fails: it gives NaN outputs, as an `f32` product would, not a panic.
-                if quantize_q8(xs, &mut q, &mut s).is_err() {
-                    out.fill(f32::NAN);
-                    return;
-                }
-                for_each_chunk(out, ROWS_PER_TASK, |ci, chunk| {
-                    let first = ci * ROWS_PER_TASK;
-                    match self {
-                        Self::Q8(m) => m.matvec_rows(first, &q, &s, chunk),
-                        Self::Q4(m) => m.matvec_rows(first, &q, &s, chunk),
-                        _ => unreachable!(),
-                    }
-                    .expect("shapes checked at load");
-                });
-            } else {
-                for_each_chunk(out, ROWS_PER_TASK, |ci, chunk| {
-                    for (k, o) in chunk.iter_mut().enumerate() {
-                        *o = self.row_dot(ci * ROWS_PER_TASK + k, xs);
-                    }
-                });
-            }
+            Self::matvec_stacked(&[self], xs, out, &mut QuantizedInput::default());
             return;
         }
         let most = match self {
@@ -483,6 +460,61 @@ impl Matrix {
                 out[j * rows + r] = v;
             }
         }
+    }
+
+    /// One vector `x` times the matrices `parts` stacked on top of each other: `out` holds
+    /// `Σ rows` values, part after part, each with the bits of that part's
+    /// [`Matrix::matmul`] of `x` (the forward pass multiplies one token's input with q, k, v,
+    /// and with gate, up, this way: one pass over the threads, `x` quantised once).
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `parts` is empty, a part is not as wide as `x`, or `out` does
+    /// not have `Σ rows` values.
+    pub fn matvec_stack(parts: &[&Matrix], x: &[f32], out: &mut [f32]) -> Result<()> {
+        if parts.is_empty() || parts.iter().any(|m| m.cols() != x.len()) {
+            return Err(Error::Config(format!("{} matrices for a vector of {}: every one must be that wide", parts.len(), x.len())));
+        }
+        let rows: usize = parts.iter().map(|m| m.rows()).sum();
+        if out.len() != rows {
+            return Err(Error::Config(format!("{} outputs for {rows} rows", out.len())));
+        }
+        Self::matvec_stacked(parts, x, out, &mut QuantizedInput::default());
+        Ok(())
+    }
+
+    /// [`Matrix::matvec_stack`] without the checks, quantising `x` (when any part is
+    /// `Q8`/`Q4`) into `input`, whose buffers are reused between calls. Every output is
+    /// computed alone, as [`Matrix::matmul`] computes it for its part.
+    fn matvec_stacked(parts: &[&Matrix], x: &[f32], out: &mut [f32], input: &mut QuantizedInput) {
+        debug_assert!(parts.iter().all(|m| m.cols() == x.len()));
+        debug_assert_eq!(out.len(), parts.iter().map(|m| m.rows()).sum::<usize>());
+        // Widths are multiples of 32 (checked at load), so only a non-finite input fails:
+        // it gives NaN outputs, as an `f32` product would, not a panic.
+        let quantised = parts.iter().any(|m| matches!(m, Self::Q8(_) | Self::Q4(_)));
+        let finite = !quantised || quantize_q8(x, &mut input.quants, &mut input.scales).is_ok();
+        let (q, s) = (&input.quants[..], &input.scales[..]);
+        for_each_chunk(out, ROWS_PER_TASK, |ci, chunk| {
+            // The chunk's rows `row..row + chunk.len()` of the stack, split where a part ends.
+            let mut row = ci * ROWS_PER_TASK;
+            let mut first = 0; // the stack row where `parts[p]` starts
+            let mut rest = chunk;
+            for m in parts {
+                let end = first + m.rows();
+                if row < end && !rest.is_empty() {
+                    let (seg, tail) = rest.split_at_mut(rest.len().min(end - row));
+                    let r0 = row - first;
+                    match m {
+                        Self::Q8(_) | Self::Q4(_) if !finite => seg.fill(f32::NAN),
+                        Self::Q8(w) => w.matvec_rows(r0, q, s, seg).expect("shapes checked at load"),
+                        Self::Q4(w) => w.matvec_rows(r0, q, s, seg).expect("shapes checked at load"),
+                        _ => seg.iter_mut().enumerate().for_each(|(k, o)| *o = m.row_dot(r0 + k, x)),
+                    }
+                    row += seg.len();
+                    rest = tail;
+                }
+                first = end;
+            }
+        });
     }
 
     /// A few tokens times a `Q8`/`Q4` matrix: every token is quantised to 8 bits as in the
@@ -659,6 +691,70 @@ fn attend_heads<S: KvElem>(q: &[f32], keys: &[S], values: &[S], work: &mut [f32]
 
 /// Rows of a matrix per parallel task (matrix–vector products).
 const ROWS_PER_TASK: usize = 16;
+
+/// A vector quantised to 8 bits for `Q8`/`Q4` products; the buffers are reused.
+#[derive(Debug, Clone, Default)]
+struct QuantizedInput {
+    quants: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+/// Buffers of the forward pass, kept in the [`KvCache`] so that generating a token
+/// allocates nothing but the returned logits (multi-token calls use their own).
+#[derive(Debug, Clone, Default)]
+struct Scratch {
+    /// Residual stream, `t × d`.
+    x: Vec<f32>,
+    /// Normalised input of a block, `t × d`.
+    h: Vec<f32>,
+    /// Output of a block, `t × d`.
+    proj: Vec<f32>,
+    /// Queries (with Qwen3.5's gates), keys, values: `t × rows` each, one after another.
+    qkv: Vec<f32>,
+    /// Queries without the gates (Qwen3.5), `t × heads·head_dim`.
+    q: Vec<f32>,
+    /// Qwen3.5's output gates, `t × heads·head_dim`.
+    gates: Vec<f32>,
+    /// Attention outputs, `t × heads·head_dim`.
+    attn: Vec<f32>,
+    /// Feed-forward gate, then up projection: `t × intermediate` each.
+    ffn: Vec<f32>,
+    /// `h` (or another single row) quantised once for all the products that read it.
+    input: QuantizedInput,
+}
+
+/// The scratch buffers [`Qwen3::attention`] writes into.
+struct AttentionBuffers<'a> {
+    qkv: &'a mut Vec<f32>,
+    q: &'a mut Vec<f32>,
+    gates: &'a mut Vec<f32>,
+    attn: &'a mut Vec<f32>,
+    input: &'a mut QuantizedInput,
+}
+
+/// Resizes `v` to `n` values (contents unspecified); no allocation once it has been as long.
+fn sized(v: &mut Vec<f32>, n: usize) -> &mut [f32] {
+    v.resize(n, 0.0);
+    &mut v[..n]
+}
+
+/// `xs` (`t` rows) times each of `parts` (all as wide as a row): `out` holds the products
+/// part after part, `t × rows` each. One token goes through [`Matrix::matvec_stacked`] (one
+/// pass over the threads, `xs` quantised once); several through [`Matrix::matmul`] per part.
+/// The bits are those of [`Matrix::matmul`] on every part either way.
+fn project(parts: &[&Matrix], xs: &[f32], out: &mut [f32], input: &mut QuantizedInput) {
+    let t = xs.len() / parts[0].cols();
+    if t == 1 {
+        Matrix::matvec_stacked(parts, xs, out, input);
+        return;
+    }
+    let mut rest = out;
+    for m in parts {
+        let (o, tail) = rest.split_at_mut(t * m.rows());
+        m.matmul(xs, o);
+        rest = tail;
+    }
+}
 
 /// Most tokens multiplied with a `Q8` matrix on its stored weights (8-bit activations, the
 /// bits of one token at a time); longer prompts convert the weights to `f32` for GEMM.
@@ -951,6 +1047,8 @@ pub struct KvCache {
     saved: Vec<(usize, Vec<DeltaState>)>,
     /// Attention scratch, reused between calls: per query head its scores and outputs.
     work: Vec<f32>,
+    /// The other buffers of the forward pass, reused between calls.
+    scratch: Scratch,
 }
 
 /// How a [`KvCache`] stores keys and values.
@@ -1323,6 +1421,7 @@ impl Qwen3 {
             delta,
             saved: Vec::new(),
             work: Vec::new(),
+            scratch: Scratch::default(),
         }
     }
 
@@ -1386,40 +1485,48 @@ impl Qwen3 {
         }
         let (t, d) = (tokens.len(), c.hidden_size);
         let start = cache.len;
-        let mut x = vec![0.0f32; t * d];
+        // One token: the cache's buffers, taken out for the call (the attention also needs the
+        // cache) and put back. Several: fresh buffers, freed afterwards, so a long prompt does
+        // not leave its large buffers in the cache.
+        let mut sc = if t == 1 { std::mem::take(&mut cache.scratch) } else { Scratch::default() };
+        let Scratch { x, h, proj, qkv, q, gates, attn, ffn, input } = &mut sc;
+        let x = sized(x, t * d);
         for (row, &tok) in x.chunks_exact_mut(d).zip(tokens) {
             self.embed.row_into(tok as usize, row);
         }
-        let mut h = vec![0.0f32; t * d];
-        let mut proj = vec![0.0f32; t * d];
-        let mut gate = vec![0.0f32; t * c.intermediate_size];
-        let mut up = vec![0.0f32; t * c.intermediate_size];
+        let h = sized(h, t * d);
+        let proj = sized(proj, t * d);
+        let inter = t * c.intermediate_size;
+        let ffn = sized(ffn, 2 * inter);
         for (li, layer) in self.layers.iter().enumerate() {
-            h.copy_from_slice(&x);
+            h.copy_from_slice(x);
             h.chunks_exact_mut(d).for_each(|r| rms_norm(r, &layer.input_norm, c.rms_norm_eps));
             match &layer.mixer {
-                Mixer::Attention(a) => self.attention(li, layer, a, &h, start, cache, &mut proj, stats.as_deref_mut()),
-                Mixer::DeltaNet(n) => self.delta_net(li, n, &h, &mut cache.delta[li], &mut proj, stats.as_deref_mut()),
+                Mixer::Attention(a) => {
+                    let bufs = AttentionBuffers { qkv, q, gates, attn, input };
+                    self.attention(li, layer, a, h, start, cache, proj, bufs, stats.as_deref_mut());
+                }
+                Mixer::DeltaNet(n) => self.delta_net(li, n, h, &mut cache.delta[li], proj, stats.as_deref_mut()),
             }
-            x.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
-            h.copy_from_slice(&x);
+            x.iter_mut().zip(proj.iter()).for_each(|(a, b)| *a += b);
+            h.copy_from_slice(x);
             h.chunks_exact_mut(d).for_each(|r| rms_norm(r, &layer.post_norm, c.rms_norm_eps));
             if let Some(s) = stats.as_deref_mut() {
-                s.add(li, MatrixInput::FeedForward, &h);
+                s.add(li, MatrixInput::FeedForward, h);
             }
-            layer.gate.matmul(&h, &mut gate);
-            layer.add_lora(LoraTarget::Gate, &h, &mut gate);
-            layer.up.matmul(&h, &mut up);
-            layer.add_lora(LoraTarget::Up, &h, &mut up);
-            for (g, u) in gate.iter_mut().zip(&up) {
+            project(&[&layer.gate, &layer.up], h, ffn, input);
+            let (gate, up) = ffn.split_at_mut(inter);
+            layer.add_lora(LoraTarget::Gate, h, gate);
+            layer.add_lora(LoraTarget::Up, h, up);
+            for (g, u) in gate.iter_mut().zip(up.iter()) {
                 *g = silu(*g) * u;
             }
             if let Some(s) = stats.as_deref_mut() {
-                s.add(li, MatrixInput::Down, &gate);
+                s.add(li, MatrixInput::Down, gate);
             }
-            layer.down.matmul(&gate, &mut proj);
-            layer.add_lora(LoraTarget::Down, &gate, &mut proj);
-            x.iter_mut().zip(&proj).for_each(|(a, b)| *a += b);
+            project(&[&layer.down], gate, proj, input);
+            layer.add_lora(LoraTarget::Down, gate, proj);
+            x.iter_mut().zip(proj.iter()).for_each(|(a, b)| *a += b);
         }
         cache.len += t;
         if t > 1 && !cache.delta.is_empty() {
@@ -1434,18 +1541,26 @@ impl Qwen3 {
         let rows = if all { &mut x[..] } else { &mut x[(t - 1) * d..] };
         rows.chunks_exact_mut(d).for_each(|r| rms_norm(r, &self.norm, c.rms_norm_eps));
         let n = rows.len() / d;
-        let Some((ids, head)) = &self.output else {
-            let mut logits = vec![0.0f32; n * c.vocab_size];
-            self.lm_head.as_ref().unwrap_or(&self.embed).matmul(rows, &mut logits);
-            return Ok(logits);
-        };
-        let mut kept = vec![0.0f32; n * ids.len()];
-        head.matmul(rows, &mut kept);
-        let mut logits = vec![f32::NEG_INFINITY; n * c.vocab_size];
-        for (out, k) in logits.chunks_exact_mut(c.vocab_size).zip(kept.chunks_exact(ids.len())) {
-            for (&id, &v) in ids.iter().zip(k) {
-                out[id as usize] = v;
+        let logits = match &self.output {
+            None => {
+                let mut logits = vec![0.0f32; n * c.vocab_size];
+                project(&[self.lm_head.as_ref().unwrap_or(&self.embed)], rows, &mut logits, input);
+                logits
             }
+            Some((ids, head)) => {
+                let mut kept = vec![0.0f32; n * ids.len()];
+                project(&[head], rows, &mut kept, input);
+                let mut logits = vec![f32::NEG_INFINITY; n * c.vocab_size];
+                for (out, k) in logits.chunks_exact_mut(c.vocab_size).zip(kept.chunks_exact(ids.len())) {
+                    for (&id, &v) in ids.iter().zip(k) {
+                        out[id as usize] = v;
+                    }
+                }
+                logits
+            }
+        };
+        if t == 1 {
+            cache.scratch = sc;
         }
         Ok(logits)
     }
@@ -1453,7 +1568,7 @@ impl Qwen3 {
     /// Softmax attention of the `h` rows (positions `start..`), appending their keys and
     /// values to the cache; the projected output goes to `proj`.
     #[allow(clippy::too_many_arguments)]
-    fn attention(&self, li: usize, layer: &Layer, a: &Attention, h: &[f32], start: usize, cache: &mut KvCache, proj: &mut [f32], mut stats: Option<&mut ActivationStats>) {
+    fn attention(&self, li: usize, layer: &Layer, a: &Attention, h: &[f32], start: usize, cache: &mut KvCache, proj: &mut [f32], bufs: AttentionBuffers<'_>, mut stats: Option<&mut ActivationStats>) {
         let c = &self.config;
         let (d, hd, nh, nkv) = (c.hidden_size, c.head_dim, c.num_heads, c.num_kv_heads);
         let t = h.len() / d;
@@ -1462,27 +1577,28 @@ impl Qwen3 {
         if let Some(s) = stats.as_deref_mut() {
             s.add(li, MatrixInput::Attention, h);
         }
-        let mut q = vec![0.0f32; t * nh * hd];
+        // One pass for the three products (one token: `h` quantised once).
+        let (nq, nk) = (t * a.q.rows(), t * a.k.rows());
+        let qkv = sized(bufs.qkv, nq + 2 * nk);
+        project(&[&a.q, &a.k, &a.v], h, qkv, bufs.input);
+        let (q, kv) = qkv.split_at_mut(nq);
+        let (k, v) = kv.split_at_mut(nk);
         // Qwen3.5: each head's query is followed by its output gate.
-        let mut gates = Vec::new();
-        if gated {
-            let mut qg = vec![0.0f32; t * nh * 2 * hd];
-            a.q.matmul(h, &mut qg);
-            gates = vec![0.0f32; t * nh * hd];
-            for ((pair, qh), gh) in qg.chunks_exact(2 * hd).zip(q.chunks_exact_mut(hd)).zip(gates.chunks_exact_mut(hd)) {
+        let mut gates: &[f32] = &[];
+        let q = if gated {
+            let (qs, gs) = (sized(bufs.q, t * nh * hd), sized(bufs.gates, t * nh * hd));
+            for ((pair, qh), gh) in q.chunks_exact(2 * hd).zip(qs.chunks_exact_mut(hd)).zip(gs.chunks_exact_mut(hd)) {
                 qh.copy_from_slice(&pair[..hd]);
                 gh.copy_from_slice(&pair[hd..]);
             }
+            gates = gs;
+            qs
         } else {
-            a.q.matmul(h, &mut q);
-            layer.add_lora(LoraTarget::Q, h, &mut q);
-        }
-        let mut k = vec![0.0f32; t * nkv * hd];
-        let mut v = vec![0.0f32; t * nkv * hd];
-        a.k.matmul(h, &mut k);
-        layer.add_lora(LoraTarget::K, h, &mut k);
-        a.v.matmul(h, &mut v);
-        layer.add_lora(LoraTarget::V, h, &mut v);
+            layer.add_lora(LoraTarget::Q, h, q);
+            q
+        };
+        layer.add_lora(LoraTarget::K, h, k);
+        layer.add_lora(LoraTarget::V, h, v);
         let rot = c.rotary_dim;
         for (j, head) in q.chunks_exact_mut(hd).enumerate() {
             if let Some((q_norm, _)) = &a.qk_norm {
@@ -1508,26 +1624,26 @@ impl Qwen3 {
         if cache.precision == KvPrecision::Bf16 {
             cache.keys16[li].extend(k.iter().map(|&x| rust_math::bf16::from_f32(x)));
             cache.values16[li].extend(v.iter().map(|&x| rust_math::bf16::from_f32(x)));
-            attend_heads(&q, &cache.keys16[li], &cache.values16[li], &mut cache.work, shape);
+            attend_heads(q, &cache.keys16[li], &cache.values16[li], &mut cache.work, shape);
         } else {
-            cache.keys[li].extend_from_slice(&k);
-            cache.values[li].extend_from_slice(&v);
-            attend_heads(&q, &cache.keys[li], &cache.values[li], &mut cache.work, shape);
+            cache.keys[li].extend_from_slice(k);
+            cache.values[li].extend_from_slice(v);
+            attend_heads(q, &cache.keys[li], &cache.values[li], &mut cache.work, shape);
         }
-        let mut attn = vec![0.0f32; t * nh * hd];
+        let attn = sized(bufs.attn, t * nh * hd);
         for (head, w) in cache.work.chunks(chunk).enumerate() {
             for (i, out) in w[most..].chunks_exact(hd).enumerate() {
                 attn[(i * nh + head) * hd..][..hd].copy_from_slice(out);
             }
         }
         if gated {
-            attn.iter_mut().zip(&gates).for_each(|(o, &g)| *o *= sigmoid(g));
+            attn.iter_mut().zip(gates).for_each(|(o, &g)| *o *= sigmoid(g));
         }
         if let Some(s) = stats {
-            s.add(li, MatrixInput::Output, &attn);
+            s.add(li, MatrixInput::Output, attn);
         }
-        a.o.matmul(&attn, proj);
-        layer.add_lora(LoraTarget::O, &attn, proj);
+        project(&[&a.o], attn, proj, bufs.input);
+        layer.add_lora(LoraTarget::O, attn, proj);
     }
 
     /// Gated DeltaNet over the `h` rows, token by token from `state`; the projected output
