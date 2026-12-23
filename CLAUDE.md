@@ -420,6 +420,9 @@ v0.1.0 deliberately had no arithmetic.
 - English corpora on the iGPU (2026-12-20): `scripts/english_corpus.py` → `data/en/{stories,simplewiki}` (TinyStories V2, Simple English Wikipedia, 40M chars each), nano-mix's settings, 21 min
   each: `models/nano-en-stories` 0.608 nats/char on its own val (2.545 on the other), `models/nano-en-simplewiki` 1.221 (1.351). The stories model writes correct sentences with muddled plots;
   the wiki one invents facts like `nano-mix`. Do not compare nats/char across languages. One seed.
+- `models/wiki25-30m` (2026-12-23, Colab T4, SPEC «23M v3 Уикиде»): kk-25m's shape on `data/kk/v3/wiki/wiki-clean.jsonl`, 6000 steps. Held-out sets both
+  models never saw are in `data/kk/eval/` (`wiki-unseen-v3`, `wiki-tail-v3`, `web-unseen-v3`; 13-word filter): use them to compare v3-trained models with older ones.
+  nats/char kk-25m / wiki25-30m: 1.2445 / 1.2540, 1.0866 / 1.0180, 1.1308 / 1.3080. Same 6000 steps on Fedora: iGPU ≈ 2.5 h, CPU (2 threads, 8 s/step) ≈ 13.4 h.
 - `crates/rust-gpt/examples/chat_gain.rs` (2026-12-19): reply loss after the own vs another question on 400 held-out conversations; use it to judge chat models. `nano-mix-chat` gain
   0.130, `-v2` 0.317 nats/token (a different selection from the earlier 0.083/0.209: do not mix them).
 - **Audit plan (2026-12-22): SPEC §5h** (work list P0–P3, user: "Spec ішіне сақтап қой істелген жұмысты белгілеп отырасың"). Start an item only when the user says so; when one starts, finishes or is dropped, update its row in §5h (status, date, machine: phone / Fedora / Brev, measured result). On a new machine read §5h first to see where the work stands.
