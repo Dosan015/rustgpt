@@ -290,7 +290,7 @@ v0.1.0 deliberately had no arithmetic.
   kernel; bf16 needs N % 8). Tests pass on 1 × L40S. Quality A/B not run (server shut down): plan in SPEC §5e A3.5.
 - Muon A/B (A1, 2026-12-15, sozkz50, unfinished): AdamW 10k full val 3.475 (0.797 nat/char, 300K tok/s); Muon ≈ 221K tok/s, stopped at
   step 2591 (log val at 2499: Muon 3.860 vs AdamW 3.885). The rest not measured; models were on the server only.
-- `rust-cuda` v0.21.0 (2026-12-23, phone, not yet run on a GPU): Colab Tesla T4 (sm_75) in f32. NVRTC gets `sm_XY` from the device's cc
+- `rust-cuda` v0.21.0 (2026-12-23, phone; Colab T4 run 2026-12-23: 81 passed, 29 skipped, see «Colab T4»): Colab Tesla T4 (sm_75) in f32. NVRTC gets `sm_XY` from the device's cc
   (`DeviceInfo::arch_option`/`sm`); `Ops::new` compiles only `gemm.cu` and `ops.cu`+`moe.cu` below cc 8 (`gemm_pipe`, `gemm_bf16*`, `attention`
   only on cc ≥ 8; FP8 lazily, cc ≥ 8.9). NVRTC 13.0 for sm_75: those two compile, the others fail (`cp.async`, `cvt.bf16x2`), so keep the
   gates. `DeviceInfo::require` gives "X requires sm_80+ (this GPU: sm_75)"; the CLI logs `device: … (sm_XX), precision, GEMM, attention`
@@ -507,6 +507,64 @@ The user works on two machines.
   (SPEC §5d). The machine can be replaced: check `nvidia-smi`, `data/` and `models/` (empty on the L40S machine) first. On the A10G `data/` was
   rebuilt from `kkwiki-20261201` with `scripts/kkwiki_extract.py` (212M chars, not the same file as Fedora's 96.5M-char
   `kazakh_full.txt`: compare losses only within one corpus); rebuild it the same way on a new machine.
+
+## Colab T4 (scripts/t4.sh)
+
+Free Colab Tesla T4 driven from Fedora by `scripts/t4.sh` (verified end to end 2026-12-23). VM: T4 sm_75 15 GB, 2 CPUs, 12 GB RAM,
+113 GB disk, driver 580, CUDA 13.0 NVRTC in `/usr/local/cuda` (no cargo: `build` installs rustup). bf16 mma, cp.async (sm_80+), FP8 (sm_89+)
+do not run there: those skips are normal. Code goes to `/content/src`, runs to `/content/runs/NAME/{log,cmd,exit,out/}`.
+
+Rules (user, 2026-12-23):
+- Need a GPU → use `t4.sh` yourself; never ask the user to type commands. Run local `cargo check` first, then open the T4 (quota is limited).
+- Anything over 10 minutes only through `bg`. Before a long training run do a 200-step trial (loss falls? tokens/s? VRAM fits?
+  `--resume` works?), show the result and ask before the long run. Run `down` when the work is done.
+- Never without asking: `down --force`, `halt --kill`, closing a `[?]` (foreign) session, deleting anything in `~/colab-runs`, `git push`.
+- `Allocation refused` (no GPU given) → do not retry, tell the user. Never call something "working" that was not run.
+- Do not run `colab repl`, `colab auth` or `colab ssh` without a command (interactive, they hang). Invent no flags: check `--help` first.
+- Keep this section current (≤ 60 lines, verified facts only, no keys or tokens) whenever you learn something new about the T4.
+
+Verified commands (all from the repo root):
+- `scripts/t4.sh up` (≈ 14 s) → `push` (tar of tracked + untracked non-ignored files, uncommitted changes included; only changed files are
+  rewritten, ≈ 11 s) → `build` (installs rustup on a fresh VM; workspace release build 2 min 04 s; binaries `rustgpt`, `rustgpt-gpu`,
+  `rustllm`, `rustgpt-vk`, `rustllm-vk`) → `run './target/release/rustgpt-gpu --help'` (cwd `/content/src`).
+- `test [NAME]` = `bg NAME 'LOG_DIR=$OUT/logs RUST_CUDA_REQUIRED=1 bash scripts/colab_t4.sh'`, ≈ 6 min: env, build, `cargo test --release
+  -p rust-cuda` (test build 3 min 44 s, 268 s with the tests), a 200-step f32 smoke run, bf16 refusal, STOP + `--resume` bit-identity.
+  Normal result: **81 passed, 0 failed, 29 skipped** (bf16_test 1/13 skipped, fp8 4/8, model 11/3, ops 24/4, parallel 6/1, device 20,
+  train 14, doc 1); smoke: device line `Tesla T4 (sm_75), precision: f32, GEMM: gemm.cu, attention: unfused`, 4L D256 T256 B16 char
+  ≈ 83K tok/s, loss 5.45 → 2.05 in 200 steps (10 s). Logs: `~/colab-runs/NAME/out/logs/`.
+- Corpus (`data/` is git-ignored, `push` skips it): `gzip` locally, `run 'mkdir -p /content/data'` first (upload into a missing
+  directory gives `500 Server Error`), `colab upload -s t4 F.gz /content/data/F.gz </dev/null` (33 MB in 14 s; once a write timeout:
+  just retry), `run 'cd /content/data && gunzip -f F.gz && md5sum F'`. The token cache lands beside it (`F.cache`, VM only).
+- Training (2026-12-23, `wiki25-30m`): `bg NAME './target/release/rustgpt-gpu train --data /content/data/wiki-clean.jsonl --out $OUT/model
+  --arch llama --layers 8 --embd 448 --heads 7 --block 512 --dropout 0 --tokenizer unigram --pretokenizer words --vocab-size 4096
+  --batch 8 --steps 6000 --lr 1.5e-3 --min-lr 1.5e-4 --warmup 200 --seed 1 --eval-interval 500 --save-interval 1000 --log 100
+  --precision f32'` (single quotes: `$OUT` expands on the VM). 23.2M params, 71.4M chars → 21.7M tokens (tokenizer ≈ 55 s on 2 CPUs),
+  ≈ 13.2–14.9K tok/s, VRAM 2.4 / 15 GB, 6000 steps ≈ 32 min of GPU, val 4.62 (step 499) → 3.30 (5999) ≈ 1.00 nat/char on its own last-10% split. Each save (`train_state.bin`
+  278 MB + weights 93 MB) costs ≈ 38 s: never `--save-interval 50` (rate fell to 4–9K). Corpus check runs: 4L D256 char ≈ 69–83K tok/s.
+- Resume: `bg NAME './target/release/rustgpt-gpu train --resume $OUT/model --data /content/data/wiki-clean.jsonl'` (steps from the saved
+  config). **Colab reclaimed the VM mid-run** (≈ 35 min after `up`; reason not shown; `watch` logs `HTTP 404 … /colab/ssh` and
+  `сессия жабылған`). Recovery verified: `up` → `push` → corpus again → `build` → the same `bg NAME '... --resume ...'`; `bg` first copies
+  `~/colab-runs/NAME/` back (370 MB in 4 min 19 s) and the run continued from the last synced checkpoint (step 2000) with the original
+  losses bit for bit. Work after the last synced save is lost: `pull NAME` after each save when the VM time matters.
+- Generation on the VM (CPU binary, same checkpoint): `run './target/release/rustgpt generate --model /content/runs/NAME/out/model --prompt
+  "..." --tokens 120'` (0.2 s). `eval`/`sft`/`chat` there: untested.
+- `log NAME [N]`, `pull NAME`, `status`, `down` (pulls every run, then stops; 43–51 s) verified. `watch` syncs every 10 min (verified,
+  370 MB checkpoints take minutes and hold the ssh lock, so `log`/`run` wait meanwhile); it stops when the session is gone.
+
+STOP and checkpoints: `rustgpt-gpu` checks `<--out or --resume dir>/STOP` after every step, saves `train_state.bin` + weights, removes STOP,
+prints `STOP: training state saved after step N of M` and exits 0. It creates `--out` only at the first save (`--save-interval`, default 500;
+0 = only at the end). `halt NAME` touches STOP in `$OUT` and in every `--out`/`--resume` path of the run's command (creating the directory),
+waits ≤ 2 min, then pulls. `--save-interval N` also writes mid-run checkpoints that `watch` syncs every 10 min.
+
+Bugs found and fixed in `t4.sh` (2026-12-23):
+- `halt` put STOP only in `$OUT`; a run with `--out $OUT/model` never stopped (the directory did not exist yet). Fixed as above.
+- Colab allows one `colab ssh` per runtime at a time (`HTTP 429 Already-active SSH session`): `pull` opened two (file list + rsync), so
+  nothing was synced. Every ssh now goes through `flock ~/colab-runs/.ssh.lock`; even so the server sometimes frees a closed ssh late,
+  so `cssh` retries a 429 (5, 10, … s; nothing ran) and `pull_run` retries rsync. Killing a `watch` leaves its `sleep` child holding
+  `.NAME.watch` for ≤ 20 s (a new `watch` then says `бақылауда` and exits): wait, then restart it.
+- Editing `t4.sh` while a `t4.sh` process ran (the hours-long `watch`) broke it (bash reads scripts lazily): the body is now in `{ …; exit; }`.
+- `test` ran in the foreground (> 10 min rule); it is now a `bg` run. `init` no longer replaces this section. The file was not executable.
+Untested: runs over 1 hour, quota limits (two sessions ≈ 1.5 h of GPU on 2026-12-23 were allowed), `halt --kill`, `eval`/`sft` on the VM.
 
 ## `unsafe` policy
 
