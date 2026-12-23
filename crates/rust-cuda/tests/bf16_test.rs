@@ -29,8 +29,8 @@ fn ops() -> Option<Ops> {
             let mut y = d.alloc::<Bf16>(8).unwrap();
             let err = ops.to_bf16(&x, &mut y).unwrap_err();
             assert!(matches!(&err, Error::Config(m) if m.contains("requires sm_80+ (this GPU: sm_")), "{err}");
-            static ONCE: OnceLock<()> = OnceLock::new();
-            ONCE.get_or_init(|| eprintln!("skipped on {} ({}): the bf16 kernels need sm_80+", d.info().sm(), d.info().name));
+            // every test says so (colab_t4.sh counts skipped tests by this line)
+            eprintln!("skipped on {} ({}): the bf16 kernels need sm_80+", d.info().sm(), d.info().name);
             None
         }
         Err(Error::Unavailable(msg)) => skip(msg),

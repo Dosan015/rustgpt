@@ -2,7 +2,7 @@
 //! reference (`tests/fixtures/gen_fp8_fixtures.py`), which runs everywhere; and on a GPU of
 //! compute capability 8.9+ the conversion kernels (bit for bit against the host) and the FP8
 //! GEMM (against an f64 product of the decoded codes). Without CUDA or FP8 tensor cores the
-//! GPU tests skip, unless `RUST_CUDA_REQUIRED=1` (which then needs an FP8 GPU).
+//! GPU tests skip (below 8.9 also with `RUST_CUDA_REQUIRED=1`, which then only needs CUDA).
 
 use rust_cuda::{Bf16, Device, DeviceBuffer, Epilogue, Error, Fp8Format, Fp8Operand, Fp8Scale, Gemm, GroupScales, Ops, Output, RmsBackward, FP8_SCALE_LEN};
 use rust_math::Rng;
@@ -94,11 +94,15 @@ fn ops() -> Option<Ops> {
             if ops.has_fp8() {
                 return Some(ops);
             }
-            // below 8.9 the FP8 entry points refuse
+            // below 8.9 the FP8 entry points refuse; the tests skip even with
+            // RUST_CUDA_REQUIRED=1, which only asks for a working CUDA (as bf16_test below 8.0)
             let x = d.alloc::<f32>(8).unwrap();
             let mut s = d.alloc::<f32>(FP8_SCALE_LEN).unwrap();
-            assert!(matches!(ops.fp8_scale(&x, Fp8Format::E4M3, &mut s), Err(Error::Config(_))));
-            skip(format!("compute capability {:?} has no FP8 tensor cores", d.info().compute_capability))
+            let err = ops.fp8_scale(&x, Fp8Format::E4M3, &mut s).unwrap_err();
+            assert!(matches!(&err, Error::Config(m) if m.contains("requires sm_89+ (this GPU: sm_")), "{err}");
+            // every test says so (colab_t4.sh counts skipped tests by this line)
+            eprintln!("skipped on {} ({}): the FP8 kernels need sm_89+", d.info().sm(), d.info().name);
+            None
         }
         Err(Error::Unavailable(msg)) => skip(msg),
         Err(e) => panic!("{e}"),
