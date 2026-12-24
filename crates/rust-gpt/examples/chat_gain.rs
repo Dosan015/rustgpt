@@ -8,7 +8,8 @@
 //! The conversations are one question and one reply of limited length (in characters, so every
 //! model gets the same ones), spread evenly over the last 9% of the file: `sft` keeps the last
 //! 10% of the tokens for validation. `--all` as the first argument takes them from the whole file
-//! (one that holds only held-out conversations, e.g. `chat-val.jsonl` of `scripts/build_corpus.py`).
+//! (one that holds only held-out conversations, e.g. `data/kk/chat/chat-val.jsonl` of `rustgpt clean --val`,
+//! for models fine-tuned on its `chat-train.jsonl`).
 
 use rust_gpt::chat::{load_conversations, reply_prompt, Message, Role};
 use rust_gpt::eval::{GptScorer, Scorer};

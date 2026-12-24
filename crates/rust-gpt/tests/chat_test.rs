@@ -1,7 +1,8 @@
 use std::io::Cursor;
 
 use rust_gpt::chat::{chat_dataset, encode_conversation, parse_conversations, reply, reply_prompt, Message, Role};
-use rust_gpt::cli::{parse, run, run_chat, ChatArgs, Command, SftStart};
+use rust_gpt::checkpoint::DataFingerprint;
+use rust_gpt::cli::{fingerprint, parse, run, run_chat, ChatArgs, Command, ReplayArgs, SftStart};
 use rust_gpt::dataset::{TokenDataset, IGNORE};
 use rust_gpt::model::{Architecture, Gpt, GptConfig};
 use rust_gpt::sampling::Sampler;
@@ -256,5 +257,87 @@ fn train_sft_chat_end_to_end() {
     // a model without chat tokens is refused
     let err = run_chat(ChatArgs { model: base, ..args }, &mut Cursor::new(""), &mut Vec::new()).unwrap_err();
     assert!(matches!(err, Error::Config(_)), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn parse_sft_replay() {
+    let args = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+    let Command::Sft(a) = parse(&args("sft --model m --data c.jsonl")).unwrap() else { panic!() };
+    assert_eq!(a.replay, None);
+    let Command::Sft(a) = parse(&args("sft --model m --data c.jsonl --replay base.txt")).unwrap() else { panic!() };
+    assert_eq!(a.replay, Some(ReplayArgs { data: "base.txt".into(), ratio: 0.25, cache: Some(rust_gpt::token_cache::default_dir(std::path::Path::new("base.txt"))) }));
+    let Command::Sft(a) = parse(&args("sft --resume r --data c.jsonl --replay b.jsonl --replay-ratio 0.3 --cache off")).unwrap() else { panic!() };
+    assert_eq!(a.replay, Some(ReplayArgs { data: "b.jsonl".into(), ratio: 0.3, cache: None }));
+    let Command::Sft(a) = parse(&args("sft --model m --data c --replay b --cache cdir")).unwrap() else { panic!() };
+    assert_eq!(a.replay.unwrap().cache, Some("cdir".into()));
+    for bad in [
+        "sft --model m --data c --replay-ratio 0.3",
+        "sft --model m --data c --cache off",
+        "sft --model m --data c --replay b --replay-ratio 0",
+        "sft --model m --data c --replay b --replay-ratio 1",
+        "sft --model m --data c --replay b --replay-ratio x",
+    ] {
+        assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
+    }
+}
+
+/// Datasets without a mask or replay keep the old fingerprint; the replay's tokens and
+/// ratio both change it.
+#[test]
+fn replay_is_part_of_the_fingerprint() {
+    let plain = TokenDataset::new(vec![3, 1, 4, 1, 5]);
+    assert_eq!(fingerprint(&plain), DataFingerprint::new(&[3, 1, 4, 1, 5]));
+    let chat = TokenDataset::with_mask(vec![3, 1, 4, 1, 5], vec![false, true, true, false, true]).unwrap().with_starts(vec![0, 3]).unwrap();
+    let base = fingerprint(&chat);
+    let a = fingerprint(&chat.clone().with_replay(vec![7, 8, 9], 0.25).unwrap());
+    let b = fingerprint(&chat.clone().with_replay(vec![7, 8, 9], 0.3).unwrap());
+    let c = fingerprint(&chat.clone().with_replay(vec![7, 8, 6], 0.25).unwrap());
+    let d = fingerprint(&plain.clone().with_replay(vec![7, 8, 9], 0.25).unwrap());
+    let all = [base, a, b, c, d, fingerprint(&plain)];
+    for i in 0..all.len() {
+        for j in i + 1..all.len() {
+            assert_ne!(all[i], all[j], "{i} vs {j}");
+        }
+    }
+    assert_eq!(a, fingerprint(&chat.with_replay(vec![7, 8, 9], 0.25).unwrap()));
+}
+
+/// sft with --replay: the base corpus is encoded (and cached), half of the windows come
+/// from it, and validation stays on the conversations.
+#[test]
+fn sft_with_replay_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("rustgpt-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let corpus = dir.join("corpus.txt");
+    std::fs::write(&corpus, "ab cd xy zz ".repeat(40)).unwrap();
+    let base = dir.join("base");
+    let train = format!(
+        "train --data {} --out {} --arch llama --steps 10 --batch 4 --block 32 --layers 1 --heads 2 --embd 32 --dropout 0 --warmup 2 --lr 0.01",
+        corpus.display(),
+        base.display()
+    );
+    run(parse(&train.split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap(), &mut Vec::new()).unwrap();
+    let data = dir.join("chat.jsonl");
+    let line = r#"{"messages":[{"role":"user","content":"ab"},{"role":"assistant","content":"cd"}]}"#;
+    std::fs::write(&data, format!("{line}\n").repeat(200)).unwrap();
+    let sft = |out: &std::path::Path| {
+        format!(
+            "sft --model {} --data {} --out {} --steps 12 --batch 4 --warmup 2 --eval-interval 6 --log 6 --replay {} --replay-ratio 0.5",
+            base.display(),
+            data.display(),
+            out.display(),
+            corpus.display()
+        )
+    };
+    let mut logs = Vec::new();
+    for name in ["first", "second"] {
+        let mut out = Vec::new();
+        run(parse(&sft(&dir.join(name)).split_whitespace().map(String::from).collect::<Vec<_>>()).unwrap(), &mut out).unwrap();
+        logs.push(String::from_utf8(out).unwrap());
+    }
+    assert!(logs[0].contains("replay: ") && logs[0].contains("50% of the training windows") && logs[0].contains("saved to"), "{}", logs[0]);
+    assert!(!logs[0].contains("(cached)") && logs[1].contains("(cached)"), "the second run reads the replay tokens from the cache: {}", logs[1]);
     std::fs::remove_dir_all(&dir).unwrap();
 }

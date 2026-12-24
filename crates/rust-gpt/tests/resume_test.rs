@@ -47,7 +47,10 @@ fn print() -> DataFingerprint {
 
 /// Saves at step 5, then fails like a crash would.
 fn interrupted<T: Float>(dir: &PathBuf, config: &TrainConfig) -> Vec<StepLog> {
-    let (tr, val) = sets();
+    interrupted_on::<T>(dir, config, sets())
+}
+
+fn interrupted_on<T: Float>(dir: &PathBuf, config: &TrainConfig, (tr, val): (TokenDataset, TokenDataset)) -> Vec<StepLog> {
     let gpt = model::<T>();
     let logs = RefCell::new(Vec::new());
     let result = train_resumable(&gpt, &tr, Some(&val), config, None, |l| logs.borrow_mut().push(l.clone()), |s| {
@@ -59,12 +62,15 @@ fn interrupted<T: Float>(dir: &PathBuf, config: &TrainConfig) -> Vec<StepLog> {
 }
 
 fn check_exact<T: Float>(name: &str, config: &TrainConfig) {
-    let (tr, val) = sets();
+    check_exact_on::<T>(name, config, sets());
+}
+
+fn check_exact_on<T: Float>(name: &str, config: &TrainConfig, (tr, val): (TokenDataset, TokenDataset)) {
     let reference = model::<T>();
     let full = train(&reference, &tr, Some(&val), config, |_| {}).unwrap();
 
     let dir = temp_dir(name);
-    let mut logs = interrupted::<T>(&dir, config);
+    let mut logs = interrupted_on::<T>(&dir, config, (tr.clone(), val.clone()));
     assert_eq!(logs.len(), 5);
     let run = load_training::<T>(&dir).unwrap();
     assert_eq!((&run.config, run.data, run.state.step), (config, print(), 5));
@@ -94,6 +100,18 @@ fn resumed_runs_are_bit_identical() {
     let muon = OptimizerKind::Muon { momentum: 0.9 };
     check_exact::<f32>("muon", &TrainConfig { optimizer: muon, ..config() });
     check_exact::<f64>("muon64", &TrainConfig { optimizer: muon, grad_clip: None, ..config() });
+}
+
+/// Fine-tuning with replay windows (masked, window starts, a replay stream) also resumes
+/// bit-identically: the replay draws come from the saved generator.
+#[test]
+fn resumed_replay_runs_are_bit_identical() {
+    let tokens: Vec<usize> = (0..400).map(|i| (i * i + i / 3) % 7).collect();
+    let mask: Vec<bool> = (0..400).map(|i| i % 4 != 0).collect();
+    let starts: Vec<usize> = (0..400).step_by(20).collect();
+    let replay: Vec<usize> = (0..300).map(|i| (i * 5 + 1) % 7).collect();
+    let data = TokenDataset::with_mask(tokens, mask).unwrap().with_starts(starts).unwrap().with_replay(replay, 0.3).unwrap();
+    check_exact_on::<f32>("replay", &config(), data.split(0.8).unwrap());
 }
 
 /// FNV-1a, written independently of the crate's.

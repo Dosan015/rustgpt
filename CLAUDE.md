@@ -458,6 +458,17 @@ v0.1.0 deliberately had no arithmetic.
   one `u64` (when every value has zero low 29 `f64` bits and ids < 2²⁹; else the old sort): 150K in ≈ 6–8 ms instead of 23–29; an LSD radix sort was
   no faster on the phone (20–25 ms). Same bits; `full_precision_logits_equal_the_reference` covers the fallback (the f32 tests did not catch a first
   version that silently always fell back: time it). Real 1.7B logits 34–37 → 19–21 ms/token; exp (8–10 ms) is now the largest part.
+- `rust-gpt` v0.22.0 (SPEC §5h P0-5, 2026-12-24, code on the phone, tests on a Colab CPU VM): `sft --replay FILE [--replay-ratio F (0.25)]
+  [--cache DIR|off]` mixes base-corpus windows into SFT batches (`TokenDataset::with_replay`: each window draws `next_f64() < ratio` first,
+  replay windows train every token; without replay the draws are unchanged). `split` gives the replay to the training part only (val stays chat);
+  replay tokens + ratio are in `fingerprint` (give the same flags with `--resume`). `rustgpt-vk`/`rustgpt-gpu` use it unchanged. Quality A/B
+  (kk-25m SFT, replay 0 vs 0.25, ≥ 2 seeds, wiki/web nats/char + `chat_gain`) not run yet.
+- `rust-gpt` v0.23.0 (SPEC §5h P1-7, 2026-12-24, phone): `rustgpt clean` (`dataset::hygiene`): MinHash (128 hashes, word 5-shingles, LSH rows
+  chosen per threshold so a pair at the threshold is found with p ≥ 0.99), `--exclude` 13-word overlap (8–12-word texts banned whole), `--val`
+  fixed split by a hash of the words, conversations whose question is ≥ 0.6 similar to a training question stay in training. Fixed chat
+  sets: `data/kk/chat/chat-train.jsonl` (59 816) / `chat-val.jsonl` (1873, `--val-fraction 0.03`, md5 ea398ca9…/dc509f53…; rebuild the same
+  way elsewhere, it is deterministic). Train new chat models on `chat-train.jsonl` and judge them with `chat_gain --all chat-val.jsonl`;
+  older chat models saw the whole `chat.jsonl`. Belebele/SIB overlap not checked yet (data only on Fedora).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -567,6 +578,11 @@ Bugs found and fixed in `t4.sh` (2026-12-23):
   `.NAME.watch` for ≤ 20 s (a new `watch` then says `бақылауда` and exits): wait, then restart it.
 - Editing `t4.sh` while a `t4.sh` process ran (the hours-long `watch`) broke it (bash reads scripts lazily): the body is now in `{ …; exit; }`.
 - `test` ran in the foreground (> 10 min rule); it is now a `bg` run. `init` no longer replaces this section. The file was not executable.
+Phone (Termux, 2026-12-24): `colab` CLI and ssh work, `pkg install rsync` was needed; `up` for T4 got HTTP 503 (no GPU; do not retry).
+A CPU session works the same (`colab new -s cpu`, then `T4_SESSION=cpu scripts/t4.sh push|build|run|bg|pull`): x86 Xeon 2.2 GHz, 2 threads,
+AVX2+FMA, 12 GB RAM. Use it for x86 tests the phone cannot finish: `cargo test --release --workspace` there compiles 34 min, 763 passed.
+The phone's link is slow (≈ 0.3–0.4 MB/s, `colab upload` of 42 MB timed out once; ssh sometimes stays at HTTP 429 for minutes).
+A build cache (Drive or phone) was tried and dropped (user, 2026-12-24): push, test, fetch only the files needed. Drive needs browser approval per VM.
 Untested: runs over 1 hour, quota limits (two sessions ≈ 1.5 h of GPU on 2026-12-23 were allowed), `halt --kill`, `eval`/`sft` on the VM.
 
 ## `unsafe` policy

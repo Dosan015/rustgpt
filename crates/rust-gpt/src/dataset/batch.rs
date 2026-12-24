@@ -21,18 +21,27 @@ pub struct Batch {
     pub block_size: usize,
 }
 
-/// A flat stream of token ids, optionally with a mask of the tokens to train on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A flat stream of token ids, optionally with a mask of the tokens to train on and a
+/// replay stream mixed into its batches (see [`TokenDataset::with_replay`]).
+#[derive(Debug, Clone, PartialEq)]
 pub struct TokenDataset {
     tokens: Vec<usize>,
     mask: Option<Vec<bool>>,
     starts: Option<Vec<usize>>,
+    replay: Option<Replay>,
+}
+
+/// Plain text replayed during fine-tuning: every token a target, windows anywhere.
+#[derive(Debug, Clone, PartialEq)]
+struct Replay {
+    tokens: Vec<usize>,
+    ratio: f64,
 }
 
 impl TokenDataset {
     /// Wraps a token stream; every token is a training target.
     pub fn new(tokens: Vec<usize>) -> Self {
-        Self { tokens, mask: None, starts: None }
+        Self { tokens, mask: None, starts: None, replay: None }
     }
 
     /// Wraps a token stream in which only tokens with `mask[i] == true` are training
@@ -45,7 +54,7 @@ impl TokenDataset {
         if mask.len() != tokens.len() {
             return Err(Error::Config(format!("{} mask entries for {} tokens", mask.len(), tokens.len())));
         }
-        Ok(Self { tokens, mask: Some(mask), starts: None })
+        Ok(Self { tokens, mask: Some(mask), starts: None, replay: None })
     }
 
     /// Makes [`TokenDataset::random_batch`] begin every window at one of `starts` (the first
@@ -59,6 +68,29 @@ impl TokenDataset {
             return Err(Error::Config(format!("window starts must be ascending positions below {}", self.len())));
         }
         Ok(Self { starts: Some(starts), ..self })
+    }
+
+    /// Mixes windows of a plain token stream (e.g. the base model's pre-training corpus) into
+    /// [`TokenDataset::random_batch`]: each window comes from `tokens` with probability
+    /// `ratio` (every token a target, at a uniformly random position), else from this
+    /// dataset as before. Fine-tuning uses it so the model keeps its base knowledge.
+    /// [`TokenDataset::split`] gives the replay to the first (training) part only.
+    ///
+    /// # Errors
+    /// [`Error::Config`] unless `0 < ratio < 1` and `tokens` is non-empty.
+    pub fn with_replay(self, tokens: Vec<usize>, ratio: f64) -> Result<Self> {
+        if !(ratio > 0.0 && ratio < 1.0) {
+            return Err(Error::Config(format!("replay ratio must be in (0, 1), got {ratio}")));
+        }
+        if tokens.is_empty() {
+            return Err(Error::Config("the replay text has no tokens".into()));
+        }
+        Ok(Self { replay: Some(Replay { tokens, ratio }), ..self })
+    }
+
+    /// The replay stream and its ratio given to [`TokenDataset::with_replay`], if any.
+    pub fn replay(&self) -> Option<(&[usize], f64)> {
+        self.replay.as_ref().map(|r| (&r.tokens[..], r.ratio))
     }
 
     /// The window starts given to [`TokenDataset::with_starts`], if any.
@@ -87,7 +119,7 @@ impl TokenDataset {
     }
 
     /// Splits into `(first, rest)` at `fraction` of the tokens (e.g. 0.9 for train/validation).
-    /// Each part keeps the window starts that lie in it.
+    /// Each part keeps the window starts that lie in it; only the first keeps the replay.
     ///
     /// # Errors
     /// [`Error::Config`] unless `0 < fraction < 1`.
@@ -96,8 +128,9 @@ impl TokenDataset {
             return Err(Error::Config(format!("split fraction must be in (0, 1), got {fraction}")));
         }
         let at = (self.len() as f64 * fraction).round() as usize;
-        let part = |r: std::ops::Range<usize>| Self { tokens: self.tokens[r.clone()].to_vec(), mask: self.mask.as_ref().map(|m| m[r.clone()].to_vec()), starts: self.starts.as_ref().map(|s| s.iter().filter(|s| r.contains(s)).map(|s| s - r.start).collect()) };
-        Ok((part(0..at), part(at..self.len())))
+        let part = |r: std::ops::Range<usize>| Self { tokens: self.tokens[r.clone()].to_vec(), mask: self.mask.as_ref().map(|m| m[r.clone()].to_vec()), starts: self.starts.as_ref().map(|s| s.iter().filter(|s| r.contains(s)).map(|s| s - r.start).collect()), replay: None };
+        let first = Self { replay: self.replay.clone(), ..part(0..at) };
+        Ok((first, part(at..self.len())))
     }
 
     fn check(&self, batch_size: usize, block_size: usize) -> Result<usize> {
@@ -125,12 +158,14 @@ impl TokenDataset {
     }
 
     /// Samples `batch_size` windows at uniformly random positions (with replacement), or at
-    /// random [`TokenDataset::with_starts`] positions if the dataset has them.
+    /// random [`TokenDataset::with_starts`] positions if the dataset has them. With a
+    /// [`TokenDataset::with_replay`] stream, each window first draws whether it comes from the
+    /// replay (`next_f64() < ratio`); without one the random draws are as before.
     ///
     /// # Errors
     /// * [`Error::Config`] if a size is 0.
-    /// * [`Error::Data`] if the dataset has `<= block_size` tokens, or no window start is
-    ///   followed by that many.
+    /// * [`Error::Data`] if the dataset (or the replay) has `<= block_size` tokens, or no
+    ///   window start is followed by that many.
     pub fn random_batch(&self, batch_size: usize, block_size: usize, rng: &mut Rng) -> Result<Batch> {
         let windows = self.check(batch_size, block_size)?;
         let mut batch = Batch { inputs: Vec::new(), targets: Vec::new(), batch_size, block_size };
@@ -139,7 +174,21 @@ impl TokenDataset {
         if starts.is_some_and(<[usize]>::is_empty) {
             return Err(Error::Data(format!("no document is followed by {block_size} tokens")));
         }
+        let replay = match &self.replay {
+            Some(r) if r.tokens.len() <= block_size => {
+                return Err(Error::Data(format!("{} replay tokens are not enough for block_size {block_size}", r.tokens.len())));
+            }
+            r => r.as_ref().map(|r| (r, r.tokens.len() - block_size)),
+        };
         for _ in 0..batch_size {
+            if let Some((r, replay_windows)) = replay {
+                if rng.next_f64() < r.ratio {
+                    let start = rng.gen_range(replay_windows)?;
+                    batch.inputs.extend_from_slice(&r.tokens[start..start + block_size]);
+                    batch.targets.extend_from_slice(&r.tokens[start + 1..start + block_size + 1]);
+                    continue;
+                }
+            }
             let start = match starts {
                 None => rng.gen_range(windows)?,
                 Some(s) => s[rng.gen_range(s.len())?],

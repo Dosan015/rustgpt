@@ -3,6 +3,7 @@
 mod batch;
 mod corpus;
 pub mod csv;
+pub mod hygiene;
 pub mod json;
 mod loader;
 

@@ -153,3 +153,53 @@ fn dataset_errors_and_split() {
         assert!(matches!(ds.split(f), Err(Error::Config(_))));
     }
 }
+
+/// A masked chat-like stream (tokens 0..100, starts at 0 and 40) with a replay stream
+/// 1000..1500: replay windows are whole slices of the replay with every target kept, the
+/// others begin at the chat starts, and the replay share follows the ratio.
+#[test]
+fn replay_windows_mix_into_batches() {
+    let tokens: Vec<usize> = (0..100).collect();
+    let mask: Vec<bool> = (0..100).map(|i| i % 3 != 0).collect();
+    let chat = TokenDataset::with_mask(tokens, mask).unwrap().with_starts(vec![0, 40]).unwrap();
+    let replay: Vec<usize> = (1000..1500).collect();
+    for bad in [0.0, 1.0, -0.5, f64::NAN] {
+        assert!(matches!(chat.clone().with_replay(replay.clone(), bad), Err(Error::Config(_))), "{bad}");
+    }
+    assert!(matches!(chat.clone().with_replay(Vec::new(), 0.5), Err(Error::Config(_))));
+    assert_eq!(chat.replay(), None);
+
+    let mixed = chat.clone().with_replay(replay.clone(), 0.25).unwrap();
+    assert_eq!(mixed.replay(), Some((&replay[..], 0.25)));
+    let (block, n) = (8, 4000);
+    let b = mixed.random_batch(n, block, &mut Rng::new(5)).unwrap();
+    let mut from_replay = 0;
+    for w in 0..n {
+        let (x, y) = (&b.inputs[w * block..(w + 1) * block], &b.targets[w * block..(w + 1) * block]);
+        if x[0] >= 1000 {
+            from_replay += 1;
+            let s = x[0] - 1000;
+            assert!(s + block < replay.len());
+            assert_eq!(x, &replay[s..s + block]);
+            assert_eq!(y, &replay[s + 1..s + block + 1], "every replay target is kept");
+        } else {
+            assert!(x[0] == 0 || x[0] == 40, "chat windows begin at a start");
+            for (k, &t) in y.iter().enumerate() {
+                let next = x[0] + k + 1;
+                assert_eq!(t, if next % 3 != 0 { next } else { rust_gpt::dataset::IGNORE });
+            }
+        }
+    }
+    // 4000 draws of p = 0.25: σ ≈ 27, so ±4σ
+    assert!((from_replay as i64 - 1000).abs() < 110, "{from_replay} replay windows of {n}");
+
+    // only the training part keeps the replay; validation stays on the conversations
+    let (train, val) = mixed.split(0.9).unwrap();
+    assert_eq!(train.replay(), Some((&replay[..], 0.25)));
+    assert_eq!(val.replay(), None);
+    assert_eq!((train.len(), val.len()), (90, 10));
+
+    // a replay shorter than a window is a data error
+    let short = chat.with_replay(vec![1, 2, 3], 0.5).unwrap();
+    assert!(matches!(short.random_batch(2, 8, &mut Rng::new(1)), Err(Error::Data(_))));
+}

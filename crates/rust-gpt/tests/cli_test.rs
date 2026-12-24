@@ -337,3 +337,67 @@ fn a_special_corpus_trains_generates_chats_and_evaluates() {
     assert!(output(parse(&args(&format!("eval --model {m} --text {}", val.display()))).unwrap()).contains("nats/char"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn parse_clean() {
+    let Command::Clean(c) = parse(&args("clean --data a.jsonl --out b.jsonl")).unwrap() else { panic!() };
+    assert_eq!((c.data, c.out), (PathBuf::from("a.jsonl"), PathBuf::from("b.jsonl")));
+    assert!(c.exclude.is_empty() && c.val.is_none());
+    assert_eq!((c.threshold, c.ngram), (0.8, 13));
+    let Command::Clean(c) = parse(&args("clean --data a.txt --out b.txt --exclude x.jsonl,y.tsv, --threshold 0.6 --ngram 8 --val v.txt --val-fraction 0.1")).unwrap() else {
+        panic!()
+    };
+    assert_eq!(c.exclude, [PathBuf::from("x.jsonl"), PathBuf::from("y.tsv")]);
+    assert_eq!((c.threshold, c.ngram), (0.6, 8));
+    assert_eq!(c.val, Some((PathBuf::from("v.txt"), 0.1)));
+    let Command::Clean(c) = parse(&args("clean --data a.txt --out b.txt --val v.txt")).unwrap() else { panic!() };
+    assert_eq!(c.val, Some((PathBuf::from("v.txt"), 0.02)));
+    for bad in [
+        "clean --data a.txt",
+        "clean --out b.txt",
+        "clean --data a.csv --out b.csv",
+        "clean --data a.txt --out b.jsonl",
+        "clean --data a.txt --out a.txt",
+        "clean --data a.txt --out b.txt --val a.txt",
+        "clean --data a.txt --out b.txt --val v.jsonl",
+        "clean --data a.txt --out b.txt --val-fraction 0.1",
+        "clean --data a.txt --out b.txt --val v.txt --val-fraction 1",
+        "clean --data a.txt --out b.txt --threshold 0",
+        "clean --data a.txt --out b.txt --threshold 1.1",
+        "clean --data a.txt --out b.txt --ngram 7",
+        "clean --data a.txt --out b.txt --key text",
+    ] {
+        assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
+    }
+    assert!(USAGE.contains("rustgpt clean"));
+}
+
+#[test]
+fn clean_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("rustgpt-clean-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let words = |from: usize, n: usize| (from..from + n).map(|i| format!("сөз{i}")).collect::<Vec<_>>().join(" ");
+    let line = |q: &str, a: &str| format!(r#"{{"messages": [{{"role": "user", "content": "{q}"}}, {{"role": "assistant", "content": "{a}"}}]}}"#);
+    let mut lines: Vec<String> = (0..60).map(|i| line(&words(i * 1000, 8), &words(i * 1000 + 500, 30))).collect();
+    lines.push(lines[3].replace("сөз3000", "СӨЗ3000")); // the same words
+    lines.push(line(&words(90_000, 8), &format!("{} {}", words(77_000, 5), words(88_000, 20)))); // overlaps the benchmark
+    std::fs::write(dir.join("chat.jsonl"), lines.join("\n") + "\n").unwrap();
+    std::fs::write(dir.join("bench.jsonl"), format!("{{\"question\": \"{}\", \"answers\": [\"иә\"]}}\n", words(88_000, 15))).unwrap();
+    let p = |name: &str| dir.join(name).display().to_string();
+    let cmd = format!("clean --data {} --out {} --val {} --val-fraction 0.3 --exclude {}", p("chat.jsonl"), p("train.jsonl"), p("val.jsonl"), p("bench.jsonl"));
+    let log = output(parse(&args(&cmd)).unwrap());
+    assert!(log.contains("62 documents"), "{log}");
+    assert!(log.contains("1 overlapping an --exclude text, 1 repeats"), "{log}");
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let (train, val) = (read("train.jsonl"), read("val.jsonl"));
+    assert_eq!(train.lines().count() + val.lines().count(), 60);
+    assert!(!val.is_empty() && !train.is_empty());
+    // lines are written back unchanged, in input order
+    let order: Vec<usize> = train.lines().map(|l| lines.iter().position(|x| x == l).unwrap()).collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]));
+    // the same input gives the same files
+    output(parse(&args(&cmd)).unwrap());
+    assert_eq!((read("train.jsonl"), read("val.jsonl")), (train, val));
+    assert!(!dir.join("train.jsonl.tmp").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

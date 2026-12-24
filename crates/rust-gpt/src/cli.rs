@@ -27,12 +27,14 @@ USAGE:
   rustgpt train     --data FILE [options]   train a model and save it
   rustgpt train     --resume DIR --data FILE [--key --save-interval --log --cache]   continue a stopped run
   rustgpt sft       --model DIR --data FILE.jsonl [training options]   fine-tune for chat
-  rustgpt sft       --resume DIR --data FILE.jsonl [--save-interval --log]
+  rustgpt sft       --resume DIR --data FILE.jsonl [--save-interval --log --replay …]
   rustgpt chat      --model DIR [generation options]   talk to a fine-tuned model
   rustgpt generate  --model DIR --prompt TEXT [options]
   rustgpt tokenize  (--model DIR | --data FILE) --text TEXT
   rustgpt eval      --model DIR [--text FILE] [--belebele FILE] [--sib200 FILE] [--limit N]
                     held-out nats/char and zero-shot benchmarks
+  rustgpt clean     --data FILE --out FILE [--exclude FILE,FILE …] [--val FILE]
+                    drop near duplicates and texts overlapping held-out ones
   rustgpt benchmark [model options]
   rustgpt help
 
@@ -70,7 +72,9 @@ SFT:       --data FILE.jsonl: one conversation per line, {'messages': [{'role': 
            the model gets the chat tokens <|user|> <|assistant|> <|end|> (embedding rows = the
            mean row) and learns only the assistant's replies. --out DIR (MODEL-chat), training
            options as for train (defaults --steps 1000 --lr 1e-3 --min-lr 1e-4 --warmup 50
-           --batch 8)
+           --batch 8). --replay FILE [--replay-ratio F (0.25)] [--cache DIR|off]: that share of the
+           training windows comes from a plain corpus (e.g. the base model's), so the model keeps
+           its base knowledge; validation stays on the conversations; give it again with --resume
 CHAT:      --tokens N (reply limit, 200) --temperature F (0.7) --top-k N --top-p F (0.9) --seed N;
            type a message per line, /clear forgets the conversation, /exit (or end of input) quits
 GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
@@ -82,6 +86,16 @@ EVAL:      --text FILE (held-out documents: .txt split at blank lines, .jsonl/.c
            nats/char and chars/token, comparable across tokenizers)
            --belebele FILE (Belebele kaz_Cyrl jsonl; also nats/char on its passages)
            --sib200 FILE (SIB-200 kaz_Cyrl tsv: index_id, category, text) --limit N (first N items)
+CLEAN:     --data FILE (.txt: documents at blank lines; .jsonl: a document per line, its strings
+           compared, the line written back unchanged) --out FILE (same format)
+           --threshold F (0.8): a document whose estimated word-5-gram Jaccard similarity (MinHash)
+           to an earlier kept one is ≥ F is dropped; same words (case, punctuation aside) too
+           --exclude FILE,… (held-out or benchmark texts: .txt documents, every string of a .jsonl
+           line, every .tsv field): documents sharing a run of --ngram N (13) words with one go;
+           texts of 8 to N-1 words ban their whole word sequence
+           --val FILE [--val-fraction F (0.02)]: a fixed share of the kept documents (chosen by
+           their words) goes there; a conversation whose question is a near duplicate (≥ 0.6) of a
+           training question stays in training
 BENCHMARK: model options plus --batch N (4) --iters N (5)
 ALL:       --threads N (default 2; 1 = single-threaded; 0 = auto: all cores if that measurably helps)";
 
@@ -184,6 +198,23 @@ pub struct TokenizeArgs {
     pub text: String,
 }
 
+/// Arguments of `rustgpt clean`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CleanArgs {
+    /// The corpus (`.txt` or `.jsonl`).
+    pub data: PathBuf,
+    /// The cleaned corpus (same format).
+    pub out: PathBuf,
+    /// Held-out or benchmark texts no kept document may overlap.
+    pub exclude: Vec<PathBuf>,
+    /// Near-duplicate threshold (estimated Jaccard similarity).
+    pub threshold: f64,
+    /// Overlap length in words.
+    pub ngram: usize,
+    /// The validation file and the share of kept documents that goes there.
+    pub val: Option<(PathBuf, f64)>,
+}
+
 /// Arguments of `rustgpt eval`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvalArgs {
@@ -240,6 +271,20 @@ pub struct SftArgs {
     pub save_interval: Option<usize>,
     /// Print a log line every this many steps.
     pub log_interval: usize,
+    /// Base-corpus windows mixed into the batches (`--replay`), so the model keeps its base
+    /// knowledge; must be given again, unchanged, when resuming.
+    pub replay: Option<ReplayArgs>,
+}
+
+/// `rustgpt sft --replay FILE [--replay-ratio F] [--cache DIR|off]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayArgs {
+    /// Plain-text corpus (txt/jsonl/csv, the `text` field), usually the base model's.
+    pub data: PathBuf,
+    /// Share of the training windows taken from it, in `(0, 1)` (default 0.25).
+    pub ratio: f64,
+    /// Token cache directory (`--cache`; `None` with `--cache off`).
+    pub cache: Option<PathBuf>,
 }
 
 /// Arguments of `rustgpt chat`.
@@ -287,6 +332,8 @@ pub enum Command {
     Eval(EvalArgs),
     /// `rustgpt tokenize`
     Tokenize(TokenizeArgs),
+    /// `rustgpt clean`
+    Clean(CleanArgs),
     /// `rustgpt benchmark`
     Benchmark(BenchmarkArgs),
     /// `rustgpt help` (or no arguments)
@@ -561,21 +608,35 @@ pub fn parse(args: &[String]) -> Result<Command> {
             }))
         }
         "sft" => {
-            let f = Flags::parse("sft", rest, &[TRAIN_FLAGS, &["model", "resume", "data", "seed"]])?;
+            let f = Flags::parse("sft", rest, &[TRAIN_FLAGS, &["model", "resume", "data", "seed", "replay", "replay-ratio", "cache"]])?;
             let data: PathBuf = f.required("data")?.into();
             let log_interval = f.get::<usize>("log", 50)?.max(1);
+            let replay = match f.values.get("replay") {
+                Some(path) => {
+                    let ratio = f.get("replay-ratio", 0.25)?;
+                    if !(ratio > 0.0 && ratio < 1.0) {
+                        return Err(Error::Config(format!("sft: --replay-ratio must be in (0, 1), got {ratio}")));
+                    }
+                    let path = PathBuf::from(path);
+                    Some(ReplayArgs { cache: f.cache(&path), data: path, ratio })
+                }
+                None if f.values.contains_key("replay-ratio") || f.values.contains_key("cache") => {
+                    return Err(Error::Config("sft: --replay-ratio and --cache need --replay FILE".into()));
+                }
+                None => None,
+            };
             match (f.values.get("model"), f.values.get("resume")) {
                 (None, Some(dir)) => {
-                    let allowed = ["resume", "data", "save-interval", "log"];
+                    let allowed = ["resume", "data", "save-interval", "log", "replay", "replay-ratio", "cache"];
                     if let Some(k) = f.values.keys().filter(|k| !allowed.contains(&k.as_str())).min() {
                         return Err(Error::Config(format!("sft: --{k} cannot be changed with --resume")));
                     }
-                    Ok(Command::Sft(SftArgs { start: SftStart::Resume(dir.into()), data, out: dir.into(), train: None, save_interval: f.opt("save-interval")?, log_interval }))
+                    Ok(Command::Sft(SftArgs { start: SftStart::Resume(dir.into()), data, out: dir.into(), train: None, save_interval: f.opt("save-interval")?, log_interval, replay }))
                 }
                 (Some(model), None) => {
                     let defaults = TrainConfig { learning_rate: 1e-3, min_learning_rate: 1e-4, warmup_steps: 50, batch_size: 8, ..TrainConfig::default() };
                     let out = f.get("out", format!("{}-chat", model.trim_end_matches('/')))?.into();
-                    Ok(Command::Sft(SftArgs { start: SftStart::Model(model.into()), data, out, train: Some(f.train_config(defaults)?), save_interval: None, log_interval }))
+                    Ok(Command::Sft(SftArgs { start: SftStart::Model(model.into()), data, out, train: Some(f.train_config(defaults)?), save_interval: None, log_interval, replay }))
                 }
                 _ => Err(Error::Config("sft: give exactly one of --model or --resume".into())),
             }
@@ -617,6 +678,53 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 _ => return Err(Error::Config("tokenize: give exactly one of --model or --data".into())),
             };
             Ok(Command::Tokenize(TokenizeArgs { source, text: f.required("text")? }))
+        }
+        "clean" => {
+            let f = Flags::parse("clean", rest, &[&["data", "out", "exclude", "threshold", "ngram", "val", "val-fraction"]])?;
+            let data: PathBuf = f.required("data")?.into();
+            let out: PathBuf = f.required("out")?.into();
+            let jsonl = |p: &Path| p.extension().and_then(|e| e.to_str()) == Some("jsonl");
+            let txt = |p: &Path| p.extension().and_then(|e| e.to_str()) == Some("txt");
+            if !(jsonl(&data) || txt(&data)) {
+                return Err(Error::Config("clean: --data must be a .txt or .jsonl file".into()));
+            }
+            if jsonl(&data) != jsonl(&out) || !(jsonl(&out) || txt(&out)) {
+                return Err(Error::Config("clean: --out must have the extension of --data".into()));
+            }
+            let val = match (f.opt::<String>("val")?, f.opt::<f64>("val-fraction")?) {
+                (None, Some(_)) => return Err(Error::Config("clean: --val-fraction needs --val FILE".into())),
+                (None, None) => None,
+                (Some(v), fraction) => {
+                    let v = PathBuf::from(v);
+                    if jsonl(&v) != jsonl(&data) || !(jsonl(&v) || txt(&v)) {
+                        return Err(Error::Config("clean: --val must have the extension of --data".into()));
+                    }
+                    Some((v, fraction.unwrap_or(0.02)))
+                }
+            };
+            let mut paths = vec![&data, &out];
+            paths.extend(val.as_ref().map(|(v, _)| v));
+            if (1..paths.len()).any(|i| paths[..i].contains(&paths[i])) {
+                return Err(Error::Config("clean: --data, --out and --val must be different files".into()));
+            }
+            let a = CleanArgs {
+                exclude: f.values.get("exclude").map_or(Vec::new(), |e| e.split(',').filter(|p| !p.is_empty()).map(PathBuf::from).collect()),
+                threshold: f.get("threshold", 0.8)?,
+                ngram: f.get("ngram", 13)?,
+                data,
+                out,
+                val,
+            };
+            if !(a.threshold > 0.0 && a.threshold <= 1.0) {
+                return Err(Error::Config("clean: --threshold must be in (0, 1]".into()));
+            }
+            if a.ngram < crate::dataset::hygiene::MIN_OVERLAP_WORDS {
+                return Err(Error::Config(format!("clean: --ngram must be at least {}", crate::dataset::hygiene::MIN_OVERLAP_WORDS)));
+            }
+            if a.val.as_ref().is_some_and(|(_, f)| !(*f > 0.0 && *f < 1.0)) {
+                return Err(Error::Config("clean: --val-fraction must be in (0, 1)".into()));
+            }
+            Ok(Command::Clean(a))
         }
         "eval" => {
             let f = Flags::parse("eval", rest, &[&["model", "belebele", "sib200", "text", "key", "limit", "weights", "kv-cache"]])?;
@@ -702,6 +810,7 @@ pub fn run(command: Command, out: &mut dyn Write) -> Result<()> {
             }
         }
         Command::Tokenize(a) => run_tokenize(a, out)?,
+        Command::Clean(a) => run_clean(&a, out)?,
         Command::Benchmark(a) => run_benchmark(a, out)?,
     }
     Ok(())
@@ -782,19 +891,25 @@ pub fn resume_tokens(a: &ResumeArgs, tokenizer: &AnyTokenizer, out: &mut dyn Wri
 }
 
 /// The data identity stored with a run: the tokens, and for a masked dataset also the mask
-/// and the window starts (so a run from before v0.17.0, with windows anywhere, is refused)
-/// (unmasked runs keep the fingerprint of earlier versions). Also used by `rustgpt-vk`.
+/// and the window starts (so a run from before v0.17.0, with windows anywhere, is refused),
+/// and the replay stream with its ratio ([`TokenDataset::with_replay`]). Datasets without a
+/// mask or replay keep the fingerprint of earlier versions. Also used by `rustgpt-vk`.
 pub fn fingerprint(data: &TokenDataset) -> DataFingerprint {
-    match data.mask() {
-        None => DataFingerprint::new(data.tokens()),
-        Some(mask) => {
-            let mut marked: Vec<usize> = data.tokens().iter().zip(mask).map(|(&t, &m)| if m { t } else { t | 1 << 62 }).collect();
-            for &s in data.starts().unwrap_or_default() {
-                marked[s] |= 1 << 61;
-            }
-            DataFingerprint::new(&marked)
-        }
+    if data.mask().is_none() && data.replay().is_none() {
+        return DataFingerprint::new(data.tokens());
     }
+    let mut marked: Vec<usize> = match data.mask() {
+        None => data.tokens().to_vec(),
+        Some(mask) => data.tokens().iter().zip(mask).map(|(&t, &m)| if m { t } else { t | 1 << 62 }).collect(),
+    };
+    for &s in data.starts().unwrap_or_default() {
+        marked[s] |= 1 << 61;
+    }
+    if let Some((tokens, ratio)) = data.replay() {
+        marked.extend(tokens.iter().map(|&t| t | 1 << 60));
+        marked.push(ratio.to_bits() as usize);
+    }
+    DataFingerprint::new(&marked)
 }
 
 /// A fine-tuning run ready to train (see [`prepare_sft`]).
@@ -847,7 +962,7 @@ pub fn prepare_sft(a: &SftArgs, out: &mut dyn Write) -> Result<SftRun> {
         }
     };
     let start = Instant::now();
-    let data = crate::chat::chat_dataset(&tokenizer, &conversations)?;
+    let mut data = crate::chat::chat_dataset(&tokenizer, &conversations)?;
     let learnt = data.mask().map_or(0, |m| m.iter().filter(|&&m| m).count());
     writeln!(
         out,
@@ -859,6 +974,24 @@ pub fn prepare_sft(a: &SftArgs, out: &mut dyn Write) -> Result<SftRun> {
         gpt.num_parameters(),
         tokenizer.vocab_size()
     )?;
+    if let Some(r) = &a.replay {
+        let start = Instant::now();
+        let text = load_corpus(&r.data, "text")?;
+        let (tokens, source, warning) = token_cache::encode(&text, &tokenizer, r.cache.as_deref())?;
+        if let Some(w) = warning {
+            writeln!(out, "cache not written: {w}")?;
+        }
+        writeln!(
+            out,
+            "replay: {} → {} tokens{} in {:.1?}, {:.0}% of the training windows",
+            r.data.display(),
+            tokens.len(),
+            if source == token_cache::Source::Cached { " (cached)" } else { "" },
+            start.elapsed(),
+            r.ratio * 100.0
+        )?;
+        data = data.with_replay(tokens, r.ratio)?;
+    }
     let state = match resume {
         Some((state, saved)) => {
             if fingerprint(&data) != saved {
@@ -870,6 +1003,77 @@ pub fn prepare_sft(a: &SftArgs, out: &mut dyn Write) -> Result<SftRun> {
         None => None,
     };
     Ok(SftRun { gpt, tokenizer, data, config, state })
+}
+
+/// `rustgpt clean` (see [`crate::dataset::hygiene::clean`]); writes the files through `.tmp` names.
+///
+/// # Errors
+/// I/O and parse errors of the files.
+pub fn run_clean(a: &CleanArgs, out: &mut dyn Write) -> Result<()> {
+    use crate::dataset::hygiene::{clean, parse_held_out, parse_records, Overlap, MIN_OVERLAP_WORDS};
+    let start = Instant::now();
+    let jsonl = a.data.extension().and_then(|e| e.to_str()) == Some("jsonl");
+    let mut held = Vec::new();
+    for path in &a.exclude {
+        let kind = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        held.extend(parse_held_out(&std::fs::read_to_string(path)?, kind).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?);
+    }
+    let overlap = Overlap::new(held.iter().map(String::as_str), a.ngram)?;
+    if !a.exclude.is_empty() {
+        writeln!(
+            out,
+            "exclude: {} texts → {} banned word sequences ({} texts under {MIN_OVERLAP_WORDS} words not used)",
+            held.len(),
+            overlap.len(),
+            overlap.too_short()
+        )?;
+    }
+    let records = parse_records(&std::fs::read_to_string(&a.data)?, jsonl).map_err(|e| Error::Config(format!("{}: {e}", a.data.display())))?;
+    let c = clean(&records, &overlap, a.threshold, a.val.as_ref().map(|v| v.1))?;
+    let write = |path: &Path, ids: &[usize]| -> Result<()> {
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+        let mut text = String::new();
+        for &i in ids {
+            text.push_str(&records[i].raw);
+            text.push_str(if jsonl { "\n" } else { "\n\n" });
+        }
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    write(&a.out, &c.train)?;
+    if let Some((path, _)) = &a.val {
+        write(path, &c.val)?;
+    }
+    writeln!(
+        out,
+        "{}: {} documents → {} kept in {} ({} chars){}",
+        a.data.display(),
+        records.len(),
+        c.train.len(),
+        a.out.display(),
+        c.train.iter().map(|&i| records[i].text.chars().count()).sum::<usize>(),
+        a.val.as_ref().map_or(String::new(), |(p, _)| format!(", {} in {} ({} moved back: a near-duplicate question in training)", c.val.len(), p.display(), c.moved))
+    )?;
+    writeln!(
+        out,
+        "dropped: {} overlapping an --exclude text, {} repeats, {} near duplicates (similarity ≥ {}), {} without words; {:.1?}",
+        c.overlapping.len(),
+        c.repeats.len(),
+        c.near.len(),
+        a.threshold,
+        c.empty.len(),
+        start.elapsed()
+    )?;
+    let short = |i: usize| {
+        let t: String = records[i].text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if t.chars().count() > 120 { format!("{}…", t.chars().take(120).collect::<String>()) } else { t }
+    };
+    let step = (c.near.len() / 3).max(1);
+    for &(i, j, s) in c.near.iter().step_by(step).take(3) {
+        writeln!(out, "  near duplicate ({s:.2}): #{} {}\n                   of #{} {}", i + 1, short(i), j + 1, short(j))?;
+    }
+    Ok(())
 }
 
 fn run_sft(a: SftArgs, out: &mut dyn Write) -> Result<()> {
