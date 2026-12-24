@@ -297,6 +297,12 @@ v0.1.0 deliberately had no arithmetic.
   (`GpuModel::gemm_kernel`/`attention_kernel`). `scripts/colab_t4.sh` (env, build, GPU tests, 200-step f32 run on the repo's own text, bf16
   refusal). On the phone NVRTC runs through a glibc C program built with Termux clang against `$PREFIX/glibc` (`ld.lld`, run with
   `env -u LD_PRELOAD`); Python ctypes cannot load the glibc wheel.
+- `rust-cuda` v0.22.0 (2026-12-24, Fedora code, Colab T4 tests: 89 passed, 30 skipped): `rustgpt-gpu sft --model|--resume` (`--replay`, STOP, `--precision`,
+  `--device 0,1`). The cross-entropy kernel skips rows whose target is `u32::MAX` (loss 0, zero gradient; other rows keep their bits); `Ops::targets` /
+  `refill_targets` upload targets with `IGNORE` (no embedding index: `Ops::embedding[_backward]` refuse them); `GpuModel` averages over the kept targets;
+  the trainer gives micro-batch `j` the scale `v_j / total` (with equal counts exactly the old `1 / grad_accum`, so unmasked runs keep their bits), skips
+  steps without a trained target, and keeps the MoE balancing loss at `1 / grad_accum` whatever the mask (`queue_forward_backward(…, grad_scale, aux_scale, …)`,
+  as the CPU trainer). Masked bf16 and 2-GPU tests are written but ran only where skipped (T4): run them on Brev.
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - `rust-vulkan` v0.1.0 (V1, SPEC §5g, 2026-12-15): Vulkan compute for GPUs without CUDA, first the Fedora laptop's Intel UHD (TGL GT2,
@@ -398,7 +404,7 @@ v0.1.0 deliberately had no arithmetic.
   `TOKENIZER`, `PRETOKENIZER` and `BATTERY_STOP`, a clean stop on low battery) → `models/kk-25m`, 8L D448 T512, `data/kk/mix/train-130m.txt` (36.67M tokens, recipe in
   `data/kk/mix/RUN-130m.txt`, `scripts/clean_corpus.py`). 8000 steps ≈ 3.3 h. Done 2026-12-19: wiki 1.143 / web 1.131 nats/char (nano-mix 1.251 / 1.289); facts still invented.
   SFT started 2026-12-19: `rustgpt-vk sft --model models/kk-25m --out models/kk-25m-chat --steps 5000 --batch 8 --lr 5e-4 --min-lr 5e-5 --warmup 100 --seed 1` (2.2 h): `chat_gain`
-  0.375 ± 0.019 nats/token (own 1.031 nats/char; nano v2 0.317, 1.104), but it forgets the base (wiki 1.381, web 1.319) and its answers stay wrong. Next (not decided): less forgetting.
+  0.375 ± 0.019 nats/token (own 1.031 nats/char; nano v2 0.317, 1.104), but it forgets the base (wiki 1.381, web 1.319) and its answers stay wrong. Forgetting is fixed by `sft --replay` (P0-5, 2026-12-24).
 - `rust-gpt` v0.19.0 / `rust-vulkan` v0.12.0 / `rust-cuda` v0.20.0 (K4, SPEC §5f, 2026-12-19): `train --special on` (`tokenizer/special.rs`, `dataset/corpus.rs`: JSONL corpus, `<|doc|>`,
   source, chat roles; only `encode_corpus` makes them, never plain text), `--phrases N` (`tokenizer/phrases.rs`; phrase tokenizers split text for threads only at line ends). Phrases did not
   reduce the token count on 50M chars. The 5-way A/B (`scripts/vocab_ab.sh`, `data/kk/v2`) was stopped by the user: they read the corpus and found it unintelligible (in Fedora's old
@@ -461,14 +467,18 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-gpt` v0.22.0 (SPEC §5h P0-5, 2026-12-24, code on the phone, tests on a Colab CPU VM): `sft --replay FILE [--replay-ratio F (0.25)]
   [--cache DIR|off]` mixes base-corpus windows into SFT batches (`TokenDataset::with_replay`: each window draws `next_f64() < ratio` first,
   replay windows train every token; without replay the draws are unchanged). `split` gives the replay to the training part only (val stays chat);
-  replay tokens + ratio are in `fingerprint` (give the same flags with `--resume`). `rustgpt-vk`/`rustgpt-gpu` use it unchanged. Quality A/B
-  (kk-25m SFT, replay 0 vs 0.25, ≥ 2 seeds, wiki/web nats/char + `chat_gain`) not run yet.
+  replay tokens + ratio are in `fingerprint` (give the same flags with `--resume`). `rustgpt-vk` uses it unchanged, `rustgpt-gpu` since rust-cuda v0.22.0.
+  Quality A/B (2026-12-24, Colab T4, `scripts/replay_ab.sh`, kk-25m-chat recipe on `chat-train.jsonl`, 2 seeds each): unseen wiki base 1.245 → no replay 1.534 →
+  replay 0.25 1.266 nats/char (web 1.131 → 1.320 → 1.136); cost: own reply 0.973 → 0.995 nats/char, `chat_gain` 0.41 → 0.37 nats/token; seeds within 0.005.
+  Use `--replay` for chat SFT. Models in `~/colab-runs/replayab/out/` (Fedora).
 - `rust-gpt` v0.23.0 (SPEC §5h P1-7, 2026-12-24, phone): `rustgpt clean` (`dataset::hygiene`): MinHash (128 hashes, word 5-shingles, LSH rows
   chosen per threshold so a pair at the threshold is found with p ≥ 0.99), `--exclude` 13-word overlap (8–12-word texts banned whole), `--val`
   fixed split by a hash of the words, conversations whose question is ≥ 0.6 similar to a training question stay in training. Fixed chat
   sets: `data/kk/chat/chat-train.jsonl` (59 816) / `chat-val.jsonl` (1873, `--val-fraction 0.03`, md5 ea398ca9…/dc509f53…; rebuild the same
   way elsewhere, it is deterministic). Train new chat models on `chat-train.jsonl` and judge them with `chat_gain --all chat-val.jsonl`;
-  older chat models saw the whole `chat.jsonl`. Belebele/SIB overlap not checked yet (data only on Fedora).
+  older chat models saw the whole `chat.jsonl`. Belebele/SIB overlap (2026-12-24, Fedora): 0 with 13- and 8-word runs in `chat-train.jsonl`,
+  `train-130m.txt`, `v3/wiki/wiki-clean.jsonl` (planted passages are caught). `data/eval/` was missing on Fedora and was downloaded again from HF
+  (`facebook/belebele` `data/kaz_Cyrl.jsonl`, `Davlan/sib200` `data/kaz_Cyrl/{train,dev,test}.tsv`).
 - `rust-llm` v0.22.0 (SPEC §5h P1-6, 2026-12-24, phone): `retrieve` (BM25 k1 1.2, b 0.75; terms = lowercase alphanumeric runs cut to 5 chars,
   `--prefix`; ≤ 500-char sentence groups with the title line; `.bm25` v1 validated on open, postings/text read on demand), `rustllm index | search`,
   `chat`/`eval --docs FILE.bm25 [--docs-top N]` (passages before the question, `retrieve::with_passages`). `data/kk/rag/kkwiki.bm25` from
@@ -589,7 +599,11 @@ A CPU session works the same (`colab new -s cpu`, then `T4_SESSION=cpu scripts/t
 AVX2+FMA, 12 GB RAM. Use it for x86 tests the phone cannot finish: `cargo test --release --workspace` there compiles 34 min, 763 passed.
 The phone's link is slow (≈ 0.3–0.4 MB/s, `colab upload` of 42 MB timed out once; ssh sometimes stays at HTTP 429 for minutes).
 A build cache (Drive or phone) was tried and dropped (user, 2026-12-24): push, test, fetch only the files needed. Drive needs browser approval per VM.
-Untested: runs over 1 hour, quota limits (two sessions ≈ 1.5 h of GPU on 2026-12-23 were allowed), `halt --kill`, `eval`/`sft` on the VM.
+- SFT on the VM (2026-12-24): `rustgpt-gpu sft` with `--replay` works (kk-25m, chat-train.jsonl + train-130m.txt: tokenising 15 + 13 s,
+  13.6–15.2K tok/s). Never name an env var `RUNS` in a `bg` command: `t4.sh` exports its own `RUNS=/content/runs` (use `AB_RUNS`).
+A `bg` run of 1 h 52 min (four SFT runs, 2026-12-24) finished without the VM being reclaimed. `pull`/`watch` never delete files, so a pulled
+run can keep a stale mid-run `train_state.bin` that the VM already removed: judge completion by the log.
+Untested: quota limits (two sessions ≈ 1.5 h of GPU on 2026-12-23 were allowed), `halt --kill`, `eval` on the VM.
 
 ## `unsafe` policy
 

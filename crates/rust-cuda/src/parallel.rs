@@ -148,7 +148,7 @@ impl DataParallel {
     /// `Error::Config` if the number of micro-batches is not a positive multiple of the
     /// number of replicas, and the errors of [`GpuModel::forward_backward`].
     pub fn forward_backward(&mut self, batches: &[MicroBatch<'_>], grad_scale: f32) -> Result<Vec<f64>> {
-        step(&mut self.replicas, self.comm.as_mut(), batches, grad_scale)
+        step(&mut self.replicas, self.comm.as_mut(), batches, &vec![grad_scale; batches.len()], grad_scale)
     }
 
     pub(crate) fn parts(&mut self) -> (&mut [GpuModel], Option<&mut AllReduce>) {
@@ -163,9 +163,14 @@ impl std::fmt::Debug for DataParallel {
     }
 }
 
-/// [`DataParallel::forward_backward`] on borrowed replicas (one replica needs no `comm`).
-pub(crate) fn step(replicas: &mut [GpuModel], mut comm: Option<&mut AllReduce>, batches: &[MicroBatch<'_>], grad_scale: f32) -> Result<Vec<f64>> {
+/// [`DataParallel::forward_backward`] on borrowed replicas (one replica needs no `comm`),
+/// micro-batch `j`'s cross-entropy weighted by `grad_scales[j]`, every load-balancing loss
+/// by `aux_scale` (see `GpuModel::queue_forward_backward`).
+pub(crate) fn step(replicas: &mut [GpuModel], mut comm: Option<&mut AllReduce>, batches: &[MicroBatch<'_>], grad_scales: &[f32], aux_scale: f32) -> Result<Vec<f64>> {
     let n = replicas.len();
+    if grad_scales.len() != batches.len() {
+        return Err(Error::Config(format!("{} gradient scales for {} micro-batches", grad_scales.len(), batches.len())));
+    }
     if batches.is_empty() || !batches.len().is_multiple_of(n) {
         return Err(Error::Config(format!("{} micro-batches cannot be shared equally by {n} replicas", batches.len())));
     }
@@ -181,15 +186,16 @@ pub(crate) fn step(replicas: &mut [GpuModel], mut comm: Option<&mut AllReduce>, 
     let mut pending: Vec<Option<usize>> = vec![None; n];
     for (j, mb) in batches.iter().enumerate() {
         let k = j % n;
+        let grad_scale = grad_scales[j];
         // reading the previous loss waits for that replica only; the others keep working
         if let Some(prev) = pending[k].take() {
             losses[prev] = replicas[k].take_loss()?;
         }
         match comm.as_deref_mut() {
             Some(c) if j / n + 1 == rounds => {
-                replicas[k].queue_forward_backward(mb.ids, mb.targets, mb.batch, grad_scale, mb.seed, &mut |b, ops, grads| c.send(k, b, ops, grads))?
+                replicas[k].queue_forward_backward(mb.ids, mb.targets, mb.batch, grad_scale, aux_scale, mb.seed, &mut |b, ops, grads| c.send(k, b, ops, grads))?
             }
-            _ => replicas[k].queue_forward_backward(mb.ids, mb.targets, mb.batch, grad_scale, mb.seed, &mut |_, _, _| Ok(()))?,
+            _ => replicas[k].queue_forward_backward(mb.ids, mb.targets, mb.batch, grad_scale, aux_scale, mb.seed, &mut |_, _, _| Ok(()))?,
         }
         pending[k] = Some(j);
     }

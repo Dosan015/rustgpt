@@ -466,6 +466,17 @@ fn bf16_norm_dropout_and_loss_round_the_f32_results() {
     ops.cross_entropy(&mut l16, &targets, &mut loss16, 0.25).unwrap();
     assert_eq!(bits(&loss16.download().unwrap()), bits(&loss32.download().unwrap()));
     assert_eq!(l16.download().unwrap(), to16(&l32.download().unwrap()));
+    // skipped targets (fine-tuning): the same on bf16 logits
+    let masked: Vec<usize> = ids.iter().enumerate().map(|(i, &t)| if i % 4 == 0 { usize::MAX } else { t }).collect();
+    let targets = ops.targets(&masked, v, usize::MAX).unwrap();
+    let mut l32 = dev.upload(&logits).unwrap();
+    let mut l16 = dev.upload(&to16(&logits)).unwrap();
+    ops.cross_entropy(&mut l32, &targets, &mut loss32, 0.25).unwrap();
+    ops.cross_entropy(&mut l16, &targets, &mut loss16, 0.25).unwrap();
+    let (losses, grads) = (loss32.download().unwrap(), l32.download().unwrap());
+    assert!((0..rows).filter(|r| r % 4 == 0).all(|r| losses[r] == 0.0 && grads[r * v..(r + 1) * v].iter().all(|&g| g == 0.0)));
+    assert_eq!(bits(&loss16.download().unwrap()), bits(&losses));
+    assert_eq!(l16.download().unwrap(), to16(&grads));
 }
 
 #[test]

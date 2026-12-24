@@ -12,7 +12,7 @@
 //! The optimiser is `TrainConfig::optimizer`: [`GpuAdamW`], or [`GpuMuon`] (Muon for the
 //! block matrices, `rust_grad::optim::Muon` with f32 GEMMs, equal to rounding).
 
-use rust_gpt::dataset::TokenDataset;
+use rust_gpt::dataset::{TokenDataset, IGNORE};
 use rust_gpt::model::GptConfig;
 use rust_gpt::trainer::{max_imbalance, non_finite_error, orthogonal_parameters, OptimizerKind, StepLog, TrainConfig, TrainState, MAX_NON_FINITE_STEPS};
 use rust_gpt::transformer::update_bias;
@@ -386,9 +386,15 @@ pub fn evaluate(model: &mut GpuModel, data: &TokenDataset, batch_size: usize, ba
 /// that state back as `resume`, with a model holding the saved weights, continues
 /// **bit-identically** on the GPU. Returns the logs of the steps run by this call.
 ///
-/// A step whose loss or gradient norm is NaN or ±∞ is skipped (`StepLog::skipped`): no
-/// clipping, no optimiser step, the gradients are cleared, the expert biases stay. The schedule
-/// and `TrainState::step` still move on (on purpose, as on the CPU).
+/// With `grad_accum > 1` every trained target weighs `1 / total` (`total` = the step's targets
+/// other than `IGNORE` over all micro-batches), as in one batch of them all, and the logged
+/// loss is the per-target mean; with equal counts (always without a fine-tuning mask) this is
+/// plain averaging, bit for bit.
+///
+/// A step whose loss or gradient norm is NaN or ±∞, or that has no trained target, is skipped
+/// (`StepLog::skipped`): no clipping, no optimiser step, the gradients are cleared, the expert
+/// biases stay. The schedule and `TrainState::step` still move on (on purpose, as on the CPU).
+/// Only a finite step resets the count of non-finite steps in a row.
 ///
 /// # Errors
 /// * `Error::Gpt` for an invalid configuration and dataset errors, and (`Data`) after
@@ -510,8 +516,6 @@ fn train_replicas(
         }
     };
     let block = replicas[0].config().block_size;
-    // as the CPU: the loss gradient is scaled by T::from_f64(1 / grad_accum)
-    let grad_scale = if config.grad_accum == 1 { 1.0 } else { (1.0 / config.grad_accum as f64) as f32 };
     let mut logs = Vec::with_capacity(config.steps - first);
     // non-finite steps in a row (not saved: a resumed run starts again from 0)
     let mut non_finite = 0;
@@ -525,16 +529,38 @@ fn train_replicas(
         for _ in 0..config.grad_accum {
             batches.push((train.random_batch(config.batch_size, block, &mut rng)?, masks.next_u64()));
         }
-        let micro: Vec<MicroBatch<'_>> =
-            batches.iter().map(|(b, seed)| MicroBatch { ids: &b.inputs, targets: &b.targets, batch: b.batch_size, seed: *seed }).collect();
-        let losses = parallel::step(replicas, comm.as_deref_mut(), &micro, grad_scale)?;
-        let train_loss = losses.iter().fold(0.0, |acc, l| acc + l) / config.grad_accum as f64;
+        // as the CPU trainer: every trained target (not IGNORE) weighs 1 / total_valid, as in
+        // one batch of all micro-batches; the model divides a micro-batch's scale by its own
+        // count. With equal counts v / total_valid is exactly the old 1 / grad_accum (one
+        // correctly rounded division of the same value), so unmasked runs keep their bits
+        let valid: Vec<usize> = batches.iter().map(|(b, _)| b.targets.iter().filter(|&&t| t != IGNORE).count()).collect();
+        let total_valid: usize = valid.iter().sum();
+        let equal = valid.iter().all(|&v| v == valid[0]);
+        let train_loss = if total_valid == 0 {
+            0.0
+        } else {
+            let micro: Vec<MicroBatch<'_>> =
+                batches.iter().map(|(b, seed)| MicroBatch { ids: &b.inputs, targets: &b.targets, batch: b.batch_size, seed: *seed }).collect();
+            let scales: Vec<f32> = valid.iter().map(|&v| (v as f64 / total_valid as f64) as f32).collect();
+            // as the CPU: the load-balancing loss weighs T::from_f64(1 / grad_accum), mask or not
+            let aux_scale = if config.grad_accum == 1 { 1.0 } else { (1.0 / config.grad_accum as f64) as f32 };
+            let losses = parallel::step(replicas, comm.as_deref_mut(), &micro, &scales, aux_scale)?;
+            if equal {
+                // the old mean of micro-batch means
+                losses.iter().fold(0.0, |acc, l| acc + l) / config.grad_accum as f64
+            } else {
+                losses.iter().zip(&valid).fold(0.0, |acc, (l, &v)| acc + l * v as f64) / total_valid as f64
+            }
+        };
         // every replica holds the same sum: one norm decides for all. It is reduced on the
-        // device (`sum_squares`); a NaN/±∞ gradient makes it non-finite
-        let total = replicas[0].gradient_norm()?;
-        // as the CPU trainer: a non-finite loss or norm skips the step (no clipping, no
-        // optimiser step, gradients cleared); MAX_NON_FINITE_STEPS in a row end training
-        let skipped = !(train_loss.is_finite() && total.is_finite());
+        // device (`sum_squares`); a NaN/±∞ gradient makes it non-finite (0 without a trained
+        // target: nothing was accumulated since the last `zero_grad`)
+        let total = if total_valid == 0 { 0.0 } else { replicas[0].gradient_norm()? };
+        // as the CPU trainer: a non-finite loss or norm, or a step without trained targets,
+        // is skipped (no clipping, no optimiser step, gradients cleared); MAX_NON_FINITE_STEPS
+        // non-finite steps in a row end training
+        let finite = train_loss.is_finite() && total.is_finite();
+        let skipped = !finite || total_valid == 0;
         let grad_norm = match config.grad_clip {
             // clip_grad_norm with max_norm = T::from_f64(c): the threshold, the factor and the
             // returned norm are rounded to f32
@@ -548,11 +574,8 @@ fn train_replicas(
             }
             _ => total,
         };
-        if skipped {
-            non_finite += 1;
-        } else {
-            non_finite = 0;
-        }
+        // only a finite step (also a skipped one without trained targets) ends a non-finite run
+        non_finite = if finite { 0 } else { non_finite + 1 };
         for (r, opt) in replicas.iter_mut().zip(&mut opts) {
             if !skipped {
                 opt.step(r, lr as f32, config.weight_decay as f32)?;

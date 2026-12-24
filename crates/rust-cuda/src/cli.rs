@@ -1,4 +1,4 @@
-//! The `rustgpt-gpu` command line (stage G4; several GPUs since G6): `rustgpt train` on GPUs. Options and
+//! The `rustgpt-gpu` command line (stage G4; several GPUs since G6): `rustgpt train` and `rustgpt sft` on GPUs. Options and
 //! checkpoint files are those of `rustgpt` (`rust_gpt::cli`); generation and tokenization
 //! stay with `rustgpt`.
 
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rust_gpt::checkpoint::{self, DataFingerprint};
-use rust_gpt::cli::{Command, ResumeArgs, TrainArgs};
+use rust_gpt::cli::{fingerprint, prepare_sft, Command, ResumeArgs, SftArgs, SftRun, TrainArgs};
 use rust_gpt::dataset::TokenDataset;
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
 use rust_gpt::tokenizer::{AnyTokenizer, Tokenizer};
@@ -24,6 +24,8 @@ rustgpt-gpu — trains RustGPT models on NVIDIA GPUs
 USAGE:
   rustgpt-gpu train --data FILE --arch llama [options]   options and files as `rustgpt train`
   rustgpt-gpu train --resume DIR --data FILE [--key --save-interval --log --cache]
+  rustgpt-gpu sft --model DIR --data FILE.jsonl [options]  fine-tune for chat, as `rustgpt sft`
+  rustgpt-gpu sft --resume DIR --data FILE.jsonl [--save-interval --log --replay …]
   rustgpt-gpu help
 
 Only the Llama architecture (--arch llama, pre-norm) runs on the GPU. --device N picks the
@@ -41,15 +43,15 @@ gradients between GPUs as bf16 (half the bytes, each GPU rounds its own too) or 
 
 To stop a run cleanly, create a file STOP in its --out directory (touch DIR/STOP): after the
 current step the training state is saved, STOP is removed and the program exits; continue
-with `rustgpt-gpu train --resume DIR --data FILE`.";
+with `rustgpt-gpu train --resume DIR --data FILE` (or `sft --resume`).";
 
-/// The file that asks a running `rustgpt-gpu train` to save its state and exit.
+/// The file that asks a running `rustgpt-gpu train` or `sft` to save its state and exit.
 pub const STOP_FILE: &str = "STOP";
 
 /// A parsed `rustgpt-gpu` command line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
-    /// `Command::Train`, `Command::Resume` or `Command::Help`.
+    /// `Command::Train`, `Command::Resume`, `Command::Sft` or `Command::Help`.
     pub command: Command,
     /// GPU ordinals (one or more, no repeats).
     pub devices: Vec<usize>,
@@ -66,7 +68,7 @@ pub struct Invocation {
 ///
 /// # Errors
 /// `Error::Gpt(rust_gpt::Error::Config)` for anything `rust_gpt::cli::parse` rejects, a bad
-/// `--device` (also a repeated ordinal), `--precision` or `--grad-exchange`, a command other than `train` and `help`, a training
+/// `--device` (also a repeated ordinal), `--precision` or `--grad-exchange`, a command other than `train`, `sft` and `help`, a training
 /// architecture other than pre-norm Llama, or a `--grad-accum` that is not a multiple of the number of devices.
 pub fn parse(args: &[String]) -> Result<Invocation> {
     let config = |msg: String| Error::Gpt(rust_gpt::Error::Config(msg));
@@ -130,10 +132,18 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
                 devices.len()
             )));
         }
-        Command::Train(_) | Command::Resume(_) => {}
+        Command::Sft(SftArgs { train: Some(t), .. }) if !t.grad_accum.is_multiple_of(devices.len()) => {
+            return Err(config(format!(
+                "--grad-accum {} cannot be shared by {} GPUs: give a multiple of {}",
+                t.grad_accum,
+                devices.len(),
+                devices.len()
+            )));
+        }
+        Command::Train(_) | Command::Resume(_) | Command::Sft(_) => {}
         Command::Help if !explicit && bf16.is_none() && exchange.is_none() => {}
         Command::Help => return Err(config("--device, --precision and --grad-exchange need a command".into())),
-        _ => return Err(config("rustgpt-gpu only trains; use rustgpt to generate, tokenize or benchmark".into())),
+        _ => return Err(config("rustgpt-gpu only trains (train, sft); use rustgpt to generate, chat, tokenize or benchmark".into())),
     }
     Ok(Invocation { command, devices, bf16, fp8, bf16_gradients: exchange.unwrap_or(false) })
 }
@@ -146,6 +156,7 @@ pub fn run(invocation: Invocation, out: &mut dyn Write) -> Result<()> {
     match invocation.command.clone() {
         Command::Train(a) => run_train(a, &invocation, out),
         Command::Resume(a) => run_resume(a, &invocation, out),
+        Command::Sft(a) => run_sft(a, &invocation, out),
         _ => {
             writeln!(out, "{USAGE}\n\nOPTIONS (as rustgpt):\n{}", rust_gpt::cli::USAGE)?;
             Ok(())
@@ -213,6 +224,14 @@ fn run_resume(a: ResumeArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()
     job.run(&devices, inv, Some(run.state), out)
 }
 
+fn run_sft(a: SftArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()> {
+    let (devices, label) = open(&inv.devices)?;
+    let SftRun { gpt, tokenizer, data, config, state } = prepare_sft(&a, out)?;
+    writeln!(out, "GPU: {label}")?;
+    let job = TrainJob { gpt, tokenizer, data, config, dir: a.out, log_interval: a.log_interval };
+    job.run(&devices, inv, state, out)
+}
+
 /// A training run, fresh or resumed. `gpt` is the host copy used for checkpoints.
 struct TrainJob {
     gpt: Gpt<f32>,
@@ -276,7 +295,8 @@ impl TrainJob {
             }
         )?;
         let (train_set, val_set) = self.data.split(0.9)?;
-        let fingerprint = DataFingerprint::new(self.data.tokens());
+        // the fine-tuning mask, conversation starts and replay are part of it (rust_gpt::cli)
+        let fingerprint = fingerprint(&self.data);
         let tokens_per_step = (self.config.batch_size * self.config.grad_accum * self.gpt.config().block_size) as f64;
         let start = Instant::now();
         let mut last_log = (start, resume.as_ref().map_or(0, |s| s.step));
@@ -320,10 +340,12 @@ impl TrainJob {
         if last.step + 1 < self.config.steps {
             writeln!(
                 out,
-                "STOP: training state saved after step {} of {} in {:.1?}; continue with: rustgpt-gpu train --resume {} --data FILE",
+                "STOP: training state saved after step {} of {} in {:.1?}; continue with: rustgpt-gpu {} --resume {} --data FILE",
                 last.step + 1,
                 self.config.steps,
                 start.elapsed(),
+                // only fine-tuning has a mask
+                if self.data.mask().is_some() { "sft" } else { "train" },
                 self.dir.display()
             )?;
             return Ok(());

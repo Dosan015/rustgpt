@@ -485,8 +485,12 @@ impl RopeTables {
     }
 }
 
+/// The device value of a cross-entropy target that is skipped (see [`Ops::targets`]).
+const SKIPPED_TARGET: u32 = u32::MAX;
+
 /// Token ids on the device, checked against the vocabulary, with the index the embedding
-/// gradient needs (the positions of each distinct id, in order).
+/// gradient needs (the positions of each distinct id, in order). Cross-entropy targets
+/// ([`Ops::targets`]) may skip some rows; such tokens cannot be embedded.
 pub struct Tokens {
     ids: DeviceBuffer<u32>,
     unique: DeviceBuffer<u32>,
@@ -494,6 +498,9 @@ pub struct Tokens {
     positions: DeviceBuffer<u32>,
     distinct: usize,
     vocab: usize,
+    kept: usize,
+    /// Whether `unique`/`offsets`/`positions` index `ids` ([`Ops::tokens`]; not targets).
+    indexed: bool,
 }
 
 impl Tokens {
@@ -510,6 +517,11 @@ impl Tokens {
     /// The vocabulary size the ids were checked against.
     pub fn vocab(&self) -> usize {
         self.vocab
+    }
+
+    /// The number of ids that are not skipped (all of them, except for [`Ops::targets`]).
+    pub fn kept(&self) -> usize {
+        self.kept
     }
 
     /// The ids as a device buffer.
@@ -731,6 +743,15 @@ fn at(arg: KernelArg, offset: usize, size: usize) -> KernelArg {
 
 fn u32_of(what: &str, v: usize) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Config(format!("{what} = {v} does not fit in u32")))
+}
+
+/// Refuses cross-entropy targets ([`Ops::targets`]) where token ids are embedded.
+fn embeddable(tokens: &Tokens) -> Result<()> {
+    if tokens.indexed {
+        Ok(())
+    } else {
+        Err(Error::Config("cross-entropy targets (Ops::targets) cannot be embedded: upload the ids with Ops::tokens".into()))
+    }
 }
 
 fn same_len(what: &str, expected: usize, found: usize) -> Result<()> {
@@ -1783,9 +1804,52 @@ impl Ops {
         let d = &self.device;
         // the index buffers have room for every id being distinct, so that they can be refilled
         let n = ids.len();
-        let mut t = Tokens { ids: d.alloc(n)?, unique: d.alloc(n)?, offsets: d.alloc(n + 1)?, positions: d.alloc(n)?, distinct: 0, vocab };
+        let mut t = Tokens { ids: d.alloc(n)?, unique: d.alloc(n)?, offsets: d.alloc(n + 1)?, positions: d.alloc(n)?, distinct: 0, vocab, kept: 0, indexed: false };
         self.refill_tokens(&mut t, ids)?;
         Ok(t)
+    }
+
+    /// Uploads cross-entropy targets: ids `< vocab`, or `ignore` for rows that
+    /// [`Ops::cross_entropy`] skips (as `rust_grad::loss::cross_entropy_ignoring`). Such
+    /// tokens are refused by [`Ops::embedding`] and [`Ops::embedding_backward`].
+    ///
+    /// # Errors
+    /// As [`Ops::tokens`] (`ignore` excepted from the vocabulary check).
+    pub fn targets(&self, ids: &[usize], vocab: usize, ignore: usize) -> Result<Tokens> {
+        u32_of("vocab", vocab)?;
+        u32_of("tokens", ids.len() + 1)?;
+        if ids.is_empty() {
+            return Err(Error::Config("a device buffer cannot be empty".into()));
+        }
+        let d = &self.device;
+        let n = ids.len();
+        let mut t = Tokens { ids: d.alloc(n)?, unique: d.alloc(n)?, offsets: d.alloc(n + 1)?, positions: d.alloc(n)?, distinct: 0, vocab, kept: 0, indexed: false };
+        self.refill_targets(&mut t, ids, ignore)?;
+        Ok(t)
+    }
+
+    /// Overwrites `targets` (from [`Ops::targets`] or [`Ops::tokens`]; afterwards they are
+    /// targets) with `ids`, `ignore` marking skipped rows, without allocating: freeing device
+    /// memory waits for the whole device.
+    ///
+    /// # Errors
+    /// `Error::Config` if the count differs or an id other than `ignore` is outside the
+    /// vocabulary; `Error::Driver` if the upload fails.
+    pub fn refill_targets(&self, targets: &mut Tokens, ids: &[usize], ignore: usize) -> Result<()> {
+        if ids.len() != targets.len() {
+            return Err(Error::Config(format!("{} targets for buffers of {}", ids.len(), targets.len())));
+        }
+        let vocab = targets.vocab;
+        if let Some(bad) = ids.iter().find(|&&i| i >= vocab && i != ignore) {
+            return Err(Error::Config(format!("token id {bad} is outside the vocabulary of {vocab}")));
+        }
+        // the embedding index is not built: targets are never embedded
+        let ids32: Vec<u32> = ids.iter().map(|&i| if i == ignore { SKIPPED_TARGET } else { i as u32 }).collect();
+        targets.ids.copy_from_host(&ids32)?;
+        targets.distinct = 0;
+        targets.indexed = false;
+        targets.kept = ids32.iter().filter(|&&i| i != SKIPPED_TARGET).count();
+        Ok(())
     }
 
     /// Overwrites `tokens` with `ids` (as many as before, same vocabulary) without
@@ -1816,6 +1880,8 @@ impl Ops {
         tokens.offsets.copy_prefix_from_host(&offsets)?;
         tokens.positions.copy_from_host(&order)?;
         tokens.distinct = unique.len();
+        tokens.kept = ids.len();
+        tokens.indexed = true;
         Ok(())
     }
 
@@ -1823,9 +1889,10 @@ impl Ops {
     ///
     /// # Errors
     /// `Error::Config` if `table` is not `[tokens.vocab(), d]`, `out` is not
-    /// `[tokens.len(), d]`, or a buffer is on another device; `Error::Driver` if the launch
-    /// fails.
+    /// `[tokens.len(), d]`, a buffer is on another device, or `tokens` are cross-entropy
+    /// targets from [`Ops::targets`]; `Error::Driver` if the launch fails.
     pub fn embedding(&self, table: &DeviceBuffer<f32>, tokens: &Tokens, out: &mut DeviceBuffer<f32>, d: usize) -> Result<()> {
+        embeddable(tokens)?;
         same_len("embedding table", tokens.vocab * d, table.len())?;
         same_len("embedding output", tokens.len() * d, out.len())?;
         self.on_device(&[table, out])?;
@@ -1840,6 +1907,7 @@ impl Ops {
     /// # Errors
     /// As [`Ops::embedding`].
     pub fn embedding_backward(&self, dout: &DeviceBuffer<f32>, tokens: &Tokens, dtable: &mut DeviceBuffer<f32>, d: usize) -> Result<()> {
+        embeddable(tokens)?;
         same_len("embedding table gradient", tokens.vocab * d, dtable.len())?;
         same_len("embedding output gradient", tokens.len() * d, dout.len())?;
         self.on_device(&[dout, dtable])?;
@@ -2302,7 +2370,9 @@ impl Ops {
     /// Cross-entropy of `logits: [n, v]` against `targets`: writes each row's loss to
     /// `losses` and replaces the logits by their gradient `(softmax − onehot) · grad_scale`
     /// (`1 / n` for a mean loss). [`Bf16`] logits are read exactly, the arithmetic is f32
-    /// and the gradient is rounded to bf16.
+    /// and the gradient is rounded to bf16. Rows skipped by [`Ops::targets`] get loss 0 and
+    /// a zero gradient (`1 / targets.kept()` gives the mean over the others); the other
+    /// rows have the bits they would have without them.
     ///
     /// # Errors
     /// `Error::Config` if the shapes do not match (`v` must be the targets' vocabulary) or

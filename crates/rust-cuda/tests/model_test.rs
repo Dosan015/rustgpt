@@ -3,6 +3,7 @@
 //! `RUST_CUDA_REQUIRED=1`.
 
 use rust_cuda::{Device, Error, GpuModel};
+use rust_gpt::dataset::IGNORE;
 use rust_gpt::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
 use rust_grad::nn::Module;
 use rust_math::{Rng, Tensor};
@@ -46,11 +47,22 @@ fn rel_err(gpu: &[f32], reference: &[f64]) -> f64 {
 }
 
 fn check_against_cpu(cfg: GptConfig, b: usize, t: usize) {
+    check_with_targets(cfg, b, t, |_, target| target);
+}
+
+/// Chat fine-tuning's mask: targets `i` with `i % 11 < 5` are skipped.
+fn masked(i: usize, target: usize) -> usize {
+    if i % 11 < 5 { IGNORE } else { target }
+}
+
+/// `edit(i, target)` replaces target `i`.
+fn check_with_targets(cfg: GptConfig, b: usize, t: usize, edit: impl Fn(usize, usize) -> usize) {
     let Some(dev) = device() else { return };
     let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
     let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
     let reference = cpu64(&gpt);
     let (ids, targets) = batch(b * t, cfg.vocab_size, 3);
+    let targets: Vec<usize> = targets.into_iter().enumerate().map(|(i, t)| edit(i, t)).collect();
 
     let logits = gpu.logits(&ids, b).unwrap();
     let expected = reference.forward(&ids, b).unwrap();
@@ -65,6 +77,50 @@ fn check_against_cpu(cfg: GptConfig, b: usize, t: usize) {
     for (i, (g, p)) in gpu.gradients().iter().zip(reference.parameters()).enumerate() {
         let err = rel_err(&g.download().unwrap(), p.grad().unwrap().as_slice());
         assert!(err < 2e-4, "{cfg:?}: gradient of parameter {i}: {err:e}");
+    }
+    assert!((gpu.loss(&ids, &targets, b).unwrap() - loss).abs() < 1e-6 * loss);
+}
+
+/// Chat fine-tuning: only some targets count, and the loss is the mean over those.
+#[test]
+fn matches_the_cpu_model_with_ignored_targets() {
+    check_with_targets(config(53, 16, 2, 2, 32, 0.0), 3, 11, masked);
+    // nothing to learn: loss 0, no gradient
+    let Some(dev) = device() else { return };
+    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(config(20, 8, 1, 2, 16, 0.0)).unwrap()).unwrap();
+    assert_eq!(gpu.forward_backward(&[1, 2, 3], &[IGNORE; 3], 1, 1.0, 0).unwrap(), 0.0);
+    assert_eq!(gpu.gradient_norm().unwrap(), 0.0);
+    assert!(matches!(gpu.loss(&[1, 2, 3], &[IGNORE, 20, 1], 1), Err(Error::Config(_))));
+    assert!(matches!(gpu.loss(&[1, IGNORE, 3], &[1, 1, 1], 1), Err(Error::Config(_))));
+}
+
+/// The bf16 paths (staged products: vocabulary 97; bf16 activations: 104) with skipped targets.
+#[test]
+fn bf16_matches_the_cpu_model_with_ignored_targets() {
+    let Some(dev) = device() else { return };
+    if older_than(dev.info(), (8, 0), "the bf16 path") {
+        return;
+    }
+    for vocab in [97, 104] {
+        let cfg = config(vocab, 80, 2, 2, 128, 0.0);
+        let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
+        let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
+        gpu.set_bf16(true).unwrap();
+        assert_eq!(gpu.uses_bf16_activations(), vocab == 104);
+        let reference = cpu64(&gpt);
+        let (b, t) = (2, 80);
+        let (ids, targets) = batch(b * t, cfg.vocab_size, 3);
+        let targets: Vec<usize> = targets.into_iter().enumerate().map(|(i, t)| masked(i, t)).collect();
+        let loss = gpu.forward_backward(&ids, &targets, b, 1.0, 0).unwrap();
+        let cpu_loss = reference.loss(&ids, &targets, b).unwrap();
+        cpu_loss.backward().unwrap();
+        let cpu_loss = cpu_loss.value().as_slice()[0];
+        assert!((loss - cpu_loss).abs() < 1e-3 * cpu_loss, "{vocab}: loss {loss} vs {cpu_loss}");
+        for (i, (g, p)) in gpu.gradients().iter().zip(reference.parameters()).enumerate() {
+            let err = rel_err(&g.download().unwrap(), p.grad().unwrap().as_slice());
+            assert!(err < 3e-2, "{vocab}: gradient of parameter {i}: {err:e}");
+        }
+        assert!((gpu.loss(&ids, &targets, b).unwrap() - loss).abs() < 1e-6 * loss);
     }
 }
 
@@ -368,6 +424,35 @@ fn mixture_of_experts_matches_the_cpu_model() {
         let cpu_eval = reference.loss(&ids, &targets, b).unwrap().value().as_slice()[0];
         assert!((eval - cpu_eval).abs() < 1e-5 * cpu_eval, "eval loss {eval} vs {cpu_eval}");
         assert!(reference.aux_loss().unwrap().is_none());
+    }
+}
+
+/// Skipped targets with a mixture of experts: the cross-entropy is the mean over the kept
+/// targets, the balancing loss (over every token) keeps its full weight, as on the CPU.
+#[test]
+fn mixture_of_experts_with_ignored_targets_matches_the_cpu_model() {
+    let Some(dev) = device() else { return };
+    let (cfg, b, t) = (moe_config(64, 5, 3, 40, 0.5, 0.0), 2, 13);
+    let gpt = Gpt::<f32>::new(cfg.clone()).unwrap();
+    let mut gpu = GpuModel::new(&dev, &gpt).unwrap();
+    let reference = cpu64(&gpt);
+    let (ids, targets) = batch(b * t, cfg.vocab_size, 3);
+    let targets: Vec<usize> = targets.into_iter().enumerate().map(|(i, t)| masked(i, t)).collect();
+    let loss = gpu.forward_backward(&ids, &targets, b, 1.0, 0).unwrap();
+    let cpu_loss = reference.loss(&ids, &targets, b).unwrap();
+    let total = cpu_loss.add(&reference.aux_loss().unwrap().expect("training mode records it")).unwrap();
+    total.backward().unwrap();
+    let cpu_loss = cpu_loss.value().as_slice()[0];
+    assert!((loss - cpu_loss).abs() < 1e-5 * cpu_loss, "loss {loss} vs {cpu_loss}");
+    for (i, (g, p)) in gpu.gradients().iter().zip(reference.parameters()).enumerate() {
+        let g = g.download().unwrap();
+        match p.grad() {
+            Some(want) => {
+                let err = rel_err(&g, want.as_slice());
+                assert!(err < 2e-4, "gradient of parameter {i}: {err:e}");
+            }
+            None => assert!(g.iter().all(|&v| v == 0.0), "parameter {i} has no CPU gradient"),
+        }
     }
 }
 

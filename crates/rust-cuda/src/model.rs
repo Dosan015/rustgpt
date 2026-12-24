@@ -28,6 +28,7 @@ use crate::driver::Bf16;
 use crate::error::{Error, Result};
 use crate::fp8::{Fp8Format, GroupScales};
 use crate::ops::{Epilogue, Fp8Operand, Fp8Scale, Gemm, MoeRouting, Ops, RmsBackward, RopeTables, Tokens, FP8_SCALE_LEN};
+use rust_gpt::dataset::IGNORE;
 use rust_gpt::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition, ROPE_THETA};
 use rust_grad::nn::{Module, Rope};
 use rust_math::Tensor;
@@ -735,8 +736,9 @@ impl GpuModel {
 
     /// Queues the forward pass and the loss; leaves the gradient of the logits (scaled by
     /// `grad_scale`) in `acts.logits` and the losses in `acts.losses` (read them with
-    /// [`GpuModel::take_loss`]).
-    fn forward_loss(&mut self, ids: &[usize], targets: &[usize], batch: usize, grad_scale: f32, seed: u64) -> Result<()> {
+    /// [`GpuModel::take_loss`]). A mixture of experts' load-balancing gradient is scaled by
+    /// `aux_scale` (per token).
+    fn forward_loss(&mut self, ids: &[usize], targets: &[usize], batch: usize, grad_scale: f32, aux_scale: f32, seed: u64) -> Result<()> {
         if targets.len() != ids.len() {
             return Err(Error::Config(format!("{} targets for {} inputs", targets.len(), ids.len())));
         }
@@ -747,9 +749,13 @@ impl GpuModel {
             _ => ops.tokens(ids, v),
         };
         let tokens = refill(&self.ops, self.tokens.take(), ids)?;
-        let target_tokens = refill(&self.ops, self.targets.take(), targets)?;
+        // targets equal to IGNORE (fine-tuning masks) are skipped by the loss
+        let target_tokens = match self.targets.take() {
+            Some(mut t) if t.len() == targets.len() && t.vocab() == v => self.ops.refill_targets(&mut t, targets, IGNORE).map(|()| t)?,
+            _ => self.ops.targets(targets, v, IGNORE)?,
+        };
         if self.uses_bf16_activations() {
-            let result = self.forward_fast(&tokens, &target_tokens, batch, t, grad_scale, seed);
+            let result = self.forward_fast(&tokens, &target_tokens, batch, t, grad_scale, aux_scale, seed);
             self.tokens = Some(tokens);
             self.targets = Some(target_tokens);
             result?;
@@ -832,7 +838,7 @@ impl GpuModel {
                 if *training {
                     ops.moe_add_load(&m.routing, &mut expert_loads[li])?;
                 }
-                let coef = if *training && cfg.aux_weight > 0.0 { f64::from(grad_scale) * cfg.aux_weight * experts as f64 } else { 0.0 };
+                let coef = if *training && cfg.aux_weight > 0.0 { f64::from(aux_scale) * cfg.aux_weight * experts as f64 } else { 0.0 };
                 ops.moe_aux(&m.routing, coef, &mut m.aux)?;
                 ops.moe_gather(&la.xn2, d, &m.routing, &mut m.xg)?;
                 // (the f32 path launches a product per expert: it needs the counts on the host)
@@ -887,7 +893,8 @@ impl GpuModel {
         Ok(())
     }
 
-    /// The mean loss of the last forward pass, read once (waits for the device).
+    /// The mean loss of the last forward pass over its targets other than [`IGNORE`] (0 if
+    /// there are none), read once (waits for the device).
     pub(crate) fn take_loss(&mut self) -> Result<f64> {
         if !std::mem::take(&mut self.pending_loss) {
             return Err(Error::Config("no forward pass has a loss to read".into()));
@@ -896,7 +903,8 @@ impl GpuModel {
             Some(f) => f.losses.download()?,
             None => self.acts.as_ref().expect("allocated").losses.download()?,
         };
-        Ok(losses.iter().map(|&l| l as f64).sum::<f64>() / losses.len() as f64)
+        let kept = self.targets.as_ref().map_or(losses.len(), Tokens::kept);
+        Ok(losses.iter().map(|&l| l as f64).sum::<f64>() / kept.max(1) as f64)
     }
 
     /// Groups of parameter indices in the order the backward pass finishes their gradients:
@@ -1209,7 +1217,8 @@ impl GpuModel {
     }
 
     /// The forward pass and the loss of the bf16 path (see [`GpuModel::forward_loss`]).
-    fn forward_fast(&mut self, tokens: &Tokens, targets: &Tokens, batch: usize, t: usize, grad_scale: f32, seed: u64) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn forward_fast(&mut self, tokens: &Tokens, targets: &Tokens, batch: usize, t: usize, grad_scale: f32, aux_scale: f32, seed: u64) -> Result<()> {
         self.ensure_fast(batch, t)?;
         self.refresh_weights16()?;
         self.ready = false;
@@ -1254,7 +1263,7 @@ impl GpuModel {
                 if *training {
                     ops.moe_add_load(&m.routing, &mut expert_loads[li])?;
                 }
-                let coef = if *training && cfg.aux_weight > 0.0 { f64::from(grad_scale) * cfg.aux_weight * experts as f64 } else { 0.0 };
+                let coef = if *training && cfg.aux_weight > 0.0 { f64::from(aux_scale) * cfg.aux_weight * experts as f64 } else { 0.0 };
                 ops.moe_aux(&m.routing, coef, &mut m.aux)?;
                 ops.moe_gather(&la.xn2, d, &m.routing, &mut m.xg)?;
                 // every expert's rows times its matrices, one launch per product (expert 0's
@@ -1435,29 +1444,38 @@ impl GpuModel {
 
     /// Mean cross-entropy of `targets` given `ids` (`batch` sequences), and its gradient
     /// times `grad_scale` (1 for a plain step, `1 / accumulation` for accumulated ones)
-    /// added to `gradients()`. `seed` picks the dropout masks (training mode only).
+    /// added to `gradients()`. `seed` picks the dropout masks (training mode only). Targets
+    /// equal to [`IGNORE`] are skipped: the mean runs over the others (as `Gpt::loss`), and
+    /// is 0 if there are none.
     ///
     /// # Errors
     /// `Error::Config` if the lengths do not form `batch` sequences of at most
     /// `block_size`, or an id is outside the vocabulary; `Error::Driver` if a kernel fails.
     pub fn forward_backward(&mut self, ids: &[usize], targets: &[usize], batch: usize, grad_scale: f32, seed: u64) -> Result<f64> {
-        self.queue_forward_backward(ids, targets, batch, grad_scale, seed, &mut |_, _, _| Ok(()))?;
+        self.queue_forward_backward(ids, targets, batch, grad_scale, grad_scale, seed, &mut |_, _, _| Ok(()))?;
         self.take_loss()
     }
 
     /// [`GpuModel::forward_backward`] without waiting: read the loss with
-    /// [`GpuModel::take_loss`]. `done` is called as in [`GpuModel::backward`].
+    /// [`GpuModel::take_loss`]. `done` is called as in [`GpuModel::backward`]. A mixture of
+    /// experts' load-balancing loss (a mean over all tokens, trained ones or not) is weighted
+    /// by `aux_scale` (as the CPU trainer, `1 / grad_accum` whatever the mask), the
+    /// cross-entropy by `grad_scale`; without a mask the trainer passes equal values.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_forward_backward(
         &mut self,
         ids: &[usize],
         targets: &[usize],
         batch: usize,
         grad_scale: f32,
+        aux_scale: f32,
         seed: u64,
         done: &mut BucketDone<'_>,
     ) -> Result<()> {
+        // the mean over the trained targets (all of them without a mask: the old 1 / len)
+        let kept = targets.iter().filter(|&&t| t != IGNORE).count().max(1) as f32;
         let n = ids.len().max(1) as f32;
-        self.forward_loss(ids, targets, batch, grad_scale / n, seed)?;
+        self.forward_loss(ids, targets, batch, grad_scale / kept, aux_scale / n, seed)?;
         self.backward(done)
     }
 
@@ -1466,7 +1484,7 @@ impl GpuModel {
     /// # Errors
     /// As [`GpuModel::forward_backward`].
     pub fn loss(&mut self, ids: &[usize], targets: &[usize], batch: usize) -> Result<f64> {
-        self.forward_loss(ids, targets, batch, 0.0, 0)?;
+        self.forward_loss(ids, targets, batch, 0.0, 0.0, 0)?;
         self.ready = false;
         self.take_loss()
     }
@@ -1482,7 +1500,7 @@ impl GpuModel {
         let targets = vec![0; ids.len()];
         let was = self.training;
         self.training = false;
-        let result = self.forward_loss(ids, &targets, batch, 0.0, 0);
+        let result = self.forward_loss(ids, &targets, batch, 0.0, 0.0, 0);
         self.training = was;
         result?;
         self.ready = false;

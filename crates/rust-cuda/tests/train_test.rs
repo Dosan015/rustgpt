@@ -433,7 +433,16 @@ fn parses_the_command_line() {
     let mut help = Vec::new();
     cli::run(cli::parse(&args("help")).unwrap(), &mut help).unwrap();
     let help = String::from_utf8(help).unwrap();
-    assert!(help.contains("rustgpt-gpu train") && help.contains("--grad-accum") && help.contains("--precision") && help.contains("--grad-exchange"));
+    assert!(help.contains("rustgpt-gpu train") && help.contains("rustgpt-gpu sft") && help.contains("--grad-accum") && help.contains("--precision") && help.contains("--grad-exchange"));
+    // chat fine-tuning: sft with the GPU options; its --grad-accum is shared like train's
+    let inv = cli::parse(&args("sft --model m --data c.jsonl --device 0,1 --grad-accum 2 --precision f32 --replay base.txt")).unwrap();
+    assert_eq!((inv.devices, inv.bf16), (vec![0, 1], Some(false)));
+    let Command::Sft(a) = inv.command else { panic!() };
+    assert_eq!(a.train.map(|t| t.grad_accum), Some(2));
+    assert!(a.replay.is_some());
+    assert!(matches!(cli::parse(&args("sft --resume m --data c.jsonl --device 0,1")).unwrap().command, Command::Sft(_)));
+    assert!(config_error("sft --model m --data c.jsonl --device 0,1"));
+    assert!(config_error("chat --model m"));
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -577,4 +586,261 @@ fn non_finite_steps_are_skipped_and_stop_training() {
         }
         assert_eq!(bits(&gpu), before, "{clip:?}: parameters must not change");
     }
+}
+
+// ------------------------------------------------------------------ fine-tuning (masked targets)
+
+fn poison_head(gpu: &mut GpuModel) {
+    let last = gpu.parameters().len() - 1;
+    let mut w = gpu.parameters()[last].download().unwrap();
+    w[3] = f32::NAN;
+    gpu.set_parameter(last, &w).unwrap();
+}
+
+fn bits(gpu: &GpuModel) -> Vec<Vec<u32>> {
+    weights(gpu).iter().map(|p| p.iter().map(|v| v.to_bits()).collect()).collect()
+}
+
+/// Two windows of `block + 1` tokens: A at 0 trains its first `a_kept` targets, B at
+/// `block + 1` its first `b_kept`.
+fn two_windows(block: usize, a_kept: usize, b_kept: usize) -> TokenDataset {
+    let tokens: Vec<usize> = (0..2 * (block + 1)).map(|i| (i * 7 + i * i / 11) % 24).collect();
+    let mut mask = vec![false; tokens.len()];
+    mask[1..=a_kept].fill(true);
+    mask[block + 2..=block + 1 + b_kept].fill(true);
+    TokenDataset::with_mask(tokens, mask).unwrap().with_starts(vec![0, block + 1]).unwrap()
+}
+
+/// The first seed whose draws (`draws` batches of `batch_size`, in the trainer's order) hold
+/// both windows.
+fn seed_drawing_both(data: &TokenDataset, block: usize, batch_size: usize, draws: usize) -> u64 {
+    (0..1000u64)
+        .find(|&s| {
+            let mut rng = Rng::new(s);
+            let firsts: Vec<usize> = (0..draws).flat_map(|_| data.random_batch(batch_size, block, &mut rng).unwrap().inputs.chunks(block).map(|w| w[0]).collect::<Vec<_>>()).collect();
+            firsts.contains(&data.tokens()[0]) && firsts.contains(&data.tokens()[block + 1])
+        })
+        .unwrap()
+}
+
+type Tensors = Vec<Vec<f32>>;
+
+/// One AdamW step of the GPU trainer (f32, no clipping): its log, weights and AdamW's m/v.
+fn one_step(dev: &Device, gpt: &Gpt<f32>, data: &TokenDataset, batch_size: usize, grad_accum: usize, seed: u64) -> (StepLog, Tensors, Tensors, Tensors) {
+    let mut gpu = GpuModel::new(dev, gpt).unwrap();
+    let config = TrainConfig { batch_size, grad_accum, warmup_steps: 0, seed, save_interval: Some(1), ..train_config(2, None) };
+    let (mut logs, mut state) = (Vec::new(), None);
+    let r = train_resumable(&mut gpu, data, None, &config, None, |l| logs.push(l.clone()), |_, s| {
+        state = Some(s.clone());
+        Err(Error::Config("stop".into()))
+    });
+    assert!(matches!(r, Err(Error::Config(m)) if m == "stop"));
+    let OptimizerState::AdamW(adam) = state.unwrap().optimizer else { panic!("AdamW expected") };
+    assert_eq!(adam.steps, 1);
+    let (m, v) = adam.moments.iter().map(|x| {
+        let (m, v) = x.as_ref().expect("moments");
+        (m.as_slice().to_vec(), v.as_slice().to_vec())
+    }).unzip();
+    (logs.remove(0), weights(&gpu), m, v)
+}
+
+/// Element-wise `|a - b| <= rel · max |a|` per tensor.
+fn assert_close(what: &str, a: &[Vec<f32>], b: &[Vec<f32>], rel: f32) {
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let scale = x.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(f32::MIN_POSITIVE);
+        for (j, (p, q)) in x.iter().zip(y).enumerate() {
+            assert!((p - q).abs() <= rel * scale, "{what} {i}[{j}]: {p:e} vs {q:e} (scale {scale:e})");
+        }
+    }
+}
+
+/// As the CPU's `trainer_masked_accum_weighting`: micro-batches of 100 and 10 trained targets
+/// make the AdamW step of one batch of all 110 (weights, m, v, loss, gradient norm), each
+/// target weighted 1/110.
+#[test]
+fn masked_accum_weighs_every_target_equally() {
+    let Some(dev) = device() else { return };
+    let block = 128;
+    let data = two_windows(block, 100, 10);
+    let gpt = Gpt::<f32>::new(GptConfig { block_size: block, ..model_config(0.0) }).unwrap();
+    let (one_log, one_w, one_m, one_v) = one_step(&dev, &gpt, &data, 2, 1, seed_drawing_both(&data, block, 2, 1));
+    let (acc_log, acc_w, acc_m, acc_v) = one_step(&dev, &gpt, &data, 1, 2, seed_drawing_both(&data, block, 1, 2));
+    eprintln!("one batch: loss {} norm {}; accumulated: loss {} norm {}", one_log.train_loss, one_log.grad_norm, acc_log.train_loss, acc_log.grad_norm);
+    assert!((acc_log.train_loss - one_log.train_loss).abs() <= 1e-5 * one_log.train_loss, "{acc_log:?} vs {one_log:?}");
+    assert!((acc_log.grad_norm - one_log.grad_norm).abs() <= 1e-4 * one_log.grad_norm, "{acc_log:?} vs {one_log:?}");
+    assert_close("m", &acc_m, &one_m, 1e-4);
+    assert_close("v", &acc_v, &one_v, 1e-4);
+    // AdamW's first step is ≈ lr · g / (|g| + ε): where |g| ≈ ε an f32 rounding difference of g
+    // moves the weight by a visible part of lr, so weights get 1e-2 · lr
+    let lr = train_config(2, None).learning_rate as f32;
+    for (i, (x, y)) in acc_w.iter().zip(&one_w).enumerate() {
+        for (j, (p, q)) in x.iter().zip(y).enumerate() {
+            assert!((p - q).abs() <= 1e-2 * lr, "weight {i}[{j}]: {p:e} vs {q:e}");
+        }
+    }
+}
+
+/// A masked fine-tuning run (unequal trained counts per micro-batch, dropout off) follows the
+/// CPU trainer: the same steps, losses, norms and weights to f32 rounding; with a mixture of
+/// experts too (its balancing loss keeps the weight 1 / grad_accum whatever the mask).
+#[test]
+fn masked_training_follows_the_cpu_trainer() {
+    let Some(dev) = device() else { return };
+    // windows of 17 tokens start at multiples of 17; each trains a different number of targets
+    let tokens: Vec<usize> = (0..17 * 40).map(|i| (i * 5 + i / 17) % 24).collect();
+    let mask: Vec<bool> = (0..tokens.len()).map(|i| i % 17 != 0 && i % 17 <= 3 + (i / 17) % 13).collect();
+    let data = TokenDataset::with_mask(tokens, mask).unwrap().with_starts((0..40).map(|w| 17 * w).collect()).unwrap();
+    let config = TrainConfig { grad_accum: 2, ..train_config(8, Some(1.0)) };
+    // a strong balancing loss, so that a wrong weight under the mask would show
+    let moe = GptConfig { moe: moe_config(0.0).moe.map(|m| MoeConfig { aux_weight: 0.5, ..m }), ..model_config(0.0) };
+    for model in [model_config(0.0), moe] {
+        let cpu = Gpt::<f32>::new(model).unwrap();
+        let mut gpu = GpuModel::new(&dev, &cpu).unwrap();
+        let cpu_logs = trainer::train(&cpu, &data, None, &config, |_| {}).unwrap();
+        let gpu_logs = train_resumable(&mut gpu, &data, None, &config, None, |_| {}, |_, _| Ok(())).unwrap();
+        assert_eq!(cpu_logs.len(), gpu_logs.len());
+        for (c, g) in cpu_logs.iter().zip(&gpu_logs) {
+            assert_eq!((c.step, c.skipped), (g.step, g.skipped));
+            assert!((c.train_loss - g.train_loss).abs() < 1e-4, "{c:?} vs {g:?}");
+            assert!((c.grad_norm - g.grad_norm).abs() < 1e-4 * c.grad_norm.max(1.0), "{c:?} vs {g:?}");
+        }
+        let worst = cpu_weights(&cpu).iter().zip(weights(&gpu)).flat_map(|(c, g)| c.iter().zip(g).map(|(a, b)| (a - b).abs()).collect::<Vec<_>>()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "largest weight difference {worst}");
+    }
+}
+
+/// With equal trained-target counts (no mask) the token-weighted loop is the old one bit for
+/// bit: an independent copy of the old loop (grad_scale 1 / grad_accum, mean of micro-batch
+/// means) gives the same logs and weights, dropout included.
+#[test]
+fn equal_counts_keep_the_old_bits() {
+    let Some(dev) = device() else { return };
+    // rust_cuda::train's seed of the dropout-mask generator (part of the saved-state format)
+    const DROPOUT_STREAM: u64 = 0x6a09_e667_f3bc_c908;
+    let (train, _) = data();
+    let gpt = Gpt::<f32>::new(model_config(0.1)).unwrap();
+    for (grad_accum, clip) in [(2, Some(0.5)), (3, None), (1, Some(1.0))] {
+        let config = TrainConfig { grad_accum, ..train_config(4, clip) };
+        let mut new = GpuModel::new(&dev, &gpt).unwrap();
+        let logs = train_resumable(&mut new, &train, None, &config, None, |_| {}, |_, _| Ok(())).unwrap();
+
+        let mut old = GpuModel::new(&dev, &gpt).unwrap();
+        let mut opt = GpuAdamW::new(&old).unwrap();
+        let mut rng = Rng::new(config.seed);
+        let mut masks = Rng::new(gpt.config().seed ^ DROPOUT_STREAM);
+        let scale = if grad_accum == 1 { 1.0 } else { (1.0 / grad_accum as f64) as f32 };
+        old.set_training(true);
+        old.zero_grad().unwrap();
+        for (step, log) in logs.iter().enumerate() {
+            let lr = config.learning_rate_at(step);
+            let batches: Vec<_> = (0..grad_accum).map(|_| (train.random_batch(config.batch_size, 16, &mut rng).unwrap(), masks.next_u64())).collect();
+            let mut loss = 0.0;
+            for (b, seed) in &batches {
+                loss += old.forward_backward(&b.inputs, &b.targets, b.batch_size, scale, *seed).unwrap();
+            }
+            assert_eq!(log.train_loss.to_bits(), (loss / grad_accum as f64).to_bits(), "accum {grad_accum} step {step}: loss");
+            let total = old.gradient_norm().unwrap();
+            let norm = match clip {
+                Some(c) => {
+                    let max = f64::from(c as f32);
+                    if total > max {
+                        old.scale_gradients((max / (total + 1e-12)) as f32).unwrap();
+                    }
+                    f64::from(total as f32)
+                }
+                None => total,
+            };
+            assert_eq!(log.grad_norm.to_bits(), norm.to_bits(), "accum {grad_accum} step {step}: norm");
+            opt.step(&mut old, lr as f32, config.weight_decay as f32).unwrap();
+            old.zero_grad().unwrap();
+        }
+        assert_eq!(bits(&new), bits(&old), "accum {grad_accum}: weights");
+    }
+}
+
+/// Only a finite step resets the count of non-finite steps in a row: 5 NaN steps, a step
+/// without trained targets (skipped, but finite), then 5 more NaN steps do not stop training.
+#[test]
+fn a_finite_masked_step_resets_the_non_finite_count() {
+    let Some(dev) = device() else { return };
+    let block = 16;
+    let data = two_windows(block, block, 0);
+    let pattern: Vec<bool> = (0..11).map(|i| i != 5).collect();
+    let seed = (0..1_000_000u64)
+        .find(|&s| {
+            let mut rng = Rng::new(s);
+            pattern.iter().all(|&a| (data.random_batch(1, block, &mut rng).unwrap().inputs[0] == data.tokens()[0]) == a)
+        })
+        .unwrap();
+    let mut gpu = GpuModel::new(&dev, &Gpt::<f32>::new(model_config(0.0)).unwrap()).unwrap();
+    poison_head(&mut gpu);
+    let config = TrainConfig { batch_size: 1, grad_accum: 1, warmup_steps: 0, seed, ..train_config(pattern.len(), Some(1.0)) };
+    let logs = train_resumable(&mut gpu, &data, None, &config, None, |_| {}, |_, _| Ok(())).expect("5 + 5 non-finite steps must not stop training");
+    assert_eq!(logs.len(), pattern.len());
+    for (l, &a) in logs.iter().zip(&pattern) {
+        assert!(l.skipped, "step {}", l.step);
+        if a {
+            assert!(!l.train_loss.is_finite(), "step {}", l.step);
+        } else {
+            assert_eq!((l.train_loss, l.grad_norm), (0.0, 0.0), "step {}", l.step);
+        }
+    }
+}
+
+/// `rustgpt-gpu sft` (f32): learns two answers, stops on STOP and resumes bit for bit, refuses
+/// another corpus; with `--replay` too (and on the bf16 path where the GPU has it).
+#[test]
+fn fine_tunes_for_chat_and_resumes_bit_identically() {
+    let Some(dev) = device() else { return };
+    let dir = temp_dir("sft");
+    let gpu = |line: &str| {
+        let mut out = Vec::new();
+        cli::run(cli::parse(&args(line)).unwrap(), &mut out).map(|()| String::from_utf8(out).unwrap())
+    };
+    let (corpus, base, data) = (dir.join("corpus.txt"), dir.join("base"), dir.join("chat.jsonl"));
+    std::fs::write(&corpus, "ab cd xy zz ".repeat(40)).unwrap();
+    gpu(&format!("train --data {} --out {} --arch llama --steps 20 --batch 4 --block 32 --layers 1 --heads 2 --embd 32 --dropout 0 --warmup 2 --lr 0.01 --precision f32", corpus.display(), base.display())).unwrap();
+    let lines = [("ab", "cd"), ("xy", "zz")].map(|(q, a)| format!(r#"{{"messages":[{{"role":"user","content":"{q}"}},{{"role":"assistant","content":"{a}"}}]}}"#));
+    std::fs::write(&data, format!("{}\n", lines.join("\n")).repeat(30)).unwrap();
+    let sft = |out: &std::path::Path, extra: &str| {
+        format!("sft --model {} --data {} --out {} --steps 150 --batch 8 --lr 0.01 --min-lr 0.001 --warmup 10 --eval-interval 50 --log 50 {extra}", base.display(), data.display(), out.display())
+    };
+    let full = dir.join("full");
+    let log = gpu(&sft(&full, "--precision f32")).unwrap();
+    assert!(log.contains("60 conversations →") && log.contains("GPU:") && log.contains("saved to"), "{log}");
+    let chat = rust_gpt::cli::ChatArgs { model: full.clone(), tokens: 6, sampler: rust_gpt::sampling::Sampler::greedy(), seed: 1, bf16: false, kv_bf16: false };
+    let mut out = Vec::new();
+    rust_gpt::cli::run_chat(chat, &mut std::io::Cursor::new("ab\n/clear\nxy\n/exit\n"), &mut out).unwrap();
+    let transcript = String::from_utf8(out).unwrap();
+    assert!(transcript.contains("> cd\n") && transcript.contains("> zz\n"), "{transcript}");
+
+    let load = |d: &std::path::Path| cpu_weights(&checkpoint::load::<f32>(d).unwrap().0);
+    let precisions: &[&str] = if dev.info().compute_capability >= (8, 0) { &["f32", "bf16"] } else { &["f32"] };
+    for (i, precision) in precisions.iter().enumerate() {
+        for replay in ["", &format!("--replay {} --replay-ratio 0.3 --cache off", corpus.display())] {
+            let extra = format!("--precision {precision} {replay}");
+            let whole = dir.join(format!("whole-{i}-{}", replay.len()));
+            gpu(&sft(&whole, &extra)).unwrap();
+            let stopped = dir.join(format!("stopped-{i}-{}", replay.len()));
+            std::fs::create_dir_all(&stopped).unwrap();
+            std::fs::write(stopped.join(cli::STOP_FILE), "").unwrap();
+            let log = gpu(&sft(&stopped, &extra)).unwrap();
+            assert!(log.contains("after step 1 of 150") && log.contains("rustgpt-gpu sft --resume"), "{log}");
+            assert!(matches!(gpu(&sft(&stopped, &extra)), Err(Error::Gpt(rust_gpt::Error::Config(_)))), "an unfinished run is not overwritten");
+            let log = gpu(&format!("sft --resume {} --data {} --precision {precision} {replay}", stopped.display(), data.display())).unwrap();
+            assert!(log.contains("resuming at step 1 of 150"), "{log}");
+            assert_eq!(load(&stopped), load(&whole), "{extra}");
+            if replay.is_empty() && *precision == "f32" {
+                assert_eq!(load(&whole), load(&full));
+            }
+        }
+    }
+    let other = dir.join("other.jsonl");
+    std::fs::write(&other, lines[0].clone() + "\n").unwrap();
+    let stopped = dir.join("stopped-other");
+    std::fs::create_dir_all(&stopped).unwrap();
+    std::fs::write(stopped.join(cli::STOP_FILE), "").unwrap();
+    gpu(&sft(&stopped, "--precision f32")).unwrap();
+    assert!(matches!(gpu(&format!("sft --resume {} --data {}", stopped.display(), other.display())), Err(Error::Gpt(rust_gpt::Error::Data(_)))));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

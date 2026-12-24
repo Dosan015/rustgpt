@@ -447,7 +447,9 @@ extern "C" __global__ void softmax_backward(const float* __restrict__ p, float* 
 // ---------------------------------------------------------------- cross-entropy
 
 // Per row of logits [N, V]: loss[r] = logsumexp(x) − x[target]; then the logits are
-// replaced by their gradient (softmax − onehot) · grad_scale.
+// replaced by their gradient (softmax − onehot) · grad_scale. A row whose target is
+// SKIPPED_TARGET (0xffffffff, `Ops::targets`) gets loss 0 and a zero gradient, as
+// rust_grad's cross_entropy_ignoring; the other rows keep their bits.
 __device__ __forceinline__ float get(const float* x, u64 i) { return x[i]; }
 __device__ __forceinline__ float get(const u16* x, u64 i) { return bf16_f(x[i]); }
 
@@ -456,13 +458,18 @@ __device__ __forceinline__ void cross_entropy_t(E* logits, const unsigned* __res
                                                 float grad_scale) {
     u64 base = (u64)blockIdx.x * V;
     E* x = logits + base;
+    unsigned t = targets[blockIdx.x];
+    if (t == 0xffffffffu) {  // the same for the whole block: no thread reaches a barrier
+        if (threadIdx.x == 0) loss[blockIdx.x] = 0.0f;
+        for (unsigned j = threadIdx.x; j < V; j += blockDim.x) put(x, j, 0.0f);
+        return;
+    }
     float m = NEG_INF;
     for (unsigned j = threadIdx.x; j < V; j += blockDim.x) m = fmaxf(m, get(x, j));
     m = block_max(m);
     float sum = 0.0f;
     for (unsigned j = threadIdx.x; j < V; j += blockDim.x) sum += expf(get(x, j) - m);
     sum = block_sum_f(sum);
-    unsigned t = targets[blockIdx.x];
     float lse = m + logf(sum);
     if (threadIdx.x == 0) loss[blockIdx.x] = lse - get(x, t);
     __syncthreads();  // x[t] is read above before it is overwritten below
