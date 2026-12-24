@@ -66,6 +66,7 @@ mod hash;
 pub mod mix;
 pub mod rglm;
 pub mod qwen3;
+pub mod retrieve;
 pub mod safetensors;
 pub mod session;
 pub mod speculative;

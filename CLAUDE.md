@@ -469,6 +469,12 @@ v0.1.0 deliberately had no arithmetic.
   sets: `data/kk/chat/chat-train.jsonl` (59 816) / `chat-val.jsonl` (1873, `--val-fraction 0.03`, md5 ea398ca9…/dc509f53…; rebuild the same
   way elsewhere, it is deterministic). Train new chat models on `chat-train.jsonl` and judge them with `chat_gain --all chat-val.jsonl`;
   older chat models saw the whole `chat.jsonl`. Belebele/SIB overlap not checked yet (data only on Fedora).
+- `rust-llm` v0.22.0 (SPEC §5h P1-6, 2026-12-24, phone): `retrieve` (BM25 k1 1.2, b 0.75; terms = lowercase alphanumeric runs cut to 5 chars,
+  `--prefix`; ≤ 500-char sentence groups with the title line; `.bm25` v1 validated on open, postings/text read on demand), `rustllm index | search`,
+  `chat`/`eval --docs FILE.bm25 [--docs-top N]` (passages before the question, `retrieve::with_passages`). `data/kk/rag/kkwiki.bm25` from
+  `data/kk/kkwiki_full.jsonl`: 538 739 passages, 557 MB, ≈ 62 s. Prefix length and `--title-weight` (default 1) changed nothing (answer in top 3
+  ≈ 78/141 test, 21/48 dev): the extract lost the infoboxes (France's article never says Paris is the capital). Qwen3-1.7B mixed, 41 questions,
+  phone: 15 → 20/41 with `--docs`, but 467 → 5997 s (long prompts). One run. Next idea: infobox fields as text in `kkwiki_extract.py`.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

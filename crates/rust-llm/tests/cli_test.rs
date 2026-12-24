@@ -795,3 +795,79 @@ fn bench_end_to_end() {
     let r = rust_llm::cli::run_with(parse(&args(&cmd)).unwrap(), &mut Vec::new(), &backend);
     assert!(matches!(&r, Err(Error::Config(e)) if e.contains("f32 KV cache")), "{r:?}");
 }
+
+#[test]
+fn parses_retrieval() {
+    use rust_llm::cli::{ChatArgs, EvalArgs};
+    assert_eq!(
+        parse(&args("index --data w.jsonl --output w.bm25")).unwrap(),
+        Command::Index { data: "w.jsonl".into(), output: "w.bm25".into(), prefix: 5, passage_chars: 500, title_weight: 1, key: "text".into(), title_key: "title".into() }
+    );
+    assert_eq!(
+        parse(&args("index --data w.txt --output w.bm25 --prefix 0 --passage-chars 300 --title-weight 4 --key body --title-key name")).unwrap(),
+        Command::Index { data: "w.txt".into(), output: "w.bm25".into(), prefix: 0, passage_chars: 300, title_weight: 4, key: "body".into(), title_key: "name".into() }
+    );
+    assert_eq!(parse(&args("search --docs w.bm25 --query сұрақ")).unwrap(), Command::Search { docs: "w.bm25".into(), query: Some("сұрақ".into()), file: None, top: 3 });
+    assert_eq!(parse(&args("search --docs w.bm25 --file q.jsonl --top 5")).unwrap(), Command::Search { docs: "w.bm25".into(), query: None, file: Some("q.jsonl".into()), top: 5 });
+    let Command::Chat(a) = parse(&args("chat --model m --docs w.bm25 --docs-top 2")).unwrap() else { panic!() };
+    assert_eq!(a, ChatArgs { docs: Some("w.bm25".into()), docs_top: 2, ..ChatArgs::new("m") });
+    let Command::Eval(a) = parse(&args("eval --model m --file q --docs w.bm25")).unwrap() else { panic!() };
+    assert_eq!(a, EvalArgs { docs: Some("w.bm25".into()), ..EvalArgs::new("m", "q") });
+    for (cmd, needle) in [
+        ("index --output w.bm25", "--data"),
+        ("index --data w.jsonl", "--output"),
+        ("index --data w.csv --output w.bm25", ".jsonl or .txt"),
+        ("index --data w.txt --output w.bm25 --passage-chars 0", "at least 1"),
+        ("index --data w.txt --output w.bm25 --prefix x", "whole number"),
+        ("index --data w.txt --output w.bm25 --title-weight 0", "1 to 1000"),
+        ("index --data w.txt --output w.bm25 --title-weight 1001", "1 to 1000"),
+        ("index --data w.txt --output w.bm25 --top 3", "unknown flag"),
+        ("search --query q", "--docs"),
+        ("search --docs w.bm25", "one of"),
+        ("search --docs w.bm25 --query q --file f", "one of"),
+        ("search --docs w.bm25 --query q --top 0", "at least 1"),
+        ("chat --model m --docs-top 2", "needs --docs"),
+        ("chat --model m --docs w --docs-top 0", "at least 1"),
+        ("eval --model m --file q --docs-top 2", "needs --docs"),
+    ] {
+        assert!(config_error(cmd).contains(needle), "{cmd}");
+    }
+    assert!(USAGE.contains("rustllm index") && USAGE.contains("--docs FILE.bm25"));
+}
+
+#[test]
+fn index_and_search_end_to_end() {
+    let dir = TempDir::new("cli-rag");
+    let data = dir.join("wiki.jsonl");
+    std::fs::write(
+        &data,
+        "{\"title\": \"Франция\", \"text\": \"Франция — Еуропадағы мемлекет. Францияның астанасы — Париж.\"}\n\n{\"title\": \"Жапония\", \"text\": \"Жапонияның астанасы — Токио.\"}\n",
+    )
+    .unwrap();
+    let docs = dir.join("wiki.bm25");
+    let log = generate(&format!("index --data {} --output {}", data.display(), docs.display())).unwrap();
+    assert!(log.contains("2 documents → 2 passages"), "{log}");
+    let found = generate(&format!("search --docs {} --query Францияның_астанасы", docs.display())).unwrap();
+    assert!(found.starts_with("[1] ") && found.contains("Франция: Франция — Еуропадағы мемлекет. Францияның астанасы — Париж.\n"), "{found}");
+    let questions = dir.join("q.jsonl");
+    std::fs::write(
+        &questions,
+        "{\"category\": \"г\", \"question\": \"Жапонияның астанасы қай қала?\", \"answers\": [\"Токио\"]}\n{\"category\": \"г\", \"question\": \"Ресейдің астанасы?\", \"answers\": [\"Мәскеу\"]}\n",
+    )
+    .unwrap();
+    let report = generate(&format!("search --docs {} --file {} --top 1", docs.display(), questions.display())).unwrap();
+    assert!(report.contains("+ Жапонияның астанасы қай қала? | Жапония\n"), "{report}");
+    assert!(report.contains("- Ресейдің астанасы? | "), "{report}");
+    assert!(report.contains("г: 1/2\nanswer in the top 1 passages: 1 of 2 questions (2 passages, prefix 5, title weight 1;"), "{report}");
+    // .txt documents: title on the first line
+    let txt = dir.join("w.txt");
+    std::fs::write(&txt, "Алма\nАлма — жеміс.\n\nТокио\nЖапонияның астанасы.\n").unwrap();
+    let log = generate(&format!("index --data {} --output {} --prefix 0", txt.display(), docs.display())).unwrap();
+    assert!(log.contains("2 documents → 2 passages") && log.contains("(prefix 0, title weight 1)"), "{log}");
+    let found = generate(&format!("search --docs {} --query жеміс", docs.display())).unwrap();
+    assert!(found.contains("Алма: Алма — жеміс.") && !found.contains("Токио"), "{found}");
+    // a line without the text field
+    std::fs::write(&data, "{\"title\": \"x\"}\n").unwrap();
+    let r = generate(&format!("index --data {} --output {}", data.display(), docs.display()));
+    assert!(matches!(&r, Err(Error::Format(m)) if m.contains("line 1") && m.contains("\"text\"")), "{r:?}");
+}
