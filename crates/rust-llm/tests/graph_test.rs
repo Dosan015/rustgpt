@@ -75,6 +75,41 @@ fn qwen3_and_llama_give_the_cpu_bits_in_every_stored_type() {
     same_bits(&convert_fixture(&dir, QWEN3, Target::Keep), "qwen3 tiny");
 }
 
+/// Qwen3.5 (SPEC §5i E3): Gated DeltaNet and gated attention with partial RoPE.
+#[test]
+fn qwen35_gives_the_cpu_bits() {
+    let _g = SETTING.lock().unwrap_or_else(|e| e.into_inner());
+    for target in [Target::Keep, Target::F32, Target::BF16, Target::Q8, Target::Q4] {
+        let dir = TempDir::new("graph-qwen35");
+        same_bits(&convert_fixture(&dir, QWEN35, target), &format!("qwen3.5 {target:?}"));
+    }
+}
+
+/// A graph with recurrent states truncates as `KvCache` does: back to the latest state saved
+/// after a call with several tokens, else to 0; the logits after that match.
+#[test]
+fn qwen35_truncation_returns_to_saved_states() {
+    let dir = TempDir::new("graph-qwen35-truncate");
+    let file = Rglm::open(convert_fixture(&dir, QWEN35, Target::Keep)).unwrap();
+    let cpu = Qwen3::load(&file).unwrap();
+    let model = GraphCpu.load(&file, None, None).unwrap();
+    let mut engine = model.engine(64).unwrap();
+    let mut cache = cpu.new_cache();
+    let run = |e: &mut Box<dyn rust_llm::session::Engine + '_>, c: &mut rust_llm::qwen3::KvCache, toks: &[u32]| {
+        assert_eq!(bits(&e.forward(toks).unwrap()), bits(&cpu.forward(toks, c).unwrap()));
+    };
+    run(&mut engine, &mut cache, &[1, 2, 3, 4, 5]); // saved at 5
+    run(&mut engine, &mut cache, &[6]);
+    run(&mut engine, &mut cache, &[7, 8, 9]); // saved at 9
+    for len in [8, 6, 5] {
+        assert_eq!(engine.truncate(len), cache.truncate(len), "truncate {len}");
+    }
+    run(&mut engine, &mut cache, &[10, 11]);
+    assert_eq!(engine.truncate(3), cache.truncate(3));
+    assert_eq!(engine.truncate(3), 0, "no state saved at or before 3");
+    run(&mut engine, &mut cache, &[12]);
+}
+
 #[test]
 fn bits_do_not_depend_on_threads() {
     let _g = SETTING.lock().unwrap_or_else(|e| e.into_inner());
@@ -133,9 +168,6 @@ fn the_graph_has_the_expected_shape() {
 
 #[test]
 fn what_the_graph_engine_refuses() {
-    let dir = TempDir::new("graph-refuse");
-    let file = Rglm::open(convert_fixture(&dir, QWEN35, Target::Keep)).unwrap();
-    assert!(matches!(Graph::load(&file, None), Err(Error::Config(m)) if m.contains("Qwen3.5")));
     let dir = TempDir::new("graph-refuse2");
     let file = Rglm::open(common::random_qwen3(&dir, "q.rglm", Target::Q8, true)).unwrap();
     assert!(matches!(Graph::load(&file, Some(&[])), Err(Error::Config(_))));

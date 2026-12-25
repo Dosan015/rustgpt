@@ -8,7 +8,7 @@
 //! [`Qwen3`](crate::qwen3::Qwen3) uses, in the same order, so a graph built from a Qwen3 or Llama
 //! file gives `Qwen3::forward`'s logits bit for bit (`tests/graph_test.rs`).
 
-use crate::qwen3::{attend_f32, rms_norm, rope, silu, Architecture, Matrix, Qwen3Config, read_matrix, read_vector};
+use crate::qwen3::{attend_f32, causal_conv_silu, delta_rule, rms_norm, rope, sigmoid, silu, Architecture, DeltaNetConfig, LayerKind, Matrix, Qwen3Config, read_matrix, read_vector};
 use crate::rglm::Rglm;
 use crate::session::{Backend, Engine, Model};
 use crate::{Error, Result};
@@ -93,6 +93,85 @@ pub enum Op {
         /// Input.
         x: ValueId,
     },
+    /// Every row cut into chunks of `2 · chunk` values; keeps part `part` (0: the first `chunk`,
+    /// 1: the second) of each (Qwen3.5's query/gate pairs per head).
+    Deinterleave {
+        /// Input.
+        x: ValueId,
+        /// Values per part.
+        chunk: usize,
+        /// 0 or 1.
+        part: usize,
+    },
+    /// `x ⊙ sigmoid(gate)`.
+    SigmoidMul {
+        /// Input.
+        x: ValueId,
+        /// Gate.
+        gate: ValueId,
+    },
+    /// Per group of `group` values: RMSNorm with `weight`, then `⊙ silu(gate)` (DeltaNet's output).
+    GatedRmsNorm {
+        /// Input.
+        x: ValueId,
+        /// Gate (same width).
+        gate: ValueId,
+        /// The weight vector (`group` values).
+        weight: WeightId,
+        /// ε.
+        eps: f32,
+        /// Values per group.
+        group: usize,
+    },
+    /// A causal depthwise convolution over the kept rows of state `state` and the new rows, then
+    /// SiLU; the state keeps the last `kernel − 1` rows.
+    CausalConvSilu {
+        /// Input.
+        x: ValueId,
+        /// Taps `[channels][kernel]`.
+        taps: WeightId,
+        /// Taps per channel.
+        kernel: usize,
+        /// The state slot (`(kernel − 1) × channels` values).
+        state: usize,
+    },
+    /// The gated delta rule (Qwen3.5's Gated DeltaNet) over the convolved `qkv`, with update
+    /// strengths `b` and decays `a`; state slot `state` holds the per-head matrices.
+    DeltaRule {
+        /// Queries, keys and values after the convolution.
+        qkv: ValueId,
+        /// Update strengths (before the sigmoid), one per value head.
+        b: ValueId,
+        /// Decays (before softplus), one per value head.
+        a: ValueId,
+        /// `A_log` per value head.
+        a_log: WeightId,
+        /// `dt_bias` per value head.
+        dt_bias: WeightId,
+        /// Head counts and widths.
+        sizes: DeltaSizes,
+        /// The state slot (`value_heads × key_dim × value_dim` values).
+        state: usize,
+    },
+}
+
+/// The head counts and widths of a DeltaNet layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeltaSizes {
+    /// Query/key heads.
+    pub key_heads: usize,
+    /// Value heads.
+    pub value_heads: usize,
+    /// Width of a query/key head.
+    pub key_dim: usize,
+    /// Width of a value head.
+    pub value_dim: usize,
+}
+
+impl DeltaSizes {
+    fn config(self, kernel: usize) -> DeltaNetConfig {
+        DeltaNetConfig { key_heads: self.key_heads, value_heads: self.value_heads, key_dim: self.key_dim, value_dim: self.value_dim, conv_kernel: kernel }
+    }
 }
 
 /// A weight: a stored matrix or an `f32` vector.
@@ -131,6 +210,8 @@ pub struct Graph {
     pub output_ids: Option<Vec<u32>>,
     /// The longest context the model supports.
     pub max_positions: usize,
+    /// Sizes of the recurrent state slots (DeltaNet), in slot order.
+    pub states: Vec<usize>,
 }
 
 /// Builds graphs node by node.
@@ -139,6 +220,7 @@ struct Builder {
     nodes: Vec<Node>,
     weights: Vec<Weight>,
     caches: usize,
+    states: Vec<usize>,
 }
 
 impl Builder {
@@ -175,14 +257,20 @@ impl Graph {
     pub fn load(file: &Rglm, vocab: Option<&[u32]>) -> Result<Self> {
         let config = Qwen3Config::from_rglm(file)?;
         match config.architecture {
-            Architecture::Qwen3 | Architecture::Llama => decoder(file, &config, vocab),
-            Architecture::Qwen35 => Err(Error::Config("the graph engine does not run Qwen3.5 yet (SPEC §5i E3)".into())),
+            Architecture::Qwen3 | Architecture::Llama | Architecture::Qwen35 => decoder(file, &config, vocab),
         }
     }
 
     /// A fresh state (KV caches) for the CPU executor.
     pub fn new_state(&self) -> CpuState {
-        CpuState { keys: vec![Vec::new(); self.caches], values: vec![Vec::new(); self.caches], len: 0, work: Vec::new() }
+        CpuState {
+            keys: vec![Vec::new(); self.caches],
+            values: vec![Vec::new(); self.caches],
+            len: 0,
+            work: Vec::new(),
+            states: self.states.iter().map(|&n| vec![0.0; n]).collect(),
+            saved: Vec::new(),
+        }
     }
 
     fn vector(&self, w: WeightId) -> &[f32] {
@@ -219,6 +307,8 @@ impl Graph {
             return Err(Error::Config("the state belongs to another graph".into()));
         }
         let (t, start) = (tokens.len(), state.len);
+        // recurrent states change only if the whole call succeeds: work on copies
+        let mut state_slots = state.states.clone();
         // (rows, values) per node
         let mut values: Vec<(usize, Vec<f32>)> = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
@@ -272,10 +362,45 @@ impl Graph {
                     let (rows, v) = &values[*x];
                     (1, v[(rows - 1) * w..].to_vec())
                 }
+                Op::Deinterleave { x, chunk, part } => {
+                    let (rows, v) = &values[*x];
+                    (*rows, v.chunks_exact(2 * chunk).flat_map(|pair| &pair[part * chunk..][..*chunk]).copied().collect())
+                }
+                Op::SigmoidMul { x, gate } => {
+                    let (rows, v) = &values[*x];
+                    (*rows, v.iter().zip(&values[*gate].1).map(|(&o, &g)| o * sigmoid(g)).collect())
+                }
+                Op::GatedRmsNorm { x, gate, weight, eps, group } => {
+                    let (rows, mut o) = values[*x].clone();
+                    let wv = self.vector(*weight);
+                    for (oh, zh) in o.chunks_exact_mut(*group).zip(values[*gate].1.chunks_exact(*group)) {
+                        rms_norm(oh, wv, *eps);
+                        oh.iter_mut().zip(zh).for_each(|(v, &g)| *v *= silu(g));
+                    }
+                    (rows, o)
+                }
+                Op::CausalConvSilu { x, taps, kernel, state } => {
+                    let (rows, v) = &values[*x];
+                    (*rows, causal_conv_silu(v, self.vector(*taps), &mut state_slots[*state], w, *kernel))
+                }
+                Op::DeltaRule { qkv, b, a, a_log, dt_bias, sizes, state } => {
+                    let (rows, mut q) = values[*qkv].clone();
+                    let neg_a: Vec<f64> = self.vector(*a_log).iter().map(|&v| -f64::from(v).exp()).collect();
+                    (rows, delta_rule(&mut q, &values[*b].1, &values[*a].1, &neg_a, self.vector(*dt_bias), &mut state_slots[*state], sizes.config(0)))
+                }
             };
             values.push(out);
         }
         state.len += t;
+        state.states = state_slots;
+        // as `KvCache`: after a call with several tokens the recurrent states are kept, so that
+        // a later truncation can return to this length
+        if t > 1 && !state.states.is_empty() {
+            if state.saved.len() == SAVED_STATES {
+                state.saved.remove(0);
+            }
+            state.saved.push((state.len, state.states.clone()));
+        }
         let (rows, last) = values.pop().expect("a graph has nodes");
         debug_assert_eq!(rows, 1);
         Ok(match &self.output_ids {
@@ -298,7 +423,14 @@ pub struct CpuState {
     values: Vec<Vec<f32>>,
     len: usize,
     work: Vec<f32>,
+    /// Recurrent state slots.
+    states: Vec<Vec<f32>>,
+    /// States saved after calls with several tokens: (length, states).
+    saved: Vec<(usize, Vec<Vec<f32>>)>,
 }
+
+/// Recurrent states kept for truncation, as `KvCache` keeps them.
+const SAVED_STATES: usize = 2;
 
 impl CpuState {
     /// Tokens processed.
@@ -311,42 +443,108 @@ impl CpuState {
         self.len == 0
     }
 
-    /// Keeps the first `len` positions (at most the current length); returns the new length.
+    /// Keeps the first `len` positions (at most the current length) and returns the length
+    /// kept. A graph with recurrent states (DeltaNet) cannot go back token by token: it returns
+    /// to the latest state saved at or before `len`, else to 0, as `KvCache::truncate`.
     pub fn truncate(&mut self, len: usize, widths: &[usize]) -> usize {
-        self.len = self.len.min(len);
-        for ((k, v), &w) in self.keys.iter_mut().zip(&mut self.values).zip(widths) {
-            k.truncate(self.len * w);
-            v.truncate(self.len * w);
+        if len >= self.len {
+            return self.len;
         }
-        self.len
+        let keep = if self.states.is_empty() {
+            len
+        } else {
+            self.saved.retain(|(at, _)| *at <= len);
+            match self.saved.last() {
+                Some((at, states)) => {
+                    self.states.clone_from(states);
+                    *at
+                }
+                None => {
+                    self.states.iter_mut().for_each(|s| s.fill(0.0));
+                    0
+                }
+            }
+        };
+        self.len = keep;
+        for ((k, v), &w) in self.keys.iter_mut().zip(&mut self.values).zip(widths) {
+            k.truncate(keep * w);
+            v.truncate(keep * w);
+        }
+        keep
     }
 }
 
-/// Qwen3 and Llama: pre-norm blocks of attention (Qwen3: per-head q/k RMSNorm) and SwiGLU.
+/// Qwen3, Llama and Qwen3.5: pre-norm blocks of a mixer (attention, with per-head q/k RMSNorm for
+/// Qwen3/Qwen3.5 and an output gate for Qwen3.5; or Qwen3.5's Gated DeltaNet) and SwiGLU.
 fn decoder(file: &Rglm, c: &Qwen3Config, vocab: Option<&[u32]>) -> Result<Graph> {
     let (d, hd, nh, nkv, ff, eps) = (c.hidden_size, c.head_dim, c.num_heads, c.num_kv_heads, c.intermediate_size, c.rms_norm_eps);
     let prefix = c.tensor_prefix();
+    let qwen35 = c.architecture == Architecture::Qwen35;
     let matrix = |name: &str, rows: usize, cols: usize| read_matrix(file, name, rows, cols);
-    let vector = |name: &str, len: usize| read_vector(file, name, len);
+    let plain = |name: &str, len: usize| read_vector(file, name, len);
+    // Qwen3.5 stores RMSNorm weights as offsets from 1 (not DeltaNet's gated norm).
+    let vector = |name: &str, len: usize| -> Result<Vec<f32>> {
+        let mut w = read_vector(file, name, len)?;
+        if qwen35 {
+            w.iter_mut().for_each(|v| *v += 1.0);
+        }
+        Ok(w)
+    };
     let mut b = Builder::default();
     let table = b.weight(Weight::Matrix(matrix(&format!("{prefix}embed_tokens.weight"), c.vocab_size, d)?));
     let mut x = b.node(Op::Embed { table }, d);
     for i in 0..c.num_layers {
         let p = |s: &str| format!("{prefix}layers.{i}.{s}");
         let h = b.rms(x, vector(&p("input_layernorm.weight"), d)?, eps, d);
-        let mut q = b.matmul(h, matrix(&p("self_attn.q_proj.weight"), nh * hd, d)?);
-        let mut k = b.matmul(h, matrix(&p("self_attn.k_proj.weight"), nkv * hd, d)?);
-        let v = b.matmul(h, matrix(&p("self_attn.v_proj.weight"), nkv * hd, d)?);
-        if c.architecture == Architecture::Qwen3 {
-            q = b.rms(q, vector(&p("self_attn.q_norm.weight"), hd)?, eps, hd);
-            k = b.rms(k, vector(&p("self_attn.k_norm.weight"), hd)?, eps, hd);
-        }
-        q = b.node(Op::Rope { x: q, head_dim: hd, rotary: c.rotary_dim }, nh * hd);
-        k = b.node(Op::Rope { x: k, head_dim: hd, rotary: c.rotary_dim }, nkv * hd);
-        let cache = b.caches;
-        b.caches += 1;
-        let attn = b.node(Op::Attention { q, k, v, heads: nh, kv_heads: nkv, head_dim: hd, cache }, nh * hd);
-        let o = b.matmul(attn, matrix(&p("self_attn.o_proj.weight"), d, nh * hd)?);
+        let o = match (c.layer_kinds[i], c.delta_net) {
+            (LayerKind::DeltaNet, Some(dn)) => {
+                let (ch, vd, kern) = (dn.conv_channels(), dn.value_heads * dn.value_dim, dn.conv_kernel);
+                let conv = file.get(&p("linear_attn.conv1d.weight")).ok_or_else(|| Error::Config(format!("missing tensor {}", p("linear_attn.conv1d.weight"))))?;
+                if conv.shape != [ch, 1, kern] {
+                    return Err(Error::Format(format!("tensor {} has shape {:?}, expected [{ch}, 1, {kern}]", p("linear_attn.conv1d.weight"), conv.shape)));
+                }
+                let qkv = b.matmul(h, matrix(&p("linear_attn.in_proj_qkv.weight"), ch, d)?);
+                let taps = b.weight(Weight::Vector(file.read_f32(&p("linear_attn.conv1d.weight"))?));
+                let conv_state = b.states.len();
+                b.states.push((kern - 1) * ch);
+                let conv = b.node(Op::CausalConvSilu { x: qkv, taps, kernel: kern, state: conv_state }, ch);
+                let z = b.matmul(h, matrix(&p("linear_attn.in_proj_z.weight"), vd, d)?);
+                let bb = b.matmul(h, matrix(&p("linear_attn.in_proj_b.weight"), dn.value_heads, d)?);
+                let aa = b.matmul(h, matrix(&p("linear_attn.in_proj_a.weight"), dn.value_heads, d)?);
+                let a_log = b.weight(Weight::Vector(plain(&p("linear_attn.A_log"), dn.value_heads)?));
+                let dt_bias = b.weight(Weight::Vector(plain(&p("linear_attn.dt_bias"), dn.value_heads)?));
+                let sizes = DeltaSizes { key_heads: dn.key_heads, value_heads: dn.value_heads, key_dim: dn.key_dim, value_dim: dn.value_dim };
+                let state = b.states.len();
+                b.states.push(dn.value_heads * dn.key_dim * dn.value_dim);
+                let rule = b.node(Op::DeltaRule { qkv: conv, b: bb, a: aa, a_log, dt_bias, sizes, state }, vd);
+                let norm = b.weight(Weight::Vector(plain(&p("linear_attn.norm.weight"), dn.value_dim)?));
+                let gated = b.node(Op::GatedRmsNorm { x: rule, gate: z, weight: norm, eps, group: dn.value_dim }, vd);
+                b.matmul(gated, matrix(&p("linear_attn.out_proj.weight"), d, vd)?)
+            }
+            _ => {
+                let (mut q, mut gates) = (b.matmul(h, matrix(&p("self_attn.q_proj.weight"), nh * hd * if qwen35 { 2 } else { 1 }, d)?), None);
+                if qwen35 {
+                    // each head's query is followed by its output gate
+                    gates = Some(b.node(Op::Deinterleave { x: q, chunk: hd, part: 1 }, nh * hd));
+                    q = b.node(Op::Deinterleave { x: q, chunk: hd, part: 0 }, nh * hd);
+                }
+                let mut k = b.matmul(h, matrix(&p("self_attn.k_proj.weight"), nkv * hd, d)?);
+                let v = b.matmul(h, matrix(&p("self_attn.v_proj.weight"), nkv * hd, d)?);
+                if c.architecture != Architecture::Llama {
+                    q = b.rms(q, vector(&p("self_attn.q_norm.weight"), hd)?, eps, hd);
+                    k = b.rms(k, vector(&p("self_attn.k_norm.weight"), hd)?, eps, hd);
+                }
+                q = b.node(Op::Rope { x: q, head_dim: hd, rotary: c.rotary_dim }, nh * hd);
+                k = b.node(Op::Rope { x: k, head_dim: hd, rotary: c.rotary_dim }, nkv * hd);
+                let cache = b.caches;
+                b.caches += 1;
+                let mut attn = b.node(Op::Attention { q, k, v, heads: nh, kv_heads: nkv, head_dim: hd, cache }, nh * hd);
+                if let Some(g) = gates {
+                    attn = b.node(Op::SigmoidMul { x: attn, gate: g }, nh * hd);
+                }
+                b.matmul(attn, matrix(&p("self_attn.o_proj.weight"), d, nh * hd)?)
+            }
+        };
         x = b.node(Op::Add { a: x, b: o }, d);
         let h = b.rms(x, vector(&p("post_attention_layernorm.weight"), d)?, eps, d);
         let gate = b.matmul(h, matrix(&p("mlp.gate_proj.weight"), ff, d)?);
@@ -380,7 +578,7 @@ fn decoder(file: &Rglm, c: &Qwen3Config, vocab: Option<&[u32]>) -> Result<Graph>
             b.matmul(normed, m);
         }
     }
-    Ok(Graph { nodes: b.nodes, weights: b.weights, caches: b.caches, inv_freq: c.inv_freq(), vocab: c.vocab_size, output_ids, max_positions: c.max_position_embeddings })
+    Ok(Graph { nodes: b.nodes, weights: b.weights, caches: b.caches, inv_freq: c.inv_freq(), vocab: c.vocab_size, output_ids, max_positions: c.max_position_embeddings, states: b.states })
 }
 
 /// Sorted, deduplicated output ids, checked as `Qwen3::set_output_vocab` does.

@@ -84,6 +84,7 @@ mod sys;
 pub mod train;
 pub mod cli;
 pub mod llm;
+pub mod graph;
 
 pub use buffer::DeviceBuffer;
 pub use device::{Device, DeviceInfo, Event};

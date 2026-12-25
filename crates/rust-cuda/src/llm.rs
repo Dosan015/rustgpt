@@ -13,7 +13,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use rust_llm::cli::Command;
+use rust_llm::cli::{Command, EngineChoice};
 use rust_llm::qwen3::{read_matrix, read_vector, Architecture, Matrix, Qwen3Config};
 use rust_llm::rglm::{Rglm, StoredDType};
 use rust_llm::session::{Backend, Model};
@@ -32,22 +32,31 @@ const MAX_BLOCKS: usize = 4096;
 const ROWS_PER_BLOCK: usize = 4;
 
 /// The decoder's kernels (one NVRTC module).
-struct Kernels {
-    rms: Kernel,
-    quantize: Kernel,
-    q8: Kernel,
-    q4: Kernel,
-    rope: Kernel,
-    store: Kernel,
-    scores: Kernel,
-    softmax: Kernel,
-    values: Kernel,
-    silu: Kernel,
-    add: Kernel,
+pub(crate) struct Kernels {
+    pub(crate) rms: Kernel,
+    pub(crate) quantize: Kernel,
+    pub(crate) q8: Kernel,
+    pub(crate) q4: Kernel,
+    pub(crate) rope: Kernel,
+    pub(crate) store: Kernel,
+    pub(crate) scores: Kernel,
+    pub(crate) softmax: Kernel,
+    pub(crate) values: Kernel,
+    pub(crate) silu: Kernel,
+    pub(crate) add: Kernel,
+    pub(crate) add_out: Kernel,
+    pub(crate) deinterleave: Kernel,
+    pub(crate) sigmoid_mul: Kernel,
+    pub(crate) gated_rms: Kernel,
+    pub(crate) conv_silu: Kernel,
+    pub(crate) delta_prep: Kernel,
+    pub(crate) delta_step: Kernel,
+    pub(crate) f32_matvec: Kernel,
+    pub(crate) bf16_matvec: Kernel,
 }
 
 impl Kernels {
-    fn new(dev: &Device) -> Result<Self> {
+    pub(crate) fn new(dev: &Device) -> Result<Self> {
         let m = dev.compile(SOURCE, "llm.cu", &[])?;
         Ok(Self {
             rms: m.kernel("llm_rms_norm")?,
@@ -61,44 +70,76 @@ impl Kernels {
             values: m.kernel("llm_attn_values")?,
             silu: m.kernel("llm_silu_mul")?,
             add: m.kernel("llm_add")?,
+            add_out: m.kernel("llm_add_out")?,
+            deinterleave: m.kernel("llm_deinterleave")?,
+            sigmoid_mul: m.kernel("llm_sigmoid_mul")?,
+            gated_rms: m.kernel("llm_gated_rms_norm")?,
+            conv_silu: m.kernel("llm_conv_silu")?,
+            delta_prep: m.kernel("llm_delta_prep")?,
+            delta_step: m.kernel("llm_delta_step")?,
+            f32_matvec: m.kernel("llm_f32_matvec")?,
+            bf16_matvec: m.kernel("llm_bf16_matvec")?,
         })
     }
 }
 
 /// A grid-stride launch over `n` elements.
-fn strided(n: usize) -> LaunchConfig {
+pub(crate) fn strided(n: usize) -> LaunchConfig {
     let blocks = n.div_ceil(THREADS as usize).clamp(1, MAX_BLOCKS) as u32;
     LaunchConfig { grid: [blocks, 1, 1], block: [THREADS, 1, 1], shared_bytes: 0 }
 }
 
 /// One block of [`THREADS`] per row.
-fn per_row(rows: usize) -> LaunchConfig {
+pub(crate) fn per_row(rows: usize) -> LaunchConfig {
     LaunchConfig { grid: [rows as u32, 1, 1], block: [THREADS, 1, 1], shared_bytes: 0 }
 }
 
-fn u32_of(what: &str, v: usize) -> Result<u32> {
+pub(crate) fn u32_of(what: &str, v: usize) -> Result<u32> {
     u32::try_from(v).map_err(|_| Error::Config(format!("GpuDecoder: {what} {v} exceeds u32")))
 }
 
 /// A quantised matrix on the device, in the file's layout: `Q8_0` (all quants, then one scale
 /// per block of 32) or `Q4_0` (16 bytes per block, then the scales).
-enum Weights {
+pub(crate) enum Weights {
     Q8 { quants: DeviceBuffer<i8>, scales: DeviceBuffer<f32> },
     Q4 { packed: DeviceBuffer<u8>, scales: DeviceBuffer<f32> },
+    /// Read with an `f32` input (no quantisation): only the graph executor holds these.
+    F32 { data: DeviceBuffer<f32> },
+    /// bf16 bits, widened exactly.
+    Bf16 { data: DeviceBuffer<u16> },
 }
 
-struct QMatrix {
-    w: Weights,
-    rows: usize,
-    cols: usize,
+pub(crate) struct QMatrix {
+    pub(crate) w: Weights,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
 }
 
 impl QMatrix {
-    fn bytes(&self) -> usize {
+    /// A loaded `Q8_0` or `Q4_0` matrix on the device (the graph executor's weights).
+    pub(crate) fn from_matrix(dev: &Device, what: &str, m: &Matrix) -> Result<Self> {
+        let w = match m {
+            Matrix::Q8(q) => Weights::Q8 { quants: dev.upload(q.quants())?, scales: dev.upload(q.scales())? },
+            Matrix::Q4(q) => Weights::Q4 { packed: dev.upload(q.packed())?, scales: dev.upload(q.scales())? },
+            Matrix::F32 { data, .. } => Weights::F32 { data: dev.upload(data)? },
+            Matrix::Bf16 { data, .. } => Weights::Bf16 { data: dev.upload(data)? },
+        };
+        let _ = what;
+        Ok(Self { w, rows: m.rows(), cols: m.cols() })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
         match &self.w {
             Weights::Q8 { quants, scales } => quants.len() + 4 * scales.len(),
             Weights::Q4 { packed, scales } => packed.len() + 4 * scales.len(),
+            Weights::F32 { data } => 4 * data.len(),
+            Weights::Bf16 { data } => 2 * data.len(),
         }
+    }
+
+    /// Whether the product reads an 8-bit copy of its input (`Q8_0`/`Q4_0`).
+    pub(crate) fn quantised(&self) -> bool {
+        matches!(self.w, Weights::Q8 { .. } | Weights::Q4 { .. })
     }
 }
 
@@ -258,23 +299,42 @@ impl GpuQwen3 {
 
     /// `out = m · x` for the quantised vector `(xq, xs)`.
     fn matvec(&self, m: &QMatrix, xq: &DeviceBuffer<i8>, xs: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>) -> Result<()> {
+        matvec(&self.kernels, m, xq, xs, out)
+    }
+}
+
+/// `out = m · x` for an `f32`/bf16 matrix and an `f32` input, with `rust_llm::qwen3::dot`'s order.
+pub(crate) fn float_matvec(kernels: &Kernels, m: &QMatrix, x: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>) -> Result<()> {
+    let cfg = LaunchConfig { grid: [m.rows.div_ceil(32) as u32, 1, 1], block: [256, 1, 1], shared_bytes: 0 };
+    let (rows, cols) = (u32_of("rows", m.rows)?, u32_of("columns", m.cols)?);
+    match &m.w {
+        Weights::F32 { data } => kernels.f32_matvec.launch(cfg, &[data.arg(), x.arg(), out.arg(), rows.into(), cols.into()]),
+        Weights::Bf16 { data } => kernels.bf16_matvec.launch(cfg, &[data.arg(), x.arg(), out.arg(), rows.into(), cols.into()]),
+        _ => Err(Error::Config("a quantised matrix takes an 8-bit input (matvec)".into())),
+    }
+}
+
+/// `out = m · x` for the quantised vector `(xq, xs)`.
+pub(crate) fn matvec(kernels: &Kernels, m: &QMatrix, xq: &DeviceBuffer<i8>, xs: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>) -> Result<()> {
+    {
         let cfg = LaunchConfig { grid: [m.rows.div_ceil(ROWS_PER_BLOCK) as u32, 1, 1], block: [32 * ROWS_PER_BLOCK as u32, 1, 1], shared_bytes: 0 };
         let (rows, blocks) = (u32_of("rows", m.rows)?, u32_of("blocks", m.cols / BLOCK)?);
         match &m.w {
-            Weights::Q8 { quants, scales } => self.kernels.q8.launch(cfg, &[quants.arg(), scales.arg(), xq.arg(), xs.arg(), out.arg(), rows.into(), blocks.into()]),
-            Weights::Q4 { packed, scales } => self.kernels.q4.launch(cfg, &[packed.arg(), scales.arg(), xq.arg(), xs.arg(), out.arg(), rows.into(), blocks.into()]),
+            Weights::Q8 { quants, scales } => kernels.q8.launch(cfg, &[quants.arg(), scales.arg(), xq.arg(), xs.arg(), out.arg(), rows.into(), blocks.into()]),
+            Weights::Q4 { packed, scales } => kernels.q4.launch(cfg, &[packed.arg(), scales.arg(), xq.arg(), xs.arg(), out.arg(), rows.into(), blocks.into()]),
+            Weights::F32 { .. } | Weights::Bf16 { .. } => Err(Error::Config("a float matrix takes an f32 input (float_matvec)".into())),
         }
     }
 }
 
 /// A vector quantised to 8 bits on the device.
-struct QVector {
-    quants: DeviceBuffer<i8>,
-    scales: DeviceBuffer<f32>,
+pub(crate) struct QVector {
+    pub(crate) quants: DeviceBuffer<i8>,
+    pub(crate) scales: DeviceBuffer<f32>,
 }
 
 impl QVector {
-    fn new(dev: &Device, len: usize) -> Result<Self> {
+    pub(crate) fn new(dev: &Device, len: usize) -> Result<Self> {
         Ok(Self { quants: dev.alloc(len)?, scales: dev.alloc(len / BLOCK)? })
     }
 }
@@ -469,8 +529,8 @@ impl<'m> GpuDecoder<'m> {
             k.rms.launch(per_row(nkv), &[s.k.arg(), kn.arg(), s.k.arg(), hdu.into(), eps.into()])?;
         }
         let posu = u32_of("position", pos)?;
-        k.rope.launch(strided(nh * hd / 2), &[s.q.arg(), self.cos.arg(), self.sin.arg(), u32_of("heads", nh)?.into(), hdu.into(), posu.into()])?;
-        k.rope.launch(strided(nkv * hd / 2), &[s.k.arg(), self.cos.arg(), self.sin.arg(), u32_of("heads", nkv)?.into(), hdu.into(), posu.into()])?;
+        k.rope.launch(strided(nh * hd / 2), &[s.q.arg(), self.cos.arg(), self.sin.arg(), u32_of("heads", nh)?.into(), hdu.into(), hdu.into(), posu.into()])?;
+        k.rope.launch(strided(nkv * hd / 2), &[s.k.arg(), self.cos.arg(), self.sin.arg(), u32_of("heads", nkv)?.into(), hdu.into(), hdu.into(), posu.into()])?;
         let wu = u32_of("width", width)?;
         k.store.launch(strided(width), &[s.k.arg(), s.v.arg(), keys.arg(), values.arg(), wu.into(), ((pos * width) as u64).into()])?;
         let (nhu, group, len, ctx) = (u32_of("heads", nh)?, u32_of("group", nh / nkv)?, u32_of("positions", visible)?, u32_of("context", self.context)?);
@@ -531,7 +591,7 @@ impl rust_llm::session::Engine for GpuDecoder<'_> {
 
 /// A `rust_llm` error: argument errors stay `Config` (a chat reports them and goes on),
 /// device errors become `Io` (they end the program).
-fn to_llm(e: Error) -> rust_llm::Error {
+pub(crate) fn to_llm(e: Error) -> rust_llm::Error {
     match e {
         Error::Config(m) => rust_llm::Error::Config(m),
         Error::Llm(e) => e,
@@ -543,6 +603,7 @@ fn to_llm(e: Error) -> rust_llm::Error {
 pub struct Gpu {
     dev: Device,
     label: String,
+    graph: bool,
 }
 
 impl std::fmt::Debug for Gpu {
@@ -557,9 +618,19 @@ impl Gpu {
     /// # Errors
     /// `Error::Unavailable` without a driver or GPU; `Error::Driver`.
     pub fn new(ordinal: usize) -> Result<Self> {
+        Self::with_engine(ordinal, EngineChoice::Default)
+    }
+
+    /// Opens CUDA device `ordinal` with models running as [`GpuQwen3`]/[`GpuDecoder`]
+    /// (`EngineChoice::Default`) or as graphs ([`crate::graph::GpuGraph`], `EngineChoice::Graph`).
+    ///
+    /// # Errors
+    /// As [`Gpu::new`].
+    pub fn with_engine(ordinal: usize, engine: EngineChoice) -> Result<Self> {
         let dev = Device::new(ordinal)?;
-        let label = format!("{} ({}, CUDA)", dev.info().name, dev.info().sm());
-        Ok(Self { dev, label })
+        let graph = engine == EngineChoice::Graph;
+        let label = format!("{} ({}, CUDA{})", dev.info().name, dev.info().sm(), if graph { ", graph engine" } else { "" });
+        Ok(Self { dev, label, graph })
     }
 
     /// The device.
@@ -574,6 +645,9 @@ impl Backend for Gpu {
             return Err(rust_llm::Error::Config("LoRA adapters run only on the CPU: use rustllm for --adapter".into()));
         }
         let ids = vocab.map(OutputVocab::load_ids).transpose()?;
+        if self.graph {
+            return Ok(Box::new(crate::graph::GpuGraph::load(&self.dev, file, ids.as_deref()).map_err(to_llm)?));
+        }
         Ok(Box::new(GpuQwen3::load(&self.dev, file, ids.as_deref()).map_err(to_llm)?))
     }
 
@@ -594,7 +668,8 @@ USAGE:
   rustllm-gpu devices                                               list the CUDA devices
   rustllm-gpu help
 
---device N picks the GPU (default 0). The model must be a Qwen3 or Llama model whose layer
+--device N picks the GPU (default 0). --engine graph runs the model as a graph of operations
+(SPEC §5i; same kernels and bits as the default decoder). The model must be a Qwen3 or Llama model whose layer
 matrices and output table are Q8 or Q4 (`rustllm convert --dtype q8|q4`, mixed files too);
 Qwen3.5 and LoRA adapters (--adapter) run only with `rustllm`. --vocab, --docs, --tools and
 --draft work as in `rustllm` (a --draft-model runs on the CPU). The embedding table stays on
@@ -612,6 +687,8 @@ pub struct Invocation {
     pub device: usize,
     /// `rustllm-gpu devices`.
     pub list_devices: bool,
+    /// `--engine default|graph`.
+    pub engine: EngineChoice,
 }
 
 /// Parses arguments (without the program name): `--device N` anywhere, `devices`, the rest
@@ -626,8 +703,10 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
         if args.len() > 1 {
             return Err(config("devices takes no options".into()));
         }
-        return Ok(Invocation { command: Command::Help, device: 0, list_devices: true });
+        return Ok(Invocation { command: Command::Help, device: 0, list_devices: true, engine: EngineChoice::Default });
     }
+    let (args, engine) = rust_llm::cli::split_engine(args)?;
+    let args = &args[..];
     let mut device = None;
     let mut rest = Vec::with_capacity(args.len());
     let mut it = args.iter();
@@ -655,7 +734,7 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
     if adapter {
         return Err(config("LoRA adapters run only on the CPU: use rustllm for --adapter".into()));
     }
-    Ok(Invocation { command, device: device.unwrap_or(0), list_devices: false })
+    Ok(Invocation { command, device: device.unwrap_or(0), list_devices: false, engine })
 }
 
 /// Runs a parsed command, writing the text to `out`.
@@ -674,7 +753,7 @@ pub fn run(invocation: Invocation, out: &mut dyn Write) -> Result<()> {
     }
     match invocation.command {
         command @ (Command::Generate(_) | Command::Chat(_) | Command::Eval(_) | Command::Bench(_)) => {
-            let gpu = Gpu::new(invocation.device)?;
+            let gpu = Gpu::with_engine(invocation.device, invocation.engine)?;
             Ok(rust_llm::cli::run_with(command, out, &gpu)?)
         }
         _ => {

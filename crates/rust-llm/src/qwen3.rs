@@ -837,6 +837,98 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7])) + tail
 }
 
+/// The causal depthwise convolution of a DeltaNet layer (taps `[channels][kernel]`) over the
+/// kept inputs (`state`: the last `kernel − 1` rows) and the new `x` rows (`t × channels`), then
+/// SiLU; `state` keeps the last `kernel − 1` rows afterwards. (`Qwen3::delta_net` and the graph
+/// engine's `CausalConvSilu`.)
+pub(crate) fn causal_conv_silu(x: &[f32], taps: &[f32], state: &mut [f32], ch: usize, kern: usize) -> Vec<f32> {
+    let t = x.len() / ch;
+    // The convolution reads the kept inputs, then the new ones.
+    let mut hist = state.to_vec();
+    hist.extend_from_slice(x);
+    let mut out = vec![0.0f32; t * ch];
+    for (i, row) in out.chunks_exact_mut(ch).enumerate() {
+        for (cc, o) in row.iter_mut().enumerate() {
+            let taps = &taps[cc * kern..][..kern];
+            let mut sum = 0.0f32;
+            for (j, &w) in taps.iter().enumerate() {
+                sum += w * hist[(i + j) * ch + cc];
+            }
+            *o = silu(sum);
+        }
+    }
+    state.copy_from_slice(&hist[t * ch..]);
+    out
+}
+
+/// The gated delta rule of a DeltaNet layer over `t` rows: `qkv` (`t × channels`, queries and
+/// keys L2-normalised in place, queries scaled by `1/√key_dim`), the update strengths `b` and
+/// decays `a` (`t × value_heads`, before their sigmoid/softplus), `neg_a = −exp(A_log)`, and the
+/// per-head states `recurrent` (`value_heads × key_dim × value_dim`, updated). Returns the
+/// outputs (`t × value_heads·value_dim`). (`Qwen3::delta_net` and the graph's `DeltaRule`.)
+pub(crate) fn delta_rule(qkv: &mut [f32], b: &[f32], a: &[f32], neg_a: &[f64], dt_bias: &[f32], recurrent: &mut [f32], dn: DeltaNetConfig) -> Vec<f32> {
+    let (nk, nv, dk, dv) = (dn.key_heads, dn.value_heads, dn.key_dim, dn.value_dim);
+    let ch = dn.conv_channels();
+    let t = qkv.len() / ch;
+    let state = recurrent;
+        let q_scale = 1.0 / (dk as f32).sqrt();
+        for row in qkv.chunks_exact_mut(ch) {
+            let (qs, rest) = row.split_at_mut(nk * dk);
+            qs.chunks_exact_mut(dk).for_each(|q| {
+                l2_norm(q);
+                q.iter_mut().for_each(|v| *v *= q_scale);
+            });
+            rest[..nk * dk].chunks_exact_mut(dk).for_each(l2_norm);
+        }
+        // Value heads are independent: one task per head runs all `t` tokens on the head's state
+        // in place, writing its outputs to its own rows of `outs`. Each head does the same
+        // operations in the same order on any thread, so the bits do not depend on the thread
+        // count (`delta_net_bits_do_not_depend_on_threads`).
+        let sd = dk * dv;
+        let mut outs = vec![0.0f32; nv * t * dv];
+        let mut tasks: Vec<(&mut [f32], &mut [f32])> = state.chunks_exact_mut(sd).zip(outs.chunks_exact_mut(t * dv)).collect();
+        let qkv = &qkv[..];
+        for_each_chunk(&mut tasks, 1, |head, task| {
+            let (s, outs) = &mut task[0];
+            let mut kv = vec![0.0f32; dv];
+            let kh = head / (nv / nk);
+            for i in 0..t {
+                let row = &qkv[i * ch..][..ch];
+                let (q, k, v) = (&row[kh * dk..][..dk], &row[nk * dk + kh * dk..][..dk], &row[2 * nk * dk + head * dv..][..dv]);
+                let beta = sigmoid(b[i * nv + head]);
+                let x = f64::from(a[i * nv + head] + dt_bias[head]);
+                let softplus = if x > 20.0 { x } else { x.exp().ln_1p() };
+                let decay = (neg_a[head] * softplus).exp() as f32;
+                // S ← decay·S, and kv = Sᵀk with the decayed S
+                kv.fill(0.0);
+                for (srow, &ki) in s.chunks_exact_mut(dv).zip(k) {
+                    for (sv, m) in srow.iter_mut().zip(kv.iter_mut()) {
+                        *sv *= decay;
+                        *m += *sv * ki;
+                    }
+                }
+                // S ← S + k ⊗ β(v − kv), and o = Sᵀq with the new S
+                kv.iter_mut().zip(v).for_each(|(m, &vv)| *m = (vv - *m) * beta);
+                let o = &mut outs[i * dv..][..dv];
+                o.fill(0.0);
+                for ((srow, &ki), &qi) in s.chunks_exact_mut(dv).zip(k).zip(q) {
+                    for ((sv, &delta), ov) in srow.iter_mut().zip(kv.iter()).zip(o.iter_mut()) {
+                        *sv += ki * delta;
+                        *ov += *sv * qi;
+                    }
+                }
+            }
+        });
+        drop(tasks);
+        let mut out = vec![0.0f32; t * nv * dv];
+        for (head, o) in outs.chunks_exact(t * dv).enumerate() {
+            for (i, row) in o.chunks_exact(dv).enumerate() {
+                out[(i * nv + head) * dv..][..dv].copy_from_slice(row);
+            }
+        }
+    out
+}
+
 /// `x ← x / √(mean(x²) + eps) ⊙ weight`, with the mean in `f64`.
 pub(crate) fn rms_norm(x: &mut [f32], weight: &[f32], eps: f32) {
     let mean = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / x.len() as f64;
@@ -859,7 +951,7 @@ pub(crate) fn rope(head: &mut [f32], pos: usize, inv_freq: &[f64]) {
 }
 
 /// `x ← x / √(Σx² + 1e-6)`, with the sum in `f64` (DeltaNet's query/key normalisation).
-fn l2_norm(x: &mut [f32]) {
+pub(crate) fn l2_norm(x: &mut [f32]) {
     let sum = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>();
     let scale = (1.0 / (sum + 1e-6).sqrt()) as f32;
     x.iter_mut().for_each(|v| *v *= scale);
@@ -869,7 +961,7 @@ pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-fn sigmoid(x: f32) -> f32 {
+pub(crate) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
@@ -1671,85 +1763,17 @@ impl Qwen3 {
         let dn = c.delta_net.expect("DeltaNet layers exist only with their sizes");
         let t = h.len() / c.hidden_size;
         let (ch, kern) = (dn.conv_channels(), dn.conv_kernel);
-        let (nk, nv, dk, dv) = (dn.key_heads, dn.value_heads, dn.key_dim, dn.value_dim);
-        // The convolution reads the kept inputs, then the new ones.
-        let mut hist = state.conv.clone();
-        hist.resize((kern - 1 + t) * ch, 0.0);
-        n.qkv.matmul(h, &mut hist[(kern - 1) * ch..]);
-        let mut qkv = vec![0.0f32; t * ch];
-        for (i, row) in qkv.chunks_exact_mut(ch).enumerate() {
-            for (cc, o) in row.iter_mut().enumerate() {
-                let taps = &n.conv[cc * kern..][..kern];
-                let mut sum = 0.0f32;
-                for (j, &w) in taps.iter().enumerate() {
-                    sum += w * hist[(i + j) * ch + cc];
-                }
-                *o = silu(sum);
-            }
-        }
-        state.conv.copy_from_slice(&hist[t * ch..]);
+        let (nv, dv) = (dn.value_heads, dn.value_dim);
+        let mut x = vec![0.0f32; t * ch];
+        n.qkv.matmul(h, &mut x);
+        let mut qkv = causal_conv_silu(&x, &n.conv, &mut state.conv, ch, kern);
         let mut z = vec![0.0f32; t * nv * dv];
         n.z.matmul(h, &mut z);
         let mut b = vec![0.0f32; t * nv];
         n.b.matmul(h, &mut b);
         let mut a = vec![0.0f32; t * nv];
         n.a.matmul(h, &mut a);
-
-        let q_scale = 1.0 / (dk as f32).sqrt();
-        for row in qkv.chunks_exact_mut(ch) {
-            let (qs, rest) = row.split_at_mut(nk * dk);
-            qs.chunks_exact_mut(dk).for_each(|q| {
-                l2_norm(q);
-                q.iter_mut().for_each(|v| *v *= q_scale);
-            });
-            rest[..nk * dk].chunks_exact_mut(dk).for_each(l2_norm);
-        }
-        // Value heads are independent: one task per head runs all `t` tokens on the head's state
-        // in place, writing its outputs to its own rows of `outs`. Each head does the same
-        // operations in the same order on any thread, so the bits do not depend on the thread
-        // count (`delta_net_bits_do_not_depend_on_threads`).
-        let sd = dk * dv;
-        let mut outs = vec![0.0f32; nv * t * dv];
-        let mut tasks: Vec<(&mut [f32], &mut [f32])> = state.recurrent.chunks_exact_mut(sd).zip(outs.chunks_exact_mut(t * dv)).collect();
-        let (qkv, b, a) = (&qkv[..], &b[..], &a[..]);
-        for_each_chunk(&mut tasks, 1, |head, task| {
-            let (s, outs) = &mut task[0];
-            let mut kv = vec![0.0f32; dv];
-            let kh = head / (nv / nk);
-            for i in 0..t {
-                let row = &qkv[i * ch..][..ch];
-                let (q, k, v) = (&row[kh * dk..][..dk], &row[nk * dk + kh * dk..][..dk], &row[2 * nk * dk + head * dv..][..dv]);
-                let beta = sigmoid(b[i * nv + head]);
-                let x = f64::from(a[i * nv + head] + n.dt_bias[head]);
-                let softplus = if x > 20.0 { x } else { x.exp().ln_1p() };
-                let decay = (n.neg_a[head] * softplus).exp() as f32;
-                // S ← decay·S, and kv = Sᵀk with the decayed S
-                kv.fill(0.0);
-                for (srow, &ki) in s.chunks_exact_mut(dv).zip(k) {
-                    for (sv, m) in srow.iter_mut().zip(kv.iter_mut()) {
-                        *sv *= decay;
-                        *m += *sv * ki;
-                    }
-                }
-                // S ← S + k ⊗ β(v − kv), and o = Sᵀq with the new S
-                kv.iter_mut().zip(v).for_each(|(m, &vv)| *m = (vv - *m) * beta);
-                let o = &mut outs[i * dv..][..dv];
-                o.fill(0.0);
-                for ((srow, &ki), &qi) in s.chunks_exact_mut(dv).zip(k).zip(q) {
-                    for ((sv, &delta), ov) in srow.iter_mut().zip(kv.iter()).zip(o.iter_mut()) {
-                        *sv += ki * delta;
-                        *ov += *sv * qi;
-                    }
-                }
-            }
-        });
-        drop(tasks);
-        let mut out = vec![0.0f32; t * nv * dv];
-        for (head, o) in outs.chunks_exact(t * dv).enumerate() {
-            for (i, row) in o.chunks_exact(dv).enumerate() {
-                out[(i * nv + head) * dv..][..dv].copy_from_slice(row);
-            }
-        }
+        let mut out = delta_rule(&mut qkv, &b, &a, &n.neg_a, &n.dt_bias, &mut state.recurrent, dn);
         for (o, zh) in out.chunks_exact_mut(dv).zip(z.chunks_exact(dv)) {
             rms_norm(o, &n.norm, c.rms_norm_eps);
             o.iter_mut().zip(zh).for_each(|(v, &g)| *v *= silu(g));

@@ -471,6 +471,17 @@ impl Q4Matrix {
         self.packed.len() + 4 * self.scales.len()
     }
 
+    /// The packed 4-bit values: 16 bytes per block of 32, row by row; byte `i` of a block
+    /// holds value `i` (low nibble) and value `i + 16` (high nibble), each stored `+ 8`.
+    pub fn packed(&self) -> &[u8] {
+        &self.packed
+    }
+
+    /// One scale per block of 32 values, row by row.
+    pub fn scales(&self) -> &[f32] {
+        &self.scales
+    }
+
     fn check_row(&self, r: usize) -> Result<()> {
         if r < self.rows {
             Ok(())

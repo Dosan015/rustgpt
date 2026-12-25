@@ -514,6 +514,16 @@ v0.1.0 deliberately had no arithmetic.
   `attend_into`, now shared by `Qwen3::attention`), so logits equal `Qwen3::forward` bit for bit (`graph_test`, every stored type, x86 GEMM prompts too;
   Qwen3-1.7B `eval` 41 identical). Speed: decode −3%, 256-token prompt −11% (fresh buffers per node, input copies, no stacked q|k|v): open. Next stages
   E2–E6 in §5i, each only when the user says so. Keep `graph_test` passing whenever `qwen3.rs` changes; new architectures go in as graph builders.
+  `rust-cuda` v0.24.0 (E2, phone + Colab T4) / `rust-math` v0.25.2 (`Q4Matrix::packed`/`scales`): `graph` module (`GpuGraph` weights on the device,
+  embedding tables on the host; `GpuGraphEngine` one token per step, a buffer per node, `LastRow` aliases its input, a product's input quantised once
+  per step), `rustllm-gpu --engine graph` (`Gpu::with_engine`). `llm_rope` takes `rot` (partial RoPE), new `llm_add_out`. Graph logits equal
+  `GpuDecoder`'s bit for bit (`tests/graph_test.rs`, every launch the decoder's, in its order; keep it so); Qwen3-1.7B Q8 `eval` 41 identical,
+  same speed (decode ≈ 92 tok/s).
+  E3 (same day, `rust-llm` v0.26.0 / `rust-cuda` v0.25.0): Qwen3.5 in the graph (`Op::{Deinterleave, SigmoidMul, GatedRmsNorm, CausalConvSilu, DeltaRule}`,
+  recurrent state slots saved after multi-token calls, truncation as `KvCache`); `qwen3.rs` `causal_conv_silu`/`delta_rule` are shared with the old path
+  (tiny-model fingerprint unchanged). CUDA kernels for them (+ `llm_f32_matvec`/`llm_bf16_matvec` with `dot`'s 8 lanes: the GPU graph runs float matrices
+  too). CPU graph = old Qwen3.5 path bit for bit; GPU graph vs CPU ≤ 6.5e-6. **Qwen3.5-4B-Kazakh Q4 on a T4**: `kk_eval_test` 127/141 (Fedora CPU 127),
+  decode ≈ 57 tok/s, prompt ≈ 64 tok/s. Measure Qwen3.5 on the GPU, not the phone (it does not fit its memory).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

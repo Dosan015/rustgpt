@@ -134,10 +134,11 @@ extern "C" __global__ void llm_q4_matvec(const unsigned char* wp, const float* w
     finish_row(acc, lane, out + row);
 }
 
-// Rotate-half RoPE of `heads` heads of `hd` values at one position: pairs (i, i + hd/2),
-// cos/sin rows of the position's table (the CPU's f64 angles rounded to f32).
-extern "C" __global__ void llm_rope(float* x, const float* cos_t, const float* sin_t, unsigned heads, unsigned hd, unsigned pos) {
-    unsigned half = hd / 2u;
+// Rotate-half RoPE on the first `rot` values of each of `heads` heads of `hd` values at one
+// position: pairs (i, i + rot/2), cos/sin rows of the position's table (rot/2 values per row:
+// the CPU's f64 angles rounded to f32). rot = hd rotates whole heads.
+extern "C" __global__ void llm_rope(float* x, const float* cos_t, const float* sin_t, unsigned heads, unsigned hd, unsigned rot, unsigned pos) {
+    unsigned half = rot / 2u;
     for (unsigned t = blockIdx.x * blockDim.x + threadIdx.x; t < heads * half; t += gridDim.x * blockDim.x) {
         unsigned h = t / half, i = t % half;
         float c = cos_t[(size_t)pos * half + i], s = sin_t[(size_t)pos * half + i];
@@ -217,7 +218,173 @@ extern "C" __global__ void llm_silu_mul(const float* gate, const float* up, floa
     }
 }
 
+// out = a + b.
+extern "C" __global__ void llm_add_out(const float* a, const float* b, float* out, unsigned n) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) out[i] = __fadd_rn(a[i], b[i]);
+}
+
 // x += y.
 extern "C" __global__ void llm_add(float* x, const float* y, unsigned n) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] = __fadd_rn(x[i], y[i]);
+}
+
+// ---- Qwen3.5 (SPEC §5i E3) ------------------------------------------------------------------
+
+// out[r · chunk + i] = x[r · 2·chunk + part · chunk + i]: one part of every (query, gate) pair.
+extern "C" __global__ void llm_deinterleave(const float* x, float* out, unsigned chunk, unsigned part, unsigned n) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        unsigned r = i / chunk, c = i % chunk;
+        out[i] = x[2u * chunk * r + part * chunk + c];
+    }
+}
+
+// out = x · sigmoid(gate), sigmoid(g) = 1 / (1 + exp(−g)).
+extern "C" __global__ void llm_sigmoid_mul(const float* x, const float* gate, float* out, unsigned n) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        out[i] = __fmul_rn(x[i], __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-gate[i]))));
+    }
+}
+
+// Per group (one block of 256): RMSNorm (double mean) with w, then · silu(gate).
+extern "C" __global__ void llm_gated_rms_norm(const float* x, const float* gate, const float* w, float* out, unsigned n, float eps) {
+    __shared__ double part[256];
+    const float* row = x + (size_t)blockIdx.x * n;
+    const float* g = gate + (size_t)blockIdx.x * n;
+    float* dst = out + (size_t)blockIdx.x * n;
+    double s = 0.0;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+        double v = (double)row[i];
+        s += v * v;
+    }
+    part[threadIdx.x] = s;
+    __syncthreads();
+    for (unsigned stride = blockDim.x / 2; stride > 0; stride /= 2) {
+        if (threadIdx.x < stride) part[threadIdx.x] += part[threadIdx.x + stride];
+        __syncthreads();
+    }
+    float scale = (float)(1.0 / sqrt(part[0] / (double)n + (double)eps));
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+        float gi = g[i];
+        float silu = __fdiv_rn(gi, __fadd_rn(1.0f, expf(-gi)));
+        dst[i] = __fmul_rn(__fmul_rn(__fmul_rn(row[i], scale), w[i]), silu);
+    }
+}
+
+// One token through the causal depthwise convolution of `ch` channels with `kern` taps, then
+// SiLU: state holds the last kern − 1 inputs (oldest first, × ch) and shifts by one row.
+extern "C" __global__ void llm_conv_silu(const float* x, const float* taps, float* state, float* out, unsigned ch, unsigned kern) {
+    for (unsigned c = blockIdx.x * blockDim.x + threadIdx.x; c < ch; c += gridDim.x * blockDim.x) {
+        const float* w = taps + (size_t)c * kern;
+        float sum = 0.0f;
+        for (unsigned j = 0; j + 1 < kern; j++) sum = __fadd_rn(sum, __fmul_rn(w[j], state[(size_t)j * ch + c]));
+        sum = __fadd_rn(sum, __fmul_rn(w[kern - 1], x[c]));
+        out[c] = __fdiv_rn(sum, __fadd_rn(1.0f, expf(-sum)));
+        for (unsigned j = 0; j + 2 < kern; j++) state[(size_t)j * ch + c] = state[(size_t)(j + 1) * ch + c];
+        if (kern > 1) state[(size_t)(kern - 2) * ch + c] = x[c];
+    }
+}
+
+// The delta rule's inputs for one token: q and k of every key head L2-normalised (double sum),
+// q scaled by 1/√dk; beta = sigmoid(b), decay = exp(−exp(A_log) · softplus(a + dt_bias)) in
+// double (softplus(x) = x above 20). One block of 256 per key head (blocks nk…nk+nv−1: the scalars).
+extern "C" __global__ void llm_delta_prep(const float* qkv, float* qk, const float* b, const float* a, const float* a_log, const float* dt_bias, float* beta, float* decay, unsigned nk, unsigned nv, unsigned dk, float q_scale) {
+    __shared__ double part[256];
+    unsigned h = blockIdx.x;
+    if (h >= nk) {
+        unsigned v = h - nk;
+        if (threadIdx.x == 0 && v < nv) {
+            beta[v] = __fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-b[v])));
+            double x = (double)__fadd_rn(a[v], dt_bias[v]);
+            double softplus = x > 20.0 ? x : log1p(exp(x));
+            decay[v] = (float)exp(-exp((double)a_log[v]) * softplus);
+        }
+        return;
+    }
+    for (unsigned which = 0; which < 2; which++) {
+        const float* src = qkv + (size_t)which * nk * dk + (size_t)h * dk;
+        float* dst = qk + (size_t)which * nk * dk + (size_t)h * dk;
+        double s = 0.0;
+        for (unsigned i = threadIdx.x; i < dk; i += blockDim.x) {
+            double v = (double)src[i];
+            s += v * v;
+        }
+        part[threadIdx.x] = s;
+        __syncthreads();
+        for (unsigned stride = blockDim.x / 2; stride > 0; stride /= 2) {
+            if (threadIdx.x < stride) part[threadIdx.x] += part[threadIdx.x + stride];
+            __syncthreads();
+        }
+        float scale = (float)(1.0 / sqrt(part[0] + 1e-6));
+        __syncthreads();
+        for (unsigned i = threadIdx.x; i < dk; i += blockDim.x) {
+            float v = __fmul_rn(src[i], scale);
+            dst[i] = which == 0 ? __fmul_rn(v, q_scale) : v;
+        }
+    }
+}
+
+// One token of the gated delta rule: block = value head, thread j = column j of the head's
+// dk × dv state S (row-major). S ← decay·S; kv = Sᵀk; δ = (v − kv)·β; S ← S + k ⊗ δ; o = Sᵀq,
+// each column summed over rows in increasing order, as the CPU.
+extern "C" __global__ void llm_delta_step(const float* qk, const float* qkv, const float* beta, const float* decay, float* state, float* out, unsigned nk, unsigned nv, unsigned dk, unsigned dv) {
+    unsigned h = blockIdx.x, j = threadIdx.x;
+    if (h >= nv || j >= dv) return;
+    unsigned kh = h / (nv / nk);
+    const float* q = qk + (size_t)kh * dk;
+    const float* k = qk + (size_t)nk * dk + (size_t)kh * dk;
+    const float* v = qkv + (size_t)2 * nk * dk + (size_t)h * dv;
+    float* S = state + (size_t)h * dk * dv;
+    float dec = decay[h], bt = beta[h], kv = 0.0f;
+    for (unsigned i = 0; i < dk; i++) {
+        float s = __fmul_rn(S[(size_t)i * dv + j], dec);
+        S[(size_t)i * dv + j] = s;
+        kv = __fadd_rn(kv, __fmul_rn(s, k[i]));
+    }
+    float delta = __fmul_rn(__fsub_rn(v[j], kv), bt);
+    float o = 0.0f;
+    for (unsigned i = 0; i < dk; i++) {
+        float s = __fadd_rn(S[(size_t)i * dv + j], __fmul_rn(k[i], delta));
+        S[(size_t)i * dv + j] = s;
+        o = __fadd_rn(o, __fmul_rn(s, q[i]));
+    }
+    out[(size_t)h * dv + j] = o;
+}
+
+// out[row] = W[row] · x for an f32 (BF16 = 0) or bf16 (BF16 = 1, widened exactly) matrix, with
+// rust_llm::qwen3::dot's order: eight partial sums over chunks of 8 in increasing order, the
+// tail, then ((a0 + a4) + (a1 + a5)) + ((a2 + a6) + (a3 + a7)) + tail. Eight lanes per row
+// (lane k keeps partial sum k), 32 rows per block of 256.
+template <int BF16>
+__device__ __forceinline__ void float_matvec(const void* wv, const float* x, float* out, unsigned rows, unsigned cols) {
+    unsigned lane = threadIdx.x & 7u, group = threadIdx.x >> 3;
+    unsigned row = blockIdx.x * (blockDim.x >> 3) + group;
+    bool active = row < rows;
+    float acc = 0.0f, tail = 0.0f;
+    unsigned full = cols / 8u * 8u;
+    if (active) {
+        for (unsigned c = lane; c < full; c += 8u) {
+            float w = BF16 ? __uint_as_float(((unsigned)((const unsigned short*)wv)[(size_t)row * cols + c]) << 16) : ((const float*)wv)[(size_t)row * cols + c];
+            acc = __fadd_rn(acc, __fmul_rn(w, x[c]));
+        }
+        if (lane == 0) {
+            for (unsigned c = full; c < cols; c++) {
+                float w = BF16 ? __uint_as_float(((unsigned)((const unsigned short*)wv)[(size_t)row * cols + c]) << 16) : ((const float*)wv)[(size_t)row * cols + c];
+                tail = __fadd_rn(tail, __fmul_rn(w, x[c]));
+            }
+        }
+    }
+    unsigned base = threadIdx.x & ~7u & 31u;
+    float a[8];
+    for (int k = 0; k < 8; k++) a[k] = __shfl_sync(FULL_MASK, acc, base + k);
+    if (active && lane == 0) {
+        out[row] = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(a[0], a[4]), __fadd_rn(a[1], a[5])), __fadd_rn(__fadd_rn(a[2], a[6]), __fadd_rn(a[3], a[7]))), tail);
+    }
+}
+
+extern "C" __global__ void llm_f32_matvec(const float* w, const float* x, float* out, unsigned rows, unsigned cols) {
+    float_matvec<0>(w, x, out, rows, cols);
+}
+
+extern "C" __global__ void llm_bf16_matvec(const unsigned short* w, const float* x, float* out, unsigned rows, unsigned cols) {
+    float_matvec<1>(w, x, out, rows, cols);
 }
