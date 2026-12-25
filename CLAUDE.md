@@ -303,6 +303,12 @@ v0.1.0 deliberately had no arithmetic.
   the trainer gives micro-batch `j` the scale `v_j / total` (with equal counts exactly the old `1 / grad_accum`, so unmasked runs keep their bits), skips
   steps without a trained target, and keeps the MoE balancing loss at `1 / grad_accum` whatever the mask (`queue_forward_backward(…, grad_scale, aux_scale, …)`,
   as the CPU trainer). Masked bf16 and 2-GPU tests are written but ran only where skipped (T4): run them on Brev.
+- `rust-cuda` v0.23.0 (2026-12-25, code on the phone, tests on Colab T4: `llm_test` 6/6): `llm` module + `rustllm-gpu generate|chat|eval|bench|devices`
+  (`src/llm.rs`, `kernels/llm.cu`): `GpuQwen3::load` (Qwen3/Llama, layer matrices and head Q8 or Q4, mixed files; embedding on the host),
+  `GpuDecoder` (one token per step, f32 KV cache), `Gpu: rust_llm::session::Backend`; rust-llm v0.24.0 `cli::eval_with(backend)`. Products keep
+  the CPU one-token bits (`__dp4a` block sums, the 4-lane chains); logits within 3e-7 of the CPU on tiny Q8/Q4 models. T4, Qwen3-1.7B Q8: decode
+  ≈ 92 tok/s (ctx 0), 68 (1024), prompt ≈ 100 tok/s token by token. `Error::Llm`. When `qwen3.rs` maths changes, change `llm.cu` too.
+  41 questions (`kk_eval.jsonl`, Q8, greedy): no docs 19, `--docs --title-boost 0` 22 (answer in passages 18), default boost 26 (24); 6.8 min.
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - `rust-vulkan` v0.1.0 (V1, SPEC §5g, 2026-12-15): Vulkan compute for GPUs without CUDA, first the Fedora laptop's Intel UHD (TGL GT2,
@@ -484,7 +490,13 @@ v0.1.0 deliberately had no arithmetic.
   `chat`/`eval --docs FILE.bm25 [--docs-top N]` (passages before the question, `retrieve::with_passages`). `data/kk/rag/kkwiki.bm25` from
   `data/kk/kkwiki_full.jsonl`: 538 739 passages, 557 MB, ≈ 62 s. Prefix length and `--title-weight` (default 1) changed nothing (answer in top 3
   ≈ 78/141 test, 21/48 dev): the extract lost the infoboxes (France's article never says Paris is the capital). Qwen3-1.7B mixed, 41 questions,
-  phone: 15 → 20/41 with `--docs`, but 467 → 5997 s (long prompts). One run. Next idea: infobox fields as text in `kkwiki_extract.py`.
+  phone: 15 → 20/41 with `--docs`, but 467 → 5997 s (long prompts). One run. Infobox fields (2026-12-25, `kkwiki_extract.py --infobox` →
+  `data/kk/rag/ib/`, `kkwiki-ib.bm25`; default output unchanged byte for byte): answer in top 3 test 78 → 74, dev 21 → 23: no gain, the facts
+  are in the corpus but BM25 ranks generic-word passages first.
+  `rust-llm` v0.24.0 (same day): `.bm25` v2 stores each document's passage range and whole lower-case title words (v1 opens, no boost); a document
+  is named when each title word begins a query word, and its passages get `TITLE_BOOST` (2, chosen on dev) × the title terms' idf sum
+  (`Index::set_title_boost`, `search --title-boost F`). Answer in top 3: test 78 → 81, dev 21 → 27 (5-char prefix matching instead gave test 74:
+  «астанасы» named «Астана», «қалай» «Қалайы»; keep whole words). `data/kk/rag/kkwiki.bm25` rebuilt as v2. Not yet measured with a model.
 - `rust-llm` v0.23.0 (SPEC §5h P2-8, 2026-12-25, phone): `tools` (Hermes tool calls: `Tool::Calculator`, `calculate` on exact `i128` fractions,
   `≈` f64 only for irrational/overflow; `parse_tool_calls` as vLLM's Hermes parser; `py_json` = `json.dumps`), `Message::tool_calls`,
   `ChatTemplate::{render,encode}_with_tools` (Qwen3/farabi only; checked against jinja2, `tests/fixtures/gen_qwen3_tool_fixtures.py` with
@@ -576,6 +588,8 @@ cp.async and FP8 run there (not on T4). It costs more CU per hour but may cost l
   CPU `rustgpt train` ignores STOP (only `rustgpt-gpu`/`-vk` check it): `halt` cannot stop it. `T4_S3=off` disables all ps.kz use.
 - Watch `nvidia-smi` (`status`): GPU utilisation under 50% → raise the batch, else the expensive GPU is wasted.
 - Try a small model first; only the best variant trains long, and only after asking the user.
+- L4 on 2026-12-25 (day, phone): `colab new --gpu L4` gave HTTP 503 three times (after the Terms were accepted), while T4 and CPU
+  sessions were allocated at once (balance 97.07 CU): capacity, not the account. The user retries L4 in the evening; the L4 path is untested.
 
 Verified commands (all from the repo root):
 - `scripts/t4.sh up` (≈ 14 s) → `push` (tar of tracked + untracked non-ignored files, uncommitted changes included; only changed files are
@@ -627,7 +641,11 @@ A build cache on Drive or the phone was tried and dropped (2026-12-24; Drive nee
   13.6–15.2K tok/s). Never name an env var `RUNS` in a `bg` command: `t4.sh` exports its own `RUNS=/content/runs` (use `AB_RUNS`).
 A `bg` run of 1 h 52 min (four SFT runs, 2026-12-24) finished without the VM being reclaimed. `pull`/`watch` never delete files, so a pulled
 run can keep a stale mid-run `train_state.bin` that the VM already removed: judge completion by the log.
-Untested: quota limits (two sessions ≈ 1.5 h of GPU on 2026-12-23 were allowed), `halt --kill`, `eval` on the VM.
+2026-12-25 (T4): uploads from the VM to ps.kz ran at 12–41 KB/s (27 MB cache 17.6 min; a 2.3 GB model would take ≈ 16 h, the user stopped
+it: do not upload large data from Colab to ps.kz; regenerating on the VM is faster: HF download + `rustllm convert` ≈ 3 min, kkwiki dump +
+`kkwiki_extract.py` + `rustllm index` ≈ 13 min). The CPU session earlier reached ≈ 1 MB/s. `build`/`cache` now upload the cache detached
+(`/content/.t4-cache.log`); `down` waits for it ≤ 2 min. HF downloads on the VM: python `huggingface_hub.snapshot_download` works.
+Untested: quota limits (two sessions ≈ 1.5 h of GPU on 2026-12-23 were allowed), `halt --kill`.
 
 ## `unsafe` policy
 

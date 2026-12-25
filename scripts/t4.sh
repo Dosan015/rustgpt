@@ -61,6 +61,17 @@ save_target_cache() {
   else echo "[t4] кэш ps.kz-ке жазылмады"; fi
   rm -f $f
 }
+# save_target_cache фонда: build/cache оны күтпейді (Colab → ps.kz кейде өте баяу: 27 МБ 17 мин,
+# 2026-12-25). Лог /content/.t4-cache.log, жүріп тұрғанда /content/.t4-cache.pid.
+save_cache_detached() {
+  if [ -f /content/.t4-cache.pid ] && kill -0 "$(cat /content/.t4-cache.pid)" 2>/dev/null; then
+    echo "[t4] кэш әлі жүктеліп жатыр, жаңасы жіберілмеді"; return 0
+  fi
+  { declare -f need_zstd src_sums save_target_cache; echo 'save_target_cache "$1"; rm -f /content/.t4-cache.pid'; } > /content/.t4-cache.sh
+  SRC="$SRC" setsid nohup bash /content/.t4-cache.sh "$1" > /content/.t4-cache.log 2>&1 < /dev/null &
+  echo $! > /content/.t4-cache.pid
+  echo "[t4] кэш фонда ps.kz-ке жүктеліп жатыр (лог: /content/.t4-cache.log)"
+}
 LIB
 )
 # Бір команда жолы (stdin жабық)
@@ -224,7 +235,7 @@ cargo build --release "$@" </dev/null 2>&1 | tee /content/.t4-build.log
 echo "[t4] BUILD OK"
 find target/release -maxdepth 1 -type f -executable -printf '  %f\n'
 # Бірдеңе жиналса ғана кэшті жаңартады
-if [ -n "$PUT" ] && grep -q '^ *Compiling ' /content/.t4-build.log; then save_target_cache "$PUT"; fi
+if [ -n "$PUT" ] && grep -q '^ *Compiling ' /content/.t4-build.log; then save_cache_detached "$PUT"; fi
 EOF
 }
 
@@ -234,7 +245,7 @@ cmd_cache() {
   local put; put=$(presign PUT "$CACHE_KEY" 21600)
   [ -n "$put" ] || die "ps.kz қолжетімсіз (T4_S3=off, не aws/botocore жоқ)"
   rscript "$put" <<'EOF'
-save_target_cache "$1"
+save_cache_detached "$1"
 EOF
 }
 
@@ -309,11 +320,13 @@ if [ -s "$R/.s3put" ]; then ( while sleep "$S3_SEC"; do snap; done ) & SP=$!; fi
 ( cd "$SRC" && exec bash "$R/cmd" ) >> "$R/log" 2>&1 </dev/null
 code=$?
 echo "=== аяқталды: код $code, $(date -u +%FT%TZ) ===" >> "$R/log"
+# run бітті деп алдымен белгіленеді: соңғы көшірме ps.kz-ке баяу жүктелсе де (Colab-тан кейде 12–41 КБ/с),
+# down/status оны күтпейді
+echo $code > "$R/exit"; rm -f "$R/pid"
 if [ -n "${SP:-}" ]; then
   pkill -TERM -P "$SP" 2>/dev/null; kill "$SP" 2>/dev/null; wait "$SP" 2>/dev/null
   for i in 1 2 3; do snap && break; sleep 10; done
 fi
-echo $code > "$R/exit"; rm -f "$R/pid"
 RUN
 } > "$R/runner.sh"
 echo "=== басталды: $(date -u +%FT%TZ) | $(head -1 /content/.t4-rev 2>/dev/null) ===" >> "$R/log"
@@ -381,6 +394,8 @@ EOF
 
 cmd_down() {
   need_session
+  # Фондағы кэш жүктеуі: ең көбі 2 минут күтеміз, сосын тастаймыз (кэш міндетті емес, GPU уақыты қымбат)
+  rsh 'for i in $(seq 24); do [ -f /content/.t4-cache.pid ] && kill -0 "$(cat /content/.t4-cache.pid)" 2>/dev/null || exit 0; sleep 5; done; echo "[t4] кэш жүктелмей қалды (2 мин), сессия бәрібір жабылады"' || true
   if [ "${1:-}" != --force ]; then
     local st; st=$(cmd_status) || die "күйін тексере алмадым. Бәрібір жабу: down --force"
     grep -q "ЖҮРІП ТҰР" <<<"$st" && die "оқыту жүріп тұр. Алдымен: $0 halt АТАУЫ"

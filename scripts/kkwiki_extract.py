@@ -12,6 +12,13 @@ Only main-namespace articles, no redirects. Templates, tables, files, categories
 HTML tags and the trailing reference sections are removed; links keep their label. Articles
 shorter than --min-chars (after cleaning) are skipped, and so are exact duplicates.
 
+With --infobox the named fields of the infoboxes before the article's first prose line
+(`{{Мемлекет |Астанасы = [[Париж]] ...}}`) go in front of the text as one line of
+"Field: value." sentences (images, maps, coordinates, file names, links and empty fields are
+left out), so that retrieval finds facts that only the infobox states. Articles are selected
+by their prose alone, so both runs keep the same articles. Write such a run to another
+directory: the default output is the training corpus.
+
 Bots wrote tens of thousands of articles from one sentence pattern (French communes, US towns,
 galaxies: 18% of the text). Only the first --max-per-template articles of each pattern (the
 first line with names and numbers masked) are kept, so the model does not learn them by heart.
@@ -117,6 +124,105 @@ def clean(wikitext):
     return "\n".join(l for l, _ in lines)
 
 
+# Infobox fields that hold pictures, maps, coordinates or layout, never facts.
+IB_SKIP = re.compile(
+    r"(сурет|image|img|елтаңба|байрақ|туы|flag|логотип|logo|аудио|audio|карта|map|^lat|^lon|^long|region|coordscale|"
+    r"координат|coord|ені|биіктігі\s*px|width|size|caption|атауы\s*сурет|commons|сайты|website|url|iso|үйшігі|телефон коды|"
+    r"түсі|color|style|stylo|позициялық)", re.I)
+RE_LANG_TEMPLATE = re.compile(r"\{\{\s*lang-[a-z-]+\s*\|([^{}|]*)\}\}", re.I)
+RE_BR = re.compile(r"<br\s*/?>", re.I)
+RE_FILE_VALUE = re.compile(r"\.(svg|png|jpe?g|gif|ogg|oga|webm|tiff?)\b", re.I)
+
+
+def top_templates(wikitext):
+    """(start, body) of every top-level {{...}} template, braces balanced."""
+    out, depth, start, i = [], 0, 0, 0
+    while i < len(wikitext) - 1:
+        two = wikitext[i:i + 2]
+        if two == "{{":
+            if depth == 0:
+                start = i
+            depth += 1
+            i += 2
+        elif two == "}}" and depth:
+            depth -= 1
+            i += 2
+            if depth == 0:
+                out.append((start, wikitext[start + 2:i - 2]))
+        else:
+            i += 1
+    return out
+
+
+def split_params(body):
+    """The template's parts at top level (pipes inside {{ }} and [[ ]] do not split)."""
+    parts, depth, cur, i = [], 0, [], 0
+    while i < len(body):
+        two = body[i:i + 2]
+        if two in ("{{", "[["):
+            depth += 1
+            cur.append(two)
+            i += 2
+        elif two in ("}}", "]]") and depth:
+            depth -= 1
+            cur.append(two)
+            i += 2
+        elif body[i] == "|" and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+        else:
+            cur.append(body[i])
+            i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def clean_value(value):
+    v = RE_COMMENT.sub("", value)
+    v = RE_DROP_TAG.sub("", v)
+    v = RE_BR.sub("\x00", v)
+    v = RE_LANG_TEMPLATE.sub(r"\1", v)
+    v = repeat(RE_TEMPLATE, "", v)
+    v = repeat(RE_LINK, link, v)
+    v = RE_BRACKETS.sub("", v)
+    v = RE_EXT_LABEL.sub(r"\1", v)
+    v = RE_EXT_BARE.sub("", v)
+    v = RE_TAG.sub("", v)
+    v = RE_QUOTES.sub("", v)
+    v = html.unescape(v).replace("\n", " ")
+    v = re.sub(r"\s*\x00[\s\x00,]*", ", ", v)
+    v = re.sub(r"\s+,", ",", RE_SPACES.sub(" ", v)).strip(" ,;")
+    return v
+
+
+def infobox(wikitext):
+    """'Field: value.' sentences from the infoboxes before the first prose line, or ''."""
+    t = RE_COMMENT.sub("", wikitext)
+    prose = re.search(r"^(?![{|}!\s*#:;=\[]).*" + RE_LETTER.pattern, t, re.M)
+    end = prose.start() if prose else len(t)
+    sentences, seen = [], set()
+    for start, body in top_templates(t[:end] if prose else t):
+        params = split_params(body)[1:]
+        named = [p.split("=", 1) for p in params if "=" in p]
+        if len(named) < 3:
+            continue
+        for key, value in named:
+            key = RE_SPACES.sub(" ", key.replace("_", " ")).strip()
+            # a real field name is short and plain (broken markup can make a "key" of text)
+            if not key or key.isdigit() or len(key) > 40 or re.search(r"[\n\[\]{}<>*'=|:]", key) or IB_SKIP.search(key):
+                continue
+            v = clean_value(value)
+            if not v or len(v) > 300 or not re.search(r"\w", v) or RE_FILE_VALUE.search(v):
+                continue
+            k = key[0].upper() + key[1:]
+            if (k, v) in seen:
+                continue
+            seen.add((k, v))
+            sentences.append(f"{k}: {v.rstrip('.')}.".replace("\n", " "))
+    return " ".join(sentences)
+
+
 def pages(path):
     with bz2.open(path, "rb") as f:
         ns = None
@@ -141,8 +247,9 @@ def main():
     ap.add_argument("outdir")
     ap.add_argument("--min-chars", type=int, default=200)
     ap.add_argument("--max-per-template", type=int, default=20)
+    ap.add_argument("--infobox", action="store_true", help="put the infobox fields in front of each text")
     args = ap.parse_args()
-    seen = kept = chars = short = dups = templated = 0
+    seen = kept = chars = short = dups = templated = with_box = 0
     templates = {}
     hashes = set()
     out = args.outdir
@@ -164,6 +271,11 @@ def main():
             if templates[skel] > args.max_per_template:
                 templated += 1
                 continue
+            if args.infobox:
+                box = infobox(wikitext)
+                if box:
+                    text = box + "\n" + text
+                    with_box += 1
             if kept:
                 txt.write("\n\n")
             txt.write(text)
@@ -178,7 +290,8 @@ def main():
             if seen % 20000 == 0:
                 print(f"{seen} pages, {kept} kept, {chars / 1e6:.1f}M chars", file=sys.stderr)
     print(f"{seen} articles: {short} shorter than {args.min_chars} chars, {dups} duplicates, {templated} beyond "
-          f"{args.max_per_template} per template; {kept} kept, {chars / 1e6:.1f}M chars ({small_kept} in small.txt)", file=sys.stderr)
+          f"{args.max_per_template} per template; {kept} kept, {chars / 1e6:.1f}M chars ({small_kept} in small.txt)"
+          + (f"; {with_box} with infobox fields" if args.infobox else ""), file=sys.stderr)
 
 
 if __name__ == "__main__":

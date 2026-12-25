@@ -17,12 +17,23 @@
 //! each distinct query term once. Scores are summed in f64 in the order of the query's terms;
 //! ties go to the lower passage number. Deterministic.
 //!
+//! **Named documents** (version 2). A document is named by the query when each of its title
+//! words (whole, lower-cased) begins a word of the query: «Францияның астанасы» names «Франция»
+//! (a suffix may follow), but «қалай» does not name «Қалайы» and «антонимі» not «Антонов», which
+//! 5-character prefixes would confuse. A named document adds `title_boost` × the sum of its title
+//! words' term idf to every one of its passages ([`Index::set_title_boost`]). BM25 alone ranks
+//! passages full of the question's common words («қай», «қала», «астана») above the named article.
+//!
 //! **File** (`.bm25`, little-endian, version 1): `RBM25\0\0\0`, u32 version, u32 prefix, u32 title
 //! weight, u64
 //! passages N, u64 terms T, u64 total passage length (terms); the term table, sorted by bytes: per
 //! term u16 byte length, the bytes, u32 df, u64 first posting; the postings, per term `df` entries of
 //! u32 passage and u16 term frequency (capped at 65 535), passages ascending; N u32 passage lengths
-//! (terms); N + 1 u64 offsets into the text; the UTF-8 text of the passages. [`Index::open`] checks
+//! (terms); N + 1 u64 offsets into the text; the UTF-8 text of the passages; since version 2 the
+//! documents: u64 D, per document u32 first passage, u32 passage count (in order, together exactly
+//! the N passages), u16 number of distinct title words (lower-cased, whole), then each as u16 byte
+//! length and the bytes.
+//! Version 1 files have no document table and get no title boost. [`Index::open`] checks
 //! every size, offset and order against the file before use; postings and passage texts are read
 //! from the file when a query needs them, so memory holds only the term table and the lengths.
 
@@ -35,7 +46,9 @@ use std::sync::Mutex;
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"RBM25\0\0\0";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// Most distinct words kept from one title.
+const MAX_TITLE_TERMS: usize = 64;
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 const POSTING_BYTES: u64 = 6;
@@ -46,6 +59,11 @@ pub const PASSAGE_CHARS: usize = 500;
 pub const PREFIX: usize = 5;
 /// Default weight of title terms.
 pub const TITLE_WEIGHT: usize = 1;
+
+/// Default weight of a named document's title idf sum (see the module docs). Chosen on
+/// `kk_eval_dev.jsonl` (answer in the top 3 passages of the Kazakh Wikipedia index, 0 / 0.5 / 1 /
+/// 2 / 4: 21 / 23 / 25 / 27 / 24 of 48); on `kk_eval_test.jsonl` 2 gives 81 of 141 (0: 78).
+pub const TITLE_BOOST: f64 = 2.0;
 
 /// The terms of `text` (see the module documentation).
 pub fn terms(text: &str, prefix: usize) -> Vec<String> {
@@ -134,9 +152,22 @@ pub fn build(documents: impl IntoIterator<Item = (String, String)>, path: &Path,
     }
     let mut texts: Vec<String> = Vec::new();
     let mut documents_read = 0;
+    // (first passage, passage count, distinct title terms) per document with passages
+    let mut docs: Vec<(u32, u32, Vec<String>)> = Vec::new();
     for (title, text) in documents {
         documents_read += 1;
+        let first = texts.len();
         texts.extend(passages(&title, &text, passage_chars));
+        if texts.len() > first {
+            let mut title_terms: Vec<String> = Vec::new();
+            for t in terms(&title, 0) {
+                if !title_terms.contains(&t) && title_terms.len() < MAX_TITLE_TERMS {
+                    title_terms.push(t);
+                }
+            }
+            let to_u32 = |x: usize| u32::try_from(x).map_err(|_| Error::Config("more than 2³² passages".into()));
+            docs.push((to_u32(first)?, to_u32(texts.len() - first)?, title_terms));
+        }
     }
     if texts.is_empty() {
         return Err(Error::Config("no passages to index".into()));
@@ -219,6 +250,16 @@ pub fn build(documents: impl IntoIterator<Item = (String, String)>, path: &Path,
         for t in &texts {
             w.write_all(t.as_bytes())?;
         }
+        w.write_all(&(docs.len() as u64).to_le_bytes())?;
+        for (first, count, title_terms) in &docs {
+            w.write_all(&first.to_le_bytes())?;
+            w.write_all(&count.to_le_bytes())?;
+            w.write_all(&(title_terms.len() as u16).to_le_bytes())?;
+            for t in title_terms {
+                w.write_all(&(t.len() as u16).to_le_bytes())?;
+                w.write_all(t.as_bytes())?;
+            }
+        }
         w.flush()?;
         Ok(w.get_ref().metadata()?.len())
     })();
@@ -264,6 +305,11 @@ pub struct Index {
     offsets_at: u64,
     text_at: u64,
     text_len: u64,
+    /// Per document: first passage, passage count, distinct title words (version 2).
+    documents: Vec<(u32, u32, u16)>,
+    /// A title word's term (its prefix) → (document, the whole word) for every title holding it.
+    titled: HashMap<String, Vec<(u32, String)>>,
+    title_boost: f64,
 }
 
 impl std::fmt::Debug for Index {
@@ -313,8 +359,8 @@ impl Index {
             return Err(bad("not a BM25 index".into()));
         }
         let version = u32_at(&header, 8);
-        if version != VERSION {
-            return Err(bad(format!("index version {version}, this program reads {VERSION}")));
+        if !(1..=VERSION).contains(&version) {
+            return Err(bad(format!("index version {version}, this program reads 1 to {VERSION}")));
         }
         let (prefix, title_weight) = (u32_at(&header, 12) as usize, u32_at(&header, 16) as usize);
         if title_weight == 0 {
@@ -364,12 +410,86 @@ impl Index {
             }
             last = Some(o);
         }
-        if last != Some(left) {
+        let text_len = last.expect("n + 1 offsets");
+        if version == 1 && text_len != left || text_len > left {
             return Err(bad("passage offsets do not match the text".into()));
+        }
+        let (mut documents, mut titled) = (Vec::new(), HashMap::<String, Vec<(u32, String)>>::new());
+        if version >= 2 {
+            r.seek_relative(text_len as i64)?;
+            left -= text_len;
+            let d = u64_at(&take(&mut r, &mut left, 8, path, "document table")?, 0);
+            // every document takes at least 10 bytes and one passage
+            if d > n || d.saturating_mul(10) > left {
+                return Err(bad(format!("{d} documents do not fit the file")));
+            }
+            let mut next = 0u64;
+            for doc in 0..d as u32 {
+                let head = take(&mut r, &mut left, 10, path, "document table")?;
+                let (first, count, k) = (u32_at(&head, 0), u32_at(&head, 4), u16_at(&head, 8));
+                if u64::from(first) != next || count == 0 || usize::from(k) > MAX_TITLE_TERMS {
+                    return Err(bad("documents do not cover the passages in order".into()));
+                }
+                next += u64::from(count);
+                for _ in 0..k {
+                    let len = u16_at(&take(&mut r, &mut left, 2, path, "document table")?, 0);
+                    let bytes = take(&mut r, &mut left, u64::from(len), path, "document table")?;
+                    let word = String::from_utf8(bytes).map_err(|_| bad("a title word is not UTF-8".into()))?;
+                    let term = self::terms(&word, prefix);
+                    if term.len() != 1 || word.chars().any(|c| !c.is_alphanumeric()) || word.to_lowercase() != word {
+                        return Err(bad(format!("{word:?} is not a lower-case title word")));
+                    }
+                    let list = titled.entry(term.into_iter().next().expect("one")).or_default();
+                    if list.iter().any(|(d, w)| *d == doc && *w == word) {
+                        return Err(bad("a title word is repeated".into()));
+                    }
+                    list.push((doc, word));
+                }
+                documents.push((first, count, k));
+            }
+            if next != n || left != 0 {
+                return Err(bad("documents do not cover the passages in order".into()));
+            }
         }
         drop(r);
         let average = (total as f64 / n as f64).max(1.0);
-        Ok(Self { file: Mutex::new(file), prefix, title_weight, terms, lengths, average, postings_at, offsets_at, text_at, text_len: left })
+        Ok(Self {
+            file: Mutex::new(file),
+            prefix,
+            title_weight,
+            terms,
+            lengths,
+            average,
+            postings_at,
+            offsets_at,
+            text_at,
+            text_len,
+            documents,
+            titled,
+            title_boost: TITLE_BOOST,
+        })
+    }
+
+    /// Documents in the table (0 for a version 1 file, which has none).
+    pub fn documents(&self) -> usize {
+        self.documents.len()
+    }
+
+    /// The weight of a named document's title idf sum ([`TITLE_BOOST`] by default; 0 = off).
+    pub fn title_boost(&self) -> f64 {
+        self.title_boost
+    }
+
+    /// Sets the title boost (see the module docs). A version 1 file has no titles: no effect.
+    ///
+    /// # Errors
+    /// [`Error::Config`] for a negative or non-finite weight.
+    pub fn set_title_boost(&mut self, boost: f64) -> Result<()> {
+        if !(boost.is_finite() && boost >= 0.0) {
+            return Err(Error::Config(format!("the title boost must be ≥ 0, not {boost}")));
+        }
+        self.title_boost = boost;
+        Ok(())
     }
 
     /// Passages in the index.
@@ -422,19 +542,47 @@ impl Index {
     pub fn search(&self, query: &str, top: usize) -> Result<Vec<Hit>> {
         let mut seen = std::collections::HashSet::new();
         let n = self.lengths.len() as f64;
+        let idf_of = |t: &Term| (1.0 + (n - f64::from(t.df) + 0.5) / (f64::from(t.df) + 0.5)).ln();
         let mut scores: HashMap<u32, f64> = HashMap::new();
+        // (document, title word) pairs that some query word begins with, with the word's term idf
+        let mut named: HashMap<u32, (u16, f64)> = HashMap::new();
+        if self.title_boost > 0.0 {
+            let words = terms(query, 0);
+            let mut matched = std::collections::HashSet::new();
+            for word in &words {
+                let Some(term) = terms(word, self.prefix).into_iter().next() else { continue };
+                let Some(t) = self.terms.get(&term) else { continue };
+                for (d, w) in self.titled.get(&term).map_or(&[][..], Vec::as_slice) {
+                    if word.starts_with(w.as_str()) && matched.insert((*d, w.as_str())) {
+                        let e = named.entry(*d).or_insert((0, 0.0));
+                        e.0 += 1;
+                        e.1 += idf_of(t);
+                    }
+                }
+            }
+        }
         for term in terms(query, self.prefix) {
             if !seen.insert(term.clone()) {
                 continue;
             }
             let Some(t) = self.terms.get(&term) else { continue };
-            let idf = (1.0 + (n - f64::from(t.df) + 0.5) / (f64::from(t.df) + 0.5)).ln();
+            let idf = idf_of(t);
             let raw = self.read_at(self.postings_at + POSTING_BYTES * t.first, POSTING_BYTES * u64::from(t.df))?;
             for e in raw.chunks_exact(POSTING_BYTES as usize) {
                 let (p, f) = (u32_at(e, 0), f64::from(u16_at(e, 4)));
                 let len = *self.lengths.get(p as usize).ok_or_else(|| Error::Format(format!("posting names passage {p} of {}", self.lengths.len())))?;
                 let norm = K1 * (1.0 - B + B * f64::from(len) / self.average);
                 *scores.entry(p).or_insert(0.0) += idf * f * (K1 + 1.0) / (f + norm);
+            }
+        }
+        // documents whose every title word the query names, in document order (sums are then
+        // added in a fixed order)
+        let mut named: Vec<(u32, f64)> = named.into_iter().filter(|(d, (k, _))| *k == self.documents[*d as usize].2).map(|(d, (_, s))| (d, s)).collect();
+        named.sort_unstable_by_key(|&(d, _)| d);
+        for (d, idf_sum) in named {
+            let (first, count, _) = self.documents[d as usize];
+            for p in first..first + count {
+                *scores.entry(p).or_insert(0.0) += self.title_boost * idf_sum;
             }
         }
         let mut ranked: Vec<(u32, f64)> = scores.into_iter().collect();

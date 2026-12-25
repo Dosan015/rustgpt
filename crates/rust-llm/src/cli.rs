@@ -46,13 +46,13 @@ USAGE:
   rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
                [--repeat-penalty F] [--repeat-window N] [--presence-penalty F] [--seed N] [--threads N]
-               [--draft N] [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N]] [--tools calc]
+               [--draft N] [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N] [--title-boost F]] [--tools calc]
   rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--documents] [--threads N]
                      [--kv-cache f32|bf16]
   rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--repeat-penalty F] [--presence-penalty F] [--temperature F]
                [--top-k N] [--top-p F] [--seed N] [--threads N] [--verbose] [--draft N]
-               [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N]] [--tools calc]
+               [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N] [--title-boost F]] [--tools calc]
   rustllm finetune --model FILE.rglm --data FILE.json --out ADAPTER [--steps N] [--batch N]
                    [--rank N] [--alpha F] [--targets LIST] [--lr F] [--warmup N] [--valid N]
                    [--max-len N] [--micro-tokens N] [--eval-interval N] [--save-interval N]
@@ -63,7 +63,7 @@ USAGE:
                 [--kv-cache f32|bf16]
   rustllm index --data FILE.jsonl|FILE.txt --output FILE.bm25 [--prefix N] [--passage-chars N]
                 [--title-weight N] [--key NAME] [--title-key NAME]
-  rustllm search --docs FILE.bm25 (--query TEXT | --file QUESTIONS.jsonl) [--top N]
+  rustllm search --docs FILE.bm25 (--query TEXT | --file QUESTIONS.jsonl) [--top N] [--title-boost F]
   rustllm help
 
 convert  reads a Hugging Face checkpoint (a .safetensors file, or a directory with
@@ -169,7 +169,9 @@ search   prints the best passages for --query TEXT, or, for every question of --
 --docs FILE.bm25 (chat, eval): before each message the --docs-top N (default 3) best passages
          of the index are put in front of it, with a short Kazakh note that they may help;
          their titles go to standard error (chat) or the log (eval). eval also counts the
-         questions whose answer is in the passages.
+         questions whose answer is in the passages. A version 2 index gives the passages of an
+         article the question names (each title word begins a question word: «Францияның» →
+         «Франция») --title-boost F (default 2) × the idf sum of its title words; 0 = plain BM25.
 --tools calc (chat, eval): the model may call a calculator (Qwen3 and farabi templates). Its
          definition goes into the system turn; a reply that calls it gets the exact result
          (fractions stay exact, irrational results are marked with ≈) and the model goes on,
@@ -329,6 +331,8 @@ pub enum Command {
         file: Option<PathBuf>,
         /// Passages per query.
         top: usize,
+        /// The title boost, if not the default ([`crate::retrieve::Index::set_title_boost`]).
+        title_boost: Option<f64>,
     },
     /// Print usage.
     Help,
@@ -399,6 +403,8 @@ pub struct EvalArgs {
     pub docs_top: usize,
     /// Tools the model may call ([`crate::tools`]).
     pub tools: Vec<Tool>,
+    /// The index's title boost, if not the default ([`crate::retrieve::Index::set_title_boost`]).
+    pub title_boost: Option<f64>,
 }
 
 impl EvalArgs {
@@ -423,6 +429,7 @@ impl EvalArgs {
             docs: None,
             docs_top: 3,
             tools: Vec::new(),
+            title_boost: None,
         }
     }
 }
@@ -532,6 +539,8 @@ pub struct ChatArgs {
     pub docs_top: usize,
     /// Tools the model may call ([`crate::tools`]).
     pub tools: Vec<Tool>,
+    /// The index's title boost, if not the default ([`crate::retrieve::Index::set_title_boost`]).
+    pub title_boost: Option<f64>,
 }
 
 impl ChatArgs {
@@ -559,6 +568,7 @@ impl ChatArgs {
             docs: None,
             docs_top: 3,
             tools: Vec::new(),
+            title_boost: None,
         }
     }
 
@@ -584,8 +594,10 @@ pub enum Input {
 
 /// `--docs-top` needs `--docs` and must be at least 1.
 fn check_docs(docs: bool, top: usize, args: &[String]) -> Result<()> {
-    if !docs && args.iter().any(|a| a == "--docs-top") {
-        return Err(Error::Config("--docs-top needs --docs FILE.bm25".into()));
+    for flag in ["--docs-top", "--title-boost"] {
+        if !docs && args.iter().any(|a| a == flag) {
+            return Err(Error::Config(format!("{flag} needs --docs FILE.bm25")));
+        }
     }
     if top == 0 {
         return Err(Error::Config("--docs-top must be at least 1".into()));
@@ -854,7 +866,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
             Ok(Command::Index { data, output, prefix, passage_chars, title_weight, key, title_key })
         }
         "search" => {
-            let (mut docs, mut query, mut file, mut top) = (None, None, None, 3);
+            let (mut docs, mut query, mut file, mut top, mut title_boost) = (None, None, None, 3, None);
             let mut it = rest.iter();
             while let Some(flag) = it.next() {
                 let mut value = || it.next().cloned().ok_or_else(|| Error::Config(format!("{flag} needs a value")));
@@ -863,6 +875,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--query" => query = Some(value()?),
                     "--file" => file = Some(PathBuf::from(value()?)),
                     "--top" => top = value()?.parse().map_err(|_| Error::Config("--top needs a whole number".into()))?,
+                    "--title-boost" => title_boost = Some(parse_title_boost(&value()?)?),
                     other => return Err(Error::Config(format!("unknown flag {other:?} for search"))),
                 }
             }
@@ -873,7 +886,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
             if top == 0 {
                 return Err(Error::Config("--top must be at least 1".into()));
             }
-            Ok(Command::Search { docs, query, file, top })
+            Ok(Command::Search { docs, query, file, top, title_boost })
         }
         "chat" => {
             let mut a = ChatArgs::new("");
@@ -904,6 +917,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--docs" => a.docs = Some(PathBuf::from(value()?)),
                     "--docs-top" => a.docs_top = count(value()?)?,
                     "--tools" => a.tools = parse_tools(&value()?)?,
+                    "--title-boost" => a.title_boost = Some(parse_title_boost(&value()?)?),
                     "--seed" => a.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for chat"))),
                 }
@@ -1025,6 +1039,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--docs" => a.docs = Some(PathBuf::from(value()?)),
                     "--docs-top" => a.docs_top = count(value()?)?,
                     "--tools" => a.tools = parse_tools(&value()?)?,
+                    "--title-boost" => a.title_boost = Some(parse_title_boost(&value()?)?),
                     other => return Err(Error::Config(format!("unknown flag {other:?} for eval"))),
                 }
             }
@@ -1216,9 +1231,9 @@ pub fn run_with(cmd: Command, out: &mut dyn Write, backend: &dyn Backend) -> Res
         Command::Bench(a) => bench(&a, out, backend)?,
         Command::Chat(a) => chat_with(&a, &mut std::io::stdin().lock(), out, backend)?,
         Command::Finetune(a) => finetune(&a, out)?,
-        Command::Eval(a) => eval(&a, out)?,
+        Command::Eval(a) => eval_with(&a, out, backend)?,
         Command::Index { data, output, prefix, passage_chars, title_weight, key, title_key } => index(&data, &output, prefix, passage_chars, title_weight, &key, &title_key, out)?,
-        Command::Search { docs, query, file, top } => search(&docs, query.as_deref(), file.as_deref(), top, out)?,
+        Command::Search { docs, query, file, top, title_boost } => search(&docs, query.as_deref(), file.as_deref(), top, title_boost, out)?,
         Command::Perplexity { model, file, context, max_tokens, threads, adapter, vocab, documents, kv } => {
             rust_math::parallel::set_num_threads(threads);
             let tok = Tokenizer::from_model_path(&model)?;
@@ -1620,8 +1635,11 @@ pub fn index(data: &Path, output: &Path, prefix: usize, passage_chars: usize, ti
 ///
 /// # Errors
 /// [`Error::Format`] for a bad index or question file; [`Error::Io`].
-pub fn search(docs: &Path, query: Option<&str>, file: Option<&Path>, top: usize, out: &mut dyn Write) -> Result<()> {
-    let index = crate::retrieve::Index::open(docs)?;
+pub fn search(docs: &Path, query: Option<&str>, file: Option<&Path>, top: usize, title_boost: Option<f64>, out: &mut dyn Write) -> Result<()> {
+    let mut index = crate::retrieve::Index::open(docs)?;
+    if let Some(b) = title_boost {
+        index.set_title_boost(b)?;
+    }
     if let Some(q) = query {
         for (i, h) in index.search(q, top)?.iter().enumerate() {
             writeln!(out, "[{}] {:.2} {}: {}", i + 1, h.score, h.title, h.text)?;
@@ -1655,11 +1673,12 @@ pub fn search(docs: &Path, query: Option<&str>, file: Option<&Path>, top: usize,
     let total: usize = categories.iter().map(|c| c.1).sum();
     writeln!(
         out,
-        "answer in the top {top} passages: {total} of {} questions ({} passages, prefix {}, title weight {}; {:.1?})",
+        "answer in the top {top} passages: {total} of {} questions ({} passages, prefix {}, title weight {}, title boost {}; {:.1?})",
         items.len(),
         index.passages(),
         index.prefix(),
         index.title_weight(),
+        index.title_boost(),
         start.elapsed()
     )?;
     Ok(())
@@ -1672,6 +1691,14 @@ pub fn search(docs: &Path, query: Option<&str>, file: Option<&Path>, top: usize,
 /// opening the model and from the options; [`Error::Config`] if a question does not fit;
 /// [`Error::Io`] from `out`.
 pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
+    eval_with(a, out, &Cpu)
+}
+
+/// [`eval`] with the model on `backend` (a draft model stays on the CPU).
+///
+/// # Errors
+/// As [`eval`], and the backend's errors.
+pub fn eval_with(a: &EvalArgs, out: &mut dyn Write, backend: &dyn Backend) -> Result<()> {
     let items = parse_items(&std::fs::read_to_string(&a.file)?).map_err(|e| match e {
         Error::Format(m) => Error::Format(format!("{}: {m}", a.file.display())),
         other => other,
@@ -1684,8 +1711,8 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
         None => ChatTemplate::detect(|name| file.meta(name))?,
     };
     let tok = Tokenizer::from_model_path(&a.model)?;
-    let docs = a.docs.as_deref().map(crate::retrieve::Index::open).transpose()?;
-    let model = load_model(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
+    let docs = open_docs(a.docs.as_deref(), a.title_boost)?;
+    let model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
     let room = EVAL_PROMPT_ROOM + if docs.is_some() { DOCS_ROOM * a.docs_top } else { 0 };
     // every tool round adds a reply and a short result to the prompt
     let rounds = if a.tools.is_empty() { 0 } else { crate::session::MAX_TOOL_ROUNDS };
@@ -1708,17 +1735,17 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
         tools: a.tools.clone(),
     };
     let draft_model = a.draft_model.as_deref().map(|p| load_draft(p, &file, a.vocab.as_deref())).transpose()?;
-    let mut session = ChatSession::new(&model, &tok, options)?;
+    let mut session = ChatSession::with_engine(model.config(), &tok, options, model.engine(context)?)?;
     if let Some(m) = &draft_model {
         session.set_draft_engine(Box::new(CpuEngine::with_context(m, context)))?;
     }
     let s = &a.sampler;
     writeln!(
         out,
-        "{} questions; loaded in {:.1?}; {} threads; {template:?} template; temperature {}, top-k {}, top-p {}, presence penalty {}, seed {}",
+        "{} questions; loaded in {:.1?}; {}; {template:?} template; temperature {}, top-k {}, top-p {}, presence penalty {}, seed {}",
         items.len(),
         start.elapsed(),
-        rust_math::parallel::effective_threads(),
+        backend.describe(),
         s.temperature,
         s.top_k.unwrap_or(0),
         s.top_p.unwrap_or(1.0),
@@ -1820,7 +1847,7 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
     };
     let config = generation_config(&file)?;
     let tok = Tokenizer::from_model_path(&a.model)?;
-    let docs = a.docs.as_deref().map(crate::retrieve::Index::open).transpose()?;
+    let docs = open_docs(a.docs.as_deref(), a.title_boost)?;
     let model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
     let (sampler, repetition_penalty) = a.sampling(&config);
     let options = ChatOptions {
@@ -1904,6 +1931,25 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The `--docs` index with `--title-boost`, if given.
+fn open_docs(path: Option<&Path>, boost: Option<f64>) -> Result<Option<crate::retrieve::Index>> {
+    let Some(path) = path else { return Ok(None) };
+    let mut index = crate::retrieve::Index::open(path)?;
+    if let Some(b) = boost {
+        index.set_title_boost(b)?;
+    }
+    Ok(Some(index))
+}
+
+/// `--title-boost F`: a finite number ≥ 0.
+fn parse_title_boost(v: &str) -> Result<f64> {
+    let b: f64 = v.parse().map_err(|_| Error::Config(format!("--title-boost needs a number, not {v:?}")))?;
+    if !(b.is_finite() && b >= 0.0) {
+        return Err(Error::Config(format!("--title-boost must be ≥ 0, not {v}")));
+    }
+    Ok(b)
 }
 
 /// `--tools LIST`: comma-separated tool names.

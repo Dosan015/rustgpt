@@ -83,6 +83,7 @@ mod parallel;
 mod sys;
 pub mod train;
 pub mod cli;
+pub mod llm;
 
 pub use buffer::DeviceBuffer;
 pub use device::{Device, DeviceInfo, Event};
