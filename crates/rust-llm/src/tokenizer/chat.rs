@@ -1,6 +1,6 @@
 //! The Qwen3 chat format (ChatML), farabi's and Qwen3.5's variants of it, and Llama 3.2's
-//! format ([`ChatTemplate`]), as rendered by the models' `chat_template`s for conversations
-//! without tool definitions.
+//! format ([`ChatTemplate`]), as rendered by the models' `chat_template`s. Tool definitions
+//! and tool calls ([`crate::tools`]) are rendered for Qwen3 and farabi only.
 //!
 //! ```text
 //! <|im_start|>system
@@ -36,6 +36,7 @@ use rust_gpt::dataset::json::{self, Json};
 
 use super::{AddedTokens, Tokenizer};
 use crate::hash::fnv;
+use crate::tools::ToolCall;
 use crate::{Error, Result};
 
 /// Who wrote a message.
@@ -70,12 +71,19 @@ pub struct Message {
     pub role: Role,
     /// Text. An assistant message may contain `<think>…</think>` reasoning.
     pub content: String,
+    /// Tools an assistant message called (after its text), in order.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 impl Message {
     /// A message from `role`.
     pub fn new(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: content.into() }
+        Self { role, content: content.into(), tool_calls: Vec::new() }
+    }
+
+    /// An assistant message that calls tools after `content` (which may be empty).
+    pub fn tool_calls(content: impl Into<String>, calls: Vec<ToolCall>) -> Self {
+        Self { role: Role::Assistant, content: content.into(), tool_calls: calls }
     }
 }
 
@@ -192,8 +200,44 @@ impl ChatTemplate {
     /// [`render`](Self::render) with a given date for Llama 3 (e.g. `"05 Dec 2026"`).
     pub fn render_on(self, date: &str, messages: &[Message], add_generation_prompt: bool, enable_thinking: bool) -> String {
         let mut p = Parts::default();
-        self.write(date, messages, add_generation_prompt, enable_thinking, &mut p);
+        self.write(date, messages, &[], add_generation_prompt, enable_thinking, &mut p);
         p.0.into_iter().map(|part| part.text).collect()
+    }
+
+    /// Whether this template can render tool definitions and tool calls here.
+    pub const fn supports_tools(self) -> bool {
+        matches!(self, Self::Qwen3 | Self::Farabi)
+    }
+
+    fn check_tools(self, messages: &[Message], tools: &[&str]) -> Result<()> {
+        let calls = messages.iter().any(|m| !m.tool_calls.is_empty());
+        if (calls || !tools.is_empty()) && !self.supports_tools() {
+            return Err(Error::Config(format!("tools are supported only with the qwen3 and farabi templates, not {self:?}")));
+        }
+        Ok(())
+    }
+
+    /// [`render`](Self::render) with tool definitions (`tools`: each one's JSON, as
+    /// [`Tool::definition`](crate::tools::Tool::definition) gives it) in the system turn and
+    /// the messages' tool calls, as the Qwen3 and farabi templates write them.
+    ///
+    /// # Errors
+    /// [`Error::Config`] for another template, if there are tools or tool calls.
+    pub fn render_with_tools(self, messages: &[Message], tools: &[&str], add_generation_prompt: bool, enable_thinking: bool) -> Result<String> {
+        self.check_tools(messages, tools)?;
+        let mut p = Parts::default();
+        self.write(&today(), messages, tools, add_generation_prompt, enable_thinking, &mut p);
+        Ok(p.0.into_iter().map(|part| part.text).collect())
+    }
+
+    /// [`encode`](Self::encode) with tools, as [`render_with_tools`](Self::render_with_tools).
+    /// `<tool_call>` and `</tool_call>` of the template become token ids.
+    ///
+    /// # Errors
+    /// As [`render_with_tools`](Self::render_with_tools).
+    pub fn encode_with_tools(self, tok: &Tokenizer, messages: &[Message], tools: &[&str], add_generation_prompt: bool, enable_thinking: bool) -> Result<Vec<u32>> {
+        self.check_tools(messages, tools)?;
+        Ok(self.encode_parts(&today(), tok, messages, tools, add_generation_prompt, enable_thinking))
     }
 
     /// Renders and encodes `messages`. The template's own control tokens become token ids;
@@ -205,8 +249,12 @@ impl ChatTemplate {
 
     /// [`encode`](Self::encode) with a given date for Llama 3.
     pub fn encode_on(self, date: &str, tok: &Tokenizer, messages: &[Message], add_generation_prompt: bool, enable_thinking: bool) -> Vec<u32> {
+        self.encode_parts(date, tok, messages, &[], add_generation_prompt, enable_thinking)
+    }
+
+    fn encode_parts(self, date: &str, tok: &Tokenizer, messages: &[Message], tools: &[&str], add_generation_prompt: bool, enable_thinking: bool) -> Vec<u32> {
         let mut p = Parts::default();
-        self.write(date, messages, add_generation_prompt, enable_thinking, &mut p);
+        self.write(date, messages, tools, add_generation_prompt, enable_thinking, &mut p);
         let (mut ids, mut pending) = (Vec::new(), String::new());
         for part in p.0 {
             match part.control.then(|| tok.added_token_id(&part.text)).flatten() {
@@ -223,11 +271,35 @@ impl ChatTemplate {
         ids
     }
 
-    fn write(self, date: &str, messages: &[Message], add_generation_prompt: bool, enable_thinking: bool, out: &mut Parts) {
+    /// Renders into parts. `tools` is empty for templates without tool support
+    /// ([`check_tools`](Self::check_tools) refuses them earlier).
+    fn write(self, date: &str, messages: &[Message], tools: &[&str], add_generation_prompt: bool, enable_thinking: bool, out: &mut Parts) {
         match self {
             Self::Llama3 => return write_llama3(date, messages, add_generation_prompt, out),
             Self::Qwen35 => return write_qwen35(messages, add_generation_prompt, enable_thinking, out),
             Self::Qwen3 | Self::Farabi => {}
+        }
+        // With tools the first system message goes into the tools turn.
+        let skip_first = !tools.is_empty() && messages.first().is_some_and(|m| m.role == Role::System);
+        if !tools.is_empty() {
+            out.control("<|im_start|>");
+            out.text("system\n");
+            if skip_first {
+                out.text(&format!("{}\n\n", messages[0].content));
+            }
+            out.text("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+            for tool in tools {
+                out.text(&format!("\n{tool}"));
+            }
+            out.text("\n</tools>\n\nFor each function call, return a json object with function name and arguments within ");
+            out.control("<tool_call>");
+            out.control("</tool_call>");
+            out.text(" XML tags:\n");
+            out.control("<tool_call>");
+            out.text("\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n");
+            out.control("</tool_call>");
+            out.control("<|im_end|>");
+            out.text("\n");
         }
         // The last user message that is not a tool response.
         let last_query = messages
@@ -235,6 +307,9 @@ impl ChatTemplate {
             .rposition(|m| m.role == Role::User && !is_tool_response(&m.content))
             .unwrap_or(messages.len().saturating_sub(1));
         for (i, m) in messages.iter().enumerate() {
+            if i == 0 && skip_first {
+                continue;
+            }
             match m.role {
                 Role::System | Role::User => {
                     out.control("<|im_start|>");
@@ -265,6 +340,14 @@ impl ChatTemplate {
                         out.text(&format!("\n\n{}", content.trim_start_matches('\n')));
                     } else {
                         out.text(content);
+                    }
+                    for (n, call) in m.tool_calls.iter().enumerate() {
+                        if n > 0 || !content.is_empty() {
+                            out.text("\n");
+                        }
+                        out.control("<tool_call>");
+                        out.text(&format!("\n{{\"name\": \"{}\", \"arguments\": {}}}\n", call.name, call.arguments));
+                        out.control("</tool_call>");
                     }
                     out.control("<|im_end|>");
                     out.text("\n");

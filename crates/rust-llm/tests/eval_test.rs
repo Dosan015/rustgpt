@@ -6,6 +6,7 @@ use rust_llm::Error;
 const KK_EVAL: &str = include_str!("../examples/kk_eval.jsonl");
 const KK_EVAL_TEST: &str = include_str!("../examples/kk_eval_test.jsonl");
 const KK_EVAL_DEV: &str = include_str!("../examples/kk_eval_dev.jsonl");
+const KK_CALC_EVAL: &str = include_str!("../examples/kk_calc_eval.jsonl");
 
 fn item(answers: &[&str], reject: &[&str], kazakh: bool) -> EvalItem {
     EvalItem {
@@ -153,6 +154,22 @@ fn the_kazakh_question_set() {
     let names: Vec<&str> = t.categories.iter().map(|(c, ..)| c.as_str()).collect();
     assert_eq!(names, ["география", "тарих", "есеп", "аударма", "ғылым", "тіл"]);
     assert_eq!(items.iter().filter(|i| !i.kazakh).count(), 5);
+}
+
+/// The arithmetic set for tools (SPEC §5h P2-8): 32 questions, answers computed with Python's
+/// `fractions`, none in its own question, every answer a number.
+#[test]
+fn the_calculator_set() {
+    let items = parse_items(KK_CALC_EVAL).unwrap();
+    assert_eq!(items.len(), 32);
+    let mut questions = std::collections::HashSet::new();
+    for i in &items {
+        assert!(questions.insert(i.question.as_str()), "{:?} is asked twice", i.question);
+        for w in &i.answers {
+            assert!(!contains_word(&i.question, w), "{w:?} is in its question {:?}", i.question);
+            assert!(w.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '.' | ',')), "{w:?}");
+        }
+    }
 }
 
 #[test]

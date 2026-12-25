@@ -71,6 +71,7 @@ pub mod safetensors;
 pub mod session;
 pub mod speculative;
 pub mod tokenizer;
+pub mod tools;
 pub mod unicode;
 pub mod vocab;
 

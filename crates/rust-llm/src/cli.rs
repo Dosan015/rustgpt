@@ -20,6 +20,7 @@ use crate::session::CpuEngine;
 use crate::speculative::{decode, DecodeSetup, DraftStats, Drafter, ModelDraft, PromptLookup};
 use crate::tokenizer::chat::{ChatTemplate, Message, Role};
 use crate::tokenizer::{AddedTokens, Tokenizer};
+use crate::tools::Tool;
 use crate::vocab::{choose, Limit, TokenCounts};
 use rust_gpt::sampling::Sampler;
 use rust_gpt::tokenizer::Utf8Stream;
@@ -45,13 +46,13 @@ USAGE:
   rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
                [--repeat-penalty F] [--repeat-window N] [--presence-penalty F] [--seed N] [--threads N]
-               [--draft N] [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N]]
+               [--draft N] [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N]] [--tools calc]
   rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--documents] [--threads N]
                      [--kv-cache f32|bf16]
   rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi|llama3|qwen3.5]
                [--tokens N] [--repeat-penalty F] [--presence-penalty F] [--temperature F]
                [--top-k N] [--top-p F] [--seed N] [--threads N] [--verbose] [--draft N]
-               [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N]]
+               [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N]] [--tools calc]
   rustllm finetune --model FILE.rglm --data FILE.json --out ADAPTER [--steps N] [--batch N]
                    [--rank N] [--alpha F] [--targets LIST] [--lr F] [--warmup N] [--valid N]
                    [--max-len N] [--micro-tokens N] [--eval-interval N] [--save-interval N]
@@ -169,6 +170,14 @@ search   prints the best passages for --query TEXT, or, for every question of --
          of the index are put in front of it, with a short Kazakh note that they may help;
          their titles go to standard error (chat) or the log (eval). eval also counts the
          questions whose answer is in the passages.
+--tools calc (chat, eval): the model may call a calculator (Qwen3 and farabi templates). Its
+         definition goes into the system turn; a reply that calls it gets the exact result
+         (fractions stay exact, irrational results are marked with ≈) and the model goes on,
+         at most 4 rounds. chat shows each result as → and the result, eval lists the calls.
+         Without --system (eval: without its own instruction) the system message tells the
+         model in English to use the calculator and to answer in Kazakh: with it Qwen3-1.7B
+         called the tool for 31 of 32 questions of examples/kk_calc_eval.jsonl (26 right,
+         13 without tools), with a Kazakh instruction for only 7.
 generate, chat, perplexity and eval use an adapter with --adapter FILE, and produce only the
 tokens of a vocab file with --vocab FILE (fewer bytes read per token). perplexity then
 does not score tokens outside it, and says how many there were.
@@ -388,6 +397,8 @@ pub struct EvalArgs {
     pub docs: Option<PathBuf>,
     /// Passages per question.
     pub docs_top: usize,
+    /// Tools the model may call ([`crate::tools`]).
+    pub tools: Vec<Tool>,
 }
 
 impl EvalArgs {
@@ -411,6 +422,7 @@ impl EvalArgs {
             draft_model: None,
             docs: None,
             docs_top: 3,
+            tools: Vec::new(),
         }
     }
 }
@@ -518,6 +530,8 @@ pub struct ChatArgs {
     pub docs: Option<PathBuf>,
     /// Passages per message.
     pub docs_top: usize,
+    /// Tools the model may call ([`crate::tools`]).
+    pub tools: Vec<Tool>,
 }
 
 impl ChatArgs {
@@ -544,6 +558,7 @@ impl ChatArgs {
             draft_model: None,
             docs: None,
             docs_top: 3,
+            tools: Vec::new(),
         }
     }
 
@@ -888,6 +903,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--draft-model" => a.draft_model = Some(PathBuf::from(value()?)),
                     "--docs" => a.docs = Some(PathBuf::from(value()?)),
                     "--docs-top" => a.docs_top = count(value()?)?,
+                    "--tools" => a.tools = parse_tools(&value()?)?,
                     "--seed" => a.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for chat"))),
                 }
@@ -1008,6 +1024,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--draft-model" => a.draft_model = Some(PathBuf::from(value()?)),
                     "--docs" => a.docs = Some(PathBuf::from(value()?)),
                     "--docs-top" => a.docs_top = count(value()?)?,
+                    "--tools" => a.tools = parse_tools(&value()?)?,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for eval"))),
                 }
             }
@@ -1544,6 +1561,10 @@ fn finetune(a: &FinetuneArgs, out: &mut dyn Write) -> Result<()> {
 const EVAL_PROMPT_ROOM: usize = 512;
 /// Extra prompt room per retrieved passage (`eval --docs`).
 const DOCS_ROOM: usize = 512;
+/// Prompt tokens set aside in `eval` for the tool definitions.
+const TOOLS_ROOM: usize = 256;
+/// Prompt tokens set aside in `eval` for one tool result.
+const TOOL_RESULT_ROOM: usize = 64;
 
 /// Runs `index`: reads the documents and writes the BM25 index.
 ///
@@ -1666,10 +1687,14 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
     let docs = a.docs.as_deref().map(crate::retrieve::Index::open).transpose()?;
     let model = load_model(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
     let room = EVAL_PROMPT_ROOM + if docs.is_some() { DOCS_ROOM * a.docs_top } else { 0 };
+    // every tool round adds a reply and a short result to the prompt
+    let rounds = if a.tools.is_empty() { 0 } else { crate::session::MAX_TOOL_ROUNDS };
+    let room = room + rounds * (a.tokens + TOOL_RESULT_ROOM) + if a.tools.is_empty() { 0 } else { TOOLS_ROOM };
     let context = (a.tokens + room).min(model.config().max_position_embeddings);
     let options = ChatOptions {
         template,
-        system: Some(a.system.clone()).filter(|s| !s.is_empty()),
+        // with tools and the default instruction, the instruction to use them
+        system: Some(if !a.tools.is_empty() && a.system == EVAL_SYSTEM { crate::tools::SYSTEM.to_string() } else { a.system.clone() }).filter(|s| !s.is_empty()),
         think: false,
         max_reply: a.tokens,
         context,
@@ -1680,6 +1705,7 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
         stops: generation_config(&file)?.stop_tokens(&tok),
         seed: a.seed,
         draft: a.draft,
+        tools: a.tools.clone(),
     };
     let draft_model = a.draft_model.as_deref().map(|p| load_draft(p, &file, a.vocab.as_deref())).transpose()?;
     let mut session = ChatSession::new(&model, &tok, options)?;
@@ -1703,6 +1729,7 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
     let mut tally = Tally::default();
     let (mut drafts, mut produced) = (DraftStats::default(), 0);
     let mut found = 0;
+    let mut calls = 0;
     for (n, item) in items.iter().enumerate() {
         session.clear();
         let mut message = item.question.clone();
@@ -1721,11 +1748,15 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
         drafts.calls += reply.drafts.calls;
         drafts.drafting += reply.drafts.drafting;
         produced += reply.tokens;
+        calls += reply.tool_calls.len();
         let verdict = item.judge(&reply.text);
         tally.add(item, &verdict);
         let language = if verdict.kazakh == Some(false) { " [not Kazakh]" } else { "" };
         writeln!(out, "[{}/{}] {verdict}{language} | {} | {}", n + 1, items.len(), item.category, item.question)?;
         write!(out, "{titles}")?;
+        for u in &reply.tool_calls {
+            writeln!(out, "    {} {} → {}", u.call.name, u.call.arguments, u.result)?;
+        }
         let text = reply.text.trim();
         if a.verbose {
             writeln!(out, "    {}", text.replace('\n', "\n    "))?;
@@ -1739,6 +1770,9 @@ pub fn eval(a: &EvalArgs, out: &mut dyn Write) -> Result<()> {
     write!(out, "{tally}")?;
     if docs.is_some() {
         writeln!(out, "answer in the {} passages: {found} of {} questions", a.docs_top, items.len())?;
+    }
+    if !a.tools.is_empty() {
+        writeln!(out, "tool calls: {calls}")?;
     }
     if a.draft > 0 {
         writeln!(
@@ -1791,7 +1825,7 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
     let (sampler, repetition_penalty) = a.sampling(&config);
     let options = ChatOptions {
         template,
-        system: a.system.clone(),
+        system: a.system.clone().or_else(|| (!a.tools.is_empty()).then(|| crate::tools::SYSTEM.to_string())),
         think: a.think,
         max_reply: a.tokens,
         context: a.context,
@@ -1802,6 +1836,7 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
         stops: config.stop_tokens(&tok),
         seed: a.seed,
         draft: a.draft,
+        tools: a.tools.clone(),
     };
     let engine = model.engine(a.context)?;
     let draft_model = a.draft_model.as_deref().map(|p| load_draft(p, &file, a.vocab.as_deref())).transpose()?;
@@ -1869,6 +1904,21 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
             Err(e) => return Err(e),
         }
     }
+}
+
+/// `--tools LIST`: comma-separated tool names.
+fn parse_tools(list: &str) -> Result<Vec<Tool>> {
+    let mut tools = Vec::new();
+    for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let tool = Tool::from_name(name)?;
+        if !tools.contains(&tool) {
+            tools.push(tool);
+        }
+    }
+    if tools.is_empty() {
+        return Err(Error::Config("--tools needs at least one tool name (calc)".into()));
+    }
+    Ok(tools)
 }
 
 /// `--draft N`: 0 (off) or a valid draft length; a draft model alone drafts

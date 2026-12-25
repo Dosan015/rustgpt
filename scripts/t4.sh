@@ -11,6 +11,12 @@ S="${T4_SESSION:-t4}"
 GPU="${T4_GPU:-T4}"
 LOCAL="${T4_LOCAL:-$HOME/colab-runs}"   # нәтиже түсетін бума (ноутбукте)
 SYNC_SEC="${T4_SYNC_SEC:-600}"
+# ps.kz object storage (S3): target/release кэші және run-дардың көшірмесі. Кілттер телефонда/ноутбукте
+# қалады, VM-ге тек бір объектіге арналған, мерзімі шектеулі presigned URL барады (scripts/s3presign.py).
+S3="${T4_S3:-on}"                        # off: ps.kz-ті мүлде қолданбау
+S3_BUCKET="${T4_S3_BUCKET:-colab-cache}"
+S3_SEC="${T4_S3_SEC:-900}"               # run көшірмесі қанша секунд сайын ps.kz-ке жазылады
+CACHE_KEY="cache/target-release-x86_64.tar.zst"
 
 say() { echo "[t4] $*"; }
 die() { echo "[t4] ҚАТЕ: $*" >&2; exit 1; }
@@ -35,16 +41,44 @@ cssh() {
   done
   rm -f "$err"; return $rc
 }
+# VM-дегі ортақ функциялар (rscript әр скрипттің алдына қояды)
+REMOTE_LIB=$(cat <<'LIB'
+need_zstd() {
+  command -v zstd >/dev/null || { apt-get update -qq; apt-get install -y -qq zstd; } >/dev/null 2>&1
+  command -v zstd >/dev/null || { echo "[t4] zstd орнатылмады"; return 1; }
+}
+# Бастапқы кодтың sha256 тізімі (target-сыз): кэш қай кодтан жиналғанын білу үшін
+src_sums() { (cd "$SRC" && find . -path ./target -prune -o -type f -print0 | sort -z | xargs -0 -r sha256sum); }
+# save_target_cache PUT_URL: target/release + код тізімі → ps.kz
+save_target_cache() {
+  local f=/content/.t4-target.tar.zst t=$SECONDS
+  need_zstd || return 1
+  [ -d "$SRC/target/release" ] || { echo "[t4] target/release жоқ, кэш сақталмады"; return 1; }
+  src_sums > "$SRC/target/.t4-src-sums"
+  tar -C "$SRC/target" -I 'zstd -T0 -3 -q' -cf $f release .t4-src-sums || { rm -f $f; return 1; }
+  if curl -sS --fail --retry 3 -o /dev/null -T $f "$1"; then
+    echo "[t4] кэш ps.kz-ке сақталды: $(du -m $f | cut -f1) МБ, $((SECONDS - t)) с"
+  else echo "[t4] кэш ps.kz-ке жазылмады"; fi
+  rm -f $f
+}
+LIB
+)
 # Бір команда жолы (stdin жабық)
 rsh() { cssh /dev/null "$PRE; $1"; }
 # stdin-нен көп жолды скрипт, аргументтерімен
-rscript() { local f rc; f=$(mktemp); { echo "$PRE"; cat; } >"$f"; cssh "$f" bash -s -- "$@"; rc=$?; rm -f "$f"; return $rc; }
+rscript() { local f rc; f=$(mktemp); { echo "$PRE"; echo "$REMOTE_LIB"; cat; } >"$f"; cssh "$f" bash -s -- "$@"; rc=$?; rm -f "$f"; return $rc; }
 
 have_session() { colab sessions 2>/dev/null </dev/null | grep -qF "[$S] "; }
 need_session() { have_session || die "'$S' сессиясы жоқ. Алдымен: $0 up"; }
 check_name() { [[ "${1:-}" =~ ^[A-Za-z0-9_.-]+$ && "$1" != .* ]] || die "run атауы керек (әріп, сан, _ . -)"; }
 
 ME=$(realpath "$0")
+
+# presign GET|PUT KEY [SECONDS]: URL шығарады; ps.kz өшірулі не aws жоқ болса, бос жол
+presign() {
+  [ "$S3" = on ] || return 0
+  "${T4_PYTHON:-python3}" "$(dirname "$ME")/s3presign.py" "$1" "$S3_BUCKET" "$2" "${3:-604800}" 2>/dev/null || true
+}
 
 # rsync Colab-пен colab ssh арқылы сөйлеседі: rsync бұл скриптті "ssh" орнына шақырады
 rs() { T4_SESSION="$S" rsync -e "bash $(printf %q "$ME") _rsh" "$@"; }
@@ -64,7 +98,7 @@ pull_run() {
     set -o pipefail
     # Тізім алдымен файлға: rsh пен rsync-тің ssh-ы қатар ашылмауы керек (бір ssh ережесі)
     local list; list=$(mktemp)
-    rsh "cd \$RUNS/$n && find . -type f ! -name pid ! -name runner.sh ! -name STOP $cond -printf '%P\\0'" >"$list" &&
+    rsh "cd \$RUNS/$n && find . -type f ! -name pid ! -name runner.sh ! -name STOP ! -name .s3put $cond -printf '%P\\0'" >"$list" &&
       { for i in 1 2 3 4; do  # rsync-тің ssh-ы да 429 алуы мүмкін: rsync қайталауға қауіпсіз
           rs -rt --from0 --files-from="$list" "colab:/content/runs/$n/" "$LOCAL/$n/" && break
           [ $i = 4 ] && false; sleep $((i*5))
@@ -161,16 +195,46 @@ EOF
 
 cmd_build() {
   need_session
-  rscript "$@" <<'EOF'
+  local get put
+  get=$(presign GET "$CACHE_KEY" 3600); put=$(presign PUT "$CACHE_KEY" 21600)
+  [ -n "$get" ] || say "ps.kz кэші қолданылмайды (T4_S3=off, не aws/botocore жоқ)"
+  rscript "$get" "$put" "$@" <<'EOF'
 set -euo pipefail
+GET=$1 PUT=$2; shift 2
 [ -f "$SRC/Cargo.toml" ] || { echo "код жоқ, алдымен push"; exit 1; }
 if ! command -v cargo >/dev/null; then
   curl -sSf https://sh.rustup.rs -o /tmp/rustup.sh; sh /tmp/rustup.sh -y -q </dev/null
 fi
 cd "$SRC"
-cargo build --release "$@" </dev/null
+# Жаңа VM: target/release-ті ps.kz-тен алады. Кэш жиналған кездегімен бірдей файлдарға ескі уақыт
+# (1970) қойылады, сонда cargo оларды жиналған деп санайды; өзгергендері қайта жиналады.
+if [ -n "$GET" ] && [ ! -d target/release ] && need_zstd; then
+  t=$SECONDS; f=/content/.t4-target.tar.zst
+  if curl -sS --fail -o $f "$GET" 2>/dev/null; then
+    mkdir -p target; tar -C target -I zstd -xf $f
+    echo "[t4] кэш ps.kz-тен алынды: $(du -m $f | cut -f1) МБ, $((SECONDS - t)) с"; rm -f $f
+    if [ -f target/.t4-src-sums ]; then
+      same=0
+      while IFS= read -r p; do touch -h -d @1 "$p"; same=$((same + 1)); done < <(sha256sum -c target/.t4-src-sums 2>/dev/null | sed -n 's/: OK$//p')
+      echo "[t4] кэшпен бірдей файл: $same / $(src_sums | wc -l)"
+    fi
+  else rm -f $f; echo "[t4] ps.kz-те кэш әзірге жоқ"; fi
+fi
+cargo build --release "$@" </dev/null 2>&1 | tee /content/.t4-build.log
 echo "[t4] BUILD OK"
 find target/release -maxdepth 1 -type f -executable -printf '  %f\n'
+# Бірдеңе жиналса ғана кэшті жаңартады
+if [ -n "$PUT" ] && grep -q '^ *Compiling ' /content/.t4-build.log; then save_target_cache "$PUT"; fi
+EOF
+}
+
+# Тесттерден кейін (олар target/release ішіне тест бинарниктерін қосады) кэшті қолмен жаңарту
+cmd_cache() {
+  need_session
+  local put; put=$(presign PUT "$CACHE_KEY" 21600)
+  [ -n "$put" ] || die "ps.kz қолжетімсіз (T4_S3=off, не aws/botocore жоқ)"
+  rscript "$put" <<'EOF'
+save_target_cache "$1"
 EOF
 }
 
@@ -189,14 +253,30 @@ cmd_bg() {
   local name="${1:-}"; check_name "$name"; shift
   [ $# -gt 0 ] || die "команда беріңіз: $0 bg $name 'команда --out \$OUT'"
   need_session; need_rsync
-  # Жаңа VM болса, алдыңғы нәтижені ноутбуктен қайтарады
-  if [ -d "$LOCAL/$name/out" ] && ! rsh "test -d \$RUNS/$name"; then
+  local key="runs/$name.tar.zst" put get=""
+  put=$(presign PUT "$key")
+  # Жаңа VM болса, алдыңғы нәтижені алдымен ps.kz-тен (VM өзі тез жүктейді), болмаса ноутбуктен қайтарады
+  if ! rsh "test -d \$RUNS/$name"; then get=$(presign GET "$key" 3600); fi
+  if [ -n "$get" ] && rscript "$name" "$get" <<'EOF'
+set -euo pipefail
+P="$RUNS/$1.part"; t=$SECONDS
+need_zstd
+rm -rf "$P"; mkdir -p "$P"
+curl -sS --fail -o "$P.tar.zst" "$2" 2>/dev/null || { rm -rf "$P" "$P.tar.zst"; exit 1; }
+tar -C "$P" -I zstd -xf "$P.tar.zst" && rm -f "$P.tar.zst"
+[ -d "$P/$1" ] || { echo "[t4] ps.kz көшірмесінде $1 бумасы жоқ"; exit 1; }
+mv "$P/$1" "$RUNS/$1"; rm -rf "$P"
+echo "[t4] ps.kz-тен қалпына келді ($((SECONDS - t)) с): $(grep -c . "$RUNS/$1/log" 2>/dev/null) жол лог"
+EOF
+  then :
+  elif [ -d "$LOCAL/$name/out" ] && ! rsh "test -d \$RUNS/$name"; then
     say "ноутбуктен қалпына келтіріліп жатыр: $LOCAL/$name"
     rsh "rm -rf \$RUNS/$name.part; mkdir -p \$RUNS/$name.part" &&
       rs -rt --exclude=/watch.log --exclude=/exit "$LOCAL/$name/" "colab:/content/runs/$name.part/" &&
       rsh "mv \$RUNS/$name.part \$RUNS/$name" || die "қалпына келмеді, оқыту басталған жоқ"
   fi
-  rscript "$name" "$*" <<'EOF' || exit 1
+  [ -n "$put" ] || say "ps.kz-ке көшірме жазылмайды (T4_S3=off, не aws/botocore жоқ)"
+  rscript "$name" "$*" "$put" "$S3_SEC" <<'EOF' || exit 1
 set -euo pipefail
 N="$1"; R="$RUNS/$N"
 for p in "$RUNS"/*/pid; do
@@ -206,16 +286,38 @@ done
 mkdir -p "$R/out"
 rm -f "$R/exit" "$R/pid"; find "$R/out" -name STOP -type f -delete
 printf '%s\n' "$2" > "$R/cmd"
-cat > "$R/runner.sh" <<'RUN'
-#!/usr/bin/env bash
-R="$1"; export OUT="$R/out"
+rm -f "$R/.s3put"
+if [ -n "$3" ]; then need_zstd || true; (umask 077; printf '%s\n' "$3" > "$R/.s3put"); fi
+{ declare -f need_zstd; cat <<'RUN'
+R="$1"; S3_SEC="$2"; N=$(basename "$R"); export OUT="$R/out"
+# Run бумасының көшірмесі ps.kz-ке. Алдымен қатты сілтемелер (лезде): rustgpt файлдарды .tmp арқылы
+# атомарлы ауыстырады, ал train_state.bin өзі толық күй. Сақтау жүріп жатса (.tmp бар), кейін.
+snap() {
+  [ -s "$R/.s3put" ] && command -v zstd >/dev/null || return 0
+  local st="/content/.t4-snap/$N" t=$SECONDS f
+  find "$R" -name '*.tmp' | grep -q . && { echo "$(date +%T) сақтау жүріп жатыр, кейін" >> "$R/s3.log"; return 1; }
+  rm -rf "$st"; mkdir -p "$st" && cp -al "$R" "$st/$N" || return 1
+  rm -f "$st/$N"/{pid,runner.sh,.s3put,exit}; find "$st/$N" -name STOP -delete
+  f="$st.tar.zst"
+  tar -C "$st" -I 'zstd -T0 -1 -q' -cf "$f" "$N" && rm -rf "$st" &&
+  if curl -sS --fail --retry 3 -o /dev/null -T "$f" "$(cat "$R/.s3put")" 2>>"$R/s3.log"; then
+    echo "$(date +%T) ps.kz-ке жазылды: $(du -m "$f" | cut -f1) МБ, $((SECONDS - t)) с" >> "$R/s3.log"
+  else echo "$(date +%T) ps.kz-ке жазылмады" >> "$R/s3.log"; fi
+  rm -rf "$st" "$f"
+}
+if [ -s "$R/.s3put" ]; then ( while sleep "$S3_SEC"; do snap; done ) & SP=$!; fi
 ( cd "$SRC" && exec bash "$R/cmd" ) >> "$R/log" 2>&1 </dev/null
 code=$?
 echo "=== аяқталды: код $code, $(date -u +%FT%TZ) ===" >> "$R/log"
+if [ -n "${SP:-}" ]; then
+  pkill -TERM -P "$SP" 2>/dev/null; kill "$SP" 2>/dev/null; wait "$SP" 2>/dev/null
+  for i in 1 2 3; do snap && break; sleep 10; done
+fi
 echo $code > "$R/exit"; rm -f "$R/pid"
 RUN
+} > "$R/runner.sh"
 echo "=== басталды: $(date -u +%FT%TZ) | $(head -1 /content/.t4-rev 2>/dev/null) ===" >> "$R/log"
-setsid nohup bash "$R/runner.sh" "$R" >/dev/null 2>&1 </dev/null &
+setsid nohup bash "$R/runner.sh" "$R" "$4" >/dev/null 2>&1 </dev/null &
 echo $! > "$R/pid"
 sleep 4
 if [ -f "$R/exit" ]; then echo "[t4] бірден тоқтады:"; else echo "[t4] '$N' фонда жүріп тұр:"; fi
@@ -224,6 +326,7 @@ EOF
   mkdir -p "$LOCAL/$name"
   T4_SESSION="$S" setsid nohup bash "$ME" watch "$name" >>"$LOCAL/$name/watch.log" 2>&1 </dev/null &
   say "нәтиже $((SYNC_SEC/60)) минут сайын осында түседі: $LOCAL/$name (ноутбук қосулы тұрсын)"
+  [ -z "$put" ] || say "көшірме $((S3_SEC/60)) минут сайын және соңында ps.kz-ке: s3://$S3_BUCKET/$key"
 }
 
 cmd_log() {
@@ -329,10 +432,13 @@ t4.sh — Colab T4 басқару
   init                  скриптті репоға көшіріп, CLAUDE.md-ге нұсқаулық қосу (бір рет)
   up                    T4 ашу (ашық болса, соны қолдану) 
   push                  осы репоның кодын жіберу
-  build [cargo аргум.]  cargo build --release
+  build [cargo аргум.]  cargo build --release (жаңа VM-де target/release ps.kz кэшінен)
+  cache                 target/release-ті ps.kz кэшіне қазір жазу (мысалы, тесттерден кейін)
   test [АТАУ]           scripts/colab_t4.sh тесттері фонда (bg АТАУ, әдепкі test)
   run 'КОМАНДА'         /content/src ішінде қысқа команда
-  bg АТАУ 'КОМАНДА'     фонда оқыту; $OUT бумасы ноутбукке 10 мин сайын түседі
+  bg АТАУ 'КОМАНДА'     фонда оқыту; $OUT бумасы ноутбукке 10 мин сайын түседі,
+                        run бумасы ps.kz-ке 15 мин сайын (T4_S3_SEC) және соңында жазылады
+  Орта: T4_GPU=L4|T4 (up), T4_SESSION, T4_S3=off, T4_S3_BUCKET (colab-cache)
   log АТАУ [ЖОЛ]        логтың соңы
   pull АТАУ             нәтижені қазір ноутбукке түсіру
   halt АТАУ [--kill]    STOP файлымен жұмсақ тоқтату; --kill: SIGTERM
@@ -343,7 +449,7 @@ EOF
 
 c="${1:-help}"; [ $# -gt 0 ] && shift
 case "$c" in
-  init|up|push|build|test|run|bg|log|pull|watch|halt|status|down|help) "cmd_$c" "$@" ;;
+  init|up|push|build|cache|test|run|bg|log|pull|watch|halt|status|down|help) "cmd_$c" "$@" ;;
   _rsh) shift; exec flock "$LOCK" colab ssh -s "$S" -- "$*" ;;   # rsync ішкі шақыруы
   *) cmd_help; exit 2 ;;
 esac

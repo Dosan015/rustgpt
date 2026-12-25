@@ -836,6 +836,26 @@ fn parses_retrieval() {
 }
 
 #[test]
+fn parses_tools() {
+    use rust_llm::cli::{ChatArgs, EvalArgs};
+    use rust_llm::tools::Tool;
+    let Command::Chat(a) = parse(&args("chat --model m --tools calc")).unwrap() else { panic!() };
+    assert_eq!(a, ChatArgs { tools: vec![Tool::Calculator], ..ChatArgs::new("m") });
+    let Command::Eval(a) = parse(&args("eval --model m --file q --tools calculator,calc")).unwrap() else { panic!() };
+    assert_eq!(a, EvalArgs { tools: vec![Tool::Calculator], ..EvalArgs::new("m", "q") });
+    assert!(ChatArgs::new("m").tools.is_empty() && EvalArgs::new("m", "q").tools.is_empty());
+    for (cmd, needle) in [
+        ("chat --model m --tools search", "unknown tool"),
+        ("eval --model m --file q --tools ,", "at least one tool"),
+        ("chat --model m --tools", "needs a value"),
+        ("generate --model m --prompt p --tools calc", "unknown flag"),
+    ] {
+        assert!(config_error(cmd).contains(needle), "{cmd}: {}", config_error(cmd));
+    }
+    assert!(USAGE.contains("--tools calc"));
+}
+
+#[test]
 fn index_and_search_end_to_end() {
     let dir = TempDir::new("cli-rag");
     let data = dir.join("wiki.jsonl");

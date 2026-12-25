@@ -18,7 +18,11 @@ use crate::rglm::Rglm;
 use crate::vocab::OutputVocab;
 use crate::tokenizer::chat::{ChatTemplate, Message, Role};
 use crate::tokenizer::Tokenizer;
+use crate::tools::{find_tool, parse_tool_calls, Tool, ToolCall};
 use crate::{Error, Result};
+
+/// Most rounds of tool calls in one reply; the next reply is then an ordinary answer.
+pub const MAX_TOOL_ROUNDS: usize = 4;
 
 /// Runs a model token by token over its own KV cache: the CPU's [`KvCache`] ([`CpuEngine`]) or
 /// another device's.
@@ -201,6 +205,18 @@ pub struct ChatOptions {
     /// ([`PromptLookup`]) or from a draft model ([`ChatSession::set_draft_engine`]); 0 = off. The reply is the same as without it on `Q8`/`Q4`
     /// weights (see [`crate::speculative`]); not for DeltaNet models.
     pub draft: usize,
+    /// Tools the model may call ([`crate::tools`]); empty = none. Only for the Qwen3 and
+    /// farabi templates.
+    pub tools: Vec<Tool>,
+}
+
+/// One tool call made while answering, and the result sent back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolUse {
+    /// The call.
+    pub call: ToolCall,
+    /// The `tool` message's text.
+    pub result: String,
 }
 
 /// Why a reply ended.
@@ -212,7 +228,9 @@ pub enum Finish {
     Length,
 }
 
-/// A finished reply.
+/// A finished reply. With tools it may take several rounds (a call, the result, the model
+/// again): `text`, `finish`, `prompt_tokens` and `reused_tokens` are the last round's, the
+/// other counts and times are summed over all rounds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reply {
     /// Its text (reasoning included).
@@ -223,7 +241,7 @@ pub struct Reply {
     pub prompt_tokens: usize,
     /// How many of them were already in the cache.
     pub reused_tokens: usize,
-    /// Tokens produced, without the stop token.
+    /// Tokens produced, without the stop tokens.
     pub tokens: usize,
     /// Old messages dropped to make room.
     pub dropped_messages: usize,
@@ -233,6 +251,8 @@ pub struct Reply {
     pub decode: Duration,
     /// Speculative decoding: draft tokens checked, kept, and model calls while producing.
     pub drafts: DraftStats,
+    /// The tool calls made before the answer, in order.
+    pub tool_calls: Vec<ToolUse>,
 }
 
 /// A conversation.
@@ -288,6 +308,9 @@ impl<'a> ChatSession<'a> {
         if options.context > c.max_position_embeddings {
             return Err(Error::Config(format!("the model supports a context of at most {} tokens", c.max_position_embeddings)));
         }
+        if !options.tools.is_empty() && !options.template.supports_tools() {
+            return Err(Error::Config(format!("tools are supported only with the qwen3 and farabi templates, not {:?}", options.template)));
+        }
         if options.draft > 0 {
             PromptLookup::new(options.draft).validate()?;
             if c.delta_net.is_some() {
@@ -330,25 +353,73 @@ impl<'a> ChatSession<'a> {
     /// the context. The prompt is rendered anew every time, as the template prescribes, and
     /// the part that equals the cached tokens is not computed again.
     ///
+    /// With [`ChatOptions::tools`], a reply that calls tools ([`parse_tool_calls`]) is kept
+    /// as an assistant message with those calls, each call's result (`on_text` also gets it,
+    /// as `→ result` on a line of its own) goes in as a `tool` message, and the model goes on,
+    /// at most [`MAX_TOOL_ROUNDS`] times. A call of an unknown tool gets an `error:` result.
+    ///
     /// # Errors
     /// [`Error::Config`] if this message alone does not fit; errors of the model and of
     /// `on_text`. The conversation is then unchanged.
     pub fn reply(&mut self, text: &str, on_text: &mut dyn FnMut(&str) -> Result<()>) -> Result<Reply> {
         let mut messages = self.messages.clone();
         messages.push(Message::new(Role::User, text));
+        let mut total: Option<Reply> = None;
+        let mut uses = Vec::new();
+        let mut round = 0;
+        loop {
+            let mut r = self.turn(&mut messages, on_text)?;
+            if let Some(t) = &total {
+                r.tokens += t.tokens;
+                r.dropped_messages += t.dropped_messages;
+                r.prefill += t.prefill;
+                r.decode += t.decode;
+                r.drafts.drafted += t.drafts.drafted;
+                r.drafts.accepted += t.drafts.accepted;
+                r.drafts.calls += t.drafts.calls;
+                r.drafts.drafting += t.drafts.drafting;
+            }
+            let calls = if self.options.tools.is_empty() || r.finish != Finish::Stop || round == MAX_TOOL_ROUNDS { None } else { parse_tool_calls(&r.text) };
+            let Some((content, calls)) = calls else {
+                messages.push(Message::new(Role::Assistant, r.text.clone()));
+                self.messages = messages;
+                r.tool_calls = uses;
+                return Ok(r);
+            };
+            messages.push(Message::tool_calls(content, calls.clone()));
+            for call in calls {
+                let result = match find_tool(&self.options.tools, &call.name) {
+                    Some(tool) => tool.run(&call.arguments),
+                    None => format!("error: there is no tool {:?}", call.name),
+                };
+                on_text(&format!("\n→ {result}\n"))?;
+                messages.push(Message::new(Role::Tool, result.clone()));
+                uses.push(ToolUse { call, result });
+            }
+            total = Some(r);
+            round += 1;
+        }
+    }
+
+    /// One round: renders `messages` (dropping old exchanges from it if needed), feeds what
+    /// the cache lacks and produces one assistant message, which is not added to `messages`.
+    fn turn(&mut self, messages: &mut Vec<Message>, on_text: &mut dyn FnMut(&str) -> Result<()>) -> Result<Reply> {
         let room = self.options.context - self.options.max_reply;
         let first = usize::from(self.options.system.is_some());
         let mut dropped = 0;
         let ids = loop {
-            let ids = self.options.template.encode(self.tok, &messages, true, self.options.think);
+            let ids = self.encode(messages, true)?;
             if ids.len() <= room {
                 break ids;
             }
-            if messages.len() <= first + 1 {
+            // the oldest exchange: a user message and everything up to the next one
+            let current = messages.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
+            if first >= current {
                 return Err(Error::Config(format!("the message needs {} tokens of context, but only {room} are left beside the reply", ids.len())));
             }
-            messages.drain(first..first + 2); // a user message and its answer
-            dropped += 2;
+            let next = messages[first + 1..].iter().position(|m| m.role == Role::User).map_or(current, |p| first + 1 + p);
+            messages.drain(first..next);
+            dropped += next - first;
         };
         // At least the last token is processed again: its logits are needed.
         let common = ids.iter().zip(&self.cached).take_while(|(a, b)| a == b).count().min(ids.len() - 1);
@@ -360,7 +431,7 @@ impl<'a> ChatSession<'a> {
         // and the generation prompt go in separately, so the next turn, whose prompt
         // renders this reply differently, can return to the end of the history.
         let history = if self.config.delta_net.is_some() {
-            let h = self.options.template.encode(self.tok, &messages, false, self.options.think);
+            let h = self.encode(messages, false)?;
             if ids.starts_with(&h) { h.len() } else { common }
         } else {
             common
@@ -404,8 +475,6 @@ impl<'a> ChatSession<'a> {
             on_text(&rest)?;
             reply.push_str(&rest);
         }
-        messages.push(Message::new(Role::Assistant, reply.clone()));
-        self.messages = messages;
         Ok(Reply {
             text: reply,
             finish,
@@ -416,7 +485,14 @@ impl<'a> ChatSession<'a> {
             prefill,
             decode: start.elapsed(),
             drafts,
+            tool_calls: Vec::new(),
         })
+    }
+
+    /// The prompt for `messages`, with the tool definitions.
+    fn encode(&self, messages: &[Message], add_generation_prompt: bool) -> Result<Vec<u32>> {
+        let tools: Vec<&str> = self.options.tools.iter().map(|t| t.definition()).collect();
+        self.options.template.encode_with_tools(self.tok, messages, &tools, add_generation_prompt, self.options.think)
     }
 
     /// Runs `tokens` through the model, keeping `cached` in step with the cache.

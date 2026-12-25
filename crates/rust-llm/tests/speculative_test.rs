@@ -35,6 +35,7 @@ fn options() -> ChatOptions {
         stops: Vec::new(),
         seed: 1,
         draft: 0,
+        tools: Vec::new(),
     }
 }
 

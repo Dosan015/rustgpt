@@ -485,6 +485,12 @@ v0.1.0 deliberately had no arithmetic.
   `data/kk/kkwiki_full.jsonl`: 538 739 passages, 557 MB, ≈ 62 s. Prefix length and `--title-weight` (default 1) changed nothing (answer in top 3
   ≈ 78/141 test, 21/48 dev): the extract lost the infoboxes (France's article never says Paris is the capital). Qwen3-1.7B mixed, 41 questions,
   phone: 15 → 20/41 with `--docs`, but 467 → 5997 s (long prompts). One run. Next idea: infobox fields as text in `kkwiki_extract.py`.
+- `rust-llm` v0.23.0 (SPEC §5h P2-8, 2026-12-25, phone): `tools` (Hermes tool calls: `Tool::Calculator`, `calculate` on exact `i128` fractions,
+  `≈` f64 only for irrational/overflow; `parse_tool_calls` as vLLM's Hermes parser; `py_json` = `json.dumps`), `Message::tool_calls`,
+  `ChatTemplate::{render,encode}_with_tools` (Qwen3/farabi only; checked against jinja2, `tests/fixtures/gen_qwen3_tool_fixtures.py` with
+  transformers' `tojson`), `ChatOptions::tools`, `ChatSession` tool rounds (≤ `MAX_TOOL_ROUNDS` = 4), `chat|eval --tools calc`.
+  `examples/kk_calc_eval.jsonl` (32, `examples/gen_kk_calc_eval.py`). Qwen3-1.7B mixed, greedy, no thinking: no tools 13/32, Kazakh instruction
+  17/32 (7 calls), English instruction 26/32 (31 calls) → default `tools::SYSTEM` when no `--system`. Without an instruction the model rarely calls.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -552,6 +558,24 @@ Rules (user, 2026-12-23):
 - `Allocation refused` (no GPU given) → do not retry, tell the user. Never call something "working" that was not run.
 - Do not run `colab repl`, `colab auth` or `colab ssh` without a command (interactive, they hang). Invent no flags: check `--help` first.
 - Keep this section current (≤ 60 lines, verified facts only, no keys or tokens) whenever you learn something new about the T4.
+Colab Pro (user, 2026-12-25): CPU, T4 and **L4** (`T4_GPU=L4 scripts/t4.sh up`; `colab new --gpu L4|T4|G4|A100|H100`). L4 is sm_89: bf16,
+cp.async and FP8 run there (not on T4). It costs more CU per hour but may cost less in total by finishing sooner. Saving CU:
+- Write and check code locally (phone: code + CPU-only build and tests; long phone jobs or GPU work → Colab). GPU only for tests and training.
+- An idle GPU still burns CU: stop the session as soon as the work ends (`down`; in a notebook script `google.colab.runtime.unassign()`).
+- Keep the cargo cache or built binaries in the ps.kz object storage (`aws`, endpoint `object.pscloud.io` in `~/.aws/config`, bucket
+  `s3://colab-cache`), so GPU time is not spent compiling. `t4.sh` does it (2026-12-25, verified on a CPU session): `build` on a VM without
+  `target/release` downloads `cache/target-release-x86_64.tar.zst` (17 MB, 3–4 s), sets mtime 1970 on files whose sha256 equals the
+  cache's `target/.t4-src-sums`, so cargo rebuilds only changed crates (all fresh: 0.06 s instead of 2 min 20 s), and uploads a new cache
+  when something compiled; `cache` uploads it by hand (e.g. after tests). Keep the 1970 trick: phone mtimes could otherwise hide a change.
+  Keys never go to the VM (user, 2026-12-25): give it presigned URLs (botocore `generate_presigned_url`, s3v4, path style; aws CLI v1
+  presigns only GET). Verified on the phone 2026-12-25: PUT/GET 200, same md5, the same PUT URL overwrites; other key, expired URL, PUT
+  through a GET URL → 403. SigV4 URLs live ≤ 7 days. Phone upload ≈ 45 KB/s (3 MB in 67 s).
+- Write checkpoints to that storage every 10–15 minutes: `bg` does it (`T4_S3_SEC`, default 900): hard-link snapshot of `$RUNS/NAME` (skipped while
+  a `*.tmp` exists), zstd, PUT to `runs/NAME.tar.zst` (log in `$RUNS/NAME/s3.log`), again when the command ends. `bg` on a VM without the run
+  restores it from there first (VM downloads directly), else from `~/colab-runs`. Verified: restored run resumed at step 16000, same loss.
+  CPU `rustgpt train` ignores STOP (only `rustgpt-gpu`/`-vk` check it): `halt` cannot stop it. `T4_S3=off` disables all ps.kz use.
+- Watch `nvidia-smi` (`status`): GPU utilisation under 50% → raise the batch, else the expensive GPU is wasted.
+- Try a small model first; only the best variant trains long, and only after asking the user.
 
 Verified commands (all from the repo root):
 - `scripts/t4.sh up` (≈ 14 s) → `push` (tar of tracked + untracked non-ignored files, uncommitted changes included; only changed files are
@@ -598,7 +622,7 @@ Phone (Termux, 2026-12-24): `colab` CLI and ssh work, `pkg install rsync` was ne
 A CPU session works the same (`colab new -s cpu`, then `T4_SESSION=cpu scripts/t4.sh push|build|run|bg|pull`): x86 Xeon 2.2 GHz, 2 threads,
 AVX2+FMA, 12 GB RAM. Use it for x86 tests the phone cannot finish: `cargo test --release --workspace` there compiles 34 min, 763 passed.
 The phone's link is slow (≈ 0.3–0.4 MB/s, `colab upload` of 42 MB timed out once; ssh sometimes stays at HTTP 429 for minutes).
-A build cache (Drive or phone) was tried and dropped (user, 2026-12-24): push, test, fetch only the files needed. Drive needs browser approval per VM.
+A build cache on Drive or the phone was tried and dropped (2026-12-24; Drive needs browser approval per VM); since 2026-12-25 the cache goes to ps.kz storage (above).
 - SFT on the VM (2026-12-24): `rustgpt-gpu sft` with `--replay` works (kk-25m, chat-train.jsonl + train-130m.txt: tokenising 15 + 13 s,
   13.6–15.2K tok/s). Never name an env var `RUNS` in a `bg` command: `t4.sh` exports its own `RUNS=/content/runs` (use `AB_RUNS`).
 A `bg` run of 1 h 52 min (four SFT runs, 2026-12-24) finished without the VM being reclaimed. `pull`/`watch` never delete files, so a pulled
