@@ -503,6 +503,17 @@ v0.1.0 deliberately had no arithmetic.
   transformers' `tojson`), `ChatOptions::tools`, `ChatSession` tool rounds (≤ `MAX_TOOL_ROUNDS` = 4), `chat|eval --tools calc`.
   `examples/kk_calc_eval.jsonl` (32, `examples/gen_kk_calc_eval.py`). Qwen3-1.7B mixed, greedy, no thinking: no tools 13/32, Kazakh instruction
   17/32 (7 calls), English instruction 26/32 (31 calls) → default `tools::SYSTEM` when no `--system`. Without an instruction the model rarely calls.
+- `rust-llm` v0.24.1 (SPEC §5h P2-4 closed, 2026-12-25, phone + Colab CPU): the DeltaNet recurrence runs one value head per task (`for_each_chunk` over
+  `(state, outputs)` pairs, state in place); same bits as before (tiny-model fingerprint unchanged) and for any thread count
+  (`delta_net_bits_do_not_depend_on_threads`). The recurrence was 17% of a 64-token Qwen3.5-4B Q4 prefill on the phone (2.6 of 15.3 s); Colab CPU
+  (8 cores) prompt 64 tokens ≈ +10%, 256 tokens and decode within noise. The chunked WY form was not done (changes bits, ≤ 17% on the CPU);
+  revisit when Qwen3.5 moves to the GPU. Qwen3.5-4B Q4 does not fit the phone's free memory (it swaps): measure it on a Colab CPU session.
+- **Graph engine (SPEC §5i, user 2026-12-25: «кез келген модельге жарайтын GPU қозғалтқышы керек»).** `rust-llm` v0.25.0 (E1, phone + Colab CPU): `graph`
+  module (`Op` nodes on `t × width` f32 values, `Weight`s, `Graph::load` for Qwen3/Llama, `run_cpu` + `CpuState`, `GraphModel`/`GraphEngine`/`GraphCpu`),
+  `rustllm --engine graph` (`cli::split_engine`/`run_on`). The CPU executor calls `qwen3.rs`'s own functions (`rms_norm`, `rope`, `silu`, `Matrix::matmul`,
+  `attend_into`, now shared by `Qwen3::attention`), so logits equal `Qwen3::forward` bit for bit (`graph_test`, every stored type, x86 GEMM prompts too;
+  Qwen3-1.7B `eval` 41 identical). Speed: decode −3%, 256-token prompt −11% (fresh buffers per node, input copies, no stacked q|k|v): open. Next stages
+  E2–E6 in §5i, each only when the user says so. Keep `graph_test` passing whenever `qwen3.rs` changes; new architectures go in as graph builders.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

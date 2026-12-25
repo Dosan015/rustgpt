@@ -275,3 +275,28 @@ fn cache_of_another_model_is_refused() {
     assert!(llama.forward(&[1], &mut ours).is_err());
 }
 
+
+/// The DeltaNet recurrence runs one value head per task: the logits of a prompt and of the
+/// tokens after it have the same bits for any thread count.
+#[test]
+fn delta_net_bits_do_not_depend_on_threads() {
+    let dir = TempDir::new("qwen35-threads");
+    let model = tiny(&dir, Target::F32);
+    let run = |threads: usize| -> Vec<u32> {
+        rust_math::parallel::set_num_threads(threads);
+        let mut cache = model.new_cache();
+        let mut bits: Vec<u32> = model.forward(&prompt(), &mut cache).unwrap().iter().map(|v| v.to_bits()).collect();
+        for t in [3u32, 7, 11] {
+            bits.extend(model.forward(&[t], &mut cache).unwrap().iter().map(|v| v.to_bits()));
+        }
+        bits
+    };
+    let one = run(1);
+    let four = run(4);
+    rust_math::parallel::set_num_threads(rust_math::parallel::DEFAULT_THREADS);
+    assert_eq!(one, four);
+    if std::env::var("DELTA_FINGERPRINT").is_ok() {
+        let h = one.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+        eprintln!("fingerprint {h:016x} ({} logits)", one.len());
+    }
+}

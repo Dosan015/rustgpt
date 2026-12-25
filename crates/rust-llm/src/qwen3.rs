@@ -689,6 +689,32 @@ fn attend_heads<S: KvElem>(q: &[f32], keys: &[S], values: &[S], work: &mut [f32]
     }
 }
 
+/// [`attend_heads`] into `attn` (`t × nh·hd`, row-major by token then head): per query head
+/// (one task each) the scores for the most visible positions, then the outputs of all `t`
+/// rows. Heads are independent and each runs the same operations in the same order on any
+/// thread, so the bits do not depend on the thread count. `work` is reused scratch.
+fn attend_into<S: KvElem>(q: &[f32], keys: &[S], values: &[S], work: &mut Vec<f32>, sh: HeadShape, attn: &mut [f32]) {
+    let HeadShape { t, start, nh, hd, .. } = sh;
+    let most = start + t;
+    let chunk = most + t * hd;
+    work.resize(nh * chunk, 0.0);
+    attend_heads(q, keys, values, work, sh);
+    for (head, w) in work.chunks(chunk).enumerate() {
+        for (i, out) in w[most..].chunks_exact(hd).enumerate() {
+            attn[(i * nh + head) * hd..][..hd].copy_from_slice(out);
+        }
+    }
+}
+
+/// Causal softmax attention of `t` query rows (`t × nh·hd`) at positions `start..` over the
+/// `f32` cache (`(start + t) × nkv·hd`), with `Qwen3::attention`'s bits (the graph engine's
+/// [`crate::graph::Op::Attention`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_f32(q: &[f32], keys: &[f32], values: &[f32], work: &mut Vec<f32>, t: usize, start: usize, nh: usize, nkv: usize, hd: usize, attn: &mut [f32]) {
+    let shape = HeadShape { t, start, nh, group: nh / nkv, hd, kv_width: nkv * hd, scale: 1.0 / (hd as f32).sqrt() };
+    attend_into(q, keys, values, work, shape, attn);
+}
+
 /// Rows of a matrix per parallel task (matrix–vector products).
 const ROWS_PER_TASK: usize = 16;
 
@@ -812,7 +838,7 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// `x ← x / √(mean(x²) + eps) ⊙ weight`, with the mean in `f64`.
-fn rms_norm(x: &mut [f32], weight: &[f32], eps: f32) {
+pub(crate) fn rms_norm(x: &mut [f32], weight: &[f32], eps: f32) {
     let mean = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / x.len() as f64;
     let scale = (1.0 / (mean + f64::from(eps)).sqrt()) as f32;
     for (v, w) in x.iter_mut().zip(weight) {
@@ -821,7 +847,7 @@ fn rms_norm(x: &mut [f32], weight: &[f32], eps: f32) {
 }
 
 /// Rotate-half RoPE on one head: pairs `(i, i + d/2)` rotate by `pos · θ^(−2i/d)`.
-fn rope(head: &mut [f32], pos: usize, inv_freq: &[f64]) {
+pub(crate) fn rope(head: &mut [f32], pos: usize, inv_freq: &[f64]) {
     let half = head.len() / 2;
     for (i, &f) in inv_freq.iter().enumerate() {
         let (sin, cos) = (pos as f64 * f).sin_cos();
@@ -839,7 +865,7 @@ fn l2_norm(x: &mut [f32]) {
     x.iter_mut().for_each(|v| *v *= scale);
 }
 
-fn silu(x: f32) -> f32 {
+pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
@@ -1614,27 +1640,16 @@ impl Qwen3 {
         }
         let kv_width = nkv * hd;
         let scale = 1.0 / (hd as f32).sqrt();
-        // Per query head (one task each): scores for the most visible positions, then the
-        // outputs of all t rows. Heads are independent and each runs the same operations
-        // in the same order on any thread, so the bits do not depend on the thread count.
-        let most = start + t;
-        let chunk = most + t * hd;
-        cache.work.resize(nh * chunk, 0.0);
         let shape = HeadShape { t, start, nh, group, hd, kv_width, scale };
+        let attn = sized(bufs.attn, t * nh * hd);
         if cache.precision == KvPrecision::Bf16 {
             cache.keys16[li].extend(k.iter().map(|&x| rust_math::bf16::from_f32(x)));
             cache.values16[li].extend(v.iter().map(|&x| rust_math::bf16::from_f32(x)));
-            attend_heads(q, &cache.keys16[li], &cache.values16[li], &mut cache.work, shape);
+            attend_into(q, &cache.keys16[li], &cache.values16[li], &mut cache.work, shape, attn);
         } else {
             cache.keys[li].extend_from_slice(k);
             cache.values[li].extend_from_slice(v);
-            attend_heads(q, &cache.keys[li], &cache.values[li], &mut cache.work, shape);
-        }
-        let attn = sized(bufs.attn, t * nh * hd);
-        for (head, w) in cache.work.chunks(chunk).enumerate() {
-            for (i, out) in w[most..].chunks_exact(hd).enumerate() {
-                attn[(i * nh + head) * hd..][..hd].copy_from_slice(out);
-            }
+            attend_into(q, &cache.keys[li], &cache.values[li], &mut cache.work, shape, attn);
         }
         if gated {
             attn.iter_mut().zip(gates).for_each(|(o, &g)| *o *= sigmoid(g));
@@ -1681,25 +1696,33 @@ impl Qwen3 {
         n.a.matmul(h, &mut a);
 
         let q_scale = 1.0 / (dk as f32).sqrt();
-        let mut out = vec![0.0f32; t * nv * dv];
-        let mut kv = vec![0.0f32; dv];
-        for i in 0..t {
-            let row = &mut qkv[i * ch..][..ch];
+        for row in qkv.chunks_exact_mut(ch) {
             let (qs, rest) = row.split_at_mut(nk * dk);
-            let (ks, vs) = rest.split_at_mut(nk * dk);
             qs.chunks_exact_mut(dk).for_each(|q| {
                 l2_norm(q);
                 q.iter_mut().for_each(|v| *v *= q_scale);
             });
-            ks.chunks_exact_mut(dk).for_each(l2_norm);
-            for head in 0..nv {
-                let kh = head / (nv / nk);
-                let (q, k, v) = (&qs[kh * dk..][..dk], &ks[kh * dk..][..dk], &vs[head * dv..][..dv]);
+            rest[..nk * dk].chunks_exact_mut(dk).for_each(l2_norm);
+        }
+        // Value heads are independent: one task per head runs all `t` tokens on the head's state
+        // in place, writing its outputs to its own rows of `outs`. Each head does the same
+        // operations in the same order on any thread, so the bits do not depend on the thread
+        // count (`delta_net_bits_do_not_depend_on_threads`).
+        let sd = dk * dv;
+        let mut outs = vec![0.0f32; nv * t * dv];
+        let mut tasks: Vec<(&mut [f32], &mut [f32])> = state.recurrent.chunks_exact_mut(sd).zip(outs.chunks_exact_mut(t * dv)).collect();
+        let (qkv, b, a) = (&qkv[..], &b[..], &a[..]);
+        for_each_chunk(&mut tasks, 1, |head, task| {
+            let (s, outs) = &mut task[0];
+            let mut kv = vec![0.0f32; dv];
+            let kh = head / (nv / nk);
+            for i in 0..t {
+                let row = &qkv[i * ch..][..ch];
+                let (q, k, v) = (&row[kh * dk..][..dk], &row[nk * dk + kh * dk..][..dk], &row[2 * nk * dk + head * dv..][..dv]);
                 let beta = sigmoid(b[i * nv + head]);
                 let x = f64::from(a[i * nv + head] + n.dt_bias[head]);
                 let softplus = if x > 20.0 { x } else { x.exp().ln_1p() };
                 let decay = (n.neg_a[head] * softplus).exp() as f32;
-                let s = &mut state.recurrent[head * dk * dv..][..dk * dv];
                 // S ← decay·S, and kv = Sᵀk with the decayed S
                 kv.fill(0.0);
                 for (srow, &ki) in s.chunks_exact_mut(dv).zip(k) {
@@ -1710,7 +1733,7 @@ impl Qwen3 {
                 }
                 // S ← S + k ⊗ β(v − kv), and o = Sᵀq with the new S
                 kv.iter_mut().zip(v).for_each(|(m, &vv)| *m = (vv - *m) * beta);
-                let o = &mut out[(i * nv + head) * dv..][..dv];
+                let o = &mut outs[i * dv..][..dv];
                 o.fill(0.0);
                 for ((srow, &ki), &qi) in s.chunks_exact_mut(dv).zip(k).zip(q) {
                     for ((sv, &delta), ov) in srow.iter_mut().zip(kv.iter()).zip(o.iter_mut()) {
@@ -1718,6 +1741,13 @@ impl Qwen3 {
                         *ov += *sv * qi;
                     }
                 }
+            }
+        });
+        drop(tasks);
+        let mut out = vec![0.0f32; t * nv * dv];
+        for (head, o) in outs.chunks_exact(t * dv).enumerate() {
+            for (i, row) in o.chunks_exact(dv).enumerate() {
+                out[(i * nv + head) * dv..][..dv].copy_from_slice(row);
             }
         }
         for (o, zh) in out.chunks_exact_mut(dv).zip(z.chunks_exact(dv)) {

@@ -62,6 +62,7 @@ mod error;
 pub mod eval;
 pub mod finetune;
 pub mod generation;
+pub mod graph;
 mod hash;
 pub mod mix;
 pub mod rglm;

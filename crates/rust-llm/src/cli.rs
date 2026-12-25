@@ -66,6 +66,9 @@ USAGE:
   rustllm search --docs FILE.bm25 (--query TEXT | --file QUESTIONS.jsonl) [--top N] [--title-boost F]
   rustllm help
 
+Any command that runs a model takes --engine graph: the model then runs as a graph of operations
+(SPEC §5i; Qwen3 and Llama, the same logits bit for bit, no --adapter).
+
 convert  reads a Hugging Face checkpoint (a .safetensors file, or a directory with
          model.safetensors or model.safetensors.index.json) and writes one .rglm file.
          config.json, tokenizer.json, tokenizer_config.json, generation_config.json and
@@ -1122,6 +1125,53 @@ pub fn parse(args: &[String]) -> Result<Command> {
             Ok(Command::Finetune(FinetuneArgs { model, data, out, resume: is_resume, spec, options: o, max_len, template, threads }))
         }
         other => Err(Error::Config(format!("unknown command {other:?}; see `rustllm help`"))),
+    }
+}
+
+/// The CPU engine `rustllm` runs a model on: the default `Qwen3` forward pass, or the graph
+/// engine ([`crate::graph`], SPEC §5i).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EngineChoice {
+    /// [`Cpu`].
+    #[default]
+    Default,
+    /// [`crate::graph::GraphCpu`].
+    Graph,
+}
+
+/// Takes `--engine default|graph` out of the arguments (anywhere), for the program's `main`.
+///
+/// # Errors
+/// [`Error::Config`] for another value, a missing value, or the flag given twice.
+pub fn split_engine(args: &[String]) -> Result<(Vec<String>, EngineChoice)> {
+    let (mut rest, mut choice) = (Vec::with_capacity(args.len()), None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a != "--engine" {
+            rest.push(a.clone());
+            continue;
+        }
+        let v = it.next().ok_or_else(|| Error::Config("--engine needs a value: default or graph".into()))?;
+        let c = match v.as_str() {
+            "default" => EngineChoice::Default,
+            "graph" => EngineChoice::Graph,
+            other => return Err(Error::Config(format!("--engine must be default or graph, not {other:?}"))),
+        };
+        if choice.replace(c).is_some() {
+            return Err(Error::Config("--engine given twice".into()));
+        }
+    }
+    Ok((rest, choice.unwrap_or_default()))
+}
+
+/// [`run`] on the chosen engine.
+///
+/// # Errors
+/// As [`run_with`].
+pub fn run_on(cmd: Command, out: &mut dyn Write, engine: EngineChoice) -> Result<()> {
+    match engine {
+        EngineChoice::Default => run(cmd, out),
+        EngineChoice::Graph => run_with(cmd, out, &crate::graph::GraphCpu),
     }
 }
 
