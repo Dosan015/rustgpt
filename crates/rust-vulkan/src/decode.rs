@@ -148,6 +148,9 @@ fn check_config(c: &Qwen3Config) -> Result<()> {
     if c.architecture == Architecture::Qwen35 || c.delta_net.is_some() {
         return Err(Error::Config("GpuDecoder: Qwen3.5 hybrid models are not supported".into()));
     }
+    if c.architecture.graph_only() {
+        return Err(Error::Config(format!("GpuDecoder: {:?} models are not supported yet", c.architecture)));
+    }
     if c.rotary_dim != c.head_dim {
         return Err(Error::Config("GpuDecoder: partial rotary embeddings are not supported".into()));
     }

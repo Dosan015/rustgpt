@@ -31,6 +31,26 @@
 //! Hi<|eot_id|><|start_header_id|>assistant<|end_header_id|>
 //!
 //! ```
+//!
+//! Mistral v0.3 Instruct has no system turn: the system message goes in front of the last
+//! user message, and there is no generation prompt (the model answers after `[/INST]`):
+//!
+//! ```text
+//! <s>[INST] Hi[/INST] Hello!</s>[INST] You are helpful.
+//!
+//! And now?[/INST]
+//! ```
+//!
+//! Gemma 3 has no system turn either: the system message and a blank line go in front of the
+//! first message; the assistant's role is `model`:
+//!
+//! ```text
+//! <bos><start_of_turn>user
+//! You are helpful.
+//!
+//! Hi<end_of_turn>
+//! <start_of_turn>model
+//! ```
 
 use rust_gpt::dataset::json::{self, Json};
 
@@ -110,21 +130,33 @@ pub enum ChatTemplate {
     /// Qwen3.5 (issai/Qwen3.5-4B-Kazakh): messages trimmed, reasoning kept only after the
     /// last user message (an empty block there too), `<think>` opened by the prompt.
     Qwen35,
+    /// Mistral v0.3 Instruct: `[INST] … [/INST]`, the system message in the last user turn.
+    Mistral,
+    /// Gemma 3 (instruction-tuned): `<start_of_turn>user|model`, the system message in front of
+    /// the first turn, messages trimmed.
+    Gemma3,
 }
 
 /// FNV-1a of the known Jinja templates, trailing white space removed.
-const KNOWN_TEMPLATES: [(u64, ChatTemplate); 4] = [
+const KNOWN_TEMPLATES: [(u64, ChatTemplate); 6] = [
     (0x959a_4551_391a_6549, ChatTemplate::Qwen3),
     (0x0f41_84e5_f9ef_ec32, ChatTemplate::Farabi),
     (0x368f_4c34_b855_4414, ChatTemplate::Llama3),
     (0xf07c_510f_47fb_aca0, ChatTemplate::Qwen35),
+    (MISTRAL_HASH, ChatTemplate::Mistral),
+    // Gemma 3 1B/4B instruct (google/gemma-3-*-it and the unsloth mirrors); under the Gemma Terms
+    // of Use, so not in the repository
+    (0xd19b_6ff3_a49d_eea5, ChatTemplate::Gemma3),
 ];
 
+/// FNV-1a of Mistral-7B-Instruct-v0.3's template (`tests/fixtures/mistral.jinja`).
+const MISTRAL_HASH: u64 = 0x2487_e6e7_9d63_45cf;
+
 /// The names [`ChatTemplate::from_name`] accepts, for messages.
-const NAMES: &str = "qwen3|farabi|llama3|qwen3.5";
+const NAMES: &str = "qwen3|farabi|llama3|qwen3.5|mistral|gemma3";
 
 impl ChatTemplate {
-    /// Parses a template name (`qwen3`, `farabi`, `llama3` or `qwen3.5`).
+    /// Parses a template name (`qwen3`, `farabi`, `llama3`, `qwen3.5`, `mistral` or `gemma3`).
     ///
     /// # Errors
     /// [`Error::Config`] for any other name.
@@ -134,15 +166,20 @@ impl ChatTemplate {
             "farabi" => Ok(Self::Farabi),
             "llama3" => Ok(Self::Llama3),
             "qwen3.5" => Ok(Self::Qwen35),
+            "mistral" => Ok(Self::Mistral),
+            "gemma3" => Ok(Self::Gemma3),
             other => Err(Error::Config(format!("the chat template must be one of {NAMES}, not {other:?}"))),
         }
     }
 
-    /// The token that ends a turn: `<|im_end|>`, or `<|eot_id|>` for Llama 3.
+    /// The token that ends a turn: `<|im_end|>`, `<|eot_id|>` for Llama 3, `</s>` for Mistral,
+    /// `<end_of_turn>` for Gemma 3.
     pub const fn end_of_turn(self) -> &'static str {
         match self {
             Self::Qwen3 | Self::Farabi | Self::Qwen35 => "<|im_end|>",
             Self::Llama3 => "<|eot_id|>",
+            Self::Mistral => "</s>",
+            Self::Gemma3 => "<end_of_turn>",
         }
     }
 
@@ -256,10 +293,16 @@ impl ChatTemplate {
         let mut p = Parts::default();
         self.write(date, messages, tools, add_generation_prompt, enable_thinking, &mut p);
         let (mut ids, mut pending) = (Vec::new(), String::new());
+        // as Hugging Face tokenizes the rendered text: only text at its very start counts as
+        // the start of the input (Mistral's tokenizer puts a `▁` there only)
+        let encode = |ids: &mut Vec<u32>, text: &str| {
+            let more = if ids.is_empty() { tok.encode(text, AddedTokens::AsText) } else { tok.encode_continued(text, AddedTokens::AsText) };
+            ids.extend(more);
+        };
         for part in p.0 {
             match part.control.then(|| tok.added_token_id(&part.text)).flatten() {
                 Some(id) => {
-                    ids.extend(tok.encode(&pending, AddedTokens::AsText));
+                    encode(&mut ids, &pending);
                     pending.clear();
                     ids.push(id);
                 }
@@ -267,7 +310,7 @@ impl ChatTemplate {
                 None => pending.push_str(&part.text),
             }
         }
-        ids.extend(tok.encode(&pending, AddedTokens::AsText));
+        encode(&mut ids, &pending);
         ids
     }
 
@@ -277,6 +320,8 @@ impl ChatTemplate {
         match self {
             Self::Llama3 => return write_llama3(date, messages, add_generation_prompt, out),
             Self::Qwen35 => return write_qwen35(messages, add_generation_prompt, enable_thinking, out),
+            Self::Mistral => return write_mistral(messages, out),
+            Self::Gemma3 => return write_gemma3(messages, add_generation_prompt, out),
             Self::Qwen3 | Self::Farabi => {}
         }
         // With tools the first system message goes into the tools turn.
@@ -329,7 +374,7 @@ impl ChatTemplate {
                     let last = i + 1 == messages.len();
                     let keep = match self {
                         Self::Qwen3 => i > last_query && (last || !reasoning.is_empty()),
-                        Self::Farabi | Self::Llama3 | Self::Qwen35 => !reasoning.is_empty(),
+                        Self::Farabi | Self::Llama3 | Self::Qwen35 | Self::Mistral | Self::Gemma3 => !reasoning.is_empty(),
                     };
                     out.control("<|im_start|>");
                     out.text("assistant\n");
@@ -482,6 +527,69 @@ fn write_llama3(date: &str, messages: &[Message], add_generation_prompt: bool, o
     }
     if add_generation_prompt {
         header(out, "assistant");
+    }
+}
+
+/// Mistral v0.3 Instruct's template without tools. A first system message goes in front of the
+/// last user message (`system + "\n\n" + content`); assistant messages are trimmed and end with
+/// `</s>`. The Jinja template refuses roles that do not alternate user/assistant and system
+/// messages that are not first; here a late system message and a tool result are written as
+/// user turns. The template ignores `add_generation_prompt`: the reply follows `[/INST]`.
+fn write_mistral(messages: &[Message], out: &mut Parts) {
+    let (system, rest) = match messages.split_first() {
+        Some((first, rest)) if first.role == Role::System => (Some(first.content.as_str()), rest),
+        _ => (None, messages),
+    };
+    let last_user = rest.iter().rposition(|m| m.role == Role::User);
+    out.control("<s>");
+    for (i, m) in rest.iter().enumerate() {
+        match m.role {
+            Role::Assistant => {
+                out.text(&format!(" {}", py_strip(&m.content)));
+                out.control("</s>");
+            }
+            Role::User | Role::System | Role::Tool => {
+                out.control("[INST]");
+                match system {
+                    Some(sys) if Some(i) == last_user => out.text(&format!(" {sys}\n\n{}", m.content)),
+                    _ => out.text(&format!(" {}", m.content)),
+                }
+                out.control("[/INST]");
+            }
+        }
+    }
+}
+
+/// Gemma 3's template. A first system message and `"\n\n"` go in front of the first other
+/// message (untrimmed, before the trimmed content); every message is trimmed and written as
+/// `<start_of_turn>ROLE\n…<end_of_turn>\n` with `model` for the assistant. The Jinja template
+/// refuses roles that do not alternate user/assistant; here a late system message and a tool
+/// result keep their role names (`system`, `tool`), as the template writes them where it accepts
+/// them.
+fn write_gemma3(messages: &[Message], add_generation_prompt: bool, out: &mut Parts) {
+    let (system, rest) = match messages.split_first() {
+        Some((first, rest)) if first.role == Role::System => (Some(first.content.as_str()), rest),
+        _ => (None, messages),
+    };
+    out.control("<bos>");
+    for (i, m) in rest.iter().enumerate() {
+        let role = match m.role {
+            Role::User => "user",
+            Role::Assistant => "model",
+            Role::System => "system",
+            Role::Tool => "tool",
+        };
+        out.control("<start_of_turn>");
+        match system.filter(|_| i == 0) {
+            Some(sys) => out.text(&format!("{role}\n{sys}\n\n{}", py_strip(&m.content))),
+            None => out.text(&format!("{role}\n{}", py_strip(&m.content))),
+        }
+        out.control("<end_of_turn>");
+        out.text("\n");
+    }
+    if add_generation_prompt {
+        out.control("<start_of_turn>");
+        out.text("model\n");
     }
 }
 

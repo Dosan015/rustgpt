@@ -211,7 +211,8 @@ pub fn decode(
         let mut next = 0;
         let mut finish = None;
         for i in 0..rows {
-            next = choose(&mut logits[i * v..i * v + setup.vocab], &produced)?;
+            // a tokenizer may have special tokens past the table (Gemma 3 1B)
+            next = choose(&mut logits[i * v..i * v + setup.vocab.min(v)], &produced)?;
             used = i;
             if setup.stops.contains(&next) {
                 finish = Some(Finish::Stop);

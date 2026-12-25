@@ -1,6 +1,7 @@
 //! Hugging Face `tokenizer.json` tokenizers: byte-level BPE with the Qwen, Llama 3 or
 //! Qwen3.5 pre-tokenizer, and SentencePiece BPE as Hugging Face converts it (Llama 2 and
-//! llama2.c's models, [`Tokenizer::is_sentencepiece`]).
+//! llama2.c's models with a normaliser, Mistral v0.3 with a `Metaspace` pre-tokenizer;
+//! [`Tokenizer::is_sentencepiece`]).
 //!
 //! Encoding follows the Hugging Face pipeline:
 //! 1. added tokens matched on the raw text (`<|im_start|>`, …: `normalized: false`) are
@@ -21,7 +22,13 @@
 //! tokens (an invalid UTF-8 run becomes one U+FFFD per byte, as Hugging Face's
 //! `ByteFallback` decoder does) and strips one leading space.
 //!
-//! Only the configurations Qwen2/Qwen3, Llama 3, Qwen3.5 and Llama 2 use are accepted; anything
+//! Mistral's `Metaspace` (`prepend_scheme: "first"`) differs from Llama 2 in one point: the `▁`
+//! goes only in front of the piece at the start of the input, and not when that piece starts
+//! with a space ([`Tokenizer::encode_continued`] encodes text that does not start the input).
+//! Gemma 3's normaliser only replaces spaces (no `▁` in front, its `Split(" ")` pre-tokenizer
+//! then finds no space), and its decoder strips nothing.
+//!
+//! Only the configurations Qwen2/Qwen3, Llama 3, Qwen3.5, Llama 2, Mistral v0.3 and Gemma 3 use are accepted; anything
 //! else (a different pre-tokenizer pattern, byte fallback without the SentencePiece
 //! normaliser, a post-processor that does more than put one token first, …) is rejected
 //! with [`Error::Config`] instead of being tokenized differently.
@@ -64,7 +71,9 @@ pub enum AddedTokens {
     /// `<|im_start|>` in the text becomes that token (for prompts built by the program).
     Recognise,
     /// Control tokens are encoded as ordinary text (for untrusted user input): only added
-    /// tokens that are vocabulary words (`normalized` and not `special`) are recognised.
+    /// tokens that are vocabulary words are recognised: those `normalized` and not `special`
+    /// (Qwen3.5-Kazakh's words), and those not `special` that are also entries of the BPE
+    /// vocabulary under their id (Gemma 3's `<table>`, `\n\n`, …).
     AsText,
 }
 
@@ -74,7 +83,20 @@ enum Scheme {
     /// GPT-2's byte-level alphabet after this pre-tokenizer.
     ByteLevel(Pattern),
     /// SentencePiece: `▁` for spaces, characters with `<0xXX>` byte fallback.
-    SentencePiece,
+    SentencePiece(Prepend),
+}
+
+/// Where a SentencePiece tokenizer puts its `▁` in front of the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Prepend {
+    /// Llama 2's normaliser: in front of every piece between added tokens, always.
+    EveryPiece,
+    /// The `Metaspace` pre-tokenizer with `prepend_scheme: "first"` (Mistral v0.3): only in
+    /// front of the piece that starts the input, and only if it does not already start with
+    /// `▁` (a space).
+    First,
+    /// Gemma 3's normaliser: spaces become `▁`, nothing is put in front.
+    Never,
 }
 
 /// The SentencePiece word boundary, `▁` (U+2581).
@@ -162,6 +184,11 @@ pub struct Tokenizer {
     added: Vec<AddedToken>,
     /// Indices into `added` of the tokens matched on raw text.
     raw_trie: Trie,
+    /// Per entry of `added`: not special, and a BPE vocabulary entry with the same id (matched
+    /// on raw text also by [`AddedTokens::AsText`]).
+    vocabulary_word: Vec<bool>,
+    /// The decoder strips one leading space (SentencePiece files except Gemma 3).
+    strip_space: bool,
     /// Indices into `added` of the tokens matched on normalised text.
     normalized_trie: Trie,
     nfc: bool,
@@ -228,28 +255,40 @@ impl Tokenizer {
     /// * [`Error::Config`] for a configuration this crate does not implement.
     pub fn from_json(text: &str) -> Result<Self> {
         let root = json::parse(text).map_err(|e| malformed(format!("not valid JSON: {e}")))?;
-        let (nfc, sentencepiece) = match root.get("normalizer") {
-            None | Some(Json::Null) => (false, false),
-            Some(n) if type_of(n) == Some("NFC") => (true, false),
-            Some(n) if is_sentencepiece_normalizer(n) => (false, true),
+        let (nfc, llama2, gemma) = match root.get("normalizer") {
+            None | Some(Json::Null) => (false, false, false),
+            Some(n) if type_of(n) == Some("NFC") => (true, false, false),
+            Some(n) if is_sentencepiece_normalizer(n) => (false, true, false),
+            Some(n) if is_space_replace(n) => (false, false, true),
             Some(n) => return Err(unsupported(format!("normalizer {n}"))),
         };
-        let scheme = if sentencepiece {
+        let scheme = if llama2 {
             if !matches!(root.get("pre_tokenizer"), None | Some(Json::Null)) {
                 return Err(unsupported(format!("pre_tokenizer {} with the SentencePiece normalizer", root.get("pre_tokenizer").expect("set"))));
             }
-            Scheme::SentencePiece
+            Scheme::SentencePiece(Prepend::EveryPiece)
+        } else if gemma {
+            // after the normaliser no space is left for Gemma's Split(" ") to find
+            match root.get("pre_tokenizer") {
+                None | Some(Json::Null) => {}
+                Some(p) if is_space_split(p) => {}
+                Some(p) => return Err(unsupported(format!("pre_tokenizer {p} with the space-replacing normalizer"))),
+            }
+            Scheme::SentencePiece(Prepend::Never)
+        } else if !nfc && root.get("pre_tokenizer").is_some_and(is_metaspace_first) {
+            Scheme::SentencePiece(Prepend::First)
         } else {
             Scheme::ByteLevel(check_pre_tokenizer(root.get("pre_tokenizer"))?)
         };
-        let decoder_ok = match root.get("decoder") {
-            Some(d) if sentencepiece => is_sentencepiece_decoder(d),
-            Some(d) => type_of(d) == Some("ByteLevel"),
-            None => false,
+        let sentencepiece = matches!(scheme, Scheme::SentencePiece(_));
+        let decoder = match root.get("decoder") {
+            Some(d) if sentencepiece => sentencepiece_decoder(d),
+            Some(d) if type_of(d) == Some("ByteLevel") => Some(false),
+            _ => None,
         };
-        if !decoder_ok {
+        let Some(strip_space) = decoder else {
             return Err(unsupported(format!("decoder {}", root.get("decoder").map_or("null".into(), Json::to_string))));
-        }
+        };
         let bos_name = post_processor_prefix(root.get("post_processor"))?;
         let model = root.get("model").ok_or_else(|| malformed("missing \"model\"".into()))?;
         if type_of(model) != Some("BPE") {
@@ -268,7 +307,7 @@ impl Tokenizer {
             }
         }
         if sentencepiece && !matches!(model.get("byte_fallback"), Some(Json::Bool(true))) {
-            return Err(unsupported("the SentencePiece normalizer without model.byte_fallback".into()));
+            return Err(unsupported("SentencePiece (Llama 2's or Gemma's normalizer, or Metaspace) without model.byte_fallback".into()));
         }
         let ignore_merges = matches!(model.get("ignore_merges"), Some(Json::Bool(true)));
 
@@ -346,7 +385,8 @@ impl Tokenizer {
             }
         }
         for a in &added {
-            bytes[a.id as usize] = a.content.as_bytes().to_vec();
+            // the SentencePiece decoder turns `▁` into a space in added tokens too (Gemma's `▁▁`)
+            bytes[a.id as usize] = if sentencepiece { a.content.replace(SPACE_MARK, " ").into_bytes() } else { a.content.as_bytes().to_vec() };
             special[a.id as usize] = a.special;
         }
         let mut byte_ids = [0u32; 256];
@@ -383,7 +423,8 @@ impl Tokenizer {
         let byte_chars = byte_level::byte_to_char();
         let trie = |normalized: bool| Trie::new(added.iter().enumerate().filter(|(_, a)| a.normalized == normalized).map(|(i, a)| (i, a.content.as_str())));
         let (raw_trie, normalized_trie) = (trie(false), trie(true));
-        Ok(Self { vocab, bytes, special, merges, byte_ids, byte_chars, added, raw_trie, normalized_trie, nfc, ignore_merges, scheme, bos })
+        let vocabulary_word = added.iter().map(|a| !a.special && vocab.get(&a.content) == Some(&a.id)).collect();
+        Ok(Self { vocab, bytes, special, merges, byte_ids, byte_chars, added, raw_trie, vocabulary_word, strip_space, normalized_trie, nfc, ignore_merges, scheme, bos })
     }
 
     /// Number of token ids (`0..len`).
@@ -396,9 +437,9 @@ impl Tokenizer {
         self.bytes.is_empty()
     }
 
-    /// Whether this is a SentencePiece tokenizer (Llama 2): see the [module](self) notes.
+    /// Whether this is a SentencePiece tokenizer (Llama 2, Mistral, Gemma 3): see the [module](self) notes.
     pub fn is_sentencepiece(&self) -> bool {
-        self.scheme == Scheme::SentencePiece
+        matches!(self.scheme, Scheme::SentencePiece(_))
     }
 
     /// The token put before every text by Hugging Face's `tokenizer(text)` (Llama 3's
@@ -412,7 +453,7 @@ impl Tokenizer {
     /// plain text ([`AddedTokens::AsText`]).
     pub fn encode_document(&self, text: &str) -> Vec<u32> {
         let mut ids: Vec<u32> = self.bos.into_iter().collect();
-        self.encode_piece(text, AddedTokens::AsText, &mut ids);
+        self.encode_piece(text, AddedTokens::AsText, true, &mut ids);
         ids
     }
 
@@ -431,6 +472,19 @@ impl Tokenizer {
         self.bytes.get(id as usize).map(Vec::as_slice)
     }
 
+    /// Checks that a model with `rows` embeddings can run every token text can encode to: ids
+    /// at or past `rows` must be special added tokens (Gemma 3 1B's `<image_soft_token>`, id
+    /// 262 144 of a 262 144-row table), which text never encodes to.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if another token lies outside the table.
+    pub fn check_embeddings(&self, rows: usize) -> Result<()> {
+        match (rows..self.len()).find(|&id| !self.special[id]) {
+            None => Ok(()),
+            Some(id) => Err(Error::Config(format!("the tokenizer has {} tokens but the model only {rows} embeddings (token {id} is not a special token)", self.len()))),
+        }
+    }
+
     /// Whether `id` is a special added token.
     pub fn is_special(&self, id: u32) -> bool {
         self.special.get(id as usize).copied().unwrap_or(false)
@@ -438,38 +492,69 @@ impl Tokenizer {
 
     /// Encodes `text` to token ids.
     pub fn encode(&self, text: &str, added: AddedTokens) -> Vec<u32> {
+        self.encode_at(text, added, true)
+    }
+
+    /// Encodes `text` as the continuation of an input that something (a control token)
+    /// precedes: the same as [`encode`](Self::encode) except for Mistral's SentencePiece
+    /// (`Metaspace`, `prepend_scheme: "first"`), which puts its `▁` only in front of the text
+    /// that starts the input. Chat templates encode their pieces with this.
+    pub fn encode_continued(&self, text: &str, added: AddedTokens) -> Vec<u32> {
+        self.encode_at(text, added, false)
+    }
+
+    fn encode_at(&self, text: &str, added: AddedTokens, at_start: bool) -> Vec<u32> {
         let mut ids = Vec::new();
-        let mut rest = text;
-        if added == AddedTokens::Recognise {
-            while let Some((pos, len, index)) = self.raw_trie.find(rest, |_| true) {
-                self.encode_piece(&rest[..pos], added, &mut ids);
-                ids.push(self.added[index].id);
-                rest = &rest[pos + len..];
-            }
+        let (mut rest, mut first) = (text, at_start);
+        let allow = |i: usize| added == AddedTokens::Recognise || self.vocabulary_word[i];
+        let any = added == AddedTokens::Recognise || self.vocabulary_word.contains(&true);
+        while let Some((pos, len, index)) = self.raw_trie.find(rest, allow).filter(|_| any) {
+            self.encode_piece(&rest[..pos], added, first && pos > 0, &mut ids);
+            ids.push(self.added[index].id);
+            rest = &rest[pos + len..];
+            first = false;
         }
-        self.encode_piece(rest, added, &mut ids);
+        self.encode_piece(rest, added, first, &mut ids);
         ids
     }
 
     /// A piece without raw-matched added tokens: normalised, then split at the added
-    /// tokens matched on normalised text.
-    fn encode_piece(&self, text: &str, added: AddedTokens, ids: &mut Vec<u32>) {
+    /// tokens matched on normalised text. `at_start`: the piece starts the input.
+    fn encode_piece(&self, text: &str, added: AddedTokens, at_start: bool, ids: &mut Vec<u32>) {
         if text.is_empty() {
             return;
         }
         let normalized = match self.scheme {
-            Scheme::SentencePiece => std::borrow::Cow::Owned(format!("{SPACE_MARK}{}", text.replace(' ', "\u{2581}"))),
+            Scheme::SentencePiece(Prepend::EveryPiece) => std::borrow::Cow::Owned(format!("{SPACE_MARK}{}", text.replace(' ', "\u{2581}"))),
+            Scheme::SentencePiece(Prepend::Never) => std::borrow::Cow::Owned(text.replace(' ', "\u{2581}")),
+            // the Metaspace pre-tokenizer runs on each part between added tokens (below)
+            Scheme::SentencePiece(Prepend::First) => std::borrow::Cow::Borrowed(text),
             Scheme::ByteLevel(_) if self.nfc => nfc(text),
             Scheme::ByteLevel(_) => std::borrow::Cow::Borrowed(text),
         };
         let allow = |i: usize| added == AddedTokens::Recognise || !self.added[i].special;
-        let mut rest: &str = &normalized;
+        let (mut rest, mut first): (&str, bool) = (&normalized, at_start);
         while let Some((pos, len, index)) = self.normalized_trie.find(rest, allow) {
-            self.encode_normalized(&rest[..pos], ids);
+            self.encode_part(&rest[..pos], first, ids);
             ids.push(self.added[index].id);
             rest = &rest[pos + len..];
+            first = false;
         }
-        self.encode_normalized(rest, ids);
+        self.encode_part(rest, first, ids);
+    }
+
+    /// One part between added tokens: Mistral's `Metaspace` (spaces as `▁`, and one `▁` in
+    /// front of the part that starts the input unless it starts with one), then the model.
+    fn encode_part(&self, text: &str, at_start: bool, ids: &mut Vec<u32>) {
+        if self.scheme != Scheme::SentencePiece(Prepend::First) || text.is_empty() {
+            return self.encode_normalized(text, ids);
+        }
+        let marked = text.replace(' ', "\u{2581}");
+        if at_start && !marked.starts_with(SPACE_MARK) {
+            self.encode_normalized(&format!("{SPACE_MARK}{marked}"), ids);
+        } else {
+            self.encode_normalized(&marked, ids);
+        }
     }
 
     /// Pre-tokenizes and merges already normalised text.
@@ -477,7 +562,7 @@ impl Tokenizer {
         let mut symbols = Vec::new();
         let pattern = match self.scheme {
             Scheme::ByteLevel(pattern) => pattern,
-            Scheme::SentencePiece => {
+            Scheme::SentencePiece(_) => {
                 // One word: characters, or their bytes when the vocabulary lacks them.
                 let mut buf = [0u8; 4];
                 for c in text.chars() {
@@ -509,7 +594,7 @@ impl Tokenizer {
 
     /// Decodes ids to text. Byte sequences that are not valid UTF-8 become U+FFFD
     /// (SentencePiece: one per byte token of an invalid run, and one leading space is
-    /// stripped, as Hugging Face's decoder does).
+    /// stripped if the file's decoder does so, as Hugging Face's decoder does).
     ///
     /// # Errors
     /// [`Error::Config`] for an id outside `0..len`.
@@ -528,7 +613,7 @@ impl Tokenizer {
             if skip_special && self.is_special(id) {
                 continue;
             }
-            if self.scheme == Scheme::SentencePiece {
+            if self.is_sentencepiece() {
                 if b.len() == 1 && self.byte_ids[b[0] as usize] == id {
                     run.push(b[0]);
                     continue;
@@ -537,9 +622,9 @@ impl Tokenizer {
             }
             out.extend_from_slice(b);
         }
-        if self.scheme == Scheme::SentencePiece {
+        if self.is_sentencepiece() {
             flush(&mut run, &mut out);
-            if out.first() == Some(&b' ') {
+            if self.strip_space && out.first() == Some(&b' ') {
                 out.remove(0);
             }
         }
@@ -560,22 +645,59 @@ fn is_sentencepiece_normalizer(n: &Json) -> bool {
         && replace.get("content").and_then(Json::as_str) == Some(&mark)
 }
 
-/// Whether `d` is Llama 2's decoder: `Sequence[Replace("▁" → " "), ByteFallback, Fuse,
-/// Strip(" ", 1, 0)]`.
-fn is_sentencepiece_decoder(d: &Json) -> bool {
+/// Whether `n` is Gemma 3's normalizer: `Replace(" " → "▁")`.
+fn is_space_replace(n: &Json) -> bool {
+    let Json::Object(fields) = n else { return false };
+    fields.iter().all(|(k, _)| matches!(k.as_str(), "type" | "pattern" | "content"))
+        && type_of(n) == Some("Replace")
+        && n.get("pattern").and_then(|p| p.get("String")).and_then(Json::as_str) == Some(" ")
+        && n.get("content").and_then(Json::as_str) == Some(&SPACE_MARK.to_string())
+}
+
+/// Whether `p` is Gemma 3's pre-tokenizer: `Split(" ", MergedWithPrevious)`, a no-op after its
+/// normaliser.
+fn is_space_split(p: &Json) -> bool {
+    let Json::Object(fields) = p else { return false };
+    fields.iter().all(|(k, _)| matches!(k.as_str(), "type" | "pattern" | "behavior" | "invert"))
+        && type_of(p) == Some("Split")
+        && p.get("pattern").and_then(|p| p.get("String")).and_then(Json::as_str) == Some(" ")
+        && p.get("behavior").and_then(Json::as_str) == Some("MergedWithPrevious")
+        && is_unset(p.get("invert"))
+}
+
+/// Whether `p` is Mistral v0.3's pre-tokenizer: `Metaspace("▁", prepend_scheme "first", no split)`.
+fn is_metaspace_first(p: &Json) -> bool {
+    let Json::Object(fields) = p else { return false };
+    let known = fields.iter().all(|(k, _)| matches!(k.as_str(), "type" | "replacement" | "prepend_scheme" | "split" | "add_prefix_space"));
+    known
+        && type_of(p) == Some("Metaspace")
+        && p.get("replacement").and_then(Json::as_str) == Some(&SPACE_MARK.to_string())
+        && p.get("prepend_scheme").and_then(Json::as_str) == Some("first")
+        && matches!(p.get("split"), Some(Json::Bool(false)))
+}
+
+/// Llama 2's decoder `Sequence[Replace("▁" → " "), ByteFallback, Fuse, Strip(" ", 1, 0)]` gives
+/// `Some(true)`, Gemma 3's, the same without `Strip`, `Some(false)`; anything else `None`.
+fn sentencepiece_decoder(d: &Json) -> Option<bool> {
     let mark = SPACE_MARK.to_string();
-    let Some([replace, fallback, fuse, strip]) = d.get("decoders").and_then(Json::as_array).filter(|_| type_of(d) == Some("Sequence")) else {
-        return false;
+    let steps = d.get("decoders").and_then(Json::as_array).filter(|_| type_of(d) == Some("Sequence"))?;
+    let (replace, fallback, fuse, strip) = match steps {
+        [replace, fallback, fuse, strip] => (replace, fallback, fuse, Some(strip)),
+        [replace, fallback, fuse] => (replace, fallback, fuse, None),
+        _ => return None,
     };
-    type_of(replace) == Some("Replace")
+    let common = type_of(replace) == Some("Replace")
         && replace.get("pattern").and_then(|p| p.get("String")).and_then(Json::as_str) == Some(&mark)
         && replace.get("content").and_then(Json::as_str) == Some(" ")
         && type_of(fallback) == Some("ByteFallback")
-        && type_of(fuse) == Some("Fuse")
-        && type_of(strip) == Some("Strip")
-        && strip.get("content").and_then(Json::as_str) == Some(" ")
-        && strip.get("start").and_then(Json::as_usize) == Some(1)
-        && strip.get("stop").and_then(Json::as_usize) == Some(0)
+        && type_of(fuse) == Some("Fuse");
+    let strip_ok = strip.is_none_or(|strip| {
+        type_of(strip) == Some("Strip")
+            && strip.get("content").and_then(Json::as_str) == Some(" ")
+            && strip.get("start").and_then(Json::as_usize) == Some(1)
+            && strip.get("stop").and_then(Json::as_usize) == Some(0)
+    });
+    (common && strip_ok).then_some(strip.is_some())
 }
 
 /// Accepts exactly the Qwen or Llama 3 pre-tokenizer: the split pattern, then byte-level

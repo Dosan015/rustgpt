@@ -1,8 +1,9 @@
 //! The Qwen3 chat format against jinja2 rendering the real `chat_template`
 //! (tests/fixtures/qwen3_chat.jsonl, from gen_qwen3_fixtures.py), farabi's
 //! (farabi_chat.jsonl, from gen_farabi_chat.py) and Llama 3.2's (llama3_chat.jsonl, from
-//! gen_llama3_fixtures.py, dated 05 Dec 2026) and Qwen3.5's (qwen35_chat.jsonl, from
-//! gen_qwen35_fixtures.py).
+//! gen_llama3_fixtures.py, dated 05 Dec 2026), Qwen3.5's (qwen35_chat.jsonl, from
+//! gen_qwen35_fixtures.py), Mistral v0.3's (mistral_chat.jsonl, from gen_mistral_fixtures.py) and
+//! Gemma 3's (gemma3_chat.jsonl, from gen_gemma3_fixtures.py; its template is not in the repository).
 
 mod common;
 
@@ -15,6 +16,8 @@ const QWEN3: &str = include_str!("fixtures/qwen3_chat.jsonl");
 const FARABI: &str = include_str!("fixtures/farabi_chat.jsonl");
 const LLAMA3: &str = include_str!("fixtures/llama3_chat.jsonl");
 const QWEN35: &str = include_str!("fixtures/qwen35_chat.jsonl");
+const MISTRAL: &str = include_str!("fixtures/mistral_chat.jsonl");
+const GEMMA3: &str = include_str!("fixtures/gemma3_chat.jsonl");
 const DATE: &str = "05 Dec 2026";
 
 fn role(name: &str) -> Role {
@@ -209,6 +212,60 @@ fn template_detection() {
     assert_eq!(ChatTemplate::from_name("qwen3.5").unwrap(), ChatTemplate::Qwen35);
     assert!(matches!(ChatTemplate::from_name("llama"), Err(Error::Config(m)) if m.contains("llama3|qwen3.5")));
     assert_eq!(detect("chat_template.jinja", include_str!("fixtures/qwen35.jinja")).unwrap(), ChatTemplate::Qwen35);
+    let mistral = include_str!("fixtures/mistral.jinja");
+    let config = format!(r#"{{"chat_template":{}}}"#, json_string(mistral));
+    assert_eq!(detect("tokenizer_config.json", &config).unwrap(), ChatTemplate::Mistral);
+    assert_eq!(ChatTemplate::from_name("mistral").unwrap(), ChatTemplate::Mistral);
+    assert_eq!(ChatTemplate::Mistral.end_of_turn(), "</s>");
+    assert_eq!(ChatTemplate::from_name("gemma3").unwrap(), ChatTemplate::Gemma3);
+    assert_eq!(ChatTemplate::Gemma3.end_of_turn(), "<end_of_turn>");
+}
+
+/// `(messages, expected text)` per line of mistral_chat.jsonl (messages as `{"role", "content"}`).
+fn mistral_cases() -> Vec<(Vec<Message>, String)> {
+    jsonl_cases(MISTRAL)
+}
+
+/// `(messages, expected text)` per line of a `*_chat.jsonl` fixture.
+fn jsonl_cases(lines: &str) -> Vec<(Vec<Message>, String)> {
+    lines
+        .lines()
+        .map(|line| {
+            let Json::Array(items) = json::parse(line).unwrap() else { panic!() };
+            let message = |m: &Json| Message::new(role(m.get("role").unwrap().as_str().unwrap()), m.get("content").unwrap().as_str().unwrap());
+            (items[0].as_array().unwrap().iter().map(message).collect(), items[1].as_str().unwrap().to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn mistral_matches_jinja2() {
+    let cases = mistral_cases();
+    assert_eq!(cases.len(), 7);
+    for (messages, text) in cases {
+        for (add, think) in [(true, false), (false, true)] {
+            assert_eq!(ChatTemplate::Mistral.render(&messages, add, think), text, "{messages:?}");
+        }
+    }
+    // a late system message is a user turn; the template has no system turn of its own
+    let late = [Message::new(Role::User, "a"), Message::new(Role::System, "b")];
+    assert_eq!(ChatTemplate::Mistral.render(&late, true, false), "<s>[INST] a[/INST][INST] b[/INST]");
+    assert!(ChatTemplate::Mistral.render_with_tools(&late, &["{}"], true, false).is_err(), "no tools");
+}
+
+#[test]
+fn gemma3_matches_jinja2() {
+    let cases = jsonl_cases(GEMMA3);
+    assert_eq!(cases.len(), 8);
+    for (messages, text) in cases {
+        assert_eq!(ChatTemplate::Gemma3.render(&messages, true, false), text, "{messages:?}");
+        let without = text.strip_suffix("<start_of_turn>model\n").unwrap();
+        assert_eq!(ChatTemplate::Gemma3.render(&messages, false, true), without, "{messages:?}");
+    }
+    // a late system message keeps its role name; no tools
+    let late = [Message::new(Role::User, "a"), Message::new(Role::System, " b ")];
+    assert_eq!(ChatTemplate::Gemma3.render(&late, false, false), "<bos><start_of_turn>user\na<end_of_turn>\n<start_of_turn>system\nb<end_of_turn>\n");
+    assert!(ChatTemplate::Gemma3.render_with_tools(&late, &["{}"], true, false).is_err(), "no tools");
 }
 
 #[test]

@@ -5,6 +5,8 @@ Uses qwen3_reference.py (numpy, no PyTorch) and writes the last-position logits 
 prompt: the top 20, 100 probe ids, the log-sum-exp, and 6 greedy continuation tokens.
     python3 gen_qwen3_forward.py /path/to/Qwen3-0.6B
     python3 gen_qwen3_forward.py /path/to/Llama-3.2-1B-Instruct llama3_forward_prompt.json llama3_1b_logits.json
+    python3 gen_qwen3_forward.py /path/to/TinyMistral-248M tinymistral_forward_prompt.json tinymistral_logits.json
+    python3 gen_qwen3_forward.py /path/to/gemma-3-1b-it gemma3_forward_prompt.json gemma3_1b_logits.json
 """
 import json
 import os
@@ -19,7 +21,9 @@ ref = Reference(sys.argv[1])
 logits_for = ref.logits
 
 # "What is the capital of France? Answer in one sentence." in the model's chat format
-# (Qwen3: thinking off; Llama 3: dated 05 Dec 2026), as encoded by its tokenizer.
+# (Qwen3: thinking off; Llama 3: dated 05 Dec 2026), as encoded by its tokenizer; TinyMistral:
+# BOS and 63 tokens of English text (past its sliding window of 32); Gemma 3: 46 numbered notes
+# and a question in its chat format, 703 tokens (past its window of 512), encoded by `tokenizers`.
 prompt_file, out_file = (sys.argv[2], sys.argv[3]) if len(sys.argv) > 3 else ("qwen3_forward_prompt.json", "qwen3_0.6b_logits.json")
 prompt = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), prompt_file)))
 logits = logits_for(prompt)

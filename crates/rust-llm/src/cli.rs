@@ -43,13 +43,13 @@ USAGE:
   rustllm generate --model FILE.rglm --prompt TEXT [--chat] [--think] [--tokens N]
                    [--temperature F] [--top-k N] [--top-p F] [--seed N] [--threads N] [--draft N]
                    [--draft-model FILE.rglm]
-  rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi|llama3|qwen3.5]
+  rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi|llama3|qwen3.5|mistral|gemma3]
                [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
                [--repeat-penalty F] [--repeat-window N] [--presence-penalty F] [--seed N] [--threads N]
                [--draft N] [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N] [--title-boost F]] [--tools calc]
   rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--documents] [--threads N]
                      [--kv-cache f32|bf16]
-  rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi|llama3|qwen3.5]
+  rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi|llama3|qwen3.5|mistral|gemma3]
                [--tokens N] [--repeat-penalty F] [--presence-penalty F] [--temperature F]
                [--top-k N] [--top-p F] [--seed N] [--threads N] [--verbose] [--draft N]
                [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N] [--title-boost F]] [--tools calc]
@@ -1403,9 +1403,7 @@ fn bench(a: &BenchArgs, out: &mut dyn Write, backend: &dyn Backend) -> Result<()
     let mut model = backend.load(&file, None, a.vocab.as_deref())?;
     model.set_kv_precision(a.kv)?;
     let c = model.config();
-    if tok.len() > c.vocab_size {
-        return Err(Error::Config(format!("the tokenizer has {} tokens but the model only {} embeddings", tok.len(), c.vocab_size)));
-    }
+    tok.check_embeddings(c.vocab_size)?;
     let loaded = start.elapsed();
     let text = match &a.text {
         Some(path) => std::fs::read_to_string(path)?,
@@ -1428,7 +1426,7 @@ fn bench(a: &BenchArgs, out: &mut dyn Write, backend: &dyn Backend) -> Result<()
     writeln!(out, "# {:?} KV cache {:.1} KB per position; decode rows hold {}", a.kv, kv as f64 / 1e3, if contexts.is_empty() { "-".into() } else { contexts.join(", ") })?;
     writeln!(out, "# sampler {:?}; {} rounds; peak memory reset per row: {}", a.plan.sampler, a.plan.repeat, bench::reset_peak_rss())?;
     writeln!(out, "{}", bench::HEADER)?;
-    let rows = a.plan.run(model.as_ref(), &ids, tok.len(), &mut |r| {
+    let rows = a.plan.run(model.as_ref(), &ids, tok.len().min(c.vocab_size), &mut |r| {
         writeln!(out, "{}", bench::format_row(r))?;
         out.flush()?;
         Ok(())
@@ -1444,13 +1442,7 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write, backend: &dyn Backend) -> Res
     let tok = Tokenizer::from_model_path(&a.model)?;
     // a GPU backend copies the weights to the device here
     let model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
-    if tok.len() > model.config().vocab_size {
-        return Err(Error::Config(format!(
-            "the tokenizer has {} tokens but the model only {} embeddings",
-            tok.len(),
-            model.config().vocab_size
-        )));
-    }
+    tok.check_embeddings(model.config().vocab_size)?;
     let loaded = start.elapsed();
     let ids = if a.chat {
         // Only the template's own control tokens are recognised, none in the user's text.

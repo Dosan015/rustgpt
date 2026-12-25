@@ -65,11 +65,12 @@ impl GenerationConfig {
     }
 
     /// The tokens that end a reply: `eos_token_ids`, plus ChatML's `<|im_end|>` and
-    /// `<|endoftext|>` and Llama 3's `<|eot_id|>`, `<|eom_id|>` and `<|end_of_text|>` where
+    /// `<|endoftext|>`, Llama 3's `<|eot_id|>`, `<|eom_id|>` and `<|end_of_text|>`, Llama 2/Mistral's `</s>` and
+    /// Gemma's `<end_of_turn>` and `<eos>` where
     /// the tokenizer has them.
     pub fn stop_tokens(&self, tok: &Tokenizer) -> Vec<u32> {
         let mut stops = self.eos_token_ids.clone();
-        stops.extend(["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"].iter().filter_map(|t| tok.added_token_id(t)));
+        stops.extend(["<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "</s>", "<end_of_turn>", "<eos>"].iter().filter_map(|t| tok.added_token_id(t)));
         stops.sort_unstable();
         stops.dedup();
         stops

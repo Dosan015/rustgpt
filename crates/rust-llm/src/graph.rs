@@ -8,7 +8,7 @@
 //! [`Qwen3`](crate::qwen3::Qwen3) uses, in the same order, so a graph built from a Qwen3 or Llama
 //! file gives `Qwen3::forward`'s logits bit for bit (`tests/graph_test.rs`).
 
-use crate::qwen3::{attend_f32, causal_conv_silu, delta_rule, rms_norm, rope, sigmoid, silu, Architecture, DeltaNetConfig, LayerKind, Matrix, Qwen3Config, read_matrix, read_vector};
+use crate::qwen3::{attend_f32, causal_conv_silu, delta_rule, rms_norm, rope, sigmoid, silu, Architecture, DeltaNetConfig, LayerKind, Matrix, Qwen3Config, read_matrix, read_vector, rope_frequencies};
 use crate::rglm::Rglm;
 use crate::session::{Backend, Engine, Model};
 use crate::{Error, Result};
@@ -46,8 +46,8 @@ pub enum Op {
         /// The matrix.
         w: WeightId,
     },
-    /// Rotate-half RoPE on the first `rotary` values of every head of `head_dim` values; row `i`
-    /// is at position `start + i`.
+    /// Rotate-half RoPE on the first `rotary` values of every head of `head_dim` values with the
+    /// frequencies [`Graph::rope_tables`]`[table]`; row `i` is at position `start + i`.
     Rope {
         /// Input.
         x: ValueId,
@@ -55,9 +55,26 @@ pub enum Op {
         head_dim: usize,
         /// Rotated values per head.
         rotary: usize,
+        /// The frequency table (Gemma 3: 0 global layers, 1 sliding ones; others only 0).
+        table: usize,
+    },
+    /// `x · factor` (Gemma 3's embedding scale).
+    Scale {
+        /// Input.
+        x: ValueId,
+        /// The factor.
+        factor: f32,
+    },
+    /// `gelu_tanh(gate) ⊙ up` (Gemma 3's MLP; PyTorch's `gelu(approximate="tanh")`).
+    GeluMul {
+        /// Gate.
+        gate: ValueId,
+        /// Up projection.
+        up: ValueId,
     },
     /// Causal softmax attention with grouped key/value heads; appends `k` and `v` to KV cache
-    /// `cache` and attends over every cached position.
+    /// `cache` and attends over the cached positions (the last `window` of them, if given),
+    /// scores `q·k` times `scale`.
     Attention {
         /// Queries (`heads · head_dim`).
         q: ValueId,
@@ -73,6 +90,10 @@ pub enum Op {
         head_dim: usize,
         /// The KV cache of this node.
         cache: usize,
+        /// Multiplies the scores (1/√head_dim in most models).
+        scale: f32,
+        /// Positions a query sees, itself included (sliding window); `None` = all.
+        window: Option<usize>,
     },
     /// `silu(gate) ⊙ up`.
     SiluMul {
@@ -155,6 +176,21 @@ pub enum Op {
     },
 }
 
+impl Op {
+    /// The values the operation reads, in argument order.
+    pub fn inputs(&self) -> Vec<ValueId> {
+        match *self {
+            Op::Embed { .. } => Vec::new(),
+            Op::RmsNorm { x, .. } | Op::MatMul { x, .. } | Op::Rope { x, .. } | Op::Scale { x, .. } | Op::LastRow { x } | Op::Deinterleave { x, .. } | Op::CausalConvSilu { x, .. } => vec![x],
+            Op::GeluMul { gate, up } | Op::SiluMul { gate, up } => vec![gate, up],
+            Op::Add { a, b } => vec![a, b],
+            Op::SigmoidMul { x, gate } | Op::GatedRmsNorm { x, gate, .. } => vec![x, gate],
+            Op::Attention { q, k, v, .. } => vec![q, k, v],
+            Op::DeltaRule { qkv, b, a, .. } => vec![qkv, b, a],
+        }
+    }
+}
+
 /// The head counts and widths of a DeltaNet layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeltaSizes {
@@ -202,8 +238,8 @@ pub struct Graph {
     pub weights: Vec<Weight>,
     /// KV caches (one per attention node).
     pub caches: usize,
-    /// Rotary frequencies (`f64`, as the CPU computes the angles).
-    pub inv_freq: Vec<f64>,
+    /// Rotary frequency tables (`f64`, as the CPU computes the angles), one per RoPE base.
+    pub rope_tables: Vec<Vec<f64>>,
     /// Vocabulary size.
     pub vocab: usize,
     /// The token ids of the output rows, if the output vocabulary is limited.
@@ -249,7 +285,8 @@ impl Builder {
 
 impl Graph {
     /// Builds the graph of an `.rglm` model, with the output vocabulary limited to `vocab` if
-    /// given (as `Qwen3::set_output_vocab`). Supported: Qwen3 and Llama (stage E1).
+    /// given (as `Qwen3::set_output_vocab`). Supported: Qwen3 and Llama (stage E1), Qwen3.5 (E3),
+    /// Mistral and Gemma 3 (E4).
     ///
     /// # Errors
     /// [`Error::Config`] for another architecture, a missing tensor, or an empty or
@@ -257,7 +294,8 @@ impl Graph {
     pub fn load(file: &Rglm, vocab: Option<&[u32]>) -> Result<Self> {
         let config = Qwen3Config::from_rglm(file)?;
         match config.architecture {
-            Architecture::Qwen3 | Architecture::Llama | Architecture::Qwen35 => decoder(file, &config, vocab),
+            Architecture::Qwen3 | Architecture::Llama | Architecture::Qwen35 | Architecture::Mistral => decoder(file, &config, vocab),
+            Architecture::Gemma3 => gemma3(file, &config, vocab),
         }
     }
 
@@ -334,19 +372,27 @@ impl Graph {
                     self.matrix(*m).matmul(input, &mut out);
                     (*rows, out)
                 }
-                Op::Rope { x, head_dim, rotary } => {
+                Op::Rope { x, head_dim, rotary, table } => {
                     let (rows, mut h) = values[*x].clone();
                     let heads = w / head_dim;
                     for (j, head) in h.chunks_exact_mut(*head_dim).enumerate() {
-                        rope(&mut head[..*rotary], start + j / heads, &self.inv_freq);
+                        rope(&mut head[..*rotary], start + j / heads, &self.rope_tables[*table]);
                     }
                     (rows, h)
                 }
-                Op::Attention { q, k, v, heads, kv_heads, head_dim, cache } => {
+                Op::Scale { x, factor } => {
+                    let (rows, v) = &values[*x];
+                    (*rows, v.iter().map(|&v| v * factor).collect())
+                }
+                Op::GeluMul { gate, up } => {
+                    let (rows, g) = &values[*gate];
+                    (*rows, g.iter().zip(&values[*up].1).map(|(&g, &u)| gelu_tanh(g) * u).collect())
+                }
+                Op::Attention { q, k, v, heads, kv_heads, head_dim, cache, scale, window } => {
                     state.keys[*cache].extend_from_slice(&values[*k].1);
                     state.values[*cache].extend_from_slice(&values[*v].1);
                     let mut attn = vec![0.0f32; t * w];
-                    attend_f32(&values[*q].1, &state.keys[*cache], &state.values[*cache], &mut state.work, t, start, *heads, *kv_heads, *head_dim, &mut attn);
+                    attend_f32(&values[*q].1, &state.keys[*cache], &state.values[*cache], &mut state.work, t, start, *heads, *kv_heads, *head_dim, *scale, *window, &mut attn);
                     (t, attn)
                 }
                 Op::SiluMul { gate, up } => {
@@ -474,8 +520,9 @@ impl CpuState {
     }
 }
 
-/// Qwen3, Llama and Qwen3.5: pre-norm blocks of a mixer (attention, with per-head q/k RMSNorm for
-/// Qwen3/Qwen3.5 and an output gate for Qwen3.5; or Qwen3.5's Gated DeltaNet) and SwiGLU.
+/// Qwen3, Llama, Mistral and Qwen3.5: pre-norm blocks of a mixer (attention, with per-head q/k
+/// RMSNorm for Qwen3/Qwen3.5, an output gate for Qwen3.5 and a sliding window for Mistral; or
+/// Qwen3.5's Gated DeltaNet) and SwiGLU.
 fn decoder(file: &Rglm, c: &Qwen3Config, vocab: Option<&[u32]>) -> Result<Graph> {
     let (d, hd, nh, nkv, ff, eps) = (c.hidden_size, c.head_dim, c.num_heads, c.num_kv_heads, c.intermediate_size, c.rms_norm_eps);
     let prefix = c.tensor_prefix();
@@ -530,15 +577,16 @@ fn decoder(file: &Rglm, c: &Qwen3Config, vocab: Option<&[u32]>) -> Result<Graph>
                 }
                 let mut k = b.matmul(h, matrix(&p("self_attn.k_proj.weight"), nkv * hd, d)?);
                 let v = b.matmul(h, matrix(&p("self_attn.v_proj.weight"), nkv * hd, d)?);
-                if c.architecture != Architecture::Llama {
+                if matches!(c.architecture, Architecture::Qwen3 | Architecture::Qwen35) {
                     q = b.rms(q, vector(&p("self_attn.q_norm.weight"), hd)?, eps, hd);
                     k = b.rms(k, vector(&p("self_attn.k_norm.weight"), hd)?, eps, hd);
                 }
-                q = b.node(Op::Rope { x: q, head_dim: hd, rotary: c.rotary_dim }, nh * hd);
-                k = b.node(Op::Rope { x: k, head_dim: hd, rotary: c.rotary_dim }, nkv * hd);
+                q = b.node(Op::Rope { x: q, head_dim: hd, rotary: c.rotary_dim, table: 0 }, nh * hd);
+                k = b.node(Op::Rope { x: k, head_dim: hd, rotary: c.rotary_dim, table: 0 }, nkv * hd);
                 let cache = b.caches;
                 b.caches += 1;
-                let mut attn = b.node(Op::Attention { q, k, v, heads: nh, kv_heads: nkv, head_dim: hd, cache }, nh * hd);
+                let scale = 1.0 / (hd as f32).sqrt();
+                let mut attn = b.node(Op::Attention { q, k, v, heads: nh, kv_heads: nkv, head_dim: hd, cache, scale, window: c.windows[i] }, nh * hd);
                 if let Some(g) = gates {
                     attn = b.node(Op::SigmoidMul { x: attn, gate: g }, nh * hd);
                 }
@@ -555,10 +603,16 @@ fn decoder(file: &Rglm, c: &Qwen3Config, vocab: Option<&[u32]>) -> Result<Graph>
     }
     let last = b.node(Op::LastRow { x }, d);
     let normed = b.rms(last, vector(&format!("{prefix}norm.weight"), d)?, eps, d);
+    let output_ids = output_head(&mut b, file, c, normed, table, vocab)?;
+    Ok(Graph { nodes: b.nodes, weights: b.weights, caches: b.caches, rope_tables: vec![c.inv_freq()], vocab: c.vocab_size, output_ids, max_positions: c.max_position_embeddings, states: b.states })
+}
+
+/// The output layer after the final norm `normed`: the embedding table itself when tied (no copy),
+/// or `lm_head`; only the rows of a limited vocabulary, whose sorted ids it returns.
+fn output_head(b: &mut Builder, file: &Rglm, c: &Qwen3Config, normed: ValueId, table: WeightId, vocab: Option<&[u32]>) -> Result<Option<Vec<u32>>> {
+    let d = c.hidden_size;
     let output_ids = vocab.map(|ids| sorted_ids(ids, c.vocab_size)).transpose()?;
-    // the output table: the embedding table itself when tied (no copy), or lm_head; only the
-    // rows of a limited vocabulary
-    let full = if c.tie_word_embeddings { None } else { Some(matrix("lm_head.weight", c.vocab_size, d)?) };
+    let full = if c.tie_word_embeddings { None } else { Some(read_matrix(file, "lm_head.weight", c.vocab_size, d)?) };
     match (&output_ids, full) {
         (None, None) => {
             b.node(Op::MatMul { x: normed, w: table }, c.vocab_size);
@@ -578,7 +632,71 @@ fn decoder(file: &Rglm, c: &Qwen3Config, vocab: Option<&[u32]>) -> Result<Graph>
             b.matmul(normed, m);
         }
     }
-    Ok(Graph { nodes: b.nodes, weights: b.weights, caches: b.caches, inv_freq: c.inv_freq(), vocab: c.vocab_size, output_ids, max_positions: c.max_position_embeddings, states: b.states })
+    Ok(output_ids)
+}
+
+/// Gemma 3: the embedding times √hidden_size; per layer
+///
+/// ```text
+/// h = RMSNorm(x);  q, k, v = Wq·h, Wk·h, Wv·h;  q, k = RMSNorm per head, then RoPE
+/// x += RMSNorm(Wo · attention(q, k, v))        (scores · query_pre_attn_scalar^(−1/2))
+/// x += RMSNorm(W_down · (gelu_tanh(W_gate·h') ⊙ W_up·h')),  h' = RMSNorm(x)
+/// ```
+///
+/// every RMSNorm weight stored as an offset from 1. Sliding layers see a window and use the local
+/// RoPE base (frequency table 1), global ones the global base (table 0).
+fn gemma3(file: &Rglm, c: &Qwen3Config, vocab: Option<&[u32]>) -> Result<Graph> {
+    let g = c.gemma.as_ref().ok_or_else(|| Error::Config("a Gemma 3 configuration without its settings".into()))?;
+    let (d, hd, nh, nkv, ff, eps) = (c.hidden_size, c.head_dim, c.num_heads, c.num_kv_heads, c.intermediate_size, c.rms_norm_eps);
+    let prefix = c.tensor_prefix();
+    let matrix = |name: &str, rows: usize, cols: usize| read_matrix(file, name, rows, cols);
+    let vector = |name: &str, len: usize| -> Result<Vec<f32>> {
+        let mut w = read_vector(file, name, len)?;
+        w.iter_mut().for_each(|v| *v += 1.0);
+        Ok(w)
+    };
+    let mut b = Builder::default();
+    let table = b.weight(Weight::Matrix(matrix(&format!("{prefix}embed_tokens.weight"), c.vocab_size, d)?));
+    let embedded = b.node(Op::Embed { table }, d);
+    // transformers: torch.tensor(hidden_size ** 0.5), an f32
+    let mut x = b.node(Op::Scale { x: embedded, factor: (d as f64).sqrt() as f32 }, d);
+    let scale = g.query_pre_attn_scalar.powf(-0.5) as f32;
+    for i in 0..c.num_layers {
+        let p = |s: &str| format!("{prefix}layers.{i}.{s}");
+        let h = b.rms(x, vector(&p("input_layernorm.weight"), d)?, eps, d);
+        let q = b.matmul(h, matrix(&p("self_attn.q_proj.weight"), nh * hd, d)?);
+        let k = b.matmul(h, matrix(&p("self_attn.k_proj.weight"), nkv * hd, d)?);
+        let v = b.matmul(h, matrix(&p("self_attn.v_proj.weight"), nkv * hd, d)?);
+        let q = b.rms(q, vector(&p("self_attn.q_norm.weight"), hd)?, eps, hd);
+        let k = b.rms(k, vector(&p("self_attn.k_norm.weight"), hd)?, eps, hd);
+        let rope_table = usize::from(g.sliding[i]);
+        let q = b.node(Op::Rope { x: q, head_dim: hd, rotary: hd, table: rope_table }, nh * hd);
+        let k = b.node(Op::Rope { x: k, head_dim: hd, rotary: hd, table: rope_table }, nkv * hd);
+        let cache = b.caches;
+        b.caches += 1;
+        let attn = b.node(Op::Attention { q, k, v, heads: nh, kv_heads: nkv, head_dim: hd, cache, scale, window: c.windows[i] }, nh * hd);
+        let o = b.matmul(attn, matrix(&p("self_attn.o_proj.weight"), d, nh * hd)?);
+        let o = b.rms(o, vector(&p("post_attention_layernorm.weight"), d)?, eps, d);
+        x = b.node(Op::Add { a: x, b: o }, d);
+        let h = b.rms(x, vector(&p("pre_feedforward_layernorm.weight"), d)?, eps, d);
+        let gate = b.matmul(h, matrix(&p("mlp.gate_proj.weight"), ff, d)?);
+        let up = b.matmul(h, matrix(&p("mlp.up_proj.weight"), ff, d)?);
+        let act = b.node(Op::GeluMul { gate, up }, ff);
+        let down = b.matmul(act, matrix(&p("mlp.down_proj.weight"), d, ff)?);
+        let down = b.rms(down, vector(&p("post_feedforward_layernorm.weight"), d)?, eps, d);
+        x = b.node(Op::Add { a: x, b: down }, d);
+    }
+    let last = b.node(Op::LastRow { x }, d);
+    let normed = b.rms(last, vector(&format!("{prefix}norm.weight"), d)?, eps, d);
+    let output_ids = output_head(&mut b, file, c, normed, table, vocab)?;
+    let rope_tables = vec![rope_frequencies(g.global_theta, hd, g.global_factor), rope_frequencies(g.local_theta, hd, g.local_factor)];
+    Ok(Graph { nodes: b.nodes, weights: b.weights, caches: b.caches, rope_tables, vocab: c.vocab_size, output_ids, max_positions: c.max_position_embeddings, states: b.states })
+}
+
+/// PyTorch's `gelu(x, approximate="tanh")`: `x/2 · (1 + tanh(√(2/π) · (x + 0.044715 x³)))`.
+pub(crate) fn gelu_tanh(x: f32) -> f32 {
+    let inner = 0.797_884_6_f32 * (x + 0.044_715 * x * x * x);
+    0.5 * x * (1.0 + inner.tanh())
 }
 
 /// Sorted, deduplicated output ids, checked as `Qwen3::set_output_vocab` does.

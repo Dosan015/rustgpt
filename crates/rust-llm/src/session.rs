@@ -158,12 +158,16 @@ pub fn load_qwen3(file: &Rglm, adapter: Option<&Path>, vocab: Option<&Path>) -> 
     Ok(model)
 }
 
-/// The CPU backend: [`load_qwen3`].
+/// The CPU backend: [`load_qwen3`], or the graph engine ([`crate::graph::GraphCpu`]) for the
+/// families only it runs ([`crate::qwen3::Architecture::graph_only`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Cpu;
 
 impl Backend for Cpu {
     fn load<'a>(&'a self, file: &Rglm, adapter: Option<&Path>, vocab: Option<&Path>) -> Result<Box<dyn Model + 'a>> {
+        if Qwen3Config::from_rglm(file)?.architecture.graph_only() {
+            return crate::graph::GraphCpu.load(file, adapter, vocab);
+        }
         Ok(Box::new(load_qwen3(file, adapter, vocab)?))
     }
 
@@ -289,9 +293,7 @@ impl<'a> ChatSession<'a> {
     /// As [`ChatSession::new`].
     pub fn with_engine(config: &Qwen3Config, tok: &'a Tokenizer, options: ChatOptions, engine: Box<dyn Engine + 'a>) -> Result<Self> {
         let c = config;
-        if tok.len() > c.vocab_size {
-            return Err(Error::Config(format!("the tokenizer has {} tokens but the model only {} embeddings", tok.len(), c.vocab_size)));
-        }
+        tok.check_embeddings(c.vocab_size)?;
         options.sampler.validate().map_err(|e| Error::Config(e.to_string()))?;
         if !(options.repetition_penalty.is_finite() && options.repetition_penalty > 0.0) {
             return Err(Error::Config(format!("the repetition penalty must be positive, not {}", options.repetition_penalty)));

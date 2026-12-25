@@ -1,7 +1,7 @@
 //! The CUDA graph executor (SPEC §5i E2): a rust-llm graph run on the device gives the
 //! decoder's (`GpuDecoder`) logits bit for bit, since every operation is the decoder's launch in
 //! the decoder's order; Q8 and Q4 files, Qwen3 (tied and untied) and Llama, a limited output
-//! vocabulary, prompts in one call and truncation. Skips without CUDA unless `RUST_CUDA_REQUIRED=1`.
+//! vocabulary, prompts in one call (the bits of token by token, SPEC §5i E5) and truncation. Skips without CUDA unless `RUST_CUDA_REQUIRED=1`.
 
 use std::path::{Path, PathBuf};
 
@@ -228,6 +228,138 @@ fn qwen35_runs_on_the_device() {
         }
         eprintln!("qwen3.5 {target:?}: largest relative logit error {worst:.2e}, {far} of {steps} steps beyond 1e-5");
         assert!(worst < 3e-2 && far <= (steps / 10).max(1), "{far} of {steps} beyond 1e-5, worst {worst}");
+    }
+}
+
+const MISTRAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../rust-llm/tests/fixtures/mistral_tiny");
+const GEMMA3: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../rust-llm/tests/fixtures/gemma3_tiny");
+
+fn mistral(dir: &TempDir, target: Target, window: bool) -> PathBuf {
+    let out = dir.file();
+    let mut config = std::fs::read_to_string(format!("{MISTRAL}/config.json")).unwrap();
+    if !window {
+        config = config.replace("\"sliding_window\": 7", "\"sliding_window\": null");
+    }
+    let _ = std::fs::remove_file(&out);
+    convert(&Checkpoint::open(MISTRAL).unwrap(), &out, &Options { target, metadata: vec![("config.json".into(), config)], ..Options::default() }).unwrap();
+    out
+}
+
+/// Mistral (SPEC §5i E4): a sliding window of 7 positions on the device against the CPU graph,
+/// token by token (the CPU's one-token products) past the window; the GPU backend picks the graph
+/// without `--engine graph`; without the window the logits differ.
+#[test]
+fn mistral_runs_on_the_device() {
+    use rust_llm::graph::GraphCpu;
+    use rust_llm::session::Backend;
+    let Some(dev) = device() else { return };
+    for target in [Target::Q8, Target::Q4, Target::Keep] {
+        let dir = TempDir::new(&format!("graph-mistral-{target:?}"));
+        let file = Rglm::open(mistral(&dir, target, true)).unwrap();
+        assert!(matches!(GpuQwen3::load(&dev, &file, None), Err(Error::Config(m)) if m.contains("graph engine")));
+        let cpu_model = GraphCpu.load(&file, None, None).unwrap();
+        let backend = rust_cuda::llm::Gpu::new(0).unwrap();
+        let gpu_model = backend.load(&file, None, None).unwrap();
+        let (mut cpu, mut gpu) = (cpu_model.engine(64).unwrap(), gpu_model.engine(64).unwrap());
+        let (mut worst, mut far, mut steps) = (0.0f64, 0, 0);
+        let mut last = Vec::new();
+        for t in tokens(30).into_iter().map(|t| t % 264) {
+            let (a, b) = (cpu.forward(&[t]).unwrap(), gpu.forward(&[t]).unwrap());
+            let e = rel_err(&b, &a);
+            worst = worst.max(e);
+            far += usize::from(e > 1e-5);
+            steps += 1;
+            last = b;
+        }
+        eprintln!("mistral {target:?}: largest relative logit error {worst:.2e}, {far} of {steps} steps beyond 1e-5");
+        assert!(worst < 3e-2 && far <= (steps / 10).max(1), "{far} of {steps} beyond 1e-5, worst {worst}");
+        // the same tokens without the window
+        let dir2 = TempDir::new(&format!("graph-mistral-nowindow-{target:?}"));
+        let open = GpuGraph::load(&dev, &Rglm::open(mistral(&dir2, target, false)).unwrap(), None).unwrap();
+        let mut e = GpuGraphEngine::new(&open, 64).unwrap();
+        let mut unwindowed = Vec::new();
+        for t in tokens(30).into_iter().map(|t| t % 264) {
+            unwindowed = e.forward(t).unwrap();
+        }
+        assert!(rel_err(&unwindowed, &last) > 1e-3, "the window changes the logits");
+    }
+}
+
+/// Gemma 3 (SPEC §5i E4): the embedding scale, GELU gating, four norms per layer, two sliding
+/// layers and a global one with their own RoPE tables, against the CPU graph token by token; the
+/// GPU backend picks the graph by itself.
+#[test]
+fn gemma3_runs_on_the_device() {
+    use rust_llm::graph::GraphCpu;
+    use rust_llm::session::Backend;
+    let Some(dev) = device() else { return };
+    for target in [Target::Q8, Target::Q4, Target::Keep] {
+        let dir = TempDir::new(&format!("graph-gemma3-{target:?}"));
+        let out = dir.file();
+        let config = std::fs::read_to_string(format!("{GEMMA3}/config.json")).unwrap();
+        convert(&Checkpoint::open(GEMMA3).unwrap(), &out, &Options { target, metadata: vec![("config.json".into(), config)], ..Options::default() }).unwrap();
+        let file = Rglm::open(&out).unwrap();
+        assert!(matches!(GpuQwen3::load(&dev, &file, None), Err(Error::Config(m)) if m.contains("graph engine")));
+        let cpu_model = GraphCpu.load(&file, None, None).unwrap();
+        let backend = rust_cuda::llm::Gpu::new(0).unwrap();
+        let gpu_model = backend.load(&file, None, None).unwrap();
+        let (mut cpu, mut gpu) = (cpu_model.engine(64).unwrap(), gpu_model.engine(64).unwrap());
+        let (mut worst, mut far, mut steps) = (0.0f64, 0, 0);
+        for t in tokens(30).into_iter().map(|t| t % 264) {
+            let (a, b) = (cpu.forward(&[t]).unwrap(), gpu.forward(&[t]).unwrap());
+            let e = rel_err(&b, &a);
+            worst = worst.max(e);
+            far += usize::from(e > 1e-5);
+            steps += 1;
+        }
+        eprintln!("gemma3 {target:?}: largest relative logit error {worst:.2e}, {far} of {steps} steps beyond 1e-5");
+        assert!(worst < 3e-2 && far <= (steps / 10).max(1), "{far} of {steps} beyond 1e-5, worst {worst}");
+    }
+}
+
+/// Prompts in one call (SPEC §5i E5): every family and stored type, 200 tokens in passes of
+/// [`rust_cuda::graph::PREFILL_CHUNK`] (one partial token tile), give the bits of feeding the same
+/// tokens one by one, and so do the steps after them (equal caches and states).
+#[test]
+fn a_prompt_in_one_call_gives_the_bits_of_token_by_token() {
+    let Some(dev) = device() else { return };
+    let mut files: Vec<(String, TempDir, u32)> = Vec::new();
+    for target in [Target::Q8, Target::Q4, Target::BF16] {
+        for kind in [Kind::Qwen3Tied, Kind::Llama] {
+            let dir = TempDir::new(&format!("prefill-{kind:?}-{target:?}"));
+            model(&dir, kind, target);
+            files.push((format!("{kind:?} {target:?}"), dir, VOCAB as u32));
+        }
+    }
+    for target in [Target::Q8, Target::Keep] {
+        let dir = TempDir::new(&format!("prefill-mistral-{target:?}"));
+        mistral(&dir, target, true);
+        files.push((format!("mistral {target:?}"), dir, 264));
+        let dir = TempDir::new(&format!("prefill-gemma3-{target:?}"));
+        let config = std::fs::read_to_string(format!("{GEMMA3}/config.json")).unwrap();
+        convert(&Checkpoint::open(GEMMA3).unwrap(), &dir.file(), &Options { target, metadata: vec![("config.json".into(), config)], ..Options::default() }).unwrap();
+        files.push((format!("gemma3 {target:?}"), dir, 264));
+        let dir = TempDir::new(&format!("prefill-qwen35-{target:?}"));
+        qwen35(&dir, target);
+        files.push((format!("qwen3.5 {target:?}"), dir, 264));
+    }
+    for (name, dir, vocab) in &files {
+        let graph = GpuGraph::load(&dev, &Rglm::open(dir.file()).unwrap(), None).unwrap();
+        let (mut whole, mut single) = (GpuGraphEngine::new(&graph, 256).unwrap(), GpuGraphEngine::new(&graph, 256).unwrap());
+        assert_eq!(whole.chunk(), rust_cuda::graph::PREFILL_CHUNK);
+        let prompt: Vec<u32> = tokens(200).into_iter().map(|t| t % vocab).collect();
+        let a = whole.forward_all(&prompt).unwrap();
+        for &t in &prompt[..199] {
+            single.advance(t).unwrap();
+        }
+        let b = single.forward(prompt[199]).unwrap();
+        assert_eq!(bits(&a), bits(&b), "{name}: the prompt");
+        for t in tokens(5) {
+            let t = t % vocab;
+            assert_eq!(bits(&whole.forward(t).unwrap()), bits(&single.forward(t).unwrap()), "{name}: a step after the prompt");
+        }
+        assert!(matches!(whole.forward_all(&[1; 52]), Err(Error::Config(_))), "{name}: beyond the context");
+        assert_eq!(whole.len(), 205);
     }
 }
 

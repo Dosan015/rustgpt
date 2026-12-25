@@ -47,12 +47,20 @@ pub(crate) struct Kernels {
     pub(crate) add_out: Kernel,
     pub(crate) deinterleave: Kernel,
     pub(crate) sigmoid_mul: Kernel,
+    pub(crate) scale: Kernel,
+    pub(crate) gelu_mul: Kernel,
     pub(crate) gated_rms: Kernel,
     pub(crate) conv_silu: Kernel,
     pub(crate) delta_prep: Kernel,
     pub(crate) delta_step: Kernel,
     pub(crate) f32_matvec: Kernel,
     pub(crate) bf16_matvec: Kernel,
+    pub(crate) q8_matmul: Kernel,
+    pub(crate) q4_matmul: Kernel,
+    pub(crate) rope_rows: Kernel,
+    pub(crate) scores_rows: Kernel,
+    pub(crate) softmax_rows: Kernel,
+    pub(crate) values_rows: Kernel,
 }
 
 impl Kernels {
@@ -73,12 +81,20 @@ impl Kernels {
             add_out: m.kernel("llm_add_out")?,
             deinterleave: m.kernel("llm_deinterleave")?,
             sigmoid_mul: m.kernel("llm_sigmoid_mul")?,
+            scale: m.kernel("llm_scale")?,
+            gelu_mul: m.kernel("llm_gelu_mul")?,
             gated_rms: m.kernel("llm_gated_rms_norm")?,
             conv_silu: m.kernel("llm_conv_silu")?,
             delta_prep: m.kernel("llm_delta_prep")?,
             delta_step: m.kernel("llm_delta_step")?,
             f32_matvec: m.kernel("llm_f32_matvec")?,
             bf16_matvec: m.kernel("llm_bf16_matvec")?,
+            q8_matmul: m.kernel("llm_q8_matmul")?,
+            q4_matmul: m.kernel("llm_q4_matmul")?,
+            rope_rows: m.kernel("llm_rope_rows")?,
+            scores_rows: m.kernel("llm_attn_scores_rows")?,
+            softmax_rows: m.kernel("llm_attn_softmax_rows")?,
+            values_rows: m.kernel("llm_attn_values_rows")?,
         })
     }
 }
@@ -241,6 +257,9 @@ impl GpuQwen3 {
         if c.architecture == Architecture::Qwen35 || c.delta_net.is_some() {
             return Err(Error::Config("GpuDecoder: Qwen3.5 hybrid models are not supported".into()));
         }
+        if c.architecture.graph_only() {
+            return Err(Error::Config(format!("GpuDecoder: {:?} models run on the graph engine only (--engine graph)", c.architecture)));
+        }
         if c.rotary_dim != c.head_dim {
             return Err(Error::Config("GpuDecoder: partial rotary embeddings are not supported".into()));
         }
@@ -303,9 +322,13 @@ impl GpuQwen3 {
     }
 }
 
-/// `out = m · x` for an `f32`/bf16 matrix and an `f32` input, with `rust_llm::qwen3::dot`'s order.
-pub(crate) fn float_matvec(kernels: &Kernels, m: &QMatrix, x: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>) -> Result<()> {
-    let cfg = LaunchConfig { grid: [m.rows.div_ceil(32) as u32, 1, 1], block: [256, 1, 1], shared_bytes: 0 };
+/// `out_z = m · x_z` for an `f32`/bf16 matrix and `tokens` rows of `f32` input, with
+/// `rust_llm::qwen3::dot`'s order.
+pub(crate) fn float_matvec(kernels: &Kernels, m: &QMatrix, x: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>, tokens: usize) -> Result<()> {
+    if x.len() < tokens * m.cols || out.len() < tokens * m.rows {
+        return Err(Error::Config(format!("float_matvec: {tokens} rows of a {}×{} product do not fit", m.rows, m.cols)));
+    }
+    let cfg = LaunchConfig { grid: [m.rows.div_ceil(32) as u32, u32_of("tokens", tokens)?, 1], block: [256, 1, 1], shared_bytes: 0 };
     let (rows, cols) = (u32_of("rows", m.rows)?, u32_of("columns", m.cols)?);
     match &m.w {
         Weights::F32 { data } => kernels.f32_matvec.launch(cfg, &[data.arg(), x.arg(), out.arg(), rows.into(), cols.into()]),
@@ -324,6 +347,29 @@ pub(crate) fn matvec(kernels: &Kernels, m: &QMatrix, xq: &DeviceBuffer<i8>, xs: 
             Weights::Q4 { packed, scales } => kernels.q4.launch(cfg, &[packed.arg(), scales.arg(), xq.arg(), xs.arg(), out.arg(), rows.into(), blocks.into()]),
             Weights::F32 { .. } | Weights::Bf16 { .. } => Err(Error::Config("a float matrix takes an f32 input (float_matvec)".into())),
         }
+    }
+}
+
+/// Tokens per block of the multi-token quantised products (`MM_TOK` in `llm.cu`).
+const MM_TOK: usize = 16;
+/// Weight rows per lane (`MM_RPL`); a warp holds `8 · MM_RPL` rows.
+const MM_RPL: usize = 2;
+/// Warps per block (`MM_WARPS`).
+const MM_WARPS: usize = 4;
+
+/// `out_z = m · x_z` for `tokens` quantised rows `(xq, xs)`: each token gets the bits of
+/// [`matvec`], while every weight row is read once per tile of [`MM_TOK`] tokens.
+pub(crate) fn matmul(kernels: &Kernels, m: &QMatrix, xq: &DeviceBuffer<i8>, xs: &DeviceBuffer<f32>, out: &DeviceBuffer<f32>, tokens: usize) -> Result<()> {
+    let blocks = m.cols / BLOCK;
+    if xq.len() < tokens * m.cols || xs.len() < tokens * blocks || out.len() < tokens * m.rows {
+        return Err(Error::Config(format!("matmul: {tokens} rows of a {}×{} product do not fit", m.rows, m.cols)));
+    }
+    let cfg = LaunchConfig { grid: [u32_of("token tiles", tokens.div_ceil(MM_TOK))?, u32_of("row groups", m.rows.div_ceil(8 * MM_RPL * MM_WARPS))?, 1], block: [32 * MM_WARPS as u32, 1, 1], shared_bytes: 0 };
+    let (rows, bu, tu) = (u32_of("rows", m.rows)?, u32_of("blocks", blocks)?, u32_of("tokens", tokens)?);
+    match &m.w {
+        Weights::Q8 { quants, scales } => kernels.q8_matmul.launch(cfg, &[quants.arg(), scales.arg(), xq.arg(), xs.arg(), out.arg(), rows.into(), bu.into(), tu.into()]),
+        Weights::Q4 { packed, scales } => kernels.q4_matmul.launch(cfg, &[packed.arg(), scales.arg(), xq.arg(), xs.arg(), out.arg(), rows.into(), bu.into(), tu.into()]),
+        Weights::F32 { .. } | Weights::Bf16 { .. } => Err(Error::Config("a float matrix takes an f32 input (float_matvec)".into())),
     }
 }
 
@@ -535,9 +581,9 @@ impl<'m> GpuDecoder<'m> {
         k.store.launch(strided(width), &[s.k.arg(), s.v.arg(), keys.arg(), values.arg(), wu.into(), ((pos * width) as u64).into()])?;
         let (nhu, group, len, ctx) = (u32_of("heads", nh)?, u32_of("group", nh / nkv)?, u32_of("positions", visible)?, u32_of("context", self.context)?);
         let scale = 1.0 / (hd as f32).sqrt();
-        k.scores.launch(strided(nh * visible), &[s.q.arg(), keys.arg(), s.scores.arg(), nhu.into(), group.into(), hdu.into(), wu.into(), len.into(), ctx.into(), scale.into()])?;
+        k.scores.launch(strided(nh * visible), &[s.q.arg(), keys.arg(), s.scores.arg(), nhu.into(), group.into(), hdu.into(), wu.into(), len.into(), ctx.into(), scale.into(), 0u32.into()])?;
         k.softmax.launch(per_row(nh), &[s.scores.arg(), s.inv.arg(), len.into(), ctx.into()])?;
-        k.values.launch(strided(nh * hd), &[s.scores.arg(), values.arg(), s.inv.arg(), s.attn.arg(), nhu.into(), group.into(), hdu.into(), wu.into(), len.into(), ctx.into()])?;
+        k.values.launch(strided(nh * hd), &[s.scores.arg(), values.arg(), s.inv.arg(), s.attn.arg(), nhu.into(), group.into(), hdu.into(), wu.into(), len.into(), ctx.into(), 0u32.into()])?;
         self.quantize(&s.attn, &s.xa, nh * hd)?;
         m.matvec(&l.o, &s.xa.quants, &s.xa.scales, &s.proj)?;
         k.add.launch(strided(d), &[s.x.arg(), s.proj.arg(), du.into()])?;
@@ -645,7 +691,8 @@ impl Backend for Gpu {
             return Err(rust_llm::Error::Config("LoRA adapters run only on the CPU: use rustllm for --adapter".into()));
         }
         let ids = vocab.map(OutputVocab::load_ids).transpose()?;
-        if self.graph {
+        // the families only the graph engine runs go to it without --engine graph
+        if self.graph || Qwen3Config::from_rglm(file)?.architecture.graph_only() {
             return Ok(Box::new(crate::graph::GpuGraph::load(&self.dev, file, ids.as_deref()).map_err(to_llm)?));
         }
         Ok(Box::new(GpuQwen3::load(&self.dev, file, ids.as_deref()).map_err(to_llm)?))
@@ -658,7 +705,7 @@ impl Backend for Gpu {
 
 /// Help text of `rustllm-gpu` (the options are `rustllm`'s: `rustllm help`).
 pub const USAGE: &str = "\
-rustllm-gpu — runs Qwen3 and Llama models on an NVIDIA GPU (CUDA)
+rustllm-gpu — runs Qwen3, Llama, Qwen3.5, Mistral and Gemma 3 models on an NVIDIA GPU (CUDA)
 
 USAGE:
   rustllm-gpu generate --model FILE.rglm --prompt TEXT [options]    options as `rustllm generate`
@@ -669,9 +716,10 @@ USAGE:
   rustllm-gpu help
 
 --device N picks the GPU (default 0). --engine graph runs the model as a graph of operations
-(SPEC §5i; same kernels and bits as the default decoder). The model must be a Qwen3 or Llama model whose layer
-matrices and output table are Q8 or Q4 (`rustllm convert --dtype q8|q4`, mixed files too);
-Qwen3.5 and LoRA adapters (--adapter) run only with `rustllm`. --vocab, --docs, --tools and
+(SPEC §5i; same kernels and bits as the default decoder for Qwen3 and Llama). The default decoder
+runs Qwen3 or Llama models whose layer matrices and output table are Q8 or Q4 (`rustllm convert
+--dtype q8|q4`, mixed files too); Qwen3.5 needs --engine graph, and Mistral and Gemma 3 always
+run on the graph. LoRA adapters (--adapter) run only with `rustllm`. --vocab, --docs, --tools and
 --draft work as in `rustllm` (a --draft-model runs on the CPU). The embedding table stays on
 the host; everything else is read one tensor at a time and copied to the device.
 

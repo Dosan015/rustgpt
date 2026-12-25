@@ -524,6 +524,24 @@ v0.1.0 deliberately had no arithmetic.
   (tiny-model fingerprint unchanged). CUDA kernels for them (+ `llm_f32_matvec`/`llm_bf16_matvec` with `dot`'s 8 lanes: the GPU graph runs float matrices
   too). CPU graph = old Qwen3.5 path bit for bit; GPU graph vs CPU ≤ 6.5e-6. **Qwen3.5-4B-Kazakh Q4 on a T4**: `kk_eval_test` 127/141 (Fedora CPU 127),
   decode ≈ 57 tok/s, prompt ≈ 64 tok/s. Measure Qwen3.5 on the GPU, not the phone (it does not fit its memory).
+  E4.1 Mistral (2026-12-25, `rust-llm` v0.27.0 / `rust-cuda` v0.26.0 / `rust-vulkan` v0.13.1): `Architecture::Mistral` (sliding window
+  `Qwen3Config::windows`, missing `sliding_window` = 4096 as transformers), `Architecture::graph_only` families run only on the graph (the
+  CPU/GPU backends pick it themselves; `Qwen3::load` and the decoders refuse), `Op::Attention { scale, window }`. Mistral v0.3's tokenizer is
+  HF's `Metaspace` (`prepend_scheme: "first"`: `▁` only at offset 0 of the input; chat pieces use `Tokenizer::encode_continued`),
+  `ChatTemplate::Mistral`. New families get a tiny fixture (`gen_*_tiny.py`, numpy reference checked against transformers in the scratchpad
+  venv: transformers' f32 RoPE angles leave ≈ 5e-6) and a test in `families_test.rs`. Mistral-7B-Instruct-v0.3 on T4: Q4 ≈ 44, Q8 ≈ 28.5 tok/s; `kk_eval_test` 25/141 (weak in Kazakh).
+  E4.2 Gemma 3 (2026-12-25, `rust-llm` v0.28.0 / `rust-cuda` v0.27.0): `Architecture::Gemma3` (`GemmaConfig`: two RoPE bases as
+  `Graph::rope_tables` + `Op::Rope { table }`, `1 + w` norms, `Op::{Scale, GeluMul}`; multimodal `gemma3` → `language_model.model.`,
+  convert with `--skip vision_tower. --skip multi_modal_projector.`). Tokenizer: `AsText` also cuts out non-special added tokens that
+  are BPE entries under their id (Gemma's `<table>`…; none in Qwen/Llama/Mistral files); `Tokenizer::check_embeddings` (special tokens
+  may lie past the table). Gemma's template is not in the repo (licence): `gen_gemma3_fixtures.py MODEL_DIR`. T4 `kk_eval_test`:
+  1B Q8 25, 4B Q4 87, 4B Q8 79 of 141; 4B Q4 decode ≈ 59 tok/s.
+  E5 (2026-12-25, `rust-cuda` v0.28.0 / `rust-llm` v0.29.0 `Op::inputs`): `GpuGraphEngine` runs a call's tokens in passes of
+  `PREFILL_CHUNK` = 128 rows with each token's one-step arithmetic, so prompts equal token by token **bit for bit** (keep
+  `a_prompt_in_one_call_gives_the_bits_of_token_by_token`; any new multi-token kernel must keep the per-token order). Products:
+  `llm_q[48]_matmul` (dp4a, lane = (row, class c) adding blocks c, c+4, … in order, x tile in shared memory). T4 1.7B Q8 prompt
+  128 tokens 106 → 1243 tok/s, 2048 78 → 603. Tensor-core and other tilings measured no faster (SPEC §5i E5). Time T4
+  microbenchmarks only after a warm-up (the clock stays low for short runs).
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -665,7 +683,9 @@ run can keep a stale mid-run `train_state.bin` that the VM already removed: judg
 2026-12-25 (T4): uploads from the VM to ps.kz ran at 12–41 KB/s (27 MB cache 17.6 min; a 2.3 GB model would take ≈ 16 h, the user stopped
 it: do not upload large data from Colab to ps.kz; regenerating on the VM is faster: HF download + `rustllm convert` ≈ 3 min, kkwiki dump +
 `kkwiki_extract.py` + `rustllm index` ≈ 13 min). The CPU session earlier reached ≈ 1 MB/s. `build`/`cache` now upload the cache detached
-(`/content/.t4-cache.log`); `down` waits for it ≤ 2 min. HF downloads on the VM: python `huggingface_hub.snapshot_download` works.
+(`/content/.t4-cache.log`); `down` waits for it ≤ 2 min.
+Again 2026-12-25 evening (T4): a 32 MB presigned PUT from the VM did not finish in 10 min (< 55 KB/s). User: upload to ps.kz only when
+the speed allows; at this speed it is unusable ("жарамсыз"): keep models on the VM (regenerate them), let `bg` save only small runs. HF downloads on the VM: python `huggingface_hub.snapshot_download` works.
 Untested: quota limits (two sessions ≈ 1.5 h of GPU on 2026-12-23 were allowed), `halt --kill`.
 
 ## `unsafe` policy

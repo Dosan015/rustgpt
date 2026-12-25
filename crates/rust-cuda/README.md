@@ -2,6 +2,24 @@
 
 RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен** (SPEC §5d). Crate-тер де, `build.rs` да жоқ. CUDA driver (`libcuda.so.1`) пен NVRTC (`libnvrtc.so`) іске қосу кезінде `dlopen` арқылы жүктеледі. Сондықтан crate кез келген машинада жиналады, ал CUDA жоқ жерде `Error::Unavailable` қайтарады. Ядролар CUDA C тілінде жазылады, NVRTC оларды қолдағы GPU-ға компиляциялайды. cuBLAS пен cuDNN қолданылмайды.
 
+## v0.28.0 — Prompt бірден (SPEC §5i E5)
+
+- `GpuGraphEngine` бір шақырудағы токендерді 128 жолдық өтулермен өңдейді (`forward_all`, `chunk()`, `PREFILL_CHUNK`). Әр токеннің арифметикасы бір токендік қадамдікі, сондықтан нәтиже токендеп бергенмен бит-бітімен бірдей.
+- Ядролар: `llm_q8_matmul`/`llm_q4_matmul` (dp4a, салмақ жолы 16 токенге бір рет оқылады), `llm_rope_rows`, `llm_attn_{scores,softmax,values}_rows`; DeltaNet пен конволюция токендеп.
+- T4, Qwen3-1.7B Q8, prompt: 128 токен секундына 106 → 1243, 512 токен 99 → 1148, 2048 токен 78 → 603 токен. 141 сұрақ: шығысы бірдей, 112 → 86 с.
+
+## v0.27.0 — Gemma 3 GPU-да (SPEC §5i E4.2)
+
+- `llm_scale` және `llm_gelu_mul` ядролары; RoPE кестелері бір буферде қатар тұрады (кесте `t`-ның `p` позициясы `t · context + p` жолында), сондықтан `llm_rope` өзгерген жоқ.
+- `rustllm-gpu` Gemma 3-ті `--engine graph`-сыз да графқа жібереді.
+- T4: шағын Gemma 3 GPU vs CPU графы ≤ 3.4e-7; gemma-3-1b-it Q8 декод ≈ 120, gemma-3-4b-it Q4 ≈ 59 токен/с; 141 сұрақ: 1B 25, 4B Q4 87, 4B Q8 79.
+
+## v0.26.0 — Mistral GPU-да (SPEC §5i E4.1)
+
+- `llm_attn_scores`/`llm_attn_values` бірінші позицияны (`first`) алады: графтағы `Op::Attention` терезесі мен `scale`-і GPU-да орындалады (декодер 0 береді, биттері бұрынғыдай).
+- `rustllm-gpu` Mistral-ды `--engine graph`-сыз да графқа жібереді (`GpuDecoder` бас тартады).
+- T4: шағын Mistral GPU vs CPU графы ≤ 5.2e-7; Mistral-7B-Instruct-v0.3 Q4 ≈ 44, Q8 ≈ 28.5 токен/с.
+
 ## v0.25.0 — Qwen3.5 GPU-да граф арқылы (SPEC §5i E3)
 
 - Qwen3.5 операцияларының ядролары: DeltaNet конволюциясы мен delta rule (бас = блок, күй матрицасының бағаны = ағын, қосу реті CPU-дағыдай), gated RMSNorm, query/gate бөлу, sigmoid қақпа; f32/bf16 матрицалар үшін `dot`-тың 8 жолақты ретімен matvec.

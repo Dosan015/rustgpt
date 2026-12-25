@@ -51,6 +51,21 @@ pub enum Architecture {
     Llama,
     /// `qwen3_5`: Gated DeltaNet and gated-attention layers ([`LayerKind`]).
     Qwen35,
+    /// `mistral`: Llama with an optional sliding attention window ([`Qwen3Config::windows`]);
+    /// graph engine only ([`Architecture::graph_only`]).
+    Mistral,
+    /// `gemma3_text` (or the text part of `gemma3`): `1 + w` RMSNorms, the embedding scaled by
+    /// √hidden_size, norms after attention and around the MLP, GELU (tanh) gating, sliding and
+    /// global layers with their own RoPE bases ([`GemmaConfig`]); graph engine only.
+    Gemma3,
+}
+
+impl Architecture {
+    /// Whether only the graph engine ([`crate::graph`]) runs this family: [`Qwen3::load`] and the
+    /// GPU decoders refuse it.
+    pub fn graph_only(self) -> bool {
+        matches!(self, Architecture::Mistral | Architecture::Gemma3)
+    }
 }
 
 /// The token mixer of a layer.
@@ -87,6 +102,31 @@ impl DeltaNetConfig {
     pub fn state_len(&self) -> usize {
         self.value_heads * self.key_dim * self.value_dim
     }
+}
+
+/// Gemma 3's settings beyond the common ones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GemmaConfig {
+    /// Scores are multiplied by `query_pre_attn_scalar^(−1/2)`.
+    pub query_pre_attn_scalar: f64,
+    /// RoPE base of the global (`full_attention`) layers.
+    pub global_theta: f64,
+    /// Linear RoPE scaling of the global layers (positions divided by it; 1 = none).
+    pub global_factor: f64,
+    /// RoPE base of the sliding (`sliding_attention`) layers.
+    pub local_theta: f64,
+    /// Linear RoPE scaling of the sliding layers (1 = none).
+    pub local_factor: f64,
+    /// Whether each layer is a sliding one (local RoPE, and [`Qwen3Config::windows`]).
+    pub sliding: Vec<bool>,
+    /// The weights belong to `Gemma3ForConditionalGeneration` (`model_type: "gemma3"`): their
+    /// names start with `language_model.model.`.
+    pub multimodal: bool,
+}
+
+/// RoPE frequencies `θ^(−2i/d)` of `d` turned values per head, divided by a linear `factor`.
+pub fn rope_frequencies(theta: f64, d: usize, factor: f64) -> Vec<f64> {
+    (0..d / 2).map(|i| theta.powf(-((2 * i) as f64) / d as f64) / factor).collect()
 }
 
 /// Llama 3's RoPE scaling (`rope_type: "llama3"`): long wavelengths are divided by
@@ -156,6 +196,11 @@ pub struct Qwen3Config {
     pub tie_word_embeddings: bool,
     /// Longest context the model was trained for.
     pub max_position_embeddings: usize,
+    /// The attention window of each layer: a query sees only the keys of the last `w` positions
+    /// (itself included) when `Some(w)`, as transformers' `sliding_window_overlay`; `None` = all.
+    pub windows: Vec<Option<usize>>,
+    /// Gemma 3's own settings.
+    pub gemma: Option<GemmaConfig>,
 }
 
 impl Qwen3Config {
@@ -179,7 +224,7 @@ impl Qwen3Config {
         let outer = json::parse(text).map_err(|e| Error::Format(format!("config.json: not valid JSON: {e}")))?;
         // Qwen3.5 keeps the language model's settings in "text_config".
         let root = match outer.get("model_type").and_then(Json::as_str) {
-            Some("qwen3_5") => outer.get("text_config").filter(|t| matches!(t, Json::Object(_))).ok_or_else(|| Error::Format("config.json: qwen3_5 needs a text_config object".into()))?,
+            Some(kind @ ("qwen3_5" | "gemma3")) => outer.get("text_config").filter(|t| matches!(t, Json::Object(_))).ok_or_else(|| Error::Format(format!("config.json: {kind} needs a text_config object")))?,
             _ => &outer,
         };
         let usize_field = |k: &str| {
@@ -192,10 +237,24 @@ impl Qwen3Config {
             Some("qwen3") => Architecture::Qwen3,
             Some("llama") => Architecture::Llama,
             Some("qwen3_5_text") => Architecture::Qwen35,
-            other => return Err(unsupported(format!("model_type {other:?} (expected \"qwen3\", \"llama\" or \"qwen3_5\")"))),
+            Some("mistral") => Architecture::Mistral,
+            Some("gemma3_text") => Architecture::Gemma3,
+            other => return Err(unsupported(format!("model_type {other:?} (expected \"qwen3\", \"llama\", \"qwen3_5\", \"mistral\" or \"gemma3\")"))),
         };
-        if root.get("hidden_act").and_then(Json::as_str).is_some_and(|a| a != "silu") {
-            return Err(unsupported(format!("hidden_act {}", root.get("hidden_act").expect("present"))));
+        let is_gemma = architecture == Architecture::Gemma3;
+        let activation = if is_gemma { "gelu_pytorch_tanh" } else { "silu" };
+        for key in ["hidden_act", "hidden_activation"] {
+            match root.get(key) {
+                None | Some(Json::Null) => {}
+                Some(a) if a.as_str() == Some(activation) => {}
+                Some(a) if key == "hidden_activation" && !is_gemma => {
+                    return Err(unsupported(format!("{key} {a}")));
+                }
+                Some(a) => return Err(unsupported(format!("{key} {a}"))),
+            }
+        }
+        if architecture == Architecture::Mistral && root.get("layer_types").is_some() {
+            return Err(unsupported("mistral with layer_types".into()));
         }
         for flag in ["attention_bias", "mlp_bias", "use_sliding_window"] {
             if matches!(root.get(flag), Some(Json::Bool(true))) {
@@ -204,6 +263,8 @@ impl Qwen3Config {
         }
         let rope_scaling = match root.get("rope_scaling") {
             None | Some(Json::Null) => None,
+            // Gemma 3's linear scaling is read with its other RoPE settings
+            Some(_) if is_gemma => None,
             Some(s) => {
                 let kind = s.get("rope_type").or_else(|| s.get("type")).and_then(Json::as_str);
                 if architecture != Architecture::Llama || kind != Some("llama3") {
@@ -224,6 +285,7 @@ impl Qwen3Config {
         };
         let qwen35 = architecture == Architecture::Qwen35;
         let num_layers = usize_field("num_hidden_layers")?;
+        let gemma = if is_gemma { Some(gemma_settings(root, &outer, num_layers)?) } else { None };
         let (layer_kinds, delta_net) = if qwen35 { hybrid_layers(root, num_layers, &usize_field)? } else { (vec![LayerKind::Attention; num_layers], None) };
         // Qwen3.5 keeps rope_theta and partial_rotary_factor in "rope_parameters".
         let rope = if qwen35 {
@@ -244,10 +306,11 @@ impl Qwen3Config {
             return Err(Error::Config(format!("{num_heads} attention heads are not a multiple of {num_kv_heads} key/value heads")));
         }
         let hidden_size = usize_field("hidden_size")?;
-        // Llama may leave head_dim out: it is then hidden_size / num_attention_heads.
-        let head_dim = match (architecture, root.get("head_dim")) {
-            (Architecture::Llama, None | Some(Json::Null)) if hidden_size.is_multiple_of(num_heads) => hidden_size / num_heads,
-            (Architecture::Llama, None | Some(Json::Null)) => {
+        // Llama and Mistral may leave head_dim out: it is then hidden_size / num_attention_heads.
+        let optional_head_dim = matches!(architecture, Architecture::Llama | Architecture::Mistral);
+        let head_dim = match (optional_head_dim, root.get("head_dim")) {
+            (true, None | Some(Json::Null)) if hidden_size.is_multiple_of(num_heads) => hidden_size / num_heads,
+            (true, None | Some(Json::Null)) => {
                 return Err(Error::Config(format!("hidden_size {hidden_size} is not a multiple of {num_heads} heads")));
             }
             _ => usize_field("head_dim")?,
@@ -265,8 +328,27 @@ impl Qwen3Config {
         if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) {
             return Err(Error::Config(format!("RoPE needs an even, positive number of values per head, not {rotary_dim}")));
         }
-        let rope_theta = positive(rope.get("rope_theta")).ok_or_else(|| Error::Format("config.json: rope_theta must be a positive number".into()))?;
+        let rope_theta = match &gemma {
+            Some((g, _)) => g.global_theta,
+            None => positive(rope.get("rope_theta")).ok_or_else(|| Error::Format("config.json: rope_theta must be a positive number".into()))?,
+        };
         let tie = root.get("tie_word_embeddings").or_else(|| outer.get("tie_word_embeddings"));
+        // transformers' Gemma 3 ties the output layer unless told otherwise
+        let tie_word_embeddings = match tie {
+            Some(Json::Bool(t)) => *t,
+            _ => is_gemma,
+        };
+        // Mistral: transformers' default window is 4096 when config.json has no sliding_window
+        let window = match (architecture, root.get("sliding_window")) {
+            (Architecture::Mistral, None) => Some(4096),
+            (Architecture::Mistral, Some(Json::Null)) => None,
+            (Architecture::Mistral, Some(w)) => Some(w.as_usize().filter(|&w| w > 0).ok_or_else(|| Error::Format(format!("config.json: sliding_window must be a positive integer or null, not {w}")))?),
+            _ => None,
+        };
+        let (gemma, windows) = match gemma {
+            Some((g, windows)) => (Some(g), windows),
+            None => (None, vec![window; num_layers]),
+        };
         Ok(Self {
             architecture,
             layer_kinds,
@@ -282,8 +364,10 @@ impl Qwen3Config {
             head_dim,
             rms_norm_eps: float_field("rms_norm_eps")? as f32,
             rope_theta,
-            tie_word_embeddings: matches!(tie, Some(Json::Bool(true))),
+            tie_word_embeddings,
             max_position_embeddings: usize_field("max_position_embeddings")?,
+            windows,
+            gemma,
         })
     }
 
@@ -303,9 +387,98 @@ impl Qwen3Config {
     pub fn tensor_prefix(&self) -> &'static str {
         match self.architecture {
             Architecture::Qwen35 => "model.language_model.",
+            Architecture::Gemma3 if self.gemma.as_ref().is_some_and(|g| g.multimodal) => "language_model.model.",
             _ => "model.",
         }
     }
+}
+
+/// Gemma 3's settings and the attention window of each layer. Both the `config.json` layout of
+/// transformers 4 (`rope_theta`, `rope_local_base_freq`, `rope_scaling`, `sliding_window_pattern`)
+/// and that of transformers 5 (`rope_parameters` per layer type, `layer_types`) are read, with
+/// transformers' defaults (bases 10⁶ and 10⁴, a window of 4096, every sixth layer global).
+fn gemma_settings(root: &Json, outer: &Json, num_layers: usize) -> Result<(GemmaConfig, Vec<Option<usize>>)> {
+    let unsupported = |what: String| Error::Config(format!("unsupported model: {what}"));
+    let positive = |v: &Json| v.as_f64().filter(|v| v.is_finite() && *v > 0.0);
+    let number = |key: &str, default: f64| -> Result<f64> {
+        match root.get(key) {
+            None | Some(Json::Null) => Ok(default),
+            Some(v) => positive(v).ok_or_else(|| Error::Format(format!("config.json: {key} must be a positive number, not {v}"))),
+        }
+    };
+    for key in ["final_logit_softcapping", "attn_logit_softcapping"] {
+        if !matches!(root.get(key), None | Some(Json::Null)) {
+            return Err(unsupported(format!("{key} = {}", root.get(key).expect("present"))));
+        }
+    }
+    if matches!(root.get("use_bidirectional_attention"), Some(Json::Bool(true))) {
+        return Err(unsupported("use_bidirectional_attention = true".into()));
+    }
+    // (theta, linear factor) of one rope_parameters / rope_scaling entry
+    let rope_entry = |what: &str, entry: &Json, theta: Option<f64>| -> Result<(f64, f64)> {
+        let kind = entry.get("rope_type").or_else(|| entry.get("type")).and_then(Json::as_str).unwrap_or("default");
+        let theta = match entry.get("rope_theta") {
+            Some(t) => positive(t).ok_or_else(|| Error::Format(format!("config.json: {what}.rope_theta must be a positive number")))?,
+            None => theta.ok_or_else(|| Error::Format(format!("config.json: {what} needs rope_theta")))?,
+        };
+        match kind {
+            "default" => Ok((theta, 1.0)),
+            "linear" => {
+                let factor = entry.get("factor").and_then(positive).ok_or_else(|| Error::Format(format!("config.json: {what}.factor must be a positive number")))?;
+                Ok((theta, factor))
+            }
+            _ => Err(unsupported(format!("{what} {entry}"))),
+        }
+    };
+    let ((global_theta, global_factor), (local_theta, local_factor)) = match root.get("rope_parameters") {
+        Some(r @ Json::Object(_)) => {
+            let part = |key: &str, theta: f64| match r.get(key) {
+                None | Some(Json::Null) => Ok((theta, 1.0)),
+                Some(e) => rope_entry(&format!("rope_parameters.{key}"), e, Some(theta)),
+            };
+            (part("full_attention", 1e6)?, part("sliding_attention", 1e4)?)
+        }
+        Some(Json::Null) | None => {
+            let global = match root.get("rope_scaling") {
+                None | Some(Json::Null) => (number("rope_theta", 1e6)?, 1.0),
+                Some(s) => rope_entry("rope_scaling", s, Some(number("rope_theta", 1e6)?))?,
+            };
+            (global, (number("rope_local_base_freq", 1e4)?, 1.0))
+        }
+        Some(r) => return Err(Error::Format(format!("config.json: rope_parameters must be an object, not {r}"))),
+    };
+    let sliding: Vec<bool> = match root.get("layer_types") {
+        None | Some(Json::Null) => {
+            let pattern = match root.get("sliding_window_pattern") {
+                None | Some(Json::Null) => 6,
+                Some(p) => p.as_usize().filter(|&p| p > 0).ok_or_else(|| Error::Format(format!("config.json: sliding_window_pattern must be a positive integer, not {p}")))?,
+            };
+            (0..num_layers).map(|i| !(i + 1).is_multiple_of(pattern)).collect()
+        }
+        Some(types) => {
+            let types = types.as_array().ok_or_else(|| Error::Format("config.json: layer_types must be an array".into()))?;
+            if types.len() != num_layers {
+                return Err(Error::Config(format!("layer_types has {} entries for {num_layers} layers", types.len())));
+            }
+            types
+                .iter()
+                .map(|t| match t.as_str() {
+                    Some("sliding_attention") => Ok(true),
+                    Some("full_attention") => Ok(false),
+                    _ => Err(unsupported(format!("layer type {t}"))),
+                })
+                .collect::<Result<_>>()?
+        }
+    };
+    let window = match root.get("sliding_window") {
+        None => Some(4096),
+        Some(Json::Null) => None,
+        Some(w) => Some(w.as_usize().filter(|&w| w > 0).ok_or_else(|| Error::Format(format!("config.json: sliding_window must be a positive integer or null, not {w}")))?),
+    };
+    let windows = sliding.iter().map(|&s| if s { window } else { None }).collect();
+    let multimodal = outer.get("model_type").and_then(Json::as_str) == Some("gemma3");
+    let g = GemmaConfig { query_pre_attn_scalar: number("query_pre_attn_scalar", 256.0)?, global_theta, global_factor, local_theta, local_factor, sliding, multimodal };
+    Ok((g, windows))
 }
 
 /// Qwen3.5's `layer_types` and DeltaNet sizes.
@@ -646,24 +819,27 @@ struct HeadShape {
     hd: usize,
     kv_width: usize,
     scale: f32,
+    /// Keys a query sees, itself included (`usize::MAX`: all).
+    window: usize,
 }
 
 /// Causal softmax attention of `q` (`t × nh·hd`) over the cached `keys`/`values`
 /// (`(start + t) × kv_width`): per query head, `work` holds `start + t` scores, then the
 /// head's `t` outputs. Heads run on threads once the work is large enough.
 fn attend_heads<S: KvElem>(q: &[f32], keys: &[S], values: &[S], work: &mut [f32], sh: HeadShape) {
-    let HeadShape { t, start, nh, group, hd, kv_width, scale } = sh;
+    let HeadShape { t, start, nh, group, hd, kv_width, scale, window } = sh;
     let most = start + t;
     let chunk = most + t * hd;
     let head_task = |head: usize, work: &mut [f32]| {
         let (scores, outs) = work.split_at_mut(most);
         let kvh = head / group;
         for i in 0..t {
-            let visible = start + i + 1; // causal: positions 0..=start+i
+            let visible = start + i + 1; // causal: positions first..=start+i
+            let first = visible.saturating_sub(window);
             let qh = &q[(i * nh + head) * hd..][..hd];
-            let scores = &mut scores[..visible];
+            let scores = &mut scores[..visible - first];
             for (p, s) in scores.iter_mut().enumerate() {
-                *s = S::dot(qh, &keys[p * kv_width + kvh * hd..][..hd]) * scale;
+                *s = S::dot(qh, &keys[(first + p) * kv_width + kvh * hd..][..hd]) * scale;
             }
             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.0f32;
@@ -674,7 +850,7 @@ fn attend_heads<S: KvElem>(q: &[f32], keys: &[S], values: &[S], work: &mut [f32]
             let out = &mut outs[i * hd..][..hd];
             out.fill(0.0);
             for (p, &w) in scores.iter().enumerate() {
-                S::axpy(out, w, &values[p * kv_width + kvh * hd..][..hd]);
+                S::axpy(out, w, &values[(first + p) * kv_width + kvh * hd..][..hd]);
             }
             let inv = 1.0 / sum;
             out.iter_mut().for_each(|o| *o *= inv);
@@ -707,11 +883,12 @@ fn attend_into<S: KvElem>(q: &[f32], keys: &[S], values: &[S], work: &mut Vec<f3
 }
 
 /// Causal softmax attention of `t` query rows (`t × nh·hd`) at positions `start..` over the
-/// `f32` cache (`(start + t) × nkv·hd`), with `Qwen3::attention`'s bits (the graph engine's
-/// [`crate::graph::Op::Attention`]).
+/// `f32` cache (`(start + t) × nkv·hd`), scores times `scale`, each query over at most the last
+/// `window` positions; with `scale` = 1/√hd and no window, `Qwen3::attention`'s bits (the graph
+/// engine's [`crate::graph::Op::Attention`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn attend_f32(q: &[f32], keys: &[f32], values: &[f32], work: &mut Vec<f32>, t: usize, start: usize, nh: usize, nkv: usize, hd: usize, attn: &mut [f32]) {
-    let shape = HeadShape { t, start, nh, group: nh / nkv, hd, kv_width: nkv * hd, scale: 1.0 / (hd as f32).sqrt() };
+pub(crate) fn attend_f32(q: &[f32], keys: &[f32], values: &[f32], work: &mut Vec<f32>, t: usize, start: usize, nh: usize, nkv: usize, hd: usize, scale: f32, window: Option<usize>, attn: &mut [f32]) {
+    let shape = HeadShape { t, start, nh, group: nh / nkv, hd, kv_width: nkv * hd, scale, window: window.unwrap_or(usize::MAX) };
     attend_into(q, keys, values, work, shape, attn);
 }
 
@@ -1335,6 +1512,9 @@ impl Qwen3 {
     pub fn load(file: &Rglm) -> Result<Self> {
         let config = Qwen3Config::from_rglm(file)?;
         let c = &config;
+        if c.architecture.graph_only() {
+            return Err(Error::Config(format!("{:?} models run on the graph engine only (--engine graph)", c.architecture)));
+        }
         let matrix = |name: &str, rows: usize, cols: usize| read_matrix(file, name, rows, cols);
         let vector = |name: &str, len: usize| read_vector(file, name, len);
         // Qwen3.5 stores RMSNorm weights as offsets from 1.
@@ -1374,7 +1554,7 @@ impl Qwen3 {
                     _ => Mixer::Attention(Attention {
                         qk_norm: match c.architecture {
                             Architecture::Qwen3 | Architecture::Qwen35 => Some((norm(&p("self_attn.q_norm.weight"), hd)?, norm(&p("self_attn.k_norm.weight"), hd)?)),
-                            Architecture::Llama => None,
+                            Architecture::Llama | Architecture::Mistral | Architecture::Gemma3 => None,
                         },
                         q: matrix(&p("self_attn.q_proj.weight"), c.num_heads * hd * if qwen35 { 2 } else { 1 }, d)?,
                         k: matrix(&p("self_attn.k_proj.weight"), c.num_kv_heads * hd, d)?,
@@ -1405,7 +1585,7 @@ impl Qwen3 {
     /// [`Error::Config`] if the adapter was made for a model of another shape, or the model
     /// is a Qwen3.5 hybrid.
     pub fn set_adapter(&mut self, adapter: &crate::finetune::Adapter) -> Result<()> {
-        if self.config.architecture == Architecture::Qwen35 {
+        if !matches!(self.config.architecture, Architecture::Qwen3 | Architecture::Llama) {
             return Err(Error::Config("LoRA adapters are supported for Qwen3 and Llama only".into()));
         }
         adapter.check(&self.config)?;
@@ -1732,7 +1912,7 @@ impl Qwen3 {
         }
         let kv_width = nkv * hd;
         let scale = 1.0 / (hd as f32).sqrt();
-        let shape = HeadShape { t, start, nh, group, hd, kv_width, scale };
+        let shape = HeadShape { t, start, nh, group, hd, kv_width, scale, window: usize::MAX };
         let attn = sized(bufs.attn, t * nh * hd);
         if cache.precision == KvPrecision::Bf16 {
             cache.keys16[li].extend(k.iter().map(|&x| rust_math::bf16::from_f32(x)));

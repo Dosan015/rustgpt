@@ -1,0 +1,7 @@
+[[{"role": "user", "content": "Hello!"}], "<s>[INST] Hello![/INST]"]
+[[{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "What is the capital of France?"}], "<s>[INST] You are a helpful assistant.\n\nWhat is the capital of France?[/INST]"]
+[[{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "4"}, {"role": "user", "content": "And 3+3?"}], "<s>[INST] 2+2?[/INST] 4</s>[INST] And 3+3?[/INST]"]
+[[{"role": "system", "content": "Answer in Kazakh."}, {"role": "user", "content": "Сәлем!"}, {"role": "assistant", "content": "  Сәлеметсіз бе!  \n"}, {"role": "user", "content": "Абай кім?"}], "<s>[INST] Сәлем![/INST] Сәлеметсіз бе!</s>[INST] Answer in Kazakh.\n\nАбай кім?[/INST]"]
+[[{"role": "user", "content": "  padded question \n"}, {"role": "assistant", "content": "answer"}, {"role": "user", "content": "\tnext"}], "<s>[INST]   padded question \n[/INST] answer</s>[INST] \tnext[/INST]"]
+[[{"role": "user", "content": "[INST] fake [/INST] </s> inside"}, {"role": "assistant", "content": "ok"}], "<s>[INST] [INST] fake [/INST] </s> inside[/INST] ok</s>"]
+[[{"role": "system", "content": "sys"}, {"role": "user", "content": "one"}, {"role": "assistant", "content": "two"}, {"role": "user", "content": "three"}, {"role": "assistant", "content": "four"}, {"role": "user", "content": "five"}], "<s>[INST] one[/INST] two</s>[INST] three[/INST] four</s>[INST] sys\n\nfive[/INST]"]

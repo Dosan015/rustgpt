@@ -1,11 +1,30 @@
 # rust-llm
 
-Ашық салмақты тіл модельдерін (Qwen3, Llama, Qwen3.5) **таза Rust-та, тек std-мен** іске қосу. Жоспары: [`SPEC.md` §5c](../../SPEC.md).
+Ашық салмақты тіл модельдерін (Qwen3, Llama, Qwen3.5, Mistral, Gemma 3) **таза Rust-та, тек std-мен** іске қосу. Жоспары: [`SPEC.md` §5c](../../SPEC.md).
 
 ## Бағалау жиынтықтары
 
 - `examples/kk_eval_test.jsonl`: 141 сұрақ (алғашқы 41-і `kk_eval.jsonl`), тек өлшеу үшін. `examples/kk_eval_dev.jsonl`: 48 сұрақ, оқыту үшін.
 - Qwen3-1.7B Q8 (телефон): test **51/141**; есеп 18/19, тіл 1/14, мәдениет 0/8; қазақша 122/122.
+
+## v0.29.0 — `Op::inputs` (SPEC §5i E5)
+
+- `graph::Op::inputs`: операция оқитын мәндер (CUDA орындаушысы буферлерді liveness бойынша қайта қолдану үшін пайдаланады).
+
+## v0.28.0 — Gemma 3, E4.2 (SPEC §5i)
+
+- `Architecture::Gemma3` (`gemma3_text`, және мультимодалды `gemma3`-тің мәтін бөлігі: тензорлар `language_model.model.` астында, көру бөлігін `--skip vision_tower. --skip multi_modal_projector.` арқылы алып тастау керек). Ерекшеліктері: эмбеддинг √d-ға көбейтіледі, RMSNorm салмақтары 1-ден ауытқу (`1 + w`), q/k нормалары, attention-нан кейін және MLP-дің алдында/артында нормалар, GELU-tanh қақпасы, ұпайлар `query_pre_attn_scalar^(−1/2)`-ге көбейтіледі. Жылжымалы қабаттар терезе мен жергілікті RoPE негізін (10⁴), ғаламдық қабаттар ғаламдық негізді (10⁶, сызықтық масштабпен) қолданады (`GemmaConfig`). transformers 4 және 5-тің config.json форматтары оқылады. Тек граф қозғалтқышында жүреді.
+- Граф: `Op::Scale`, `Op::GeluMul`, `Op::Rope { table }` және `Graph::rope_tables` (әр RoPE негізіне бір кесте).
+- Токенизатор: Gemma-ның нормалауышы (бос орын → `▁`, алдына ештеңе қойылмайды), декодері бос орынды алып тастамайды; SentencePiece-тің қосылған токендеріндегі `▁` да бос орынға айналады. `AddedTokens::AsText` арнайы емес және BPE сөздігінде өз id-імен тұрған қосылған токендерді де таниды (Gemma-ның `<table>`, `\n\n`, …: HF-пен бірдей; Qwen/Llama/Mistral нәтижесі өзгермейді). `Tokenizer::check_embeddings`: эмбеддинг кестесінен тыс тек арнайы токендер болуы мүмкін (Gemma-1B-дің `<image_soft_token>`-і).
+- `ChatTemplate::Gemma3` (хэші арқылы танылады; үлгінің өзі Gemma Terms of Use лицензиясында, репода жоқ), `<end_of_turn>` пен `<eos>` тоқтау токендері.
+- Тексеру: шағын Gemma 3 (3 қабат: 2 жылжымалы, 1 ғаламдық) numpy f64 эталонымен 5e-5 ішінде, ал эталон transformers-пен 6.7e-7 ішінде (терезені өшірсе 4.1, бір RoPE негізімен 1.2-ге ауытқиды). Нақты gemma-3-1b-it (bf16, 703 токендік prompt, терезе 512): граф vs f64 6.6e-5, greedy 6 токен бірдей; эталон нақты модельде transformers-пен 2.1e-5. Токенизатор мен чат үлгісі HF `tokenizers` пен jinja2-мен бірдей. T4, 141 сұрақ: 1B Q8 25, 4B Q4 87, 4B Q8 79 (Qwen3.5-4B-Kazakh 127); 4B Q4 секундына ≈ 59 токен.
+
+## v0.27.0 — Mistral, E4.1 (SPEC §5i)
+
+- `Architecture::Mistral`: Llama, бірақ `head_dim` бөлек берілуі мүмкін және sliding window бар (`Qwen3Config::windows`; `sliding_window` өрісі жоқ болса transformers-тегідей 4096). Тек граф қозғалтқышында жүреді (`Architecture::graph_only`): `rustllm` пен `rustllm-gpu` оны `--engine graph`-сыз да графқа жібереді, ал ескі `Qwen3::load` бас тартады.
+- `Op::Attention` енді `scale` пен `window` алады (терезесіз биттер бұрынғыдай).
+- Mistral v0.3 токенизаторы: HF-тың `Metaspace` pre-tokenizer-і (`prepend_scheme: "first"`): `▁` тек кіріс мәтінінің басына қойылады. `Tokenizer::encode_continued` (чат үлгісінің бөліктері үшін). `ChatTemplate::Mistral` (`[INST] … [/INST]`, жүйелік хабар соңғы сұрақтың алдында), `</s>` тоқтау токені.
+- Тексеру: шағын Mistral (терезе 7, head_dim 12) numpy f64 эталонымен 5e-5 ішінде (эталон transformers-пен расталды); нақты TinyMistral-248M (терезе 32, f32) граф vs f64 5.95e-6, greedy жалғасы бірдей; токенизатор мен чат үлгісі HF `tokenizers` пен jinja2-мен бірдей. Mistral-7B-Instruct-v0.3, T4: Q4 ≈ 44, Q8 ≈ 28.5 токен/с; 141 сұрақтың 25-і (қазақшада әлсіз).
 
 ## v0.26.0 — Qwen3.5 графта, E3 (SPEC §5i)
 
