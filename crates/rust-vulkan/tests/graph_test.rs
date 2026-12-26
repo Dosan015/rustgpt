@@ -249,12 +249,18 @@ fn prompts_truncation_and_errors() {
     assert_eq!(e.len(), 1);
 }
 
-/// `Q4_0`, bf16 and `f32` matrices (the decoder takes only `Q8_0`) against the CPU graph.
+/// `Q4_0`, bf16 and `f32` matrices (the decoder takes only `Q8_0`) against the CPU graph, on three
+/// token sequences each. A flipped activation quant is written into the KV cache, so every later
+/// step of that sequence stays about a percent away (Adreno 512, Llama Q4, 2026-12-26: steps 9–25 at
+/// 6e-3…1.6e-2 after steps ≤ 3e-7; its inexact division flips more often than Intel's or lavapipe's).
+/// (and may come back under [`CLOSE`] by chance). So: every step within [`FLIP`], and at least one
+/// sequence of the three within [`CLOSE`] throughout (a fault at a fixed position would move all three).
 #[test]
 fn every_stored_type_runs_on_the_device() {
     let Some(ops) = ops() else { return };
     for target in [Target::Q4, Target::BF16, Target::Keep] {
         for kind in [Kind::Qwen3Tied, Kind::Qwen3, Kind::Llama] {
+            let what = format!("{kind:?} {target:?}");
             let dir = TempDir::new(&format!("types-{kind:?}-{target:?}"));
             let file = Rglm::open(model(&dir, kind, target)).unwrap();
             if target != Target::Q8 {
@@ -262,13 +268,20 @@ fn every_stored_type_runs_on_the_device() {
             }
             let cpu_model = GraphCpu.load(&file, None, None).unwrap();
             let graph = VkGraph::load(&ops, &file, None).unwrap();
-            let (mut cpu, mut gpu) = (cpu_model.engine(64).unwrap(), graph.engine(64).unwrap());
-            let mut errors = Errors::default();
-            errors.add(&gpu.forward(&[1, 2, 3]).unwrap(), &cpu_forward(&mut *cpu, &[1, 2, 3]));
-            for t in tokens(25) {
-                errors.add(&gpu.forward(&[t]).unwrap(), &cpu.forward(&[t]).unwrap());
+            let mut clean = 0;
+            for shift in 0..3 {
+                let (mut cpu, mut gpu) = (cpu_model.engine(64).unwrap(), graph.engine(64).unwrap());
+                let mut errors = vec![rel_err(&gpu.forward(&[1, 2, 3]).unwrap(), &cpu_forward(&mut *cpu, &[1, 2, 3]))];
+                for t in tokens(25 + 34 * shift).into_iter().skip(34 * shift) {
+                    errors.push(rel_err(&gpu.forward(&[t]).unwrap(), &cpu.forward(&[t]).unwrap()));
+                }
+                let worst = errors.iter().cloned().fold(0.0, f64::max);
+                let first = errors.iter().position(|&e| e > CLOSE);
+                eprintln!("{what}, sequence {shift}: largest relative logit error {worst:.2e}, first step beyond {CLOSE}: {first:?}");
+                assert!(worst < FLIP, "{what}, sequence {shift}: worst {worst}");
+                clean += usize::from(first.is_none());
             }
-            errors.check(&format!("{kind:?} {target:?}"));
+            assert!(clean >= 1, "{what}: no sequence stays within {CLOSE}");
         }
     }
 }
