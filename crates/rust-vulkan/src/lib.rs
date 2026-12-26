@@ -31,6 +31,10 @@
 //! AdamW on the device, resumable bit for bit) and the `rustgpt-vk` command line ([`cli`]),
 //! with `rustgpt train`'s options and files. [`Ops::dropout`] gives rust-cuda's masks.
 //!
+//! v0.14.0 (SPEC §5i E6) adds [`VkGraph`]: rust-llm's graph engine on the device, so Qwen3,
+//! Llama, Qwen3.5, Mistral and Gemma 3 models with `Q8_0`, `Q4_0`, bf16 or `f32` matrices run on
+//! any Vulkan GPU (`rustllm-vk --engine graph`).
+//!
 //! Devices are opened with `robustBufferAccess`: a kernel that indexes past the end of a
 //! buffer reads zeros or values of that buffer and cannot write outside it.
 //!
@@ -68,6 +72,7 @@ mod device;
 #[allow(unsafe_code)]
 mod driver;
 mod error;
+pub mod graph;
 mod kernel;
 pub mod llm;
 mod model;
@@ -82,6 +87,7 @@ pub use decode::{GpuDecoder, GpuQwen3};
 pub use device::{Device, DeviceInfo, DeviceKind};
 pub use driver::DeviceCopy;
 pub use error::{Error, Result};
+pub use graph::{VkGraph, VkGraphEngine};
 pub use kernel::{Commands, Kernel, KernelArg, Scalar};
 pub use model::GpuModel;
 pub use ops::{AdamWStep, Gemm, Ops, Q8Vector, Q8Weights, RopeTables, Targets, Tokens, GEMM_TILE, Q8_BLOCK};

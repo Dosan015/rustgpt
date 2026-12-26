@@ -1,35 +1,39 @@
-//! The `rustllm-vk` command line (stage D2): `rustllm generate` and `rustllm chat` with the
-//! model on a Vulkan GPU ([`crate::GpuDecoder`]). Options and model files are those of `rustllm`
+//! The `rustllm-vk` command line (stage D2): `rustllm generate`, `chat`, `eval` and `bench` with
+//! the model on a Vulkan GPU ([`crate::GpuDecoder`], or with `--engine graph` the graph executor
+//! [`crate::VkGraph`], SPEC §5i E6). Options and model files are those of `rustllm`
 //! (`rust_llm::cli`); tokenization, sampling and the chat loop are rust-llm's own, only the
 //! model's forward pass runs on the device ([`Gpu`] is a `rust_llm::session::Backend`).
 
 use std::io::Write;
 use std::path::Path;
 
-use rust_llm::cli::Command;
+use rust_llm::cli::{Command, EngineChoice};
+use rust_llm::qwen3::Qwen3Config;
 use rust_llm::rglm::Rglm;
 use rust_llm::session::{Backend, Model};
 use rust_llm::vocab::OutputVocab;
 
 use crate::decode::to_llm;
-use crate::{Device, Error, GpuQwen3, Ops, Result};
+use crate::{Device, Error, GpuQwen3, Ops, Result, VkGraph};
 
 /// Help text (the options are `rustllm`'s: `rustllm help`).
 pub const USAGE: &str = "\
-rustllm-vk — runs Qwen3 and Llama models on a Vulkan GPU (integrated GPUs too)
+rustllm-vk — runs open-weight models on a Vulkan GPU (integrated GPUs too)
 
 USAGE:
   rustllm-vk generate --model FILE.rglm --prompt TEXT [options]   options as `rustllm generate`
   rustllm-vk chat --model FILE.rglm [options]                     options as `rustllm chat`
+  rustllm-vk eval --model FILE.rglm --file Q.jsonl [options]      options as `rustllm eval`
   rustllm-vk bench --model FILE.rglm [options]                    options as `rustllm bench`
   rustllm-vk devices                                              list the Vulkan devices
   rustllm-vk help
 
 --device N picks the device by its number in `rustllm-vk devices` (default: the best one, a
-discrete GPU before an integrated one before a CPU implementation). The model must be a
-Qwen3 or Llama model whose layer matrices and output head are Q8 (`rustllm convert --dtype
-q8`); Qwen3.5, Q4 and mixed files and LoRA adapters (--adapter) run only with `rustllm`.
---vocab works. The weights are read one tensor at a time and copied to the device; the
+discrete GPU before an integrated one before a CPU implementation). By default the model must
+be a Qwen3 or Llama model whose layer matrices and output head are Q8 (`rustllm convert --dtype
+q8`). --engine graph runs the model as a graph of operations instead: Qwen3, Llama, Qwen3.5,
+Mistral and Gemma 3, with Q8, Q4, bf16, f32 or mixed matrices; Mistral and Gemma 3 always run
+on the graph. LoRA adapters (--adapter) run only with `rustllm`. --vocab works. The weights are read one tensor at a time and copied to the device; the
 host keeps only the embedding table (one row is read per token), so memory is about the
 file's size on the device plus the embedding table on the host.
 
@@ -46,25 +50,28 @@ pub struct Invocation {
     pub command: Command,
     /// The device number (`None`: [`Device::best`]).
     pub device: Option<usize>,
+    /// `--engine default|graph`.
+    pub engine: EngineChoice,
     /// `rustllm-vk devices`: list the devices instead.
     pub list_devices: bool,
 }
 
-/// Parses arguments (without the program name): `--device N` anywhere, the `devices`
-/// command, the rest as `rust_llm::cli::parse`.
+/// Parses arguments (without the program name): `--device N` and `--engine default|graph`
+/// anywhere, the `devices` command, the rest as `rust_llm::cli::parse`.
 ///
 /// # Errors
 /// [`Error::Llm`] (`rust_llm::Error::Config`) for anything `rust_llm::cli::parse` rejects, a
-/// bad or repeated `--device`, a command other than `generate`, `chat`, `bench`, `devices`
-/// and `help`, or an `--adapter`.
+/// bad or repeated `--device` or `--engine`, a command other than `generate`, `chat`, `eval`,
+/// `bench`, `devices` and `help`, or an `--adapter`.
 pub fn parse(args: &[String]) -> Result<Invocation> {
     let config = |msg: String| Error::Llm(rust_llm::Error::Config(msg));
     if args.first().map(String::as_str) == Some("devices") {
         if args.len() > 1 {
             return Err(config("devices takes no options".into()));
         }
-        return Ok(Invocation { command: Command::Help, device: None, list_devices: true });
+        return Ok(Invocation { command: Command::Help, device: None, engine: EngineChoice::Default, list_devices: true });
     }
+    let (args, engine) = rust_llm::cli::split_engine(args)?;
     let mut device = None;
     let mut rest = Vec::with_capacity(args.len());
     let mut it = args.iter();
@@ -83,21 +90,24 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
     let adapter = match &command {
         Command::Generate(a) => a.adapter.is_some(),
         Command::Chat(a) => a.adapter.is_some(),
+        Command::Eval(a) => a.adapter.is_some(),
         Command::Bench(_) => false,
         Command::Help if device.is_none() => false,
         Command::Help => return Err(config("--device needs a command".into())),
-        _ => return Err(config("rustllm-vk only generates, chats and benchmarks; use rustllm for the other commands".into())),
+        _ => return Err(config("rustllm-vk only generates, chats, evaluates and benchmarks; use rustllm for the other commands".into())),
     };
     if adapter {
         return Err(config("LoRA adapters run only on the CPU: use rustllm for --adapter".into()));
     }
-    Ok(Invocation { command, device, list_devices: false })
+    Ok(Invocation { command, device, engine, list_devices: false })
 }
 
-/// The Vulkan backend: models load as [`GpuQwen3`] on one device; their engines are [`crate::GpuDecoder`]s.
+/// The Vulkan backend: models load as [`GpuQwen3`] on one device (their engines are
+/// [`crate::GpuDecoder`]s), or as [`VkGraph`]s.
 pub struct Gpu {
     ops: Ops,
     label: String,
+    graph: bool,
 }
 
 impl std::fmt::Debug for Gpu {
@@ -113,12 +123,23 @@ impl Gpu {
     /// [`Error::Unavailable`] without Vulkan, shaderc or a usable device; [`Error::Vulkan`] and
     /// [`Error::Compile`] from the device.
     pub fn new(device: Option<usize>) -> Result<Self> {
+        Self::with_engine(device, EngineChoice::Default)
+    }
+
+    /// Opens device `device` with models running as [`GpuQwen3`] (`EngineChoice::Default`) or
+    /// as graphs ([`VkGraph`], `EngineChoice::Graph`). Mistral and Gemma 3 run as graphs either
+    /// way.
+    ///
+    /// # Errors
+    /// As [`Gpu::new`].
+    pub fn with_engine(device: Option<usize>, engine: EngineChoice) -> Result<Self> {
         let dev = match device {
             Some(n) => Device::new(n)?,
             None => Device::best()?,
         };
-        let label = format!("{} (Vulkan)", dev.info().name);
-        Ok(Self { ops: Ops::new(&dev)?, label })
+        let graph = engine == EngineChoice::Graph;
+        let label = format!("{} (Vulkan{})", dev.info().name, if graph { ", graph engine" } else { "" });
+        Ok(Self { ops: Ops::new(&dev)?, label, graph })
     }
 
     /// The device's kernels.
@@ -133,6 +154,10 @@ impl Backend for Gpu {
             return Err(rust_llm::Error::Config("LoRA adapters run only on the CPU: use rustllm for --adapter".into()));
         }
         let ids = vocab.map(OutputVocab::load_ids).transpose()?;
+        // the families only the graph engine runs go to it without --engine graph
+        if self.graph || Qwen3Config::from_rglm(file)?.architecture.graph_only() {
+            return Ok(Box::new(VkGraph::load(&self.ops, file, ids.as_deref()).map_err(to_llm)?));
+        }
         Ok(Box::new(GpuQwen3::load(&self.ops, file, ids.as_deref()).map_err(to_llm)?))
     }
 
@@ -156,8 +181,8 @@ pub fn run(invocation: Invocation, out: &mut dyn Write) -> Result<()> {
         return Ok(());
     }
     match invocation.command {
-        command @ (Command::Generate(_) | Command::Chat(_) | Command::Bench(_)) => {
-            let gpu = Gpu::new(invocation.device)?;
+        command @ (Command::Generate(_) | Command::Chat(_) | Command::Eval(_) | Command::Bench(_)) => {
+            let gpu = Gpu::with_engine(invocation.device, invocation.engine)?;
             Ok(rust_llm::cli::run_with(command, out, &gpu)?)
         }
         _ => {

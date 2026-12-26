@@ -15,7 +15,7 @@ mod common;
 use std::path::Path;
 
 use common::{random_qwen3, TempDir};
-use rust_llm::cli::{chat_with, run_with, ChatArgs, Command};
+use rust_llm::cli::{chat_with, run_with, ChatArgs, Command, EngineChoice};
 use rust_llm::convert::Target;
 use rust_llm::qwen3::{Qwen3, Qwen3Config};
 use rust_llm::rglm::Rglm;
@@ -95,9 +95,14 @@ fn parses_the_command_line() {
     assert!(!inv.list_devices);
     assert_eq!(inv.command, rust_llm::cli::parse(&args("generate --model m.rglm --prompt hi --tokens 5")).unwrap());
     let inv = llm::parse(&args("chat --model m --vocab v.json")).unwrap();
-    assert!(matches!(inv, Invocation { command: Command::Chat(_), device: None, list_devices: false }));
+    assert!(matches!(inv, Invocation { command: Command::Chat(_), device: None, engine: EngineChoice::Default, list_devices: false }));
     let inv = llm::parse(&args("bench --model m --prompts 8 --device 0")).unwrap();
-    assert!(matches!(inv, Invocation { command: Command::Bench(_), device: Some(0), list_devices: false }));
+    assert!(matches!(inv, Invocation { command: Command::Bench(_), device: Some(0), list_devices: false, .. }));
+    let inv = llm::parse(&args("eval --model m --file q.jsonl --engine graph")).unwrap();
+    assert!(matches!(inv, Invocation { command: Command::Eval(_), engine: EngineChoice::Graph, .. }));
+    assert!(config_error("chat --model m --engine x").contains("default or graph"));
+    assert!(config_error("chat --model m --engine graph --engine graph").contains("twice"));
+    assert!(llm::USAGE.contains("--engine graph"));
     assert!(llm::parse(&args("devices")).unwrap().list_devices);
     assert_eq!(llm::parse(&args("help")).unwrap().command, Command::Help);
     assert_eq!(llm::parse(&[]).unwrap().command, Command::Help);
@@ -106,7 +111,7 @@ fn parses_the_command_line() {
     assert!(config_error("chat --model m --device x").contains("device number"));
     assert!(config_error("chat --model m --device 0 --device 1").contains("twice"));
     assert!(config_error("help --device 0").contains("needs a command"));
-    assert!(config_error("perplexity --model m --file f").contains("only generates, chats and benchmarks"));
+    assert!(config_error("perplexity --model m --file f").contains("only generates, chats, evaluates and benchmarks"));
     assert!(config_error("generate --model m --prompt p --adapter a").contains("adapter"));
     assert!(config_error("chat --model m --adapter a").contains("adapter"));
     assert!(config_error("chat --model m --fast").contains("unknown flag"));

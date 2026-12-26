@@ -335,6 +335,11 @@ impl Q8Vector {
         self.cols
     }
 
+    /// The quants (4 per word) and scales buffers.
+    pub(crate) fn buffers(&self) -> (&Buffer<u32>, &Buffer<f32>) {
+        (&self.quants, &self.scales)
+    }
+
     /// Downloads the vector's quants and scales (e.g. after [`Ops::q8_quantize`]).
     ///
     /// # Errors
@@ -571,6 +576,14 @@ impl Ops {
     /// them rather than its first token.
     pub(crate) fn compile_decoder(&self) -> Result<()> {
         for k in [&self.axpy, &self.rms_norm, &self.rope, &self.silu_mul, &self.q8_matvec, &self.q8_quantize] {
+            k.get(&self.device)?;
+        }
+        Ok(())
+    }
+
+    /// Compiles the kernels the graph executor ([`crate::VkGraph`]) dispatches from here.
+    pub(crate) fn compile_graph(&self) -> Result<()> {
+        for k in [&self.add, &self.rms_norm, &self.silu_mul, &self.q8_matvec, &self.q8_quantize] {
             k.get(&self.device)?;
         }
         Ok(())

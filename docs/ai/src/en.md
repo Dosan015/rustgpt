@@ -403,7 +403,7 @@ A processor (CPU) is a few very clever workers: they do any complex task quickly
 RustGPT has two GPU paths:
 
 - **rust-cuda (NVIDIA).** On a rented NVIDIA L40S server. All compute kernels are written by hand in CUDA C (no ready-made library such as cuBLAS). A 46-million-parameter Kazakh model was trained in 28 000 steps in 58 minutes. One training step of the same model takes 26.0 ms, and 23.8 ms in the best-tuned PyTorch: only 9% slower than the world's most popular tool.
-- **rust-vulkan (any GPU).** On the Fedora laptop's built-in Intel graphics, training is 5–7 times faster than the processor (46M model: 1095 vs 222 tokens/s). Qwen3-1.7B generation: 15.6 tokens/s (10.3 on the processor).
+- **rust-vulkan (any GPU).** On the Fedora laptop's built-in Intel graphics, training is 5–7 times faster than the processor (46M model: 1095 vs 222 tokens/s). Qwen3-1.7B generation: 15.6 tokens/s (10.3 on the processor). Through the graph engine the strongest Kazakh model, Qwen3.5-4B-Kazakh (Q4), runs on the card too: 9.7 tokens/s, 4.4 on the processor.
 
 But on the phone's Adreno GPU, generation came out *slower* than the processor (1.65 vs 4.14 tokens/s). The reason is in the previous section: generation is limited by memory, and on a phone the GPU and CPU share the same memory. A GPU only wins when there is a lot of computation.
 
@@ -758,7 +758,7 @@ None of the kernels uses `atomicAdd` (an operation where many threads add into o
 
 ## Inside rust-vulkan: any graphics card {#inside-vulkan}
 
-`rust-vulkan` is for non-NVIDIA cards (the Fedora laptop's Intel UHD, the phone's Adreno 512): 22 files, about 6 400 lines (850 of them GLSL kernels), 60 tests. It has two programs: `rustgpt-vk` (training, chat training) and `rustllm-vk` (running large models).
+`rust-vulkan` is for non-NVIDIA cards (the Fedora laptop's Intel UHD, the phone's Adreno 512): 24 files, about 7 700 lines (1 170 of them GLSL kernels), 72 tests. It has two programs: `rustgpt-vk` (training, chat training) and `rustllm-vk` (running large models).
 
 ### How it differs from CUDA
 
@@ -768,7 +768,7 @@ None of the kernels uses `atomicAdd` (an operation where many threads add into o
 | Kernel language | CUDA C (compiled by NVRTC) | GLSL (compiled to SPIR-V by shaderc) |
 | Memory | The card's own memory; copying needed | On a built-in card, memory shared with the processor |
 | Precision | f32, bf16, FP8 | f32 |
-| Model | Llama, MoE, several cards | Llama (dense), one card; Qwen3/Llama Q8 generation |
+| Model | Llama, MoE, several cards | Llama (dense), one card; generation through the graph: Qwen3, Llama, Qwen3.5, Mistral, Gemma 3 (Q8/Q4/bf16/f32) |
 
 ### Modules
 
@@ -776,10 +776,11 @@ None of the kernels uses `atomicAdd` (an operation where many threads add into o
 | --- | --- |
 | `sys.rs`, `driver.rs` | The connection to the Vulkan and shaderc libraries (`dlopen`). The memory layout of the structures is checked against the official `vulkan_core.h` |
 | `spirv.rs` | Reads a compiled kernel and finds its inputs (number of buffers, parameters). Every launch is checked against this |
-| `kernels/` | `gemm`, `ops` (RMSNorm, RoPE, softmax, AdamW, …), `q8` (compressed matrix × vector), `decode` (attention) |
+| `kernels/` | `gemm`, `ops` (RMSNorm, RoPE, softmax, AdamW, …), `q8` (compressed matrix × vector), `decode` (attention), `graph` (Q4 and f32/bf16 products, Qwen3.5's DeltaNet, Gemma's GELU, …) |
 | `ops.rs` | `Ops`: checked functions. Kernels are compiled "lazily": only when first needed |
 | `model.rs`, `train.rs` | The Llama model and the training loop (as in rust-cuda, but simpler) |
 | `decode.rs`, `llm.rs` | `GpuDecoder`, `GpuQwen3`: making Qwen3/Llama Q8 models speak on the card |
+| `graph.rs` | `VkGraph`: the graph engine's Vulkan executor (`--engine graph`): runs the graph of operations rust-llm builds on the card, so a new kind of model needs no new Vulkan code |
 
 ### One command list, one token
 
@@ -800,6 +801,7 @@ The project started in early December 2026 with a matrix library. Two weeks late
 
 | Date | What was done | Result |
 | --- | --- | --- |
+| 2026-12-26 | The "engine that fits any model" now runs on the laptop's built-in graphics card too (E6, Vulkan). Before, only Qwen3 and Llama in their 8-bit (Q8) form ran on the card. Now the graph of operations that rust-llm builds is executed on the card, so Qwen3.5 (the strongest Kazakh model), Mistral, Gemma 3 and 4-bit (Q4), bf16 and f32 files run too. That took 11 new kernels for the card. On today's Qwen3/Llama models the graph gives the old decoder's results bit for bit; the others match the graph on the processor to rounding (checked on the Intel card and on Mesa's processor-based Vulkan) | Qwen3.5-4B-Kazakh (Q4) writes **9.7** tokens per second on the card, 4.4 on the processor (2.2 times faster), using 2.7 GB of memory. It answered 126 of the 141 Kazakh questions correctly (126 on the processor too) in 14 minutes. On Qwen3-1.7B the graph is only 2–3% slower than the old decoder (16.5 → 16.1 tokens/s). The question (prompt) is still read token by token; not tested on the phone |
 | 2026-12-25 | The GPU now reads a prompt in chunks of 128 tokens instead of one token at a time. Before, every token re-read all the model's weights from memory; now each weight read serves 16 tokens. Every token's arithmetic keeps its old order, so the results are equal bit for bit, checked on every model type. Along the way five ways of doing the products (including the T4's int8 tensor cores) were measured: the best stayed, the others were no faster | T4, Qwen3-1.7B: a 128-token prompt is read at **1243** tokens per second instead of 106 (11.7×), a 2048-token one at 603 instead of 78; Gemma 3 4B at 726 tokens/s. The 141 questions get the same answers letter for letter, 112 s → 86 s (short questions: writing the answer dominates). Writing speed is unchanged |
 | 2026-12-25 | A second new family joined the graph: Google's Gemma 3. It differs from Llama in several places: it multiplies the embedding by the square root of the model width, has four normalisations per layer (after attention, and before and after the MLP), and uses GELU instead of SiLU. Most interesting: five layers out of six look only at the last 512 tokens (1024 in the 4B) and count positions with a different "frequency" (RoPE base), while every sixth layer sees the whole text. So the graph learned to give each layer its own RoPE table. Gemma's tokenizer has 6406 "vocabulary" tokens such as HTML tags; we now encode them exactly as HF does. Its chat template has a separate licence, so it is not in the repository: the program recognises it by its hash | On a tiny random Gemma 3 the graph agreed with an independent f64 reference within 0.00005, and the reference itself was checked against transformers (removing the window or the second RoPE base moves it by 1.2–4.1). On the real gemma-3-1b-it, over a 703-token conversation, the gap is 0.00007 (logits reach 46) and the next 6 tokens are equal. On the laptop's processor the 1B model answered "The capital of France is Paris." and "Астана." (9–13 tokens per second). On Colab's T4, of 141 Kazakh questions: 1B 25, 4B Q4 **87**, 4B Q8 79 (Qwen3-1.7B 51, Qwen3.5-4B-Kazakh 127). 4B Q4 writes ≈ 59 tokens per second. Gemma 4B knows some Kazakh but calls the capital by its old name, "Nur-Sultan". Next: Phi-3 |
 | 2026-12-25 | The fourth stage of the graph engine began (E4): new model families. The first is Mistral. It is very close to Llama, with one difference: in some versions each token "looks" only at the last few thousand tokens (a sliding window). The graph's attention operation got this window, on the processor and on the card. Mistral's tokenizer also turned out different: the word-boundary mark `▁` goes only at the start of the whole text. I wrote that and Mistral's chat format (`[INST] … [/INST]`). Mistral now runs on the graph even without `--engine graph` | On a tiny random Mistral the graph agreed with an independent f64 reference within 0.00005, and the reference itself was checked against transformers (with the window switched off the gap grows to 5.7). The real TinyMistral-248M (window of 32 tokens): gap 0.000006, the next 6 tokens exactly equal. The tokenizer and the chat format equal HF's own library. On Colab's T4, Mistral-7B-Instruct-v0.3 answered "The capital of France is Paris." correctly. Speed: Q4 ≈ 44 tokens per second, Q8 ≈ 28. In Kazakh it answered only 25 of 141 questions (Qwen3-1.7B 51, Qwen3.5-4B-Kazakh 127): Mistral was not trained on Kazakh. Next: Gemma 3 |

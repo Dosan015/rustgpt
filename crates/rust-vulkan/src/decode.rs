@@ -56,18 +56,77 @@ struct Scratch {
     xf: Q8Vector,
 }
 
-/// The decoder's kernels beyond [`Ops`].
-struct Kernels {
+/// The decoder's kernels beyond [`Ops`] (the graph executor's attention too).
+pub(crate) struct Kernels {
     store: Kernel,
     scores: Kernel,
     softmax: Kernel,
     values: Kernel,
 }
 
+/// The sizes of one token's attention.
+#[derive(Clone, Copy)]
+pub(crate) struct AttentionShape {
+    pub(crate) heads: usize,
+    pub(crate) kv_heads: usize,
+    pub(crate) head_dim: usize,
+    /// The token's position (keys and values are stored there).
+    pub(crate) position: usize,
+    /// Positions the cache holds (the row length of `scores`).
+    pub(crate) context: usize,
+    pub(crate) scale: f32,
+    /// Positions the query sees, itself included; `None`: all.
+    pub(crate) window: Option<usize>,
+}
+
+/// The buffers of one token's attention: `q` (`heads · head_dim`), `k`, `v` (`kv_heads · head_dim`),
+/// the cache (`[context, kv_heads · head_dim]` each), `scores` (`[heads, context]`), `inv`
+/// (`heads`) and the output (`heads · head_dim`).
+pub(crate) struct AttentionBuffers<'a> {
+    pub(crate) q: &'a Buffer<f32>,
+    pub(crate) k: &'a Buffer<f32>,
+    pub(crate) v: &'a Buffer<f32>,
+    pub(crate) keys: &'a Buffer<f32>,
+    pub(crate) values: &'a Buffer<f32>,
+    pub(crate) scores: &'a Buffer<f32>,
+    pub(crate) inv: &'a Buffer<f32>,
+    pub(crate) out: &'a Buffer<f32>,
+}
+
+/// Records one token's attention: stores its key and value at `position`, then scores, softmax
+/// and weighted values over the visible positions.
+pub(crate) fn record_attention(cmd: &mut Commands, k: &Kernels, b: &AttentionBuffers<'_>, sh: AttentionShape) -> Result<()> {
+    let AttentionShape { heads: nh, kv_heads: nkv, head_dim: hd, position: pos, context, scale, window } = sh;
+    let width = nkv * hd;
+    let first = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+    let visible = pos + 1 - first;
+    let groups = |n: usize| [n.div_ceil(GROUP).clamp(1, MAX_GROUPS) as u32, 1, 1];
+    let (n, offset, ctx) = (u32_of("width", width)?, u32_of("offset", pos * width)?, u32_of("context", context)?);
+    cmd.dispatch(&k.store, groups(width), &[b.k.arg(), b.v.arg(), b.keys.arg(), b.values.arg(), n.into(), offset.into()])?;
+    let dims = [u32_of("heads", nh)?, u32_of("group", nh / nkv)?, u32_of("head_dim", hd)?, n, u32_of("positions", visible)?, ctx];
+    let first = u32_of("first", first)?;
+    let mut args = vec![b.q.arg(), b.keys.arg(), b.scores.arg()];
+    args.extend(dims.map(KernelArg::from));
+    args.push(scale.into());
+    args.push(first.into());
+    cmd.dispatch(&k.scores, groups(nh * visible), &args)?;
+    cmd.dispatch(&k.softmax, [nh.min(MAX_GROUPS) as u32, 1, 1], &[b.scores.arg(), b.inv.arg(), dims[0].into(), dims[4].into(), ctx.into()])?;
+    let mut args = vec![b.scores.arg(), b.values.arg(), b.inv.arg(), b.out.arg()];
+    args.extend(dims.map(KernelArg::from));
+    args.push(first.into());
+    cmd.dispatch(&k.values, groups(nh * hd), &args)
+}
+
 impl Kernels {
     /// Compiles them, and the [`Ops`] kernels a decoder dispatches, so that loading a model
     /// pays for them rather than its first token.
-    fn new(ops: &Ops) -> Result<Self> {
+    pub(crate) fn new(ops: &Ops) -> Result<Self> {
+        ops.compile_decoder()?;
+        Self::attention(ops)
+    }
+
+    /// Compiles only the attention kernels.
+    pub(crate) fn attention(ops: &Ops) -> Result<Self> {
         let compile = |name: &str, row: bool| {
             let mut defines = vec![(name, "1"), ("WG", "64u")];
             if row {
@@ -75,7 +134,6 @@ impl Kernels {
             }
             ops.device().compile(&source(DECODE), &format!("decode.comp ({name})"), &defines)
         };
-        ops.compile_decoder()?;
         Ok(Self { store: compile("KV_STORE", false)?, scores: compile("ATTN_SCORES", false)?, softmax: compile("ATTN_SOFTMAX", true)?, values: compile("ATTN_VALUES", false)? })
     }
 }
@@ -466,8 +524,7 @@ impl<'m> GpuDecoder<'m> {
         let c = &self.model.config;
         let (ops, s, eps) = (self.model.ops, &self.s, c.rms_norm_eps);
         let (hd, nh, nkv) = (c.head_dim, c.num_heads, c.num_kv_heads);
-        let width = nkv * hd;
-        let (pos, visible) = (self.len, self.len + 1);
+        let pos = self.len;
         // attention
         ops.rms_norm(cmd, &s.x, &l.input_norm, &s.h, &s.rstd, eps)?;
         ops.q8_quantize(cmd, &s.h, &s.xd)?;
@@ -480,20 +537,9 @@ impl<'m> GpuDecoder<'m> {
         }
         ops.rope(cmd, &s.q, &self.rope, [1, 1, nh, hd], pos, false)?;
         ops.rope(cmd, &s.k, &self.rope, [1, 1, nkv, hd], pos, false)?;
-        let k = &self.model.kernels;
-        let groups = |n: usize| [n.div_ceil(GROUP).clamp(1, MAX_GROUPS) as u32, 1, 1];
-        let (n, offset, ctx) = (u32_of("width", width)?, u32_of("offset", pos * width)?, u32_of("context", self.context)?);
-        cmd.dispatch(&k.store, groups(width), &[s.k.arg(), s.v.arg(), keys.arg(), values.arg(), n.into(), offset.into()])?;
-        let dims = [u32_of("heads", nh)?, u32_of("group", nh / nkv)?, u32_of("head_dim", hd)?, n, u32_of("positions", visible)?, ctx];
-        let scale = 1.0 / (hd as f32).sqrt();
-        let mut args = vec![s.q.arg(), keys.arg(), s.scores.arg()];
-        args.extend(dims.map(KernelArg::from));
-        args.push(scale.into());
-        cmd.dispatch(&k.scores, groups(nh * visible), &args)?;
-        cmd.dispatch(&k.softmax, [nh.min(MAX_GROUPS) as u32, 1, 1], &[s.scores.arg(), s.inv.arg(), dims[0].into(), dims[4].into(), ctx.into()])?;
-        let mut args = vec![s.scores.arg(), values.arg(), s.inv.arg(), s.attn.arg()];
-        args.extend(dims.map(KernelArg::from));
-        cmd.dispatch(&k.values, groups(nh * hd), &args)?;
+        let shape = AttentionShape { heads: nh, kv_heads: nkv, head_dim: hd, position: pos, context: self.context, scale: 1.0 / (hd as f32).sqrt(), window: None };
+        let bufs = AttentionBuffers { q: &s.q, k: &s.k, v: &s.v, keys, values, scores: &s.scores, inv: &s.inv, out: &s.attn };
+        record_attention(cmd, &self.model.kernels, &bufs, shape)?;
         ops.q8_quantize(cmd, &s.attn, &s.xa)?;
         ops.q8_matvec(cmd, &l.o, &s.xa, &s.proj)?;
         ops.add_assign(cmd, &s.x, &s.proj)?;

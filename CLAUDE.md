@@ -542,6 +542,12 @@ v0.1.0 deliberately had no arithmetic.
   `llm_q[48]_matmul` (dp4a, lane = (row, class c) adding blocks c, c+4, … in order, x tile in shared memory). T4 1.7B Q8 prompt
   128 tokens 106 → 1243 tok/s, 2048 78 → 603. Tensor-core and other tilings measured no faster (SPEC §5i E5). Time T4
   microbenchmarks only after a warm-up (the clock stays low for short runs).
+  E6 (2026-12-26, Fedora, `rust-vulkan` v0.14.0): `graph` module (`VkGraph`, `VkGraphEngine`, `kernels/graph.comp`), `rustllm-vk --engine graph`
+  (Mistral/Gemma 3 go to the graph by themselves) and `rustllm-vk eval`. Qwen3/Llama ops are `GpuDecoder`'s dispatches in its order
+  (shared `decode::record_attention`), so Q8 graphs give the decoder's bits (`tests/graph_test.rs`; keep it so); Q4/bf16/f32, Qwen3.5, Mistral,
+  Gemma 3 vs the CPU graph within rounding (DeltaNet decay in f32: no f64 on Intel). Node buffers in a liveness pool (per-node buffers were 5–7%
+  slower than the decoder, the pool 2–3%). Intel UHD: Qwen3.5-4B-Kazakh Q4 decode ≈ 9.7 tok/s vs CPU 4.4, RSS 2.7 GB, `kk_eval_test` 126/141 in 14.3 min (CPU Q4 126). Phone untested; prompts
+  still token by token on Vulkan.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not

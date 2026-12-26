@@ -174,6 +174,31 @@ cmd.submit()?;
 - Бір көбейтіндіге бөлек submit баяу (Fedora-да токенге 75–86 мс, CPU 55 мс): пайда бүкіл токен бір `Commands` batch-ында жүргенде ғана.
 - Тесттер: Adreno 512 мен lavapipe-те 48/48. `vk_q8_gemv`-тің `Ops` бағаны 64/4ft-пен бірдей жылдамдықта.
 
+## v0.14.0 — граф қозғалтқышының Vulkan орындаушысы (SPEC §5i E6)
+
+`rustllm-vk --engine graph` модельді rust-llm-дің операциялар графы ретінде жүргізеді (`VkGraph`, `VkGraphEngine`). Енді iGPU-да Qwen3/Llama ғана емес, **Qwen3.5 (DeltaNet), Mistral (терезе) және Gemma 3** де жүреді, матрицалары Q8, Q4, bf16, f32 немесе аралас. Mistral мен Gemma 3 флагсыз да графқа барады. `rustllm-vk eval` те қосылды.
+
+```sh
+rustllm-vk eval --model models/qwen3.5-4b-q4.rglm --file crates/rust-llm/examples/kk_eval_test.jsonl --engine graph
+rustllm-vk chat --model models/gemma3-1b-q8.rglm          # Gemma 3: графқа өзі барады
+```
+
+```rust
+use rust_llm::rglm::Rglm;
+use rust_vulkan::{Device, Ops, VkGraph, VkGraphEngine};
+let ops = Ops::new(&Device::best()?)?;
+let graph = VkGraph::load(&ops, &Rglm::open("models/qwen3.5-4b-q4.rglm")?, None)?;
+let mut e = VkGraphEngine::new(&graph, 2048)?;
+let logits = e.forward_all(&[9707, 11, 1879])?;
+```
+
+- Бір токен бір `Commands` batch-ында. Qwen3/Llama операциялары `GpuDecoder`-дің dispatch-тары, сол ретпен (бірдей `Ops` ядролары, ортақ `record_attention`), сондықтан Q8 файлда логиттер декодермен **бит-бітімен бірдей** (`the_graph_gives_the_decoder_bits`: Qwen3 байланған/бөлек, Llama, шектелген сөздікпен және онсыз, 40 қадам; prompt пен truncate те).
+- Жаңа ядролар (`kernels/graph.comp`): `Q4_MATVEC` (rust-math `row_dot`-тың биттері: блок қосындысы дәл бүтін, 4 жолақ `k mod 4`), `FLOAT_MATVEC` (f32 / bf16, `dot`-тың 8 жолағы), `ROPE_PART` (жартылай RoPE, бірнеше кесте), `SCALE_OUT`, `GELU_MUL`, `DEINTERLEAVE`, `SIGMOID_MUL`, `GATED_RMS_NORM`, `CONV_SILU`, `DELTA_PREP`, `DELTA_STEP`. `decode.comp`-тың attention-ы терезені (`first`) біледі. Граф тек өзі қолданатын ядроларды жүктегенде компиляциялайды (`ops.compiled()` токендерде өзгермейді).
+- Түйін буферлері liveness бойынша пулда (бірдей өлшемді буфер соңғы оқушысынан кейін қайта қолданылады), кванттық көшірме ені бойынша біреу. Әр түйінге жеке буфер декодерден 5–7% баяу еді; пулмен 2–3%.
+- Жүктеу: `GraphModel::load` салмақтарды host-қа оқиды, әр салмақ GPU-ға жүктелген бойда host-тан босатылады; host-та тек ендіру кестесі қалады. Үлкен матрицалар буферге сыймаса жол-бөліктерге бөлінеді.
+- Тесттер (`tests/graph_test.rs`, Intel UHD және lavapipe, 6/6): Q4/bf16/f32 Qwen3/Llama, Qwen3.5 (Q8/Q4/bf16/f32, prompt, truncate сақталған күйге), Mistral (терезе 7, терезесіз логиттер өзгереді), Gemma 3 — бәрі CPU графымен 1e-5 ішінде (f32/bf16 ≤ 1.3e-5); тек Q8-де 8-бит кванттың шекарада ауысуы бір қадамды ≈ 1e-2-ге жылжытады.
+- Fedora (Intel UHD, 2026-12-26): Qwen3-1.7B Q8 декод 16.5 → 16.1, prompt 16 токен 19.2 → 18.6 ток/с (декодер → граф, кезектесіп 2 раунд). **Qwen3.5-4B-Kazakh Q4: декод 9.6–9.8 ток/с (контекст 512: 9.0), prompt 11.7** — CPU 2 ағынмен 4.4 / 8.9; процестің RSS-і 2.7 GB; `eval --engine graph` `kk_eval_test` 126/141 (CPU Q4 126), 14.3 мин.
+
 ## v0.13.0 — prompt-та head жоқ, `rustllm-vk bench`
 
 `GpuDecoder::advance(token)` токеннің кілттері мен мәндерін ғана сақтайды: output head есептелмейді, logits оқылмайды. `rustllm-vk` prompt-тың соңғысынан басқа токендерін осымен өткізеді; кэштің биттері `forward`-тағыдай (`advance_stores_the_bits_of_forward`). Adreno 512, 1.7B Q8, 32 токен prompt: 19.96 → 15.28 с. `rustllm-vk bench` — `rustllm bench`-тің GPU нұсқасы (bf16 KV-дан бас тартады).

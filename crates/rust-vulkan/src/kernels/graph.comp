@@ -1,0 +1,321 @@
+// The graph executor's kernels (graph.rs, SPEC §5i E6) beyond Ops and decode.comp, one kernel per
+// `#if defined(NAME)`, for one token: rust_llm::graph's CPU operations in the CPU's order. Products
+// and the element-wise operations without division, exp or tanh give the CPU's bits (`precise`:
+// never fused); RMSNorm sums in f32 trees (the CPU in f64), and division, exp, log and tanh are the
+// device's, so those agree to rounding.
+layout(local_size_x = WG) in;
+
+#if defined(Q4_MATVEC)
+// out[row0 + r] = Q4_0 row r · Q8_0 x with rust_math::quant::row_dot's bits: each block's integer
+// sum Σ (n_i − 8) · x_i is exact, its term sum · (s_w · s_x) is added (no FMA) to lane k mod 4 in
+// increasing block k, and the row is (l0 + l1) + (l2 + l3). A block is 16 bytes (4 words): byte i
+// holds value i in its low nibble and value i + 16 in its high one, each stored + 8. Four
+// invocations per row (one lane each), WG / 4 rows per workgroup, a fixed grid strides over rows.
+layout(std430, binding = 0) readonly buffer Bw { uint w[]; };    // rows × blocks × 4 words
+layout(std430, binding = 1) readonly buffer Bs { float s[]; };   // rows × blocks
+layout(std430, binding = 2) readonly buffer Bx { uint x[]; };    // blocks × 8 words of 4 quants
+layout(std430, binding = 3) readonly buffer Bt { float xs[]; };
+layout(std430, binding = 4) writeonly buffer Bo { float o[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint row0; } p;
+shared float lanes[WG];
+
+int sbyte(uint word, uint j) {
+    return int(word << (24u - 8u * j)) >> 24;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint l = t % 4u;
+    const uint RPW = WG / 4u;
+    for (uint r0 = gl_WorkGroupID.x * RPW; r0 < p.rows; r0 += gl_NumWorkGroups.x * RPW) {
+        uint row = r0 + t / 4u;
+        precise float acc = 0.0;
+        if (row < p.rows) {
+            for (uint k = l; k < p.blocks; k += 4u) {
+                uint wb = (row * p.blocks + k) * 4u, xb = 8u * k;
+                int sum = 0;
+                for (uint j = 0u; j < 4u; j++) {
+                    uint pw = w[wb + j];
+                    uint lo = x[xb + j], hi = x[xb + 4u + j];
+                    for (uint b = 0u; b < 4u; b++) {
+                        int nl = int((pw >> (8u * b)) & 15u) - 8, nh = int((pw >> (8u * b + 4u)) & 15u) - 8;
+                        sum += nl * sbyte(lo, b) + nh * sbyte(hi, b);
+                    }
+                }
+                precise float scale = s[row * p.blocks + k] * xs[k];
+                precise float term = float(sum) * scale;
+                acc = acc + term;
+            }
+        }
+        lanes[t] = acc;
+        barrier();
+        if (l == 0u && row < p.rows) {
+            precise float res = (lanes[t] + lanes[t + 1u]) + (lanes[t + 2u] + lanes[t + 3u]);
+            o[p.row0 + row] = res;
+        }
+        barrier();
+    }
+}
+
+#elif defined(FLOAT_MATVEC)
+// out[row0 + r] = W row r · x for an f32 or (BF16 defined) bf16 matrix, with rust_llm::qwen3::dot's
+// order: eight partial sums over chunks of 8 in increasing order, the tail, then
+// ((a0 + a4) + (a1 + a5)) + ((a2 + a6) + (a3 + a7)) + tail. Eight invocations per row (lane k keeps
+// partial sum k; lane 0 the tail too), WG / 8 rows per workgroup. bf16 values are two per word,
+// the lower half first.
+layout(std430, binding = 0) readonly buffer Bw { uint w[]; };
+layout(std430, binding = 1) readonly buffer Bx { float x[]; };
+layout(std430, binding = 2) writeonly buffer Bo { float o[]; };
+layout(push_constant) uniform P { uint rows; uint cols; uint row0; } p;
+shared float lanes[WG];
+shared float tails[WG / 8u];
+
+float weight(uint e) {
+#if defined(BF16)
+    uint word = w[e >> 1];
+    return uintBitsToFloat(((e & 1u) == 0u ? word & 0xffffu : word >> 16) << 16);
+#else
+    return uintBitsToFloat(w[e]);
+#endif
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint l = t % 8u;
+    const uint RPW = WG / 8u;
+    uint full = p.cols / 8u * 8u;
+    for (uint r0 = gl_WorkGroupID.x * RPW; r0 < p.rows; r0 += gl_NumWorkGroups.x * RPW) {
+        uint row = r0 + t / 8u;
+        precise float acc = 0.0;
+        precise float tail = 0.0;
+        if (row < p.rows) {
+            uint base = row * p.cols;
+            for (uint c = l; c < full; c += 8u) {
+                precise float m = weight(base + c) * x[c];
+                acc = acc + m;
+            }
+            if (l == 0u) {
+                for (uint c = full; c < p.cols; c++) {
+                    precise float m = weight(base + c) * x[c];
+                    tail = tail + m;
+                }
+            }
+        }
+        lanes[t] = acc;
+        if (l == 0u) tails[t / 8u] = tail;
+        barrier();
+        if (l == 0u && row < p.rows) {
+            precise float r = (((lanes[t] + lanes[t + 4u]) + (lanes[t + 1u] + lanes[t + 5u])) + ((lanes[t + 2u] + lanes[t + 6u]) + (lanes[t + 3u] + lanes[t + 7u]))) + tails[t / 8u];
+            o[p.row0 + row] = r;
+        }
+        barrier();
+    }
+}
+
+#elif defined(ROPE_PART)
+// Rotate-half RoPE on the first `rot` values of every head of `hd`: pairs (j, j + rot/2) by the
+// angles of table row `row` (rot/2 cosines and sines), as rust_llm::qwen3::rope and Ops::rope;
+// the other values are copied.
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer C { float cos_t[]; };
+layout(std430, binding = 2) readonly buffer S { float sin_t[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; uint hd; uint rot; uint row; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        uint c = i % p.hd, head = i - c;
+        if (c >= p.rot) {
+            y[i] = x[i];
+        } else {
+            uint half_ = p.rot / 2u, j = c % half_;
+            float co = cos_t[p.row * half_ + j], si = sin_t[p.row * half_ + j];
+            float a = x[head + j], b = x[head + j + half_];
+            precise float a2 = a * co - b * si;
+            precise float b2 = b * co + a * si;
+            y[i] = c < half_ ? a2 : b2;
+        }
+    }
+}
+
+#elif defined(SCALE_OUT)
+// y = x · f.
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; float f; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        precise float r = x[i] * p.f;
+        y[i] = r;
+    }
+}
+
+#elif defined(GELU_MUL)
+// y = gelu_tanh(g) · u in rust_llm::graph::gelu_tanh's order:
+// (0.5 · g) · (1 + tanh(0.7978846 · (g + ((0.044715 · g) · g) · g))).
+layout(std430, binding = 0) readonly buffer G { float g[]; };
+layout(std430, binding = 1) readonly buffer U { float u[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        float x = g[i];
+        precise float cube = ((0.044715 * x) * x) * x;
+        precise float inner = 0.7978846 * (x + cube);
+        precise float gelu = (0.5 * x) * (1.0 + tanh(inner));
+        precise float r = gelu * u[i];
+        y[i] = r;
+    }
+}
+
+#elif defined(DEINTERLEAVE)
+// y[r · chunk + c] = x[r · 2·chunk + part · chunk + c].
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; uint chunk; uint part; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        uint r = i / p.chunk, c = i % p.chunk;
+        y[i] = x[2u * p.chunk * r + p.part * p.chunk + c];
+    }
+}
+
+#elif defined(SIGMOID_MUL)
+// y = x · sigmoid(g).
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer G { float g[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; } p;
+void main() {
+    GRID_STRIDE(i, p.n) {
+        precise float r = x[i] * sigmoid_cpu(g[i]);
+        y[i] = r;
+    }
+}
+
+#elif defined(GATED_RMS_NORM)
+// Per group of d values (one workgroup each): y = x · rstd · w · silu(g), rstd = 1 / sqrt(Σx²/d + eps).
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer G { float g[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows; uint d; float eps; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
+        uint base = row * p.d;
+        float s = 0.0;
+        for (uint j = t; j < p.d; j += WG) s += x[base + j] * x[base + j];
+        float r = 1.0 / sqrt(row_sum(s) / float(p.d) + p.eps);
+        for (uint j = t; j < p.d; j += WG) {
+            float gi = g[base + j];
+            precise float den = 1.0 + exp_cpu(-gi);
+            float silu = gi / den;
+            precise float v = ((x[base + j] * r) * w[j]) * silu;
+            y[base + j] = v;
+        }
+    }
+}
+
+#elif defined(CONV_SILU)
+// One token through the causal depthwise convolution of `ch` channels with `kern` taps, then SiLU:
+// state holds the last kern − 1 inputs (oldest first, × ch) and shifts by one row.
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer T { float taps[]; };
+layout(std430, binding = 2) buffer St { float state[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint ch; uint kern; } p;
+void main() {
+    GRID_STRIDE(c, p.ch) {
+        uint w0 = c * p.kern;
+        precise float sum = 0.0;
+        for (uint j = 0u; j + 1u < p.kern; j++) {
+            precise float m = taps[w0 + j] * state[j * p.ch + c];
+            sum = sum + m;
+        }
+        precise float last = taps[w0 + p.kern - 1u] * x[c];
+        sum = sum + last;
+        precise float den = 1.0 + exp_cpu(-sum);
+        y[c] = sum / den;
+        for (uint j = 0u; j + 2u < p.kern; j++) state[j * p.ch + c] = state[(j + 1u) * p.ch + c];
+        if (p.kern > 1u) state[(p.kern - 2u) * p.ch + c] = x[c];
+    }
+}
+
+#elif defined(DELTA_PREP)
+// The delta rule's inputs for one token. Workgroup h < nk: the query and the key of key head h,
+// L2-normalised (x / sqrt(Σx² + 1e-6)), the query also · q_scale, into qk ([q heads | k heads]).
+// Workgroup nk + v: value head v's beta = sigmoid(b) and decay = exp(−exp(A_log) · softplus(a +
+// dt_bias)), softplus(x) = x above 20 (the CPU computes the decay in f64; here f32).
+layout(std430, binding = 0) readonly buffer Q { float qkv[]; };
+layout(std430, binding = 1) writeonly buffer QK { float qk[]; };
+layout(std430, binding = 2) readonly buffer B { float bb[]; };
+layout(std430, binding = 3) readonly buffer A { float aa[]; };
+layout(std430, binding = 4) readonly buffer AL { float a_log[]; };
+layout(std430, binding = 5) readonly buffer DT { float dt_bias[]; };
+layout(std430, binding = 6) writeonly buffer BE { float beta[]; };
+layout(std430, binding = 7) writeonly buffer DE { float decay[]; };
+layout(push_constant) uniform P { uint nk; uint nv; uint dk; float q_scale; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x;
+    if (h >= p.nk) {
+        uint v = h - p.nk;
+        if (t == 0u && v < p.nv) {
+            beta[v] = sigmoid_cpu(bb[v]);
+            precise float xv = aa[v] + dt_bias[v];
+            float softplus = xv > 20.0 ? xv : (xv < -15.0 ? exp(xv) : log(1.0 + exp(xv)));
+            decay[v] = exp(-exp(a_log[v]) * softplus);
+        }
+        return;
+    }
+    for (uint which = 0u; which < 2u; which++) {
+        uint base = which * p.nk * p.dk + h * p.dk;
+        float s = 0.0;
+        for (uint i = t; i < p.dk; i += WG) s += qkv[base + i] * qkv[base + i];
+        float scale = 1.0 / sqrt(row_sum(s) + 1e-6);
+        for (uint i = t; i < p.dk; i += WG) {
+            precise float v = qkv[base + i] * scale;
+            precise float vq = v * p.q_scale;
+            qk[base + i] = which == 0u ? vq : v;
+        }
+    }
+}
+
+#elif defined(DELTA_STEP)
+// One token of the gated delta rule: workgroup = value head h, invocations = columns j of the
+// head's dk × dv state S (row-major). S ← decay·S; kv = Sᵀk; δ = (v − kv)·β; S ← S + k ⊗ δ;
+// o = Sᵀq, each column summed over rows in increasing order, as the CPU.
+layout(std430, binding = 0) readonly buffer QK { float qk[]; };
+layout(std430, binding = 1) readonly buffer Q { float qkv[]; };
+layout(std430, binding = 2) readonly buffer BE { float beta[]; };
+layout(std430, binding = 3) readonly buffer DE { float decay[]; };
+layout(std430, binding = 4) buffer St { float state[]; };
+layout(std430, binding = 5) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint nk; uint nv; uint dk; uint dv; } p;
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= p.nv) return;
+    uint kh = h / (p.nv / p.nk);
+    uint qb = kh * p.dk, kb = p.nk * p.dk + kh * p.dk, vb = 2u * p.nk * p.dk + h * p.dv, sb = h * p.dk * p.dv;
+    float dec = decay[h], bt = beta[h];
+    for (uint j = gl_LocalInvocationID.x; j < p.dv; j += WG) {
+        precise float kv = 0.0;
+        for (uint i = 0u; i < p.dk; i++) {
+            precise float sv = state[sb + i * p.dv + j] * dec;
+            state[sb + i * p.dv + j] = sv;
+            precise float m = sv * qk[kb + i];
+            kv = kv + m;
+        }
+        precise float delta = (qkv[vb + j] - kv) * bt;
+        precise float acc_o = 0.0;
+        for (uint i = 0u; i < p.dk; i++) {
+            precise float add = qk[kb + i] * delta;
+            precise float sv = state[sb + i * p.dv + j] + add;
+            state[sb + i * p.dv + j] = sv;
+            precise float m = sv * qk[qb + i];
+            acc_o = acc_o + m;
+        }
+        o[h * p.dv + j] = acc_o;
+    }
+}
+
+#endif
