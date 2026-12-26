@@ -317,6 +317,47 @@ fn gemma3_runs_on_the_device() {
     }
 }
 
+const QWEN3MOE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../rust-llm/tests/fixtures/qwen3moe_tiny");
+const MIXTRAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../rust-llm/tests/fixtures/mixtral_tiny");
+
+fn fixture(dir: &TempDir, src: &str, target: Target) -> PathBuf {
+    let out = dir.file();
+    let config = std::fs::read_to_string(format!("{src}/config.json")).unwrap();
+    let _ = std::fs::remove_file(&out);
+    convert(&Checkpoint::open(src).unwrap(), &out, &Options { target, metadata: vec![("config.json".into(), config)], ..Options::default() }).unwrap();
+    out
+}
+
+/// Mixtures of experts (SPEC §5i E4.4): Qwen3-MoE (a dense layer between two sparse ones) and
+/// Mixtral against the CPU graph token by token; the GPU backend picks the graph by itself.
+#[test]
+fn mixtures_of_experts_run_on_the_device() {
+    use rust_llm::graph::GraphCpu;
+    use rust_llm::session::Backend;
+    let Some(dev) = device() else { return };
+    for (name, src) in [("qwen3-moe", QWEN3MOE), ("mixtral", MIXTRAL)] {
+        for target in [Target::Q8, Target::Q4, Target::Keep] {
+            let dir = TempDir::new(&format!("graph-{name}-{target:?}"));
+            let file = Rglm::open(fixture(&dir, src, target)).unwrap();
+            assert!(matches!(GpuQwen3::load(&dev, &file, None), Err(Error::Config(m)) if m.contains("graph engine")));
+            let cpu_model = GraphCpu.load(&file, None, None).unwrap();
+            let backend = rust_cuda::llm::Gpu::new(0).unwrap();
+            let gpu_model = backend.load(&file, None, None).unwrap();
+            let (mut cpu, mut gpu) = (cpu_model.engine(64).unwrap(), gpu_model.engine(64).unwrap());
+            let (mut worst, mut far, mut steps) = (0.0f64, 0, 0);
+            for t in tokens(30).into_iter().map(|t| t % 264) {
+                let (a, b) = (cpu.forward(&[t]).unwrap(), gpu.forward(&[t]).unwrap());
+                let e = rel_err(&b, &a);
+                worst = worst.max(e);
+                far += usize::from(e > 1e-5);
+                steps += 1;
+            }
+            eprintln!("{name} {target:?}: largest relative logit error {worst:.2e}, {far} of {steps} steps beyond 1e-5");
+            assert!(worst < 3e-2 && far <= (steps / 10).max(1), "{name} {target:?}: {far} of {steps} beyond 1e-5, worst {worst}");
+        }
+    }
+}
+
 /// Prompts in one call (SPEC §5i E5): every family and stored type, 200 tokens in passes of
 /// [`rust_cuda::graph::PREFILL_CHUNK`] (one partial token tile), give the bits of feeding the same
 /// tokens one by one, and so do the steps after them (equal caches and states).
@@ -342,6 +383,11 @@ fn a_prompt_in_one_call_gives_the_bits_of_token_by_token() {
         let dir = TempDir::new(&format!("prefill-qwen35-{target:?}"));
         qwen35(&dir, target);
         files.push((format!("qwen3.5 {target:?}"), dir, 264));
+        for (name, src) in [("qwen3-moe", QWEN3MOE), ("mixtral", MIXTRAL)] {
+            let dir = TempDir::new(&format!("prefill-{name}-{target:?}"));
+            fixture(&dir, src, target);
+            files.push((format!("{name} {target:?}"), dir, 264));
+        }
     }
     for (name, dir, vocab) in &files {
         let graph = GpuGraph::load(&dev, &Rglm::open(dir.file()).unwrap(), None).unwrap();

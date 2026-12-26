@@ -17,6 +17,7 @@ const FARABI: &str = include_str!("fixtures/farabi_chat.jsonl");
 const LLAMA3: &str = include_str!("fixtures/llama3_chat.jsonl");
 const QWEN35: &str = include_str!("fixtures/qwen35_chat.jsonl");
 const MISTRAL: &str = include_str!("fixtures/mistral_chat.jsonl");
+const PHI3: &str = include_str!("fixtures/phi3_chat.jsonl");
 const GEMMA3: &str = include_str!("fixtures/gemma3_chat.jsonl");
 const DATE: &str = "05 Dec 2026";
 
@@ -219,6 +220,27 @@ fn template_detection() {
     assert_eq!(ChatTemplate::Mistral.end_of_turn(), "</s>");
     assert_eq!(ChatTemplate::from_name("gemma3").unwrap(), ChatTemplate::Gemma3);
     assert_eq!(ChatTemplate::Gemma3.end_of_turn(), "<end_of_turn>");
+    let phi3 = include_str!("fixtures/phi3.jinja");
+    let config = format!(r#"{{"chat_template":{}}}"#, json_string(phi3));
+    assert_eq!(detect("tokenizer_config.json", &config).unwrap(), ChatTemplate::Phi3);
+    assert_eq!(ChatTemplate::from_name("phi3").unwrap(), ChatTemplate::Phi3);
+    assert_eq!(ChatTemplate::Phi3.end_of_turn(), "<|end|>");
+}
+
+#[test]
+fn phi3_matches_jinja2() {
+    let cases = jsonl_cases(PHI3);
+    assert_eq!(cases.len(), 8);
+    let (last, with_prompt) = cases.split_last().unwrap();
+    for (messages, text) in with_prompt {
+        assert_eq!(&ChatTemplate::Phi3.render(messages, true, false), text, "{messages:?}");
+    }
+    // without the generation prompt the template ends with the end-of-text token
+    assert_eq!(ChatTemplate::Phi3.render(&last.0, false, false), last.1);
+    // the template writes nothing for other roles; no tools
+    let tool = [Message::new(Role::User, "a"), Message::new(Role::Tool, "b")];
+    assert_eq!(ChatTemplate::Phi3.render(&tool, true, false), "<|user|>\na<|end|>\n<|assistant|>\n");
+    assert!(ChatTemplate::Phi3.render_with_tools(&tool, &["{}"], true, false).is_err(), "no tools");
 }
 
 /// `(messages, expected text)` per line of mistral_chat.jsonl (messages as `{"role", "content"}`).

@@ -71,6 +71,12 @@ pub struct DeviceInfo {
     pub unified_memory: bool,
     /// Whether shaders can use `double` (`shaderFloat64`).
     pub float64: bool,
+    /// Whether kernels can use integer dot products (`VK_KHR_shader_integer_dot_product`,
+    /// GLSL `GL_EXT_integer_dot_product`); the device is opened with them when present.
+    pub integer_dot_product: bool,
+    /// Whether signed 4 × 8-bit packed dot products are accelerated (a hardware instruction
+    /// such as DP4A) rather than emulated.
+    pub integer_dot_accelerated: bool,
     /// Nanoseconds per timestamp tick, or 0 if the compute queue has no timestamps.
     pub timestamp_period_ns: f32,
     /// Why the device cannot be opened, if it cannot.
@@ -110,6 +116,8 @@ impl DeviceInfo {
             device_memory: Context::device_local_bytes(&p.memory),
             unified_memory: types.iter().any(|t| t.flags & unified == unified),
             float64: p.float64,
+            integer_dot_product: p.integer_dot_product,
+            integer_dot_accelerated: p.integer_dot_accelerated,
             timestamp_period_ns: if timestamps { f32::from_bits(lim(limits::TIMESTAMP_PERIOD)) } else { 0.0 },
             unsupported: p.missing(),
         }
@@ -261,6 +269,24 @@ impl Device {
         }
         let pipeline = Pipeline::new(&self.ctx, &spirv)?;
         Ok(Kernel { pipeline: Rc::new(pipeline), reflection: spirv.reflection, name: name.to_string() })
+    }
+
+    /// Turns per-dispatch timing on or off for the batches recorded from now on (a diagnostic:
+    /// every dispatch is followed by a timestamp, which costs a little time). Read the times
+    /// with [`Device::take_profile`].
+    ///
+    /// # Errors
+    /// [`Error::Unavailable`] if the compute queue has no timestamps; [`Error::Vulkan`] from
+    /// making the timestamp pool.
+    pub fn set_profiling(&self, on: bool) -> Result<()> {
+        self.ctx.set_profiling(on)
+    }
+
+    /// The times of the dispatches of the profiled batches submitted since the last call, in
+    /// order: the kernel's name and the time from the end of the previous dispatch (or the
+    /// batch's start) to the end of this one, so barriers and launches are included.
+    pub fn take_profile(&self) -> Vec<(String, Duration)> {
+        self.ctx.take_profile()
     }
 
     /// Starts a batch of dispatches.

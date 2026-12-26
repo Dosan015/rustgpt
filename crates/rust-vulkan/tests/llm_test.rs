@@ -95,7 +95,7 @@ fn parses_the_command_line() {
     assert!(!inv.list_devices);
     assert_eq!(inv.command, rust_llm::cli::parse(&args("generate --model m.rglm --prompt hi --tokens 5")).unwrap());
     let inv = llm::parse(&args("chat --model m --vocab v.json")).unwrap();
-    assert!(matches!(inv, Invocation { command: Command::Chat(_), device: None, engine: EngineChoice::Default, list_devices: false }));
+    assert!(matches!(inv, Invocation { command: Command::Chat(_), device: None, engine: EngineChoice::Default, list_devices: false, integer_dot: None }));
     let inv = llm::parse(&args("bench --model m --prompts 8 --device 0")).unwrap();
     assert!(matches!(inv, Invocation { command: Command::Bench(_), device: Some(0), list_devices: false, .. }));
     let inv = llm::parse(&args("eval --model m --file q.jsonl --engine graph")).unwrap();
@@ -110,7 +110,15 @@ fn parses_the_command_line() {
     assert!(config_error("chat --model m --device").contains("needs a value"));
     assert!(config_error("chat --model m --device x").contains("device number"));
     assert!(config_error("chat --model m --device 0 --device 1").contains("twice"));
-    assert!(config_error("help --device 0").contains("needs a command"));
+    assert!(config_error("help --device 0").contains("need a command"));
+    let inv = llm::parse(&args("bench --model m --int-dot off --engine graph")).unwrap();
+    assert!(matches!(inv, Invocation { command: Command::Bench(_), integer_dot: Some(false), engine: EngineChoice::Graph, .. }));
+    assert_eq!(llm::parse(&args("chat --model m --int-dot on")).unwrap().integer_dot, Some(true));
+    assert_eq!(llm::parse(&args("chat --model m")).unwrap().integer_dot, None);
+    assert!(config_error("chat --model m --int-dot maybe").contains("on or off"));
+    assert!(config_error("chat --model m --int-dot").contains("on or off"));
+    assert!(config_error("chat --model m --int-dot on --int-dot off").contains("twice"));
+    assert!(config_error("help --int-dot on").contains("need a command"));
     assert!(config_error("perplexity --model m --file f").contains("only generates, chats, evaluates and benchmarks"));
     assert!(config_error("generate --model m --prompt p --adapter a").contains("adapter"));
     assert!(config_error("chat --model m --adapter a").contains("adapter"));

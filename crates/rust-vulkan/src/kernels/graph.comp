@@ -57,6 +57,277 @@ void main() {
     }
 }
 
+#elif defined(Q4_MATMUL)
+// Q4_MATVEC for `tokens` quantised rows at once, out[t · ld + row0 + r]: each result has
+// Q4_MATVEC's bits (the same exact block sums, lane chains and final sum). Four invocations per
+// group of Q4_ROWS rows (rows gi, gi + WG/4, …), one lane each; an invocation unpacks each weight
+// word once for Q4_TOKENS tokens and each x vec4 (exact float quants) once for its Q4_ROWS rows.
+layout(std430, binding = 0) readonly buffer Bw { uint w[]; };    // rows × blocks × 4 words
+layout(std430, binding = 1) readonly buffer Bs { float s[]; };   // rows × blocks
+#if defined(INT_DOT)
+// With INT_DOT the quants are packed (q8.comp's Q8_QUANTIZE) and each block sum is
+// Σ dot(nibbles, x) − 8 · Σ x with 4 × 8-bit integer dot products (nibbles 0..15 are
+// non-negative bytes): the same exact integer.
+#extension GL_EXT_integer_dot_product : require
+layout(std430, binding = 2) readonly buffer Bx { uvec4 x[]; };   // tokens × blocks × 2 uvec4 quants
+#else
+layout(std430, binding = 2) readonly buffer Bx { vec4 x[]; };    // tokens × blocks × 8 vec4 quants
+#endif
+layout(std430, binding = 3) readonly buffer Bt { float xs[]; };  // tokens × blocks
+layout(std430, binding = 4) writeonly buffer Bo { float o[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint row0; uint tokens; uint ld; } p;
+#if defined(INT_DOT)
+// One shared array holds, at different times, the workgroup's x tile (per token and block: eight
+// words of packed quants, then the scale, then 8 · Σ x, for Q4_TOKENS tokens and XCHUNK blocks, a
+// multiple of 4 so each lane keeps blocks k ≡ l (mod 4) in increasing order) and the lanes of the
+// final sums (float bits): less shared memory fits more workgroups (see q8.comp's Q8_MATMUL).
+const uint XW = 10u;
+const uint SHARED = max(WG * Q4_ROWS * Q4_TOKENS, Q4_TOKENS * XCHUNK * XW);
+shared uint sh[SHARED];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint l = t % 4u, gi = t / 4u;
+    const uint GW = WG / 4u, RPW = GW * Q4_ROWS;
+    const int ONES = 0x01010101;
+    for (uint r0 = gl_WorkGroupID.x * RPW; r0 < p.rows; r0 += gl_NumWorkGroups.x * RPW) {
+        for (uint t0 = 0u; t0 < p.tokens; t0 += Q4_TOKENS) {
+            precise float acc[Q4_ROWS * Q4_TOKENS];
+            for (uint a = 0u; a < Q4_ROWS * Q4_TOKENS; a++) acc[a] = 0.0;
+            for (uint kc0 = 0u; kc0 < p.blocks; kc0 += XCHUNK) {
+                uint kn = min(XCHUNK, p.blocks - kc0);
+                barrier();
+                for (uint i = t; i < Q4_TOKENS * kn; i += WG) {
+                    uint tt = i / kn, b = i % kn, at = (tt * XCHUNK + b) * XW;
+                    uint src = min(t0 + tt, p.tokens - 1u) * p.blocks + kc0 + b;
+                    uvec4 v0 = x[2u * src], v1 = x[2u * src + 1u];
+                    ivec4 x0 = ivec4(v0), x1 = ivec4(v1);
+                    int sx8 = 8 * (((dotPacked4x8EXT(ONES, x0.x) + dotPacked4x8EXT(ONES, x0.y)) + (dotPacked4x8EXT(ONES, x0.z) + dotPacked4x8EXT(ONES, x0.w)))
+                                 + ((dotPacked4x8EXT(ONES, x1.x) + dotPacked4x8EXT(ONES, x1.y)) + (dotPacked4x8EXT(ONES, x1.z) + dotPacked4x8EXT(ONES, x1.w))));
+                    sh[at] = v0.x; sh[at + 1u] = v0.y; sh[at + 2u] = v0.z; sh[at + 3u] = v0.w;
+                    sh[at + 4u] = v1.x; sh[at + 5u] = v1.y; sh[at + 6u] = v1.z; sh[at + 7u] = v1.w;
+                    sh[at + 8u] = floatBitsToUint(xs[src]);
+                    sh[at + 9u] = uint(sx8);
+                }
+                barrier();
+                for (uint k = kc0 + l; k < kc0 + kn; k += 4u) {
+                    uvec4 pw[Q4_ROWS];
+                    float sw[Q4_ROWS];
+                    for (uint r = 0u; r < Q4_ROWS; r++) {
+                        uint row = min(r0 + gi + r * GW, p.rows - 1u);
+                        uint wb = (row * p.blocks + k) * 4u;
+                        pw[r] = uvec4(w[wb], w[wb + 1u], w[wb + 2u], w[wb + 3u]);
+                        sw[r] = s[row * p.blocks + k];
+                    }
+                    for (uint tt = 0u; tt < Q4_TOKENS; tt++) {
+                        uint at = (tt * XCHUNK + k - kc0) * XW;
+                        ivec4 x0 = ivec4(sh[at], sh[at + 1u], sh[at + 2u], sh[at + 3u]);
+                        ivec4 x1 = ivec4(sh[at + 4u], sh[at + 5u], sh[at + 6u], sh[at + 7u]);
+                        float sx = uintBitsToFloat(sh[at + 8u]);
+                        int sx8 = int(sh[at + 9u]);
+                        for (uint r = 0u; r < Q4_ROWS; r++) {
+                            ivec4 lo = ivec4(pw[r] & 0x0F0F0F0Fu), hi = ivec4((pw[r] >> 4) & 0x0F0F0F0Fu);
+                            int sum = (((dotPacked4x8EXT(lo.x, x0.x) + dotPacked4x8EXT(lo.y, x0.y)) + (dotPacked4x8EXT(lo.z, x0.z) + dotPacked4x8EXT(lo.w, x0.w)))
+                                    + ((dotPacked4x8EXT(hi.x, x1.x) + dotPacked4x8EXT(hi.y, x1.y)) + (dotPacked4x8EXT(hi.z, x1.z) + dotPacked4x8EXT(hi.w, x1.w)))) - sx8;
+                            precise float scale = sw[r] * sx;
+                            precise float term = float(sum) * scale;
+                            acc[r * Q4_TOKENS + tt] = acc[r * Q4_TOKENS + tt] + term;
+                        }
+                    }
+                }
+            }
+            barrier();   // the tile's last readers are done before the lanes overwrite it
+            for (uint r = 0u; r < Q4_ROWS; r++)
+                for (uint tt = 0u; tt < Q4_TOKENS; tt++)
+                    sh[((tt * Q4_ROWS + r) * GW + gi) * 4u + l] = floatBitsToUint(acc[r * Q4_TOKENS + tt]);
+            barrier();
+            for (uint i = t; i < RPW * Q4_TOKENS; i += WG) {
+                uint tt = i / RPW, row = r0 + i % RPW;
+                if (row < p.rows && t0 + tt < p.tokens) {
+                    precise float res = (uintBitsToFloat(sh[4u * i]) + uintBitsToFloat(sh[4u * i + 1u])) + (uintBitsToFloat(sh[4u * i + 2u]) + uintBitsToFloat(sh[4u * i + 3u]));
+                    o[(t0 + tt) * p.ld + p.row0 + row] = res;
+                }
+            }
+            barrier();
+        }
+    }
+}
+#else
+shared float lanes[WG * Q4_ROWS * Q4_TOKENS];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint l = t % 4u, gi = t / 4u;
+    const uint GW = WG / 4u, RPW = GW * Q4_ROWS;
+    for (uint r0 = gl_WorkGroupID.x * RPW; r0 < p.rows; r0 += gl_NumWorkGroups.x * RPW) {
+        for (uint t0 = 0u; t0 < p.tokens; t0 += Q4_TOKENS) {
+            precise float acc[Q4_ROWS * Q4_TOKENS];
+            for (uint a = 0u; a < Q4_ROWS * Q4_TOKENS; a++) acc[a] = 0.0;
+            for (uint k = l; k < p.blocks; k += 4u) {
+                uvec4 pw[Q4_ROWS];
+                float sw[Q4_ROWS];
+                for (uint r = 0u; r < Q4_ROWS; r++) {
+                    uint row = min(r0 + gi + r * GW, p.rows - 1u);
+                    uint wb = (row * p.blocks + k) * 4u;
+                    pw[r] = uvec4(w[wb], w[wb + 1u], w[wb + 2u], w[wb + 3u]);
+                    sw[r] = s[row * p.blocks + k];
+                }
+                // integer block sums: exact in any order
+                float sum[Q4_ROWS * Q4_TOKENS];
+                for (uint a = 0u; a < Q4_ROWS * Q4_TOKENS; a++) sum[a] = 0.0;
+                for (uint j = 0u; j < 8u; j++) {
+                    vec4 wv[Q4_ROWS];
+                    for (uint r = 0u; r < Q4_ROWS; r++) {
+                        uint word = pw[r][j % 4u] >> (j < 4u ? 0u : 4u);
+                        wv[r] = vec4(ivec4(word & 15u, (word >> 8) & 15u, (word >> 16) & 15u, (word >> 24) & 15u) - 8);
+                    }
+                    for (uint tt = 0u; tt < Q4_TOKENS; tt++) {
+                        uint tok = min(t0 + tt, p.tokens - 1u);
+                        vec4 xv = x[(tok * p.blocks + k) * 8u + j];
+                        for (uint r = 0u; r < Q4_ROWS; r++) sum[r * Q4_TOKENS + tt] += dot(wv[r], xv);
+                    }
+                }
+                for (uint tt = 0u; tt < Q4_TOKENS; tt++) {
+                    float sx = xs[min(t0 + tt, p.tokens - 1u) * p.blocks + k];
+                    for (uint r = 0u; r < Q4_ROWS; r++) {
+                        precise float scale = sw[r] * sx;
+                        precise float term = float(sum[r * Q4_TOKENS + tt]) * scale;
+                        acc[r * Q4_TOKENS + tt] = acc[r * Q4_TOKENS + tt] + term;
+                    }
+                }
+            }
+            for (uint r = 0u; r < Q4_ROWS; r++)
+                for (uint tt = 0u; tt < Q4_TOKENS; tt++)
+                    lanes[((tt * Q4_ROWS + r) * GW + gi) * 4u + l] = acc[r * Q4_TOKENS + tt];
+            barrier();
+            for (uint i = t; i < RPW * Q4_TOKENS; i += WG) {
+                // i = (tt · Q4_ROWS + r) · GW + gi: row r0 + r · GW + gi
+                uint tt = i / RPW, row = r0 + i % RPW;
+                if (row < p.rows && t0 + tt < p.tokens) {
+                    precise float res = (lanes[4u * i] + lanes[4u * i + 1u]) + (lanes[4u * i + 2u] + lanes[4u * i + 3u]);
+                    o[(t0 + tt) * p.ld + p.row0 + row] = res;
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+#endif
+
+#elif defined(FLOAT_MATMUL)
+// FLOAT_MATVEC for `tokens` rows of x (cols values each) at once, out[t · ld + row0 + r], with
+// FLOAT_MATVEC's bits per token; each weight is read once per FLOAT_TOKENS tokens.
+layout(std430, binding = 0) readonly buffer Bw { uint w[]; };
+layout(std430, binding = 1) readonly buffer Bx { float x[]; };
+layout(std430, binding = 2) writeonly buffer Bo { float o[]; };
+layout(push_constant) uniform P { uint rows; uint cols; uint row0; uint tokens; uint ld; } p;
+shared float lanes[WG * FLOAT_TOKENS];
+shared float tails[WG / 8u * FLOAT_TOKENS];
+
+float weight(uint e) {
+#if defined(BF16)
+    uint word = w[e >> 1];
+    return uintBitsToFloat(((e & 1u) == 0u ? word & 0xffffu : word >> 16) << 16);
+#else
+    return uintBitsToFloat(w[e]);
+#endif
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint l = t % 8u;
+    const uint RPW = WG / 8u;
+    uint full = p.cols / 8u * 8u;
+    for (uint r0 = gl_WorkGroupID.x * RPW; r0 < p.rows; r0 += gl_NumWorkGroups.x * RPW) {
+        uint row = r0 + t / 8u;
+        for (uint t0 = 0u; t0 < p.tokens; t0 += FLOAT_TOKENS) {
+            precise float acc[FLOAT_TOKENS];
+            precise float tail[FLOAT_TOKENS];
+            for (uint tt = 0u; tt < FLOAT_TOKENS; tt++) {
+                acc[tt] = 0.0;
+                tail[tt] = 0.0;
+            }
+            if (row < p.rows) {
+                uint base = row * p.cols;
+                for (uint c = l; c < full; c += 8u) {
+                    float wv = weight(base + c);
+                    for (uint tt = 0u; tt < FLOAT_TOKENS; tt++) {
+                        uint tok = min(t0 + tt, p.tokens - 1u);
+                        precise float m = wv * x[tok * p.cols + c];
+                        acc[tt] = acc[tt] + m;
+                    }
+                }
+                if (l == 0u) {
+                    for (uint c = full; c < p.cols; c++) {
+                        float wv = weight(base + c);
+                        for (uint tt = 0u; tt < FLOAT_TOKENS; tt++) {
+                            uint tok = min(t0 + tt, p.tokens - 1u);
+                            precise float m = wv * x[tok * p.cols + c];
+                            tail[tt] = tail[tt] + m;
+                        }
+                    }
+                }
+            }
+            for (uint tt = 0u; tt < FLOAT_TOKENS; tt++) {
+                lanes[tt * WG + t] = acc[tt];
+                if (l == 0u) tails[tt * RPW + t / 8u] = tail[tt];
+            }
+            barrier();
+            if (l == 0u && row < p.rows) {
+                for (uint tt = 0u; tt < FLOAT_TOKENS; tt++) {
+                    if (t0 + tt < p.tokens) {
+                        uint b = tt * WG + t;
+                        precise float r = (((lanes[b] + lanes[b + 4u]) + (lanes[b + 1u] + lanes[b + 5u])) + ((lanes[b + 2u] + lanes[b + 6u]) + (lanes[b + 3u] + lanes[b + 7u]))) + tails[tt * RPW + t / 8u];
+                        o[(t0 + tt) * p.ld + p.row0 + row] = r;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+}
+
+#elif defined(ROW_COPY)
+// y[i] = x[offset + i] (a value's last row).
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint n; uint offset; } p;
+void main() {
+    GRID_STRIDE(i, p.n) y[i] = x[p.offset + i];
+}
+
+#elif defined(MOE_GATHER)
+// Mixture of experts: y row j = x row idx[offset + j] (rows of `width`, j < count).
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer I { uint idx[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint offset; uint count; uint width; } p;
+void main() {
+    GRID_STRIDE(i, p.count * p.width) {
+        uint j = i / p.width, c = i % p.width;
+        y[i] = x[idx[p.offset + j] * p.width + c];
+    }
+}
+
+#elif defined(MOE_SCATTER)
+// Mixture of experts: o row idx[offset + j] += w[offset + j] · y row j, without FMA (the CPU's
+// `*o += w · v`). One expert's rows are distinct; experts follow one another in ascending order.
+layout(std430, binding = 0) readonly buffer Y { float y[]; };
+layout(std430, binding = 1) readonly buffer I { uint idx[]; };
+layout(std430, binding = 2) readonly buffer W { float w[]; };
+layout(std430, binding = 3) buffer O { float o[]; };
+layout(push_constant) uniform P { uint offset; uint count; uint width; } p;
+void main() {
+    GRID_STRIDE(i, p.count * p.width) {
+        uint j = i / p.width, c = i % p.width;
+        uint k = idx[p.offset + j] * p.width + c;
+        precise float t = w[p.offset + j] * y[i];
+        precise float v = o[k] + t;
+        o[k] = v;
+    }
+}
+
 #elif defined(FLOAT_MATVEC)
 // out[row0 + r] = W row r · x for an f32 or (BF16 defined) bf16 matrix, with rust_llm::qwen3::dot's
 // order: eight partial sums over chunks of 8 in increasing order, the tail, then
@@ -114,21 +385,21 @@ void main() {
 
 #elif defined(ROPE_PART)
 // Rotate-half RoPE on the first `rot` values of every head of `hd`: pairs (j, j + rot/2) by the
-// angles of table row `row` (rot/2 cosines and sines), as rust_llm::qwen3::rope and Ops::rope;
-// the other values are copied.
+// angles of table row `row + i / width` (rot/2 cosines and sines; rows of `width` values are
+// consecutive positions), as rust_llm::qwen3::rope and Ops::rope; the other values are copied.
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer C { float cos_t[]; };
 layout(std430, binding = 2) readonly buffer S { float sin_t[]; };
 layout(std430, binding = 3) writeonly buffer Y { float y[]; };
-layout(push_constant) uniform P { uint n; uint hd; uint rot; uint row; } p;
+layout(push_constant) uniform P { uint n; uint hd; uint rot; uint row; uint width; } p;
 void main() {
     GRID_STRIDE(i, p.n) {
         uint c = i % p.hd, head = i - c;
         if (c >= p.rot) {
             y[i] = x[i];
         } else {
-            uint half_ = p.rot / 2u, j = c % half_;
-            float co = cos_t[p.row * half_ + j], si = sin_t[p.row * half_ + j];
+            uint half_ = p.rot / 2u, j = c % half_, row = p.row + i / p.width;
+            float co = cos_t[row * half_ + j], si = sin_t[row * half_ + j];
             float a = x[head + j], b = x[head + j + half_];
             precise float a2 = a * co - b * si;
             precise float b2 = b * co + a * si;
@@ -217,27 +488,28 @@ void main() {
 }
 
 #elif defined(CONV_SILU)
-// One token through the causal depthwise convolution of `ch` channels with `kern` taps, then SiLU:
-// state holds the last kern − 1 inputs (oldest first, × ch) and shifts by one row.
+// One token (row `row` of x and y) through the causal depthwise convolution of `ch` channels with
+// `kern` taps, then SiLU: state holds the last kern − 1 inputs (oldest first, × ch) and shifts by
+// one row.
 layout(std430, binding = 0) readonly buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer T { float taps[]; };
 layout(std430, binding = 2) buffer St { float state[]; };
 layout(std430, binding = 3) writeonly buffer Y { float y[]; };
-layout(push_constant) uniform P { uint ch; uint kern; } p;
+layout(push_constant) uniform P { uint ch; uint kern; uint row; } p;
 void main() {
     GRID_STRIDE(c, p.ch) {
-        uint w0 = c * p.kern;
+        uint w0 = c * p.kern, xi = p.row * p.ch + c;
         precise float sum = 0.0;
         for (uint j = 0u; j + 1u < p.kern; j++) {
             precise float m = taps[w0 + j] * state[j * p.ch + c];
             sum = sum + m;
         }
-        precise float last = taps[w0 + p.kern - 1u] * x[c];
+        precise float last = taps[w0 + p.kern - 1u] * x[xi];
         sum = sum + last;
         precise float den = 1.0 + exp_cpu(-sum);
-        y[c] = sum / den;
+        y[xi] = sum / den;
         for (uint j = 0u; j + 2u < p.kern; j++) state[j * p.ch + c] = state[(j + 1u) * p.ch + c];
-        if (p.kern > 1u) state[(p.kern - 2u) * p.ch + c] = x[c];
+        if (p.kern > 1u) state[(p.kern - 2u) * p.ch + c] = x[xi];
     }
 }
 
@@ -245,7 +517,8 @@ void main() {
 // The delta rule's inputs for one token. Workgroup h < nk: the query and the key of key head h,
 // L2-normalised (x / sqrt(Σx² + 1e-6)), the query also · q_scale, into qk ([q heads | k heads]).
 // Workgroup nk + v: value head v's beta = sigmoid(b) and decay = exp(−exp(A_log) · softplus(a +
-// dt_bias)), softplus(x) = x above 20 (the CPU computes the decay in f64; here f32).
+// dt_bias)), softplus(x) = x above 20 (the CPU computes the decay in f64; here f32). Reads row
+// `row` of qkv (2·nk·dk + nv·dv values per row), b and a (nv each).
 layout(std430, binding = 0) readonly buffer Q { float qkv[]; };
 layout(std430, binding = 1) writeonly buffer QK { float qk[]; };
 layout(std430, binding = 2) readonly buffer B { float bb[]; };
@@ -254,14 +527,15 @@ layout(std430, binding = 4) readonly buffer AL { float a_log[]; };
 layout(std430, binding = 5) readonly buffer DT { float dt_bias[]; };
 layout(std430, binding = 6) writeonly buffer BE { float beta[]; };
 layout(std430, binding = 7) writeonly buffer DE { float decay[]; };
-layout(push_constant) uniform P { uint nk; uint nv; uint dk; float q_scale; } p;
+layout(push_constant) uniform P { uint nk; uint nv; uint dk; float q_scale; uint dv; uint row; } p;
 void main() {
     uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x;
+    uint qo = p.row * (2u * p.nk * p.dk + p.nv * p.dv), vo = p.row * p.nv;
     if (h >= p.nk) {
         uint v = h - p.nk;
         if (t == 0u && v < p.nv) {
-            beta[v] = sigmoid_cpu(bb[v]);
-            precise float xv = aa[v] + dt_bias[v];
+            beta[v] = sigmoid_cpu(bb[vo + v]);
+            precise float xv = aa[vo + v] + dt_bias[v];
             float softplus = xv > 20.0 ? xv : (xv < -15.0 ? exp(xv) : log(1.0 + exp(xv)));
             decay[v] = exp(-exp(a_log[v]) * softplus);
         }
@@ -270,10 +544,10 @@ void main() {
     for (uint which = 0u; which < 2u; which++) {
         uint base = which * p.nk * p.dk + h * p.dk;
         float s = 0.0;
-        for (uint i = t; i < p.dk; i += WG) s += qkv[base + i] * qkv[base + i];
+        for (uint i = t; i < p.dk; i += WG) s += qkv[qo + base + i] * qkv[qo + base + i];
         float scale = 1.0 / sqrt(row_sum(s) + 1e-6);
         for (uint i = t; i < p.dk; i += WG) {
-            precise float v = qkv[base + i] * scale;
+            precise float v = qkv[qo + base + i] * scale;
             precise float vq = v * p.q_scale;
             qk[base + i] = which == 0u ? vq : v;
         }
@@ -283,19 +557,20 @@ void main() {
 #elif defined(DELTA_STEP)
 // One token of the gated delta rule: workgroup = value head h, invocations = columns j of the
 // head's dk × dv state S (row-major). S ← decay·S; kv = Sᵀk; δ = (v − kv)·β; S ← S + k ⊗ δ;
-// o = Sᵀq, each column summed over rows in increasing order, as the CPU.
+// o = Sᵀq, each column summed over rows in increasing order, as the CPU. Reads row `row` of qkv
+// and writes row `row` of o (nv · dv values per row).
 layout(std430, binding = 0) readonly buffer QK { float qk[]; };
 layout(std430, binding = 1) readonly buffer Q { float qkv[]; };
 layout(std430, binding = 2) readonly buffer BE { float beta[]; };
 layout(std430, binding = 3) readonly buffer DE { float decay[]; };
 layout(std430, binding = 4) buffer St { float state[]; };
 layout(std430, binding = 5) writeonly buffer O { float o[]; };
-layout(push_constant) uniform P { uint nk; uint nv; uint dk; uint dv; } p;
+layout(push_constant) uniform P { uint nk; uint nv; uint dk; uint dv; uint row; } p;
 void main() {
     uint h = gl_WorkGroupID.x;
     if (h >= p.nv) return;
     uint kh = h / (p.nv / p.nk);
-    uint qb = kh * p.dk, kb = p.nk * p.dk + kh * p.dk, vb = 2u * p.nk * p.dk + h * p.dv, sb = h * p.dk * p.dv;
+    uint qb = kh * p.dk, kb = p.nk * p.dk + kh * p.dk, vb = p.row * (2u * p.nk * p.dk + p.nv * p.dv) + 2u * p.nk * p.dk + h * p.dv, sb = h * p.dk * p.dv;
     float dec = decay[h], bt = beta[h];
     for (uint j = gl_LocalInvocationID.x; j < p.dv; j += WG) {
         precise float kv = 0.0;
@@ -314,7 +589,7 @@ void main() {
             precise float m = sv * qk[qb + i];
             acc_o = acc_o + m;
         }
-        o[h * p.dv + j] = acc_o;
+        o[p.row * p.nv * p.dv + h * p.dv + j] = acc_o;
     }
 }
 

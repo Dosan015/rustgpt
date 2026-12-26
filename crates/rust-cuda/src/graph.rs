@@ -83,7 +83,11 @@ impl GpuGraph {
             }
         }
         for (id, w) in graph.weights.iter().enumerate() {
-            let used_by_matmul = graph.nodes.iter().any(|n| matches!(n.op, Op::MatMul { w, .. } if w == id));
+            let used_by_matmul = graph.nodes.iter().any(|n| match &n.op {
+                Op::MatMul { w, .. } => *w == id,
+                Op::Moe { router, experts, .. } => *router == id || experts.iter().any(|e| e.contains(&id)),
+                _ => false,
+            });
             match w {
                 Weight::Matrix(m) => {
                     if used_by_matmul {
@@ -109,7 +113,7 @@ impl GpuGraph {
     }
 
     fn matrix(&self, w: usize) -> &QMatrix {
-        self.matrices[w].as_ref().expect("uploaded for its MatMul")
+        self.matrices[w].as_ref().expect("uploaded for its MatMul or Moe")
     }
 
     fn vector(&self, w: usize) -> &DeviceBuffer<f32> {
@@ -152,10 +156,39 @@ pub struct GpuGraphEngine<'g> {
     delta_qk: DeviceBuffer<f32>,
     delta_beta: DeviceBuffer<f32>,
     delta_decay: DeviceBuffer<f32>,
+    /// Mixture-of-experts scratch (none without `Op::Moe`).
+    moe: Option<MoeScratch>,
     row: Vec<f32>,
     context: usize,
     chunk: usize,
     len: usize,
+}
+
+/// The buffers of `Op::Moe`, sized for the widest layer and a pass of `chunk` rows: router logits,
+/// one expert's gathered rows, gate/up/activation and output rows, the 8-bit copy of a product
+/// input, and the routing tables (rows grouped by expert, their weights).
+struct MoeScratch {
+    logits: DeviceBuffer<f32>,
+    x: DeviceBuffer<f32>,
+    gate: DeviceBuffer<f32>,
+    up: DeviceBuffer<f32>,
+    act: DeviceBuffer<f32>,
+    y: DeviceBuffer<f32>,
+    q: QVector,
+    idx: DeviceBuffer<u32>,
+    weights: DeviceBuffer<f32>,
+    host_logits: Vec<f32>,
+}
+
+/// `out = m · x` for `rows` rows: quantised matrices through `q` (8-bit copy of `x`), float ones
+/// on `x` itself.
+fn product(k: &Kernels, m: &QMatrix, x: &DeviceBuffer<f32>, rows: usize, out: &DeviceBuffer<f32>, q: &QVector) -> Result<()> {
+    if !m.quantised() {
+        return float_matvec(k, m, x, out, rows);
+    }
+    let blocks = rows * m.cols / BLOCK;
+    k.quantize.launch(strided(blocks), &[x.arg(), q.quants.arg(), q.scales.arg(), u32_of("blocks", blocks)?.into()])?;
+    if rows == 1 { matvec(k, m, &q.quants, &q.scales, out) } else { matmul(k, m, &q.quants, &q.scales, out, rows) }
 }
 
 /// Queries per thread of the multi-token attention scores (`SC_TOK` in `llm.cu`).
@@ -196,6 +229,7 @@ impl<'g> GpuGraphEngine<'g> {
         }
         let nodes = &graph.nodes;
         let (mut most_heads, mut most_qk, mut most_v, mut most_quantised) = (1, 1, 1, 0);
+        let mut moe_dims: Option<(usize, usize, usize, usize)> = None;
         let mut single = vec![false; nodes.len()];
         for (i, node) in nodes.iter().enumerate() {
             let inputs = node.op.inputs();
@@ -211,6 +245,16 @@ impl<'g> GpuGraphEngine<'g> {
             }
             if let Op::Attention { heads, .. } = node.op {
                 most_heads = most_heads.max(heads);
+            }
+            if let Op::Moe { x, router, experts, top_k, .. } = &node.op {
+                let d = nodes[*x].width;
+                let es = experts.first().map_or(0, |e| g.matrix(e[0]).rows);
+                for m in experts.iter().flatten().chain(std::iter::once(router)).map(|&w| g.matrix(w)) {
+                    if m.quantised() && m.cols % BLOCK != 0 {
+                        return Err(Error::Config(format!("GpuGraph: a quantised expert matrix of width {} (a multiple of {BLOCK})", m.cols)));
+                    }
+                }
+                moe_dims = Some(moe_dims.map_or((experts.len(), d, es, *top_k), |(e, dd, ee, kk): (usize, usize, usize, usize)| (e.max(experts.len()), dd.max(d), ee.max(es), kk.max(*top_k))));
             }
             if let Op::DeltaRule { sizes, .. } = node.op {
                 if sizes.key_heads == 0 || sizes.value_heads % sizes.key_heads != 0 || sizes.value_dim > 1024 {
@@ -288,6 +332,21 @@ impl<'g> GpuGraphEngine<'g> {
             delta_qk: dev.alloc(most_qk)?,
             delta_beta: dev.alloc(most_v)?,
             delta_decay: dev.alloc(most_v)?,
+            moe: match moe_dims {
+                Some((e, d, es, k)) => Some(MoeScratch {
+                    logits: dev.alloc(chunk * e)?,
+                    x: dev.alloc(chunk * d)?,
+                    gate: dev.alloc(chunk * es)?,
+                    up: dev.alloc(chunk * es)?,
+                    act: dev.alloc(chunk * es)?,
+                    y: dev.alloc(chunk * d)?,
+                    q: QVector::new(dev, chunk * d.max(es))?,
+                    idx: dev.alloc(chunk * k)?,
+                    weights: dev.alloc(chunk * k)?,
+                    host_logits: vec![0.0; chunk * e],
+                }),
+                None => None,
+            },
             row: Vec::new(),
             context,
             chunk,
@@ -440,6 +499,7 @@ impl<'g> GpuGraphEngine<'g> {
                 Op::GeluMul { gate, up } => {
                     k.gelu_mul.launch(strided(rows * w), &[self.buf(*gate).arg(), self.buf(*up).arg(), self.buf(i).arg(), u32_of("values", rows * w)?.into()])?;
                 }
+                Op::Moe { x, router, experts, top_k, normalize } => self.record_moe(i, *x, *router, experts, *top_k, *normalize, rows)?,
                 Op::SiluMul { gate, up } => {
                     k.silu.launch(strided(rows * w), &[self.buf(*gate).arg(), self.buf(*up).arg(), self.buf(i).arg(), u32_of("values", rows * w)?.into()])?;
                 }
@@ -499,6 +559,56 @@ impl<'g> GpuGraphEngine<'g> {
                 out
             }
         }))
+    }
+
+    /// `Op::Moe` for `rows` rows: the router's logits are read back and routed on the host as on
+    /// the CPU (`rust_llm::graph::route`); then each chosen expert, in ascending order, takes its
+    /// rows together (gathered, through its gate/up/down products) and adds them, times their
+    /// weights, to the output.
+    #[allow(clippy::too_many_arguments)]
+    fn record_moe(&mut self, node: usize, x: usize, router: usize, experts: &[[usize; 3]], top_k: usize, normalize: bool, rows: usize) -> Result<()> {
+        let g = self.g;
+        let k = &g.kernels;
+        let d = g.graph.nodes[x].width;
+        let n = experts.len();
+        let mut s = self.moe.take().expect("allocated for the mixtures of experts");
+        let result = (|| -> Result<()> {
+            product(k, g.matrix(router), self.buf(x), rows, &s.logits, &s.q)?;
+            s.logits.mem().read(0, &mut s.host_logits[..rows * n])?;
+            // rows grouped by expert, ascending, with their weights
+            let mut members: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n];
+            for (r, l) in s.host_logits[..rows * n].chunks_exact(n).enumerate() {
+                let (picked, weights) = rust_llm::graph::route(l, top_k, normalize);
+                for (e, w) in picked.into_iter().zip(weights) {
+                    members[e].push((r as u32, w));
+                }
+            }
+            let (idx, wts): (Vec<u32>, Vec<f32>) = members.iter().flatten().copied().unzip();
+            s.idx.copy_prefix_from_host(&idx)?;
+            s.weights.copy_prefix_from_host(&wts)?;
+            self.pool[self.slot[node]].zero()?;
+            let out = self.buf(node);
+            let du = u32_of("width", d)?;
+            let mut offset = 0usize;
+            for (e, m) in members.iter().enumerate() {
+                if m.is_empty() {
+                    continue;
+                }
+                let (count, [wg, wu, wd]) = (m.len(), experts[e]);
+                let es = g.matrix(wg).rows;
+                let (ou, cu) = (u32_of("offset", offset)?, u32_of("count", count)?);
+                k.gather_rows.launch(strided(count * d), &[self.buf(x).arg(), s.x.arg(), s.idx.arg(), ou.into(), cu.into(), du.into()])?;
+                product(k, g.matrix(wg), &s.x, count, &s.gate, &s.q)?;
+                product(k, g.matrix(wu), &s.x, count, &s.up, &s.q)?;
+                k.silu.launch(strided(count * es), &[s.gate.arg(), s.up.arg(), s.act.arg(), u32_of("values", count * es)?.into()])?;
+                product(k, g.matrix(wd), &s.act, count, &s.y, &s.q)?;
+                k.scatter_add_rows.launch(strided(count * d), &[s.y.arg(), out.arg(), s.idx.arg(), s.weights.arg(), ou.into(), cu.into(), du.into()])?;
+                offset += count;
+            }
+            Ok(())
+        })();
+        self.moe = Some(s);
+        result
     }
 
     /// Runs `token` and returns its logits.

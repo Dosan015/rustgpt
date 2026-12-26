@@ -14,7 +14,11 @@ layout(local_size_x = WG) in;
 
 #if defined(Q8_QUANTIZE)
 layout(std430, binding = 0) readonly buffer Bv { float v[]; };
+#if defined(FLOAT_QUANTS)
+layout(std430, binding = 1) writeonly buffer Bq { float qf[]; }; // 32 quants per block, as floats
+#else
 layout(std430, binding = 1) writeonly buffer Bq { uint q[]; };   // 8 words of 4 quants per block
+#endif
 layout(std430, binding = 2) writeonly buffer Bs { float s[]; };
 layout(push_constant) uniform P { uint blocks; } p;
 void main() {
@@ -33,13 +37,170 @@ void main() {
                 precise float f = y - t; // exact
                 if (abs(f) >= 0.5) t += sign(y);
                 int qi = int(clamp(t, -127.0, 127.0));
+#if defined(FLOAT_QUANTS)
+                qf[32u * b + 4u * w + j] = float(qi);
+#else
                 word |= (uint(qi) & 0xffu) << (8u * j);
+#endif
             }
+#if !defined(FLOAT_QUANTS)
             q[8u * b + w] = word;
+#endif
         }
         s[b] = scale;
     }
 }
+#elif defined(Q8_MATMUL)
+// Q8_0 matrix × several Q8_0 vectors (a prompt's tokens), out[t · ld + row0 + r]: for every token
+// the bits of the matrix–vector kernel below (the same tiled weights, the same lane chains over
+// blocks k ≡ l (mod 4) in increasing k, term (sum · (s_w · s_x)), final (l0 + l1) + (l2 + l3)).
+// An invocation converts each weight block of its Q8_ROWS rows once and uses it for Q8_TOKENS
+// tokens, whose quants are exact floats (Q8_QUANTIZE with FLOAT_QUANTS).
+layout(std430, binding = 0) readonly buffer Bq { uvec4 q[]; };   // weight quants, 2 per block, tiled
+layout(std430, binding = 1) readonly buffer Bs { float s[]; };   // weight scales, tiled
+#if defined(INT_DOT)
+// With INT_DOT the quants are packed (4 per word, Q8_QUANTIZE's layout) and each block sum is
+// eight 4 × 8-bit integer dot products (dotPacked4x8EXT): the same exact integer.
+#extension GL_EXT_integer_dot_product : require
+layout(std430, binding = 2) readonly buffer Bx { uvec4 x[]; };   // tokens × blocks × 2 uvec4 quants
+#else
+layout(std430, binding = 2) readonly buffer Bx { vec4 x[]; };    // tokens × blocks × 8 vec4 quants
+#endif
+layout(std430, binding = 3) readonly buffer Bt { float xs[]; };  // tokens × blocks scales
+layout(std430, binding = 4) writeonly buffer Bo { float o[]; };
+layout(push_constant) uniform P { uint rows; uint blocks; uint row0; uint tokens; uint ld; } p;
+
+vec4 bytes4f(uint a) {
+    return vec4(ivec4(int(a << 24), int(a << 16), int(a << 8), int(a)) >> 24);
+}
+
+const uint RPW = WG / 4u * Q8_ROWS;
+#if defined(INT_DOT)
+// One shared array holds, at different times, the workgroup's x tile (the packed quants, eight
+// words a block, then the scales of Q8_TOKENS tokens for XCHUNK blocks: a multiple of 4, so each
+// lane still takes blocks k ≡ l (mod 4) in increasing order; loaded once together and read by every
+// row group) and the lanes of the final sums (float bits). Less shared memory fits more workgroups
+// on an Intel UHD (a separate tile array lowered the speed beyond 16 blocks).
+const uint XQ = Q8_TOKENS * XCHUNK * 8u;
+const uint SHARED = max(WG * Q8_ROWS * Q8_TOKENS, XQ + Q8_TOKENS * XCHUNK);
+shared uint sh[SHARED];
+#define LANE_SET(i, v) sh[i] = floatBitsToUint(v)
+#define LANE(i) uintBitsToFloat(sh[i])
+#else
+shared float lanes[WG * Q8_ROWS * Q8_TOKENS];
+#define LANE_SET(i, v) lanes[i] = (v)
+#define LANE(i) lanes[i]
+#endif
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint l = t % 4u;
+    uint groups = (p.rows + Q8_ROWS - 1u) / Q8_ROWS;
+    for (uint r0 = gl_WorkGroupID.x * RPW; r0 < p.rows; r0 += gl_NumWorkGroups.x * RPW) {
+        uint g = r0 / Q8_ROWS + t / 4u;
+        for (uint t0 = 0u; t0 < p.tokens; t0 += Q8_TOKENS) {
+            precise float acc[Q8_ROWS * Q8_TOKENS];
+            for (uint a = 0u; a < Q8_ROWS * Q8_TOKENS; a++) acc[a] = 0.0;
+#if defined(INT_DOT)
+            for (uint kc0 = 0u; kc0 < p.blocks; kc0 += XCHUNK) {
+                uint kn = min(XCHUNK, p.blocks - kc0);
+                barrier();
+                for (uint i = t; i < Q8_TOKENS * kn * 2u; i += WG) {
+                    uint tt = i / (kn * 2u), rem = i % (kn * 2u), at = (tt * XCHUNK * 2u + rem) * 4u;
+                    uvec4 v = x[(min(t0 + tt, p.tokens - 1u) * p.blocks + kc0) * 2u + rem];
+                    sh[at] = v.x;
+                    sh[at + 1u] = v.y;
+                    sh[at + 2u] = v.z;
+                    sh[at + 3u] = v.w;
+                }
+                for (uint i = t; i < Q8_TOKENS * kn; i += WG) {
+                    uint tt = i / kn, b = i % kn;
+                    sh[XQ + tt * XCHUNK + b] = floatBitsToUint(xs[min(t0 + tt, p.tokens - 1u) * p.blocks + kc0 + b]);
+                }
+                barrier();
+                if (g < groups) {
+                    for (uint k = kc0 + l; k < kc0 + kn; k += 4u) {
+                        uvec4 wa[Q8_ROWS], wb[Q8_ROWS];
+                        float sw[Q8_ROWS];
+                        for (uint r = 0u; r < Q8_ROWS; r++) {
+                            uint i = (k / 4u) * Q8_ROWS + r;
+                            wa[r] = q[((2u * i) * groups + g) * 4u + l];
+                            wb[r] = q[((2u * i + 1u) * groups + g) * 4u + l];
+                            sw[r] = s[(i * groups + g) * 4u + l];
+                        }
+                        uint kl = k - kc0;
+                        for (uint tt = 0u; tt < Q8_TOKENS; tt++) {
+                            uint at = (tt * XCHUNK + kl) * 8u;
+                            ivec4 x0 = ivec4(sh[at], sh[at + 1u], sh[at + 2u], sh[at + 3u]);
+                            ivec4 x1 = ivec4(sh[at + 4u], sh[at + 5u], sh[at + 6u], sh[at + 7u]);
+                            float sx = uintBitsToFloat(sh[XQ + tt * XCHUNK + kl]);
+                            for (uint r = 0u; r < Q8_ROWS; r++) {
+                                ivec4 a0 = ivec4(wa[r]), a1 = ivec4(wb[r]);
+                                int sum = ((dotPacked4x8EXT(a0.x, x0.x) + dotPacked4x8EXT(a0.y, x0.y)) + (dotPacked4x8EXT(a0.z, x0.z) + dotPacked4x8EXT(a0.w, x0.w)))
+                                        + ((dotPacked4x8EXT(a1.x, x1.x) + dotPacked4x8EXT(a1.y, x1.y)) + (dotPacked4x8EXT(a1.z, x1.z) + dotPacked4x8EXT(a1.w, x1.w)));
+                                precise float scale = sw[r] * sx;
+                                // |sum| ≤ 32 · 127² < 2^24: exact as a float
+                                precise float term = float(sum) * scale;
+                                acc[r * Q8_TOKENS + tt] = acc[r * Q8_TOKENS + tt] + term;
+                            }
+                        }
+                    }
+                }
+            }
+            barrier();   // the tile's last readers are done before the lanes overwrite it
+#else
+            if (g < groups) {
+                for (uint k = l; k < p.blocks; k += 4u) {
+                    // the block's packed weights for the Q8_ROWS rows (rows past the end are the
+                    // tiling's zero padding)
+                    uvec4 wa[Q8_ROWS], wb[Q8_ROWS];
+                    float sw[Q8_ROWS];
+                    for (uint r = 0u; r < Q8_ROWS; r++) {
+                        uint i = (k / 4u) * Q8_ROWS + r;
+                        wa[r] = q[((2u * i) * groups + g) * 4u + l];
+                        wb[r] = q[((2u * i + 1u) * groups + g) * 4u + l];
+                        sw[r] = s[(i * groups + g) * 4u + l];
+                    }
+                    // integer block sums: exact in any order
+                    float sum[Q8_ROWS * Q8_TOKENS];
+                    for (uint a = 0u; a < Q8_ROWS * Q8_TOKENS; a++) sum[a] = 0.0;
+                    for (uint j = 0u; j < 8u; j++) {
+                        vec4 wv[Q8_ROWS];
+                        for (uint r = 0u; r < Q8_ROWS; r++) wv[r] = bytes4f(j < 4u ? wa[r][j] : wb[r][j - 4u]);
+                        for (uint tt = 0u; tt < Q8_TOKENS; tt++) {
+                            uint tok = min(t0 + tt, p.tokens - 1u);
+                            vec4 xv = x[(tok * p.blocks + k) * 8u + j];
+                            for (uint r = 0u; r < Q8_ROWS; r++) sum[r * Q8_TOKENS + tt] += dot(wv[r], xv);
+                        }
+                    }
+                    for (uint tt = 0u; tt < Q8_TOKENS; tt++) {
+                        float sx = xs[min(t0 + tt, p.tokens - 1u) * p.blocks + k];
+                        for (uint r = 0u; r < Q8_ROWS; r++) {
+                            precise float scale = sw[r] * sx;
+                            // |sum| ≤ 32 · 127² < 2^24: exact as a float
+                            precise float term = float(sum[r * Q8_TOKENS + tt]) * scale;
+                            acc[r * Q8_TOKENS + tt] = acc[r * Q8_TOKENS + tt] + term;
+                        }
+                    }
+                }
+            }
+#endif
+            for (uint r = 0u; r < Q8_ROWS; r++)
+                for (uint tt = 0u; tt < Q8_TOKENS; tt++)
+                    LANE_SET((tt * RPW + t / 4u * Q8_ROWS + r) * 4u + l, acc[r * Q8_TOKENS + tt]);
+            barrier();
+            for (uint i = t; i < RPW * Q8_TOKENS; i += WG) {
+                uint tt = i / RPW, row = r0 + i % RPW;
+                if (row < p.rows && t0 + tt < p.tokens) {
+                    precise float res = (LANE(4u * i) + LANE(4u * i + 1u)) + (LANE(4u * i + 2u) + LANE(4u * i + 3u));
+                    o[(t0 + tt) * p.ld + p.row0 + row] = res;
+                }
+            }
+            barrier();
+        }
+    }
+}
+
 #else
 layout(std430, binding = 0) readonly buffer Bq { uvec4 q[]; };   // weight quants, 2 per block, tiled
 layout(std430, binding = 1) readonly buffer Bs { float s[]; };   // weight scales, tiled

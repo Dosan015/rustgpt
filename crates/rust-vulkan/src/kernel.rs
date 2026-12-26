@@ -167,7 +167,7 @@ impl Commands {
             }
             push.extend_from_slice(&bytes);
         }
-        self.recorder.dispatch(&kernel.pipeline, &buffers, &push, groups)
+        self.recorder.dispatch(&kernel.pipeline, &buffers, &r.access, &push, groups, name)
     }
 
     /// The number of dispatches recorded.
@@ -175,9 +175,28 @@ impl Commands {
         self.recorder.dispatches()
     }
 
+    /// The number of barriers recorded between dispatches: a dispatch gets one only when it reads
+    /// a buffer written since the last barrier, or writes one read or written since then (by the
+    /// kernels' `readonly`/`writeonly` qualifiers), or in a profiled batch
+    /// ([`Device::set_profiling`](crate::Device::set_profiling)).
+    pub fn barriers(&self) -> usize {
+        self.recorder.barriers()
+    }
+
     /// Whether nothing has been recorded.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Starts running what is recorded so far without waiting; recording goes on, and
+    /// [`Commands::submit`] waits for everything. The host can so record the rest while the
+    /// GPU works. Until that submit, reading or writing any buffer of the device is an
+    /// [`Error::Config`]. Does nothing in a profiled batch.
+    ///
+    /// # Errors
+    /// [`Error::Vulkan`] if submitting fails.
+    pub fn flush(&mut self) -> Result<()> {
+        self.recorder.flush()
     }
 
     /// Runs the batch and waits for it. Returns the GPU time from the batch's start to its

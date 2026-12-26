@@ -223,6 +223,25 @@ extern "C" __global__ void llm_add_out(const float* a, const float* b, float* ou
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) out[i] = __fadd_rn(a[i], b[i]);
 }
 
+// Mixture of experts: dst row j = src row idx[offset + j] (rows of `width`, j < count).
+extern "C" __global__ void llm_gather_rows(const float* src, float* dst, const unsigned* idx, unsigned offset, unsigned count, unsigned width) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count * width; i += gridDim.x * blockDim.x) {
+        unsigned j = i / width, c = i % width;
+        dst[i] = src[(size_t)idx[offset + j] * width + c];
+    }
+}
+
+// Mixture of experts: out row idx[offset + j] += w[offset + j] · y row j (one expert's rows are
+// distinct, so no two threads add to one value; experts run one after another, in ascending
+// order, as the CPU adds them).
+extern "C" __global__ void llm_scatter_add_rows(const float* y, float* out, const unsigned* idx, const float* w, unsigned offset, unsigned count, unsigned width) {
+    for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count * width; i += gridDim.x * blockDim.x) {
+        unsigned j = i / width, c = i % width;
+        size_t o = (size_t)idx[offset + j] * width + c;
+        out[o] = __fadd_rn(out[o], __fmul_rn(w[offset + j], y[i]));
+    }
+}
+
 // x += y.
 extern "C" __global__ void llm_add(float* x, const float* y, unsigned n) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] = __fadd_rn(x[i], y[i]);

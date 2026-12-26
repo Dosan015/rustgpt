@@ -250,6 +250,7 @@ fn parses_generate() {
             vocab: None,
             draft: 0,
             draft_model: None,
+            kv: KvPrecision::F32,
         }
     );
     let cmd = "generate --model m --prompt p --chat --think --tokens 5 --temperature 0.7 --top-k 40 --top-p 0.9 --seed 3 --threads 4";
@@ -901,4 +902,31 @@ fn index_and_search_end_to_end() {
     std::fs::write(&data, "{\"title\": \"x\"}\n").unwrap();
     let r = generate(&format!("index --data {} --output {}", data.display(), docs.display()));
     assert!(matches!(&r, Err(Error::Format(m)) if m.contains("line 1") && m.contains("\"text\"")), "{r:?}");
+}
+
+#[test]
+fn generate_chat_and_eval_take_a_kv_cache_precision() {
+    for (cmd, rest) in [("generate", "--prompt p"), ("chat", ""), ("eval", "--file q.jsonl")] {
+        let kv_of = |extra: &str| match parse(&args(&format!("{cmd} --model m {rest} {extra}"))).unwrap() {
+            Command::Generate(a) => a.kv,
+            Command::Chat(a) => a.kv,
+            Command::Eval(a) => a.kv,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(kv_of(""), KvPrecision::F32, "{cmd}");
+        assert_eq!(kv_of("--kv-cache f32"), KvPrecision::F32, "{cmd}");
+        assert_eq!(kv_of("--kv-cache bf16"), KvPrecision::Bf16, "{cmd}");
+        assert!(config_error(&format!("{cmd} --model m {rest} --kv-cache f16")).contains("f32 or bf16"), "{cmd}");
+    }
+    assert!(USAGE.matches("--kv-cache f32|bf16").count() >= 5);
+    // the CPU model takes it; the CPU graph engine keeps an f32 cache and says so
+    let dir = TempDir::new("cli-kv16");
+    let m = tiny_model(&dir, &common::Spec::new().json());
+    let plain = format!("generate --model {} --prompt hello --tokens 8", m.display());
+    let text = generate(&format!("{plain} --kv-cache bf16")).unwrap();
+    assert!(text.ends_with('\n'));
+    assert_eq!(text, generate(&format!("{plain} --kv-cache bf16")).unwrap(), "deterministic");
+    let (rest, engine) = rust_llm::cli::split_engine(&args(&format!("{plain} --kv-cache bf16 --engine graph"))).unwrap();
+    let r = rust_llm::cli::run_on(parse(&rest).unwrap(), &mut Vec::new(), engine);
+    assert!(matches!(&r, Err(Error::Config(m)) if m.contains("f32 KV cache")), "{r:?}");
 }

@@ -536,6 +536,19 @@ v0.1.0 deliberately had no arithmetic.
   are BPE entries under their id (Gemma's `<table>`…; none in Qwen/Llama/Mistral files); `Tokenizer::check_embeddings` (special tokens
   may lie past the table). Gemma's template is not in the repo (licence): `gen_gemma3_fixtures.py MODEL_DIR`. T4 `kk_eval_test`:
   1B Q8 25, 4B Q4 87, 4B Q8 79 of 141; 4B Q4 decode ≈ 59 tok/s.
+  E4.3 Phi-3 (2026-12-26, `rust-llm` v0.31.0): `Architecture::Phi3` (graph only); fused `qkv_proj`/`gate_up_proj` are split by rows when loaded
+  (gate first), so the graph is Llama/Mistral's (window from `sliding_window`, none without it; `partial_rotary_factor`); LongRoPE refused. Tokenizer:
+  Llama 2 SentencePiece without BOS; added tokens' `lstrip`/`rstrip` as HF (a match takes the white space around it; `<|user|>\n` is one token), also in
+  chat encoding (`encode_parts` trims the text next to such a control token). `ChatTemplate::Phi3` (`phi3.jinja`, MIT). Phi-3-mini-4k on T4: Q4 73, Q8 50 tok/s;
+  `kk_eval_test` 10/141. `tokenizers` for the Python references must be < 1 (1.x has no `Tokenizer.encode`); the scratchpad venv needs `UV_NO_CONFIG=1`.
+  E4.4a MoE (2026-12-26, `rust-llm` v0.32.0 / `rust-cuda` v0.29.0 / `rust-vulkan` v0.19.1): `Architecture::{Qwen3Moe, Mixtral}` (graph only),
+  `Qwen3Config::moe` (`MoeConfig`), `Op::Moe` + `graph::route` (softmax in f64, top-k ties to the lower index, experts added in ascending order).
+  CUDA routes on the host (router logits read back, one sync per MoE layer; `llm_gather_rows`/`llm_scatter_add_rows`).
+  E4.4c (`rust-vulkan` v0.20.0): `VkGraph` the same way (submit + wait after the router, then a new `Commands`; `MOE_GATHER`/`MOE_SCATTER`,
+  expert products through `record_product[_rows]`). Intel UHD Q8/Q4: one activation-quant flip moves a token to another expert (≤ 7e-2,
+  cascades through the KV cache), so the test runs three sequences, one must stay close (`ROUTE_FLIP` 0.2); lavapipe ≤ 2e-6; prompts = token by token.
+  Tiny `qwen3moe_tiny`/`mixtral_tiny` reference vs transformers f64 ≤ 1.9e-6 (needs `experts_implementation="eager"` for f64); T4 GPU = CPU graph
+  ≤ 3e-7, prompt = token by token bit for bit. Real Qwen3-30B-A3B (Q4 ≈ 17 GB) needs an L4 (503 on 2026-12-26): untested.
   E5 (2026-12-25, `rust-cuda` v0.28.0 / `rust-llm` v0.29.0 `Op::inputs`): `GpuGraphEngine` runs a call's tokens in passes of
   `PREFILL_CHUNK` = 128 rows with each token's one-step arithmetic, so prompts equal token by token **bit for bit** (keep
   `a_prompt_in_one_call_gives_the_bits_of_token_by_token`; any new multi-token kernel must keep the per-token order). Products:
@@ -548,7 +561,47 @@ v0.1.0 deliberately had no arithmetic.
   Gemma 3 vs the CPU graph within rounding (DeltaNet decay in f32: no f64 on Intel). Node buffers in a liveness pool (per-node buffers were 5–7%
   slower than the decoder, the pool 2–3%). Intel UHD: Qwen3.5-4B-Kazakh Q4 decode ≈ 9.7 tok/s vs CPU 4.4, RSS 2.7 GB, `kk_eval_test` 126/141 in 14.3 min (CPU Q4 126). Phone (2026-12-26, Adreno 512): all
   rust-vulkan tests pass; 1.7B Q8 graph = decoder text and speed (≈ 1.65 tok/s), Q4 graph 1.13 (slower than Q8 there). Q4 activation-quant flips
-  cascade through the KV cache, so `every_stored_type_runs_on_the_device` runs three sequences and needs one fully close. Prompts still token by token on Vulkan.
+  cascade through the KV cache, so `every_stored_type_runs_on_the_device` runs three sequences and needs one fully close.
+  P2-3 (2026-12-26, Fedora, `rust-vulkan` v0.15.0): `VkGraphEngine::forward_all` runs prompts in passes of `PREFILL_CHUNK` = 32 rows (nodes before
+  `LastRow` hold a row per token; `LastRow` is now a `ROW_COPY`), each token with its one-step arithmetic, so logits, caches and states equal token by
+  token **bit for bit** (keep `a_prompt_in_one_call_gives_the_bits_of_token_by_token`; any new multi-row kernel must keep the per-token order).
+  `Q8_MATMUL`/`Q4_MATMUL` (4 rows × 4 tokens per invocation, x quants as exact floats; 8 tokens 43, 16 spilled to 8, 2 gave 42 tok/s), `FLOAT_MATMUL`,
+  `ATTN_*_ROWS`; recurrent ops go row by row. Intel UHD prefill: 1.7B Q8 18.5 → 51, Qwen3.5-4B Q4 11.8 → 21.6 tok/s; decode unchanged.
+  `rust-vulkan` v0.16.0 (same day, Fedora): int8 dot products. The FFI layer enables `VK_KHR_shader_integer_dot_product` when present
+  (`DeviceInfo::integer_dot_{product,accelerated}`; a module with a `DotProduct*` capability is refused on other devices), `Ops::set_integer_dot_product`
+  (default on where accelerated), `rustllm-vk --int-dot on|off`. `Q8_MATMUL`/`Q4_MATMUL` with `INT_DOT` read packed x quants and sum blocks with
+  `dotPacked4x8EXT` (Q4: Σ dot(nibbles, x) − 8·Σx), so bits equal the float path (the prompt test runs both). 4 rows × 8 tokens. Intel UHD prefill 128 tokens:
+  1.7B Q8 51 → 133, Q4 55 → 152, Qwen3.5-4B Q4 22 → 60 tok/s; decode unchanged. lavapipe emulates it; Adreno 512 lacks it (float path).
+  `rust-vulkan` v0.16.1 (same day): prompt attention reads each key/value once for several queries (`ATTN_SCORES_ROWS` 2 keys × 4 queries of one kv
+  head, `ATTN_VALUES_ROWS` 4 columns × 4 queries), `precise vec4` accumulators (scalar `acc[]` arrays spilled to scratch on ANV: vec4 alone 94 → 116 tok/s);
+  same bits; head_dim must be a multiple of 4. 1.7B Q8 prefill 1024 tokens 60 → 134, 2048 35 → 113 tok/s; Qwen3.5-4B 1024 46 → 60. On ANV, check
+  register arrays in kernels: vec4 accumulators beat dynamically indexed float arrays.
+  `rust-vulkan` v0.16.2 (same day): one-token `ATTN_SCORES` with vec4 loads/`precise vec4` chains and SG = 2 heads of one kv head per invocation
+  (key read once), `ATTN_VALUES` chain unchanged but loads 16 positions ahead; same bits (the prompt test compares them with the row kernels).
+  1.7B Q8 decode at context 2048 8.2 → 13.3 tok/s (attention ≈ 64 → 15 ms/token), now bound by reading the f32 KV cache (≈ 470 MB/token).
+  Find out which kernel is slow by skipping its dispatch (timing only), and check ANV's ISA with `MESA_SHADER_CACHE_DISABLE=true INTEL_DEBUG=cs`.
+  `rust-vulkan` v0.16.3 (same day): int8 prompt products load x tiles (8 tokens × `Q8_X_CHUNK`/`INT_DOT_X_CHUNK` = 24 blocks; Q4 also stores 8·Σx)
+  into shared memory, in one `uint` array with the final-sum lanes (never live together). On the Intel UHD more than ≈ 8 KB of shared memory per
+  workgroup drops the speed sharply (fewer resident workgroups): keep kernels under it. Same bits (chunks a multiple of 4, `const` assert);
+  `graph_test`'s `Kind::Wide` (50-block width) is the case that exercises several tiles: tiny widths missed a chunk mutation. Prefill 128 tokens:
+  1.7B Q8 155 → 189, Q4 183 → 245, Qwen3.5-4B Q4 61 → 84 tok/s. A quad-swap final sum was slower (not kept).
+  `rust-vulkan` v0.17.0 / `rust-llm` v0.30.0 (same day): opt-in bf16 KV cache on the Vulkan graph (`VkGraph::set_kv_precision`, `Model::set_kv_precision`;
+  `KV_BF16` kernels compiled when first asked for; store = `bf16::from_f32` RNE, two a word; reads widen exactly), `GpuDecoder` refuses it (points to
+  `--engine graph`); rust-llm `generate|chat|eval --kv-cache f32|bf16` (new `kv` field in the arg structs). GPU bf16 follows the CPU `Qwen3` bf16
+  cache within rounding (a one-ulp k difference can cross a bf16 boundary: up to 5e-3 on a step); prompts keep token-by-token bits.
+  1.7B Q8: cache 229 → 115 KB/position, decode at 2048 +4% (bf16 `ATTN_VALUES` takes two columns an invocation: one column each was slower than f32).
+  `rust-vulkan` v0.18.0 (SPEC §5h P1-4, same day): `Device::set_profiling`/`take_profile` (a timestamp after every dispatch) and `examples/vk_decode_profile`
+  (`SEQUENCE=1` prints one token's dispatches). 1.7B Q8 decode: Q8 matvec 92% of the GPU time (k/v with 1024 rows only ≈ 20 GB/s: 4 lane chains per row cap
+  the parallelism), a dispatch + barrier ≈ 3 µs. `Recorder` now puts a barrier only before a dispatch that reads a buffer written since the last barrier or
+  writes one read/written since (access from the kernels' `readonly`/`writeonly`, read by `spirv.rs`; undecorated = read + write; always in a profiled batch):
+  declare kernel buffers `readonly`/`writeonly` wherever true. Inference RMSNorm on rows ≥ 512 uses 256 invocations (`rms_norm_inference`, graph and decoder
+  together; training keeps 32). Decode 16.1 → 18.7 (graph), 16.45 → 19.1 tok/s (decoder); training unchanged.
+  One dispatch for q|k|v and gate|up (`Q8_MULTI`) was measured the same day and dropped: no gain once barriers follow dependencies (q, k, v already
+  run together). `graph_test`'s `Kind::Wide` is now 256 wide: at 64 wide a row has 2 blocks, lane chains 3–4 are empty and lane-order mutations pass.
+  `rust-vulkan` v0.19.0 (same day): `Commands::flush` submits what is recorded without waiting and goes on recording (barrier scopes and the final fence
+  cover earlier submissions); while a flushed batch runs, host copies of any buffer are `Error::Config` (context counter), a recorder dropped after a flush
+  waits for the device, profiling makes it a no-op. Graph and decoder flush after 32, then every 128 dispatches: recording (≈ 2 ms/token, mostly Mesa,
+  ≈ 3 µs a dispatch) now overlaps the GPU; 1.7B Q8 decode 18.7 → 19.2 (graph), 19.0 → 19.5 (decoder). The recorder keeps pipelines/buffers in maps.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -693,6 +746,8 @@ it: do not upload large data from Colab to ps.kz; regenerating on the VM is fast
 (`/content/.t4-cache.log`); `down` waits for it ≤ 2 min.
 Again 2026-12-25 evening (T4): a 32 MB presigned PUT from the VM did not finish in 10 min (< 55 KB/s). User: upload to ps.kz only when
 the speed allows; at this speed it is unusable ("жарамсыз"): keep models on the VM (regenerate them), let `bg` save only small runs. HF downloads on the VM: python `huggingface_hub.snapshot_download` works.
+2026-12-26 (T4, E4.3): the VM has torch 2.14.1 and transformers 5.24.1 preinstalled (reference checks run there); HF `snapshot_download` of a 7.2 GB
+model took 54 s; `convert` keep/q8/q4 of 3.8B ≈ 2 min; a script uploaded with `colab upload` and run by `bg NAME 'bash /content/x.sh'` worked end to end.
 Untested: quota limits (two sessions ≈ 1.5 h of GPU on 2026-12-23 were allowed), `halt --kill`.
 
 ## `unsafe` policy

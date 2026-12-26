@@ -69,14 +69,20 @@ enum Kind {
     Qwen3Tied,
     Qwen3,
     Llama,
+    /// Qwen3 with a hidden width of 8 blocks of 32 (so every lane chain of a product holds
+    /// terms; at 64 wide the last two are empty) and an intermediate width of 50 blocks, so the
+    /// prompt products' x tiles (shared memory, 24 blocks) come in several pieces and a partial one.
+    Wide,
 }
 
 const VOCAB: usize = 300;
 
 /// A random model with every width a multiple of 32, converted to `.rglm` with `target`.
 fn model(dir: &TempDir, kind: Kind, target: Target) -> PathBuf {
-    let (v, d, ff, heads, kv, hd, layers) = (VOCAB, 64usize, 96usize, 4usize, 2usize, 16usize, 2usize);
-    let tied = kind != Kind::Qwen3;
+    let ff = if kind == Kind::Wide { 1600 } else { 96 };
+    let d = if kind == Kind::Wide { 256 } else { 64 };
+    let (v, heads, kv, hd, layers) = (VOCAB, 4usize, 2usize, 16usize, 2usize);
+    let tied = !matches!(kind, Kind::Qwen3 | Kind::Wide);
     let head = match kind {
         Kind::Llama => r#""architectures":["LlamaForCausalLM"],"model_type":"llama","rope_scaling":{"factor":8.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":16,"rope_type":"llama3"},"rms_norm_eps":1e-5"#,
         _ => r#""architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","rope_scaling":null,"use_sliding_window":false,"rms_norm_eps":1e-6"#,
@@ -161,6 +167,9 @@ fn rel_err(gpu: &[f32], cpu: &[f32]) -> f64 {
 /// Steps within rounding of the CPU, and how far a step may move when an activation quant flips.
 const CLOSE: f64 = 1e-5;
 const FLIP: f64 = 3e-2;
+/// How far a step of a mixture of experts may move when a flipped quant sends a token to another
+/// expert (larger than [`FLIP`]: the routing is discrete).
+const ROUTE_FLIP: f64 = 0.2;
 
 /// Collects the relative errors of steps; every step must be within [`FLIP`] and at most a tenth
 /// of them (at least one) beyond [`CLOSE`].
@@ -322,6 +331,25 @@ fn qwen35_runs_on_the_device() {
 /// Mistral's sliding window of 7 positions, past the window, token by token; without the window
 /// the logits differ.
 #[test]
+fn phi3_runs_on_the_device() {
+    // fused qkv_proj / gate_up_proj split when loaded, partial RoPE, a window of 7
+    let Some(ops) = ops() else { return };
+    for target in [Target::Q8, Target::Q4, Target::Keep] {
+        let dir = TempDir::new(&format!("phi3-{target:?}"));
+        let file = Rglm::open(fixture(&dir, "phi3_tiny", target, &|c| c)).unwrap();
+        assert!(matches!(GpuQwen3::load(&ops, &file, None), Err(Error::Config(_))), "the decoder refuses Phi-3");
+        let cpu_model = GraphCpu.load(&file, None, None).unwrap();
+        let graph = VkGraph::load(&ops, &file, None).unwrap();
+        let (mut cpu, mut gpu) = (cpu_model.engine(64).unwrap(), graph.engine(64).unwrap());
+        let mut errors = Errors::default();
+        for t in tokens(30).into_iter().map(|t| t % 264) {
+            errors.add(&gpu.forward(&[t]).unwrap(), &cpu.forward(&[t]).unwrap());
+        }
+        errors.check(&format!("phi3 {target:?}"));
+    }
+}
+
+#[test]
 fn mistral_runs_on_the_device() {
     let Some(ops) = ops() else { return };
     for target in [Target::Q8, Target::Q4, Target::Keep] {
@@ -365,5 +393,150 @@ fn gemma3_runs_on_the_device() {
             errors.add(&gpu.forward(&[t]).unwrap(), &cpu.forward(&[t]).unwrap());
         }
         errors.check(&format!("gemma3 {target:?}"));
+    }
+}
+
+/// A prompt in one call (passes of up to `PREFILL_CHUNK` rows) against the same prompt token by
+/// token on the same device: logits bit for bit, and so are the caches and recurrent states (the
+/// steps after the prompt, a second multi-token call and a truncation to a saved state give the
+/// same bits too). 75 tokens: two full passes and a partial one; Mistral's window of 7 spans the
+/// passes' borders.
+#[test]
+fn a_prompt_in_one_call_gives_the_bits_of_token_by_token() {
+    let Some(ops) = ops() else { return };
+    let check = |what: &str, file: &Rglm, vocab: usize| {
+        let graph = VkGraph::load(&ops, file, None).unwrap();
+        let (mut a, mut b) = (VkGraphEngine::new(&graph, 128).unwrap(), VkGraphEngine::new(&graph, 128).unwrap());
+        assert!(a.chunk() > 1 && a.chunk() < 75, "{what}: chunk {}", a.chunk());
+        let ids = |n: usize, skip: usize| -> Vec<u32> { tokens(n + skip).into_iter().skip(skip).map(|t| t % vocab as u32).collect() };
+        let prompt = ids(75, 0);
+        assert_eq!(bits(&a.forward_all(&prompt).unwrap()), bits(&b.forward_one_by_one(&prompt).unwrap()), "{what}: the prompt");
+        for t in ids(4, 80) {
+            assert_eq!(bits(&a.forward(t).unwrap()), bits(&b.forward(t).unwrap()), "{what}: a step at {}", a.len());
+        }
+        let more = ids(40, 90);
+        assert_eq!(bits(&a.forward_all(&more).unwrap()), bits(&b.forward_one_by_one(&more).unwrap()), "{what}: a second call");
+        assert_eq!(a.truncate(100).unwrap(), b.truncate(100).unwrap(), "{what}: truncation");
+        assert_eq!(bits(&a.forward_all(&[5, 6, 7]).unwrap()), bits(&b.forward_one_by_one(&[5, 6, 7]).unwrap()), "{what}: after truncation at {}", a.len());
+        let compiled = ops.compiled();
+        a.forward_all(&[1, 2]).unwrap();
+        assert_eq!(ops.compiled(), compiled, "{what}: a pass compiled a kernel");
+    };
+    // prompt products with float quants and, where the device has them, integer dot products
+    let modes: &[bool] = if ops.device().info().integer_dot_product { &[false, true] } else { &[false] };
+    for &int_dot in modes {
+        ops.set_integer_dot_product(int_dot).unwrap();
+        for target in [Target::Q8, Target::Q4, Target::BF16, Target::Keep] {
+            for kind in [Kind::Qwen3Tied, Kind::Qwen3, Kind::Llama, Kind::Wide] {
+                let dir = TempDir::new(&format!("passes-{kind:?}-{target:?}-{int_dot}"));
+                check(&format!("{kind:?} {target:?} (integer dot {int_dot})"), &Rglm::open(model(&dir, kind, target)).unwrap(), VOCAB);
+            }
+            for name in ["qwen35_tiny", "mistral_tiny", "gemma3_tiny", "phi3_tiny", "qwen3moe_tiny", "mixtral_tiny"] {
+                let dir = TempDir::new(&format!("passes-{name}-{target:?}-{int_dot}"));
+                check(&format!("{name} {target:?} (integer dot {int_dot})"), &Rglm::open(fixture(&dir, name, target, &|c| c)).unwrap(), 264);
+            }
+        }
+    }
+}
+
+/// A bf16 KV cache (`VkGraph::set_kv_precision`) follows the CPU model with the same cache
+/// (`rust_llm::qwen3::KvPrecision::Bf16`: keys and values rounded once when stored) within rounding,
+/// differs from the f32 cache, and keeps prompts equal to token by token bit for bit. The decoder
+/// keeps an f32 cache and says where a bf16 one runs.
+#[test]
+fn a_bf16_kv_cache_follows_the_cpu_and_keeps_prompt_bits() {
+    use rust_llm::qwen3::KvPrecision;
+    let Some(ops) = ops() else { return };
+    for target in [Target::Q8, Target::BF16, Target::Keep] {
+        for kind in [Kind::Qwen3Tied, Kind::Qwen3, Kind::Llama] {
+            let what = format!("{kind:?} {target:?} bf16 cache");
+            let dir = TempDir::new(&format!("kv16-{kind:?}-{target:?}"));
+            let file = Rglm::open(model(&dir, kind, target)).unwrap();
+            let mut cpu_model = rust_llm::session::Cpu.load(&file, None, None).unwrap();
+            cpu_model.set_kv_precision(KvPrecision::Bf16).unwrap();
+            let mut graph = VkGraph::load(&ops, &file, None).unwrap();
+            let prompt = tokens(20);
+            let f32_logits = VkGraphEngine::new(&graph, 64).unwrap().forward_all(&prompt).unwrap();
+            graph.set_kv_precision(KvPrecision::Bf16).unwrap();
+            assert_eq!(graph.kv_precision(), KvPrecision::Bf16);
+            let mut clean = 0;
+            for shift in 0..3 {
+                let (mut cpu, mut gpu) = (cpu_model.engine(64).unwrap(), VkGraphEngine::new(&graph, 64).unwrap());
+                let mut errors = vec![rel_err(&gpu.forward_all(&[1, 2, 3]).unwrap(), &cpu_forward(&mut *cpu, &[1, 2, 3]))];
+                for t in tokens(25 + 34 * shift).into_iter().skip(34 * shift) {
+                    errors.push(rel_err(&gpu.forward(t).unwrap(), &cpu.forward(&[t]).unwrap()));
+                }
+                let worst = errors.iter().cloned().fold(0.0, f64::max);
+                let first = errors.iter().position(|&e| e > CLOSE);
+                eprintln!("{what}, sequence {shift}: largest relative logit error {worst:.2e}, first step beyond {CLOSE}: {first:?}");
+                assert!(worst < FLIP, "{what}, sequence {shift}: worst {worst}");
+                clean += usize::from(first.is_none());
+            }
+            assert!(clean >= 1, "{what}: no sequence stays within {CLOSE}");
+            // the cache's precision changes the logits
+            let bf16_logits = VkGraphEngine::new(&graph, 64).unwrap().forward_all(&prompt).unwrap();
+            assert_ne!(bits(&bf16_logits), bits(&f32_logits), "{what}: same logits as the f32 cache");
+        }
+    }
+    let check_prompt = |what: &str, file: &Rglm, vocab: usize| {
+        let mut graph = VkGraph::load(&ops, file, None).unwrap();
+        graph.set_kv_precision(KvPrecision::Bf16).unwrap();
+        let (mut a, mut b) = (VkGraphEngine::new(&graph, 128).unwrap(), VkGraphEngine::new(&graph, 128).unwrap());
+        let ids = |n: usize, skip: usize| -> Vec<u32> { tokens(n + skip).into_iter().skip(skip).map(|t| t % vocab as u32).collect() };
+        let prompt = ids(75, 0);
+        assert_eq!(bits(&a.forward_all(&prompt).unwrap()), bits(&b.forward_one_by_one(&prompt).unwrap()), "{what}: the prompt");
+        for t in ids(4, 80) {
+            assert_eq!(bits(&a.forward(t).unwrap()), bits(&b.forward(t).unwrap()), "{what}: a step at {}", a.len());
+        }
+        assert_eq!(a.truncate(60).unwrap(), b.truncate(60).unwrap(), "{what}: truncation");
+        let more = ids(30, 90);
+        assert_eq!(bits(&a.forward_all(&more).unwrap()), bits(&b.forward_one_by_one(&more).unwrap()), "{what}: after truncation");
+    };
+    for kind in [Kind::Qwen3, Kind::Llama, Kind::Wide] {
+        let dir = TempDir::new(&format!("kv16-passes-{kind:?}"));
+        check_prompt(&format!("{kind:?} Q8 bf16 cache"), &Rglm::open(model(&dir, kind, Target::Q8)).unwrap(), VOCAB);
+    }
+    for name in ["qwen35_tiny", "mistral_tiny", "phi3_tiny"] {
+        let dir = TempDir::new(&format!("kv16-passes-{name}"));
+        check_prompt(&format!("{name} Q8 bf16 cache"), &Rglm::open(fixture(&dir, name, Target::Q8, &|c| c)).unwrap(), 264);
+    }
+    let dir = TempDir::new("kv16-decoder");
+    let mut decoder: Box<dyn Model> = Box::new(GpuQwen3::load(&ops, &Rglm::open(model(&dir, Kind::Qwen3, Target::Q8)).unwrap(), None).unwrap());
+    decoder.set_kv_precision(KvPrecision::F32).unwrap();
+    match decoder.set_kv_precision(KvPrecision::Bf16) {
+        Err(rust_llm::Error::Config(m)) => assert!(m.contains("--engine graph"), "{m}"),
+        other => panic!("the decoder took a bf16 cache: {other:?}"),
+    }
+}
+
+/// Mixtures of experts (SPEC §5i E4.4): Qwen3-MoE (a dense layer between two sparse ones, experts
+/// 24 wide) and Mixtral against the CPU graph token by token, in every stored type; prompts keep
+/// the bits of token by token (`a_prompt_in_one_call_gives_the_bits_of_token_by_token`).
+#[test]
+fn mixtures_of_experts_run_on_the_device() {
+    let Some(ops) = ops() else { return };
+    for name in ["qwen3moe_tiny", "mixtral_tiny"] {
+        for target in [Target::Q8, Target::Q4, Target::BF16, Target::Keep] {
+            let dir = TempDir::new(&format!("moe-{name}-{target:?}"));
+            let file = Rglm::open(fixture(&dir, name, target, &|c| c)).unwrap();
+            assert!(matches!(GpuQwen3::load(&ops, &file, None), Err(Error::Config(_))), "the decoder refuses {name}");
+            let cpu_model = GraphCpu.load(&file, None, None).unwrap();
+            let graph = VkGraph::load(&ops, &file, None).unwrap();
+            // a quantised activation at a rounding boundary (the device's division) can flip, and the
+            // routing is discrete: the flip moves a token to another expert and cascades through the
+            // KV cache, so of three sequences one must stay close throughout
+            let mut close = 0;
+            for shift in 0..3 {
+                let (mut cpu, mut gpu) = (cpu_model.engine(64).unwrap(), graph.engine(64).unwrap());
+                let mut errors = Errors::default();
+                for t in tokens(30 + 34 * shift).into_iter().skip(34 * shift).map(|t| t % 264) {
+                    errors.add(&gpu.forward(&[t]).unwrap(), &cpu.forward(&[t]).unwrap());
+                }
+                eprintln!("{name} {target:?}, sequence {shift}: largest relative logit error {:.2e}, {} of {} steps beyond {CLOSE}", errors.worst, errors.far, errors.steps);
+                assert!(errors.worst < ROUTE_FLIP, "{name} {target:?}, sequence {shift}: worst {}", errors.worst);
+                close += usize::from(errors.far <= (errors.steps / 10).max(1));
+            }
+            assert!(close >= 1, "{name} {target:?}: no sequence stays close");
+        }
     }
 }

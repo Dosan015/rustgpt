@@ -74,6 +74,17 @@ impl<T: DeviceCopy> Buffer<T> {
         self.alloc.write(0, src)
     }
 
+    /// Copies `src` into elements `at .. at + src.len()`.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if that range is outside the buffer; [`Error::Vulkan`] if the device was lost.
+    pub(crate) fn copy_from_host_at(&mut self, at: usize, src: &[T]) -> Result<()> {
+        if at.checked_add(src.len()).is_none_or(|end| end > self.len) {
+            return Err(Error::Config(format!("buffer has {} elements, cannot write {} at {at}", self.len, src.len())));
+        }
+        self.alloc.write(at, src)
+    }
+
     /// Sets every element to zero.
     ///
     /// # Errors

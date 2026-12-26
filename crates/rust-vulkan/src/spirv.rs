@@ -16,17 +16,34 @@ use std::collections::HashMap;
 pub(crate) struct Reflection {
     /// The element type of binding `i`.
     pub(crate) bindings: Vec<Scalar>,
+    /// Whether the kernel may read and may write binding `i` (GLSL `readonly` / `writeonly`, the
+    /// SPIR-V decorations `NonWritable` / `NonReadable`; without them, both).
+    pub(crate) access: Vec<Access>,
     /// The push constants in order (4 bytes each).
     pub(crate) push: Vec<Scalar>,
     /// `local_size_x/y/z`.
     pub(crate) workgroup: [u32; 3],
     /// Bytes of `shared` (workgroup) memory.
     pub(crate) shared_bytes: u64,
+    /// Whether the module declares an integer dot product capability (`DotProduct*`, from
+    /// `SPV_KHR_integer_dot_product`): the device must have enabled the feature.
+    pub(crate) integer_dot_product: bool,
 }
 
 const MAGIC: u32 = 0x0723_0203;
 
+/// How a kernel uses a storage buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Access {
+    pub(crate) read: bool,
+    pub(crate) write: bool,
+}
+
+/// `DotProductInputAll`, `DotProductInput4x8Bit`, `DotProductInput4x8BitPacked`, `DotProduct`.
+const DOT_PRODUCT_CAPABILITIES: std::ops::RangeInclusive<u32> = 6016..=6019;
+
 mod op {
+    pub const CAPABILITY: u32 = 17;
     pub const ENTRY_POINT: u32 = 15;
     pub const EXECUTION_MODE: u32 = 16;
     pub const TYPE_BOOL: u32 = 20;
@@ -53,6 +70,8 @@ mod class {
 }
 
 mod deco {
+    pub const NON_WRITABLE: u32 = 24;
+    pub const NON_READABLE: u32 = 25;
     pub const BINDING: u32 = 33;
     pub const DESCRIPTOR_SET: u32 = 34;
     pub const OFFSET: u32 = 35;
@@ -89,6 +108,9 @@ pub(crate) fn reflect(words: &[u32]) -> Result<Reflection, String> {
     let mut local_size: Option<[u32; 3]> = None;
     let mut local_size_ids: Option<[u32; 3]> = None;
 
+    let mut integer_dot_product = false;
+    // ids (variables or block types) decorated NonWritable / NonReadable
+    let (mut non_writable, mut non_readable) = (std::collections::HashSet::new(), std::collections::HashSet::new());
     let mut i = 5;
     while i < words.len() {
         let count = (words[i] >> 16) as usize;
@@ -99,6 +121,10 @@ pub(crate) fn reflect(words: &[u32]) -> Result<Reflection, String> {
         let o = &words[i + 1..i + count];
         let need = |n: usize| if o.len() < n { Err(format!("truncated instruction {opcode} at word {i}")) } else { Ok(()) };
         match opcode {
+            op::CAPABILITY => {
+                need(1)?;
+                integer_dot_product |= DOT_PRODUCT_CAPABILITIES.contains(&o[0]);
+            }
             op::ENTRY_POINT => {
                 need(3)?;
                 entries.push((o[0], o[1], literal_string(&o[2..])));
@@ -168,14 +194,30 @@ pub(crate) fn reflect(words: &[u32]) -> Result<Reflection, String> {
                         need(3)?;
                         sets.insert(o[0], o[2]);
                     }
+                    deco::NON_WRITABLE => {
+                        non_writable.insert(o[0]);
+                    }
+                    deco::NON_READABLE => {
+                        non_readable.insert(o[0]);
+                    }
                     _ => {}
                 }
             }
             op::MEMBER_DECORATE => {
                 need(3)?;
-                if o[2] == deco::OFFSET {
-                    need(4)?;
-                    offsets.insert((o[0], o[1]), o[3]);
+                match o[2] {
+                    deco::OFFSET => {
+                        need(4)?;
+                        offsets.insert((o[0], o[1]), o[3]);
+                    }
+                    // a block's (single) member: the access of the whole buffer
+                    deco::NON_WRITABLE => {
+                        non_writable.insert(o[0]);
+                    }
+                    deco::NON_READABLE => {
+                        non_readable.insert(o[0]);
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -203,7 +245,7 @@ pub(crate) fn reflect(words: &[u32]) -> Result<Reflection, String> {
         Some(Type::Pointer { pointee }) => Ok(*pointee),
         _ => Err("a variable without a pointer type".to_string()),
     };
-    let mut buffers: Vec<(u32, Scalar)> = Vec::new();
+    let mut buffers: Vec<(u32, Scalar, Access)> = Vec::new();
     let mut push: Option<Vec<Scalar>> = None;
     let mut shared_bytes = 0u64;
     for &(ptr, id, class) in &variables {
@@ -216,7 +258,8 @@ pub(crate) fn reflect(words: &[u32]) -> Result<Reflection, String> {
                 let binding = *bindings.get(&id).ok_or("a storage buffer without a binding")?;
                 let block = pointee(ptr)?;
                 let scalar = buffer_element(&types, block).ok_or_else(|| format!("binding {binding}: only blocks with one runtime array of 32-bit scalars or vectors are supported"))?;
-                buffers.push((binding, scalar));
+                let access = Access { read: !(non_readable.contains(&id) || non_readable.contains(&block)), write: !(non_writable.contains(&id) || non_writable.contains(&block)) };
+                buffers.push((binding, scalar, access));
             }
             class::PUSH_CONSTANT => {
                 if push.is_some() {
@@ -245,12 +288,12 @@ pub(crate) fn reflect(words: &[u32]) -> Result<Reflection, String> {
         }
     }
     buffers.sort_by_key(|b| b.0);
-    for (k, (binding, _)) in buffers.iter().enumerate() {
+    for (k, (binding, _, _)) in buffers.iter().enumerate() {
         if *binding as usize != k {
             return Err(format!("bindings must be 0, 1, 2, … without gaps or repeats (found {binding} at position {k})"));
         }
     }
-    Ok(Reflection { bindings: buffers.into_iter().map(|b| b.1).collect(), push: push.unwrap_or_default(), workgroup, shared_bytes })
+    Ok(Reflection { access: buffers.iter().map(|b| b.2).collect(), bindings: buffers.into_iter().map(|b| b.1).collect(), push: push.unwrap_or_default(), workgroup, shared_bytes, integer_dot_product })
 }
 
 /// The element scalar of a storage block `{ T x[]; }`.
@@ -322,6 +365,9 @@ mod tests {
             &[op::DECORATE, 20, deco::BINDING, 1],
             &[op::DECORATE, 20, deco::DESCRIPTOR_SET, 0],
             &[op::DECORATE, 21, deco::BINDING, 0],
+            // binding 0 (variable 21, block 9) readonly on its member, binding 1 (variable 20) writeonly
+            &[op::MEMBER_DECORATE, 9, 0, deco::NON_WRITABLE],
+            &[op::DECORATE, 20, deco::NON_READABLE],
             &[op::MEMBER_DECORATE, 13, 0, deco::OFFSET, 0],
             &[op::MEMBER_DECORATE, 13, 1, deco::OFFSET, 4],
             &[op::TYPE_INT, 2, 32, 0],
@@ -344,7 +390,20 @@ mod tests {
             &[op::VARIABLE, 16, 23, class::WORKGROUP],
         ]);
         let r = reflect(&w).unwrap();
-        assert_eq!(r, Reflection { bindings: vec![Scalar::U32, Scalar::F32], push: vec![Scalar::U32, Scalar::F32], workgroup: [16, 8, 1], shared_bytes: 256 });
+        let access = vec![Access { read: true, write: false }, Access { read: false, write: true }];
+        assert_eq!(r, Reflection { bindings: vec![Scalar::U32, Scalar::F32], access, push: vec![Scalar::U32, Scalar::F32], workgroup: [16, 8, 1], shared_bytes: 256, integer_dot_product: false });
+    }
+
+    #[test]
+    fn notes_integer_dot_product_capabilities() {
+        let base: [&[u32]; 3] = [&[op::CAPABILITY, 1], &[op::ENTRY_POINT, GL_COMPUTE, 1, MAIN, 0], &[op::EXECUTION_MODE, 1, LOCAL_SIZE, 1, 1, 1]];
+        assert!(!reflect(&module(&base)).unwrap().integer_dot_product, "Shader alone");
+        for cap in 6016..=6019 {
+            let mut all: Vec<&[u32]> = base.to_vec();
+            let ins = [op::CAPABILITY, cap];
+            all.insert(1, &ins);
+            assert!(reflect(&module(&all)).unwrap().integer_dot_product, "capability {cap}");
+        }
     }
 
     #[test]

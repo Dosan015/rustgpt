@@ -5,10 +5,42 @@
 // out = (Σ_p w_p · v_p) · (1 / Σ w) with the sum over p in increasing order.
 layout(local_size_x = WG) in;
 
+// With KV_BF16 the cache holds bf16 values (the upper 16 bits of an f32, rounded to nearest even
+// when stored), two per word, the lower half first; the kernels widen them exactly to f32 and
+// compute as with the f32 cache (rust-llm's KvPrecision::Bf16). KV4 reads four values, KV1 one.
+#if defined(KV_BF16)
+#define KV4_TYPE uvec2
+#define KV1_TYPE uint
+#define WIDEN4(w) vec4(uintBitsToFloat((w).x << 16), uintBitsToFloat((w).x & 0xffff0000u), uintBitsToFloat((w).y << 16), uintBitsToFloat((w).y & 0xffff0000u))
+#define KV1(a, i) uintBitsToFloat((((i) & 1u) == 0u) ? (a[(i) >> 1] << 16) : (a[(i) >> 1] & 0xffff0000u))
+#else
+#define KV4_TYPE vec4
+#define KV1_TYPE float
+#define WIDEN4(w) (w)
+#define KV1(a, i) a[i]
+#endif
+
 #if defined(KV_STORE)
-// keys[offset + i] = k[i], values[offset + i] = v[i].
+// keys[offset + i] = k[i], values[offset + i] = v[i] (n and offset even with KV_BF16).
 layout(std430, binding = 0) readonly buffer K { float k[]; };
 layout(std430, binding = 1) readonly buffer V { float v[]; };
+#if defined(KV_BF16)
+layout(std430, binding = 2) writeonly buffer KS { uint keys[]; };
+layout(std430, binding = 3) writeonly buffer VS { uint values[]; };
+layout(push_constant) uniform P { uint n; uint offset; } p;
+// rust_math::bf16::from_f32: round to nearest, ties to even; NaN stays a (quiet) NaN
+uint bf16_bits(float x) {
+    uint b = floatBitsToUint(x);
+    if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u) return (b >> 16) | 0x40u;
+    return (b + 0x7fffu + ((b >> 16) & 1u)) >> 16;
+}
+void main() {
+    GRID_STRIDE(i, p.n / 2u) {
+        keys[p.offset / 2u + i] = bf16_bits(k[2u * i]) | (bf16_bits(k[2u * i + 1u]) << 16);
+        values[p.offset / 2u + i] = bf16_bits(v[2u * i]) | (bf16_bits(v[2u * i + 1u]) << 16);
+    }
+}
+#else
 layout(std430, binding = 2) writeonly buffer KS { float keys[]; };
 layout(std430, binding = 3) writeonly buffer VS { float values[]; };
 layout(push_constant) uniform P { uint n; uint offset; } p;
@@ -18,34 +50,54 @@ void main() {
         values[p.offset + i] = v[i];
     }
 }
+#endif
 
 #elif defined(ATTN_SCORES)
-// scores[h · ctx + pos] for heads h and pos < len (position first + pos).
-layout(std430, binding = 0) readonly buffer Q { float q[]; };
-layout(std430, binding = 1) readonly buffer KS { float keys[]; };
+// scores[h · ctx + pos] for heads h and pos < len (position first + pos). An invocation takes a
+// position and SG heads of one key/value head (the group's heads in blocks of SG), and reads the
+// key once for them. Each eight-lane chain lives in two `precise vec4`s (lane l in component l of
+// lo, l − 4 of hi: component-wise products and sums, so the scalar bits); q and the key are read
+// as vec4s (head_dim a multiple of 4).
+layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
+layout(std430, binding = 1) readonly buffer KS { KV4_TYPE keys[]; };
 layout(std430, binding = 2) writeonly buffer S { float scores[]; };
 layout(push_constant) uniform P { uint heads; uint group; uint hd; uint width; uint len; uint ctx; float scale; uint first; } p;
 void main() {
-    GRID_STRIDE(i, p.heads * p.len) {
-        uint h = i / p.len, pos = i % p.len;
-        uint qb = h * p.hd, kb = (p.first + pos) * p.width + (h / p.group) * p.hd;
-        precise float acc[8];
-        for (uint j = 0u; j < 8u; j++) acc[j] = 0.0;
-        uint full = p.hd / 8u * 8u;
-        for (uint j = 0u; j < full; j += 8u) {
-            for (uint l = 0u; l < 8u; l++) {
-                precise float m = q[qb + j + l] * keys[kb + j + l];
-                acc[l] = acc[l] + m;
+    uint blocks = (p.group + SG - 1u) / SG, kvheads = p.heads / p.group;
+    GRID_STRIDE(i, kvheads * blocks * p.len) {
+        uint b = i / p.len, pos = i % p.len, kvh = b / blocks, g0 = (b % blocks) * SG;
+        uint kb = ((p.first + pos) * p.width + kvh * p.hd) / 4u;
+        uint qb[SG];
+        for (uint a = 0u; a < SG; a++) qb[a] = (kvh * p.group + min(g0 + a, p.group - 1u)) * p.hd / 4u;
+        precise vec4 lo[SG], hi[SG];
+        for (uint a = 0u; a < SG; a++) {
+            lo[a] = vec4(0.0);
+            hi[a] = vec4(0.0);
+        }
+        uint full = p.hd / 8u;
+        for (uint j = 0u; j < full; j++) {
+            vec4 k0 = WIDEN4(keys[kb + 2u * j]), k1 = WIDEN4(keys[kb + 2u * j + 1u]);
+            for (uint a = 0u; a < SG; a++) {
+                precise vec4 m0 = q[qb[a] + 2u * j] * k0;
+                lo[a] = lo[a] + m0;
+                precise vec4 m1 = q[qb[a] + 2u * j + 1u] * k1;
+                hi[a] = hi[a] + m1;
             }
         }
-        precise float tail = 0.0;
-        for (uint j = full; j < p.hd; j++) {
-            precise float m = q[qb + j] * keys[kb + j];
-            tail = tail + m;
+        for (uint a = 0u; a < SG && g0 + a < p.group; a++) {
+            precise float tail = 0.0;
+            if (p.hd % 8u != 0u) {
+                vec4 qt = q[qb[a] + 2u * full], kt = WIDEN4(keys[kb + 2u * full]);
+                for (uint l = 0u; l < 4u; l++) {
+                    precise float m = qt[l] * kt[l];
+                    tail = tail + m;
+                }
+            }
+            vec4 l4 = lo[a], h4 = hi[a];
+            precise float r = (((l4.x + h4.x) + (l4.y + h4.y)) + ((l4.z + h4.z) + (l4.w + h4.w))) + tail;
+            precise float sc = r * p.scale;
+            scores[(kvh * p.group + g0 + a) * p.ctx + pos] = sc;
         }
-        precise float r = (((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]))) + tail;
-        precise float sc = r * p.scale;
-        scores[h * p.ctx + pos] = sc;
     }
 }
 
@@ -74,23 +126,215 @@ void main() {
 }
 
 #elif defined(ATTN_VALUES)
-// out[h · hd + i] = (Σ_p w[h][p] · values[first + p][kv head of h][i]) · inv[h].
+// out[h · hd + i] = (Σ_p w[h][p] · values[first + p][kv head of h][i]) · inv[h], the sum one chain
+// in increasing p. The loads run UNROLL positions ahead of the chain (each step otherwise waits
+// for its load).
 layout(std430, binding = 0) readonly buffer S { float scores[]; };
-layout(std430, binding = 1) readonly buffer VS { float values[]; };
+layout(std430, binding = 1) readonly buffer VS { KV1_TYPE values[]; };
 layout(std430, binding = 2) readonly buffer I { float inv[]; };
 layout(std430, binding = 3) writeonly buffer O { float o[]; };
 layout(push_constant) uniform P { uint heads; uint group; uint hd; uint width; uint len; uint ctx; uint first; } p;
+#if defined(KV_BF16)
+// With a bf16 cache an invocation takes two neighbouring columns c, c + 1 (one word holds both):
+// two chains, each in increasing p as above.
+void main() {
+    uint half_hd = p.hd / 2u;
+    GRID_STRIDE(i, p.heads * half_hd) {
+        uint h = i / half_hd, c = 2u * (i % half_hd);
+        uint wb = (p.first * p.width + (h / p.group) * p.hd + c) / 2u, w2 = p.width / 2u, sb = h * p.ctx;
+        precise float acc0 = 0.0, acc1 = 0.0;
+        uint whole = p.len / UNROLL * UNROLL;
+        for (uint pos = 0u; pos < whole; pos += UNROLL) {
+            float w[UNROLL];
+            uint v[UNROLL];
+            for (uint u = 0u; u < UNROLL; u++) {
+                w[u] = scores[sb + pos + u];
+                v[u] = values[(pos + u) * w2 + wb];
+            }
+            for (uint u = 0u; u < UNROLL; u++) {
+                precise float m0 = w[u] * uintBitsToFloat(v[u] << 16);
+                acc0 = acc0 + m0;
+                precise float m1 = w[u] * uintBitsToFloat(v[u] & 0xffff0000u);
+                acc1 = acc1 + m1;
+            }
+        }
+        for (uint pos = whole; pos < p.len; pos++) {
+            float w = scores[sb + pos];
+            uint v = values[pos * w2 + wb];
+            precise float m0 = w * uintBitsToFloat(v << 16);
+            acc0 = acc0 + m0;
+            precise float m1 = w * uintBitsToFloat(v & 0xffff0000u);
+            acc1 = acc1 + m1;
+        }
+        precise float r0 = acc0 * inv[h];
+        precise float r1 = acc1 * inv[h];
+        o[h * p.hd + c] = r0;
+        o[h * p.hd + c + 1u] = r1;
+    }
+}
+#else
 void main() {
     GRID_STRIDE(i, p.heads * p.hd) {
         uint h = i / p.hd, c = i % p.hd;
-        uint vb = p.first * p.width + (h / p.group) * p.hd + c;
+        uint vb = p.first * p.width + (h / p.group) * p.hd + c, sb = h * p.ctx;
         precise float acc = 0.0;
-        for (uint pos = 0u; pos < p.len; pos++) {
-            precise float m = scores[h * p.ctx + pos] * values[pos * p.width + vb];
+        uint whole = p.len / UNROLL * UNROLL;
+        for (uint pos = 0u; pos < whole; pos += UNROLL) {
+            float w[UNROLL], v[UNROLL];
+            for (uint u = 0u; u < UNROLL; u++) {
+                w[u] = scores[sb + pos + u];
+                v[u] = KV1(values, (pos + u) * p.width + vb);
+            }
+            for (uint u = 0u; u < UNROLL; u++) {
+                precise float m = w[u] * v[u];
+                acc = acc + m;
+            }
+        }
+        for (uint pos = whole; pos < p.len; pos++) {
+            precise float m = scores[sb + pos] * KV1(values, pos * p.width + vb);
             acc = acc + m;
         }
         precise float r = acc * inv[h];
         o[i] = r;
+    }
+}
+#endif
+#elif defined(ATTN_SCORES_ROWS)
+// ATTN_SCORES for `rows` consecutive queries (a prompt's tokens; row r at position pos0 + r, which
+// sees positions first_r .. pos0 + r, first_r > 0 only within a window of `window` positions):
+// scores[(r · heads + h) · ctx + kp − first_r], each with ATTN_SCORES's bits. The queries of one
+// key/value head are numbered v = r · group + (h mod group); workgroup y takes a kv head and a
+// block of QB of them, and each invocation KB key positions kp = kmin + kc (x): it reads each key
+// vec4 once for its QB queries and each query vec4 once for its KB keys. Every dot product keeps
+// its own eight-lane chain (scalar products, no `dot`). head_dim is a multiple of 4.
+layout(std430, binding = 0) readonly buffer Q { vec4 q[]; };
+layout(std430, binding = 1) readonly buffer KS { KV4_TYPE keys[]; };
+layout(std430, binding = 2) writeonly buffer S { float scores[]; };
+layout(push_constant) uniform P { uint heads; uint group; uint hd; uint width; uint ctx; float scale; uint pos0; uint window; uint rows; uint kmin; uint kcount; } p;
+void main() {
+    uint nq = p.rows * p.group, blocks = (nq + QB - 1u) / QB;
+    uint kvh = gl_WorkGroupID.y / blocks, v0 = (gl_WorkGroupID.y % blocks) * QB;
+    uint qbase[QB];
+    for (uint a = 0u; a < QB; a++) {
+        uint v = min(v0 + a, nq - 1u);
+        qbase[a] = ((v / p.group) * p.heads + kvh * p.group + v % p.group) * p.hd / 4u;
+    }
+    uint full = p.hd / 8u;   // whole groups of eight
+    uint step = gl_NumWorkGroups.x * WG * KB;
+    for (uint kc0 = (gl_WorkGroupID.x * WG + gl_LocalInvocationID.x) * KB; kc0 < p.kcount; kc0 += step) {
+        uint kb[KB];
+        for (uint b = 0u; b < KB; b++) kb[b] = ((p.kmin + min(kc0 + b, p.kcount - 1u)) * p.width + kvh * p.hd) / 4u;
+        // lane l of the eight-lane chain: component l of lo (l < 4) or of hi (l ≥ 4); vec4
+        // products and sums are component-wise, so the bits are the scalar chain's
+        precise vec4 lo[KB * QB], hi[KB * QB];
+        for (uint a = 0u; a < KB * QB; a++) {
+            lo[a] = vec4(0.0);
+            hi[a] = vec4(0.0);
+        }
+        for (uint j = 0u; j < full; j++) {
+            vec4 k0[KB], k1[KB];
+            for (uint b = 0u; b < KB; b++) {
+                k0[b] = WIDEN4(keys[kb[b] + 2u * j]);
+                k1[b] = WIDEN4(keys[kb[b] + 2u * j + 1u]);
+            }
+            for (uint a = 0u; a < QB; a++) {
+                vec4 q0 = q[qbase[a] + 2u * j], q1 = q[qbase[a] + 2u * j + 1u];
+                for (uint b = 0u; b < KB; b++) {
+                    precise vec4 m0 = q0 * k0[b];
+                    lo[b * QB + a] = lo[b * QB + a] + m0;
+                    precise vec4 m1 = q1 * k1[b];
+                    hi[b * QB + a] = hi[b * QB + a] + m1;
+                }
+            }
+        }
+        for (uint b = 0u; b < KB && kc0 + b < p.kcount; b++) {
+            uint kp = p.kmin + kc0 + b;
+            for (uint a = 0u; a < QB && v0 + a < nq; a++) {
+                uint v = v0 + a, r = v / p.group, at = p.pos0 + r;
+                uint first = (p.window == 0u || at + 1u <= p.window) ? 0u : at + 1u - p.window;
+                if (kp < first || kp > at) continue;
+                precise float tail = 0.0;
+                if (p.hd % 8u != 0u) {
+                    vec4 qt = q[qbase[a] + 2u * full], kt = WIDEN4(keys[kb[b] + 2u * full]);
+                    for (uint l = 0u; l < 4u; l++) {
+                        precise float m = qt[l] * kt[l];
+                        tail = tail + m;
+                    }
+                }
+                vec4 l4 = lo[b * QB + a], h4 = hi[b * QB + a];
+                precise float res = (((l4.x + h4.x) + (l4.y + h4.y)) + ((l4.z + h4.z) + (l4.w + h4.w))) + tail;
+                precise float sc = res * p.scale;
+                scores[(r * p.heads + kvh * p.group + v % p.group) * p.ctx + kp - first] = sc;
+            }
+        }
+    }
+}
+
+#elif defined(ATTN_SOFTMAX_ROWS)
+// ATTN_SOFTMAX per (row, head) (one workgroup each), over that row's visible count.
+layout(std430, binding = 0) buffer S { float scores[]; };
+layout(std430, binding = 1) writeonly buffer I { float inv[]; };
+layout(push_constant) uniform P { uint heads; uint ctx; uint pos0; uint window; uint rows; } p;
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint rh = gl_WorkGroupID.x; rh < p.rows * p.heads; rh += gl_NumWorkGroups.x) {
+        uint at = p.pos0 + rh / p.heads;
+        uint len = (p.window == 0u || at + 1u <= p.window) ? at + 1u : p.window;
+        uint base = rh * p.ctx;
+        float m = -3.402823466e38;
+        for (uint j = t; j < len; j += WG) m = max(m, scores[base + j]);
+        m = row_max(m);
+        float s = 0.0;
+        for (uint j = t; j < len; j += WG) {
+            precise float d = scores[base + j] - m;
+            float e = exp_cpu(d);
+            scores[base + j] = e;
+            s += e;
+        }
+        s = row_sum(s);
+        if (t == 0u) inv[rh] = 1.0 / s;
+    }
+}
+
+#elif defined(ATTN_VALUES_ROWS)
+// ATTN_VALUES per row: o[(r · heads + h) · hd + c], each with ATTN_VALUES's bits (positions in
+// increasing order). An invocation takes four columns c .. c + 3 (a vec4: component-wise products
+// and sums, so the scalar bits), a kv head and a block of QV of its queries (numbered as in
+// ATTN_SCORES_ROWS), and reads each value vec4 once for all of them. head_dim is a multiple of 4.
+layout(std430, binding = 0) readonly buffer S { float scores[]; };
+layout(std430, binding = 1) readonly buffer VS { KV4_TYPE values[]; };
+layout(std430, binding = 2) readonly buffer I { float inv[]; };
+layout(std430, binding = 3) writeonly buffer O { vec4 o[]; };
+layout(push_constant) uniform P { uint heads; uint group; uint hd; uint width; uint ctx; uint pos0; uint window; uint rows; uint kmin; uint kcount; } p;
+void main() {
+    uint nq = p.rows * p.group, blocks = (nq + QV - 1u) / QV;
+    uint kvheads = p.heads / p.group, hd4 = p.hd / 4u;
+    GRID_STRIDE(i, kvheads * blocks * hd4) {
+        uint c4 = i % hd4, rest = i / hd4, kvh = rest / blocks, v0 = (rest % blocks) * QV;
+        uint rh[QV], first[QV], last[QV];
+        precise vec4 acc[QV];
+        for (uint a = 0u; a < QV; a++) {
+            uint v = min(v0 + a, nq - 1u), r = v / p.group, at = p.pos0 + r;
+            rh[a] = r * p.heads + kvh * p.group + v % p.group;
+            first[a] = (p.window == 0u || at + 1u <= p.window) ? 0u : at + 1u - p.window;
+            last[a] = at;
+            acc[a] = vec4(0.0);
+        }
+        uint vb = kvh * hd4 + c4, w4 = p.width / 4u;
+        for (uint kc = 0u; kc < p.kcount; kc++) {
+            uint kp = p.kmin + kc;
+            vec4 val = WIDEN4(values[kp * w4 + vb]);
+            for (uint a = 0u; a < QV; a++) {
+                if (kp >= first[a] && kp <= last[a]) {
+                    precise vec4 m = scores[rh[a] * p.ctx + kp - first[a]] * val;
+                    acc[a] = acc[a] + m;
+                }
+            }
+        }
+        for (uint a = 0u; a < QV && v0 + a < nq; a++) {
+            precise vec4 res = acc[a] * inv[rh[a]];
+            o[rh[a] * hd4 + c4] = res;
+        }
     }
 }
 #endif

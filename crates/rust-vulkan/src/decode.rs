@@ -62,6 +62,8 @@ pub(crate) struct Kernels {
     scores: Kernel,
     softmax: Kernel,
     values: Kernel,
+    /// For a bf16 cache (`ATTN_VALUES` then takes two columns an invocation).
+    bf16: bool,
 }
 
 /// The sizes of one token's attention.
@@ -80,14 +82,15 @@ pub(crate) struct AttentionShape {
 }
 
 /// The buffers of one token's attention: `q` (`heads · head_dim`), `k`, `v` (`kv_heads · head_dim`),
-/// the cache (`[context, kv_heads · head_dim]` each), `scores` (`[heads, context]`), `inv`
+/// the cache (`[context, kv_heads · head_dim]` each: an f32 `Buffer<f32>`, or a bf16 `Buffer<u32>`
+/// of half as many words for kernels made with `bf16`), `scores` (`[heads, context]`), `inv`
 /// (`heads`) and the output (`heads · head_dim`).
 pub(crate) struct AttentionBuffers<'a> {
     pub(crate) q: &'a Buffer<f32>,
     pub(crate) k: &'a Buffer<f32>,
     pub(crate) v: &'a Buffer<f32>,
-    pub(crate) keys: &'a Buffer<f32>,
-    pub(crate) values: &'a Buffer<f32>,
+    pub(crate) keys: KernelArg<'a>,
+    pub(crate) values: KernelArg<'a>,
     pub(crate) scores: &'a Buffer<f32>,
     pub(crate) inv: &'a Buffer<f32>,
     pub(crate) out: &'a Buffer<f32>,
@@ -97,24 +100,105 @@ pub(crate) struct AttentionBuffers<'a> {
 /// and weighted values over the visible positions.
 pub(crate) fn record_attention(cmd: &mut Commands, k: &Kernels, b: &AttentionBuffers<'_>, sh: AttentionShape) -> Result<()> {
     let AttentionShape { heads: nh, kv_heads: nkv, head_dim: hd, position: pos, context, scale, window } = sh;
+    if !hd.is_multiple_of(4) {
+        return Err(Error::Config(format!("attention: head_dim {hd} is not a multiple of 4")));
+    }
     let width = nkv * hd;
     let first = window.map_or(0, |w| (pos + 1).saturating_sub(w));
     let visible = pos + 1 - first;
     let groups = |n: usize| [n.div_ceil(GROUP).clamp(1, MAX_GROUPS) as u32, 1, 1];
     let (n, offset, ctx) = (u32_of("width", width)?, u32_of("offset", pos * width)?, u32_of("context", context)?);
-    cmd.dispatch(&k.store, groups(width), &[b.k.arg(), b.v.arg(), b.keys.arg(), b.values.arg(), n.into(), offset.into()])?;
+    cmd.dispatch(&k.store, groups(width), &[b.k.arg(), b.v.arg(), b.keys, b.values, n.into(), offset.into()])?;
     let dims = [u32_of("heads", nh)?, u32_of("group", nh / nkv)?, u32_of("head_dim", hd)?, n, u32_of("positions", visible)?, ctx];
     let first = u32_of("first", first)?;
-    let mut args = vec![b.q.arg(), b.keys.arg(), b.scores.arg()];
+    let mut args = vec![b.q.arg(), b.keys, b.scores.arg()];
     args.extend(dims.map(KernelArg::from));
     args.push(scale.into());
     args.push(first.into());
-    cmd.dispatch(&k.scores, groups(nh * visible), &args)?;
+    let head_blocks = nkv * (nh / nkv).div_ceil(DECODE_HEADS);
+    cmd.dispatch(&k.scores, groups(head_blocks * visible), &args)?;
     cmd.dispatch(&k.softmax, [nh.min(MAX_GROUPS) as u32, 1, 1], &[b.scores.arg(), b.inv.arg(), dims[0].into(), dims[4].into(), ctx.into()])?;
-    let mut args = vec![b.scores.arg(), b.values.arg(), b.inv.arg(), b.out.arg()];
+    let mut args = vec![b.scores.arg(), b.values, b.inv.arg(), b.out.arg()];
     args.extend(dims.map(KernelArg::from));
     args.push(first.into());
-    cmd.dispatch(&k.values, groups(nh * hd), &args)
+    cmd.dispatch(&k.values, groups(if k.bf16 { nh * hd / 2 } else { nh * hd }), &args)
+}
+
+/// Dispatches recorded before a token's first flush (`Commands::flush`) and between later
+/// ones, as the graph engine's.
+const FLUSH_FIRST: usize = 32;
+const FLUSH_EVERY: usize = 128;
+/// Heads of one key/value head that one `ATTN_SCORES` invocation multiplies by each key it reads.
+const DECODE_HEADS: usize = 2;
+/// Positions `ATTN_VALUES` loads ahead of its chain.
+const DECODE_UNROLL: usize = 16;
+/// Queries that one `ATTN_SCORES_ROWS` invocation multiplies by each key it reads.
+const SCORE_QUERIES: usize = 4;
+/// Keys that one `ATTN_SCORES_ROWS` invocation multiplies by each query it reads.
+const SCORE_KEYS: usize = 2;
+/// Queries that one `ATTN_VALUES_ROWS` invocation weighs each value it reads for.
+const VALUE_QUERIES: usize = 4;
+
+/// The attention kernels for several consecutive queries (the graph executor's prompt passes).
+pub(crate) struct RowKernels {
+    scores: Kernel,
+    softmax: Kernel,
+    values: Kernel,
+}
+
+impl RowKernels {
+    pub(crate) fn new(ops: &Ops) -> Result<Self> {
+        Self::new_with(ops, false)
+    }
+
+    /// For an f32 cache or (`bf16`) a bf16 cache, as [`Kernels::attention_with`].
+    pub(crate) fn new_with(ops: &Ops, bf16: bool) -> Result<Self> {
+        let compile = |name: &str, extra: &[(&str, &str)]| {
+            let mut defines = vec![(name, "1"), ("WG", "64u")];
+            defines.extend_from_slice(extra);
+            if bf16 {
+                defines.push(("KV_BF16", "1"));
+            }
+            let label = format!("decode.comp ({name}{})", if bf16 { ", KV_BF16" } else { "" });
+            ops.device().compile(&source(DECODE), &label, &defines)
+        };
+        let (qb, qv) = (format!("{SCORE_QUERIES}u"), format!("{VALUE_QUERIES}u"));
+        Ok(Self {
+            scores: compile("ATTN_SCORES_ROWS", &[("QB", &qb), ("KB", &format!("{SCORE_KEYS}u"))])?,
+            softmax: compile("ATTN_SOFTMAX_ROWS", &[("ROW_REDUCE", "1")])?,
+            values: compile("ATTN_VALUES_ROWS", &[("QV", &qv)])?,
+        })
+    }
+}
+
+/// Records the attention of `rows` consecutive tokens at positions `position ..`: stores their
+/// keys and values, then for each row the scores, softmax and weighted values over the positions
+/// it sees (itself and those before it, within the window). `q`, `k`, `v` and `out` hold `rows`
+/// rows; `scores` `rows · heads` rows of `context` values; `inv` `rows · heads` values. Every
+/// row gets the bits [`record_attention`] gives that token on its own.
+pub(crate) fn record_attention_rows(cmd: &mut Commands, k: &Kernels, rk: &RowKernels, b: &AttentionBuffers<'_>, sh: AttentionShape, rows: usize) -> Result<()> {
+    let AttentionShape { heads: nh, kv_heads: nkv, head_dim: hd, position: pos, context, scale, window } = sh;
+    if rows == 0 || pos + rows > context || window == Some(0) || !hd.is_multiple_of(4) {
+        return Err(Error::Config(format!("attention: {rows} rows at position {pos} of {context} (window {window:?}, head_dim {hd}: a multiple of 4)")));
+    }
+    let width = nkv * hd;
+    let last = pos + rows - 1;
+    // key positions some row sees: from the first row's first to the last row
+    let kmin = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+    let kcount = last + 1 - kmin;
+    let groups = |n: usize| [n.div_ceil(GROUP).clamp(1, MAX_GROUPS) as u32, 1, 1];
+    let n = u32_of("width", width)?;
+    cmd.dispatch(&k.store, groups(rows * width), &[b.k.arg(), b.v.arg(), b.keys, b.values, u32_of("values", rows * width)?.into(), u32_of("offset", pos * width)?.into()])?;
+    let (h, group, hdu, ctx) = (u32_of("heads", nh)?, u32_of("group", nh / nkv)?, u32_of("head_dim", hd)?, u32_of("context", context)?);
+    let (p0, win, r) = (u32_of("position", pos)?, u32_of("window", window.unwrap_or(0))?, u32_of("rows", rows)?);
+    let (km, kn) = (u32_of("first key", kmin)?, u32_of("keys", kcount)?);
+    let queries = rows * (nh / nkv);
+    let score_blocks = nkv * queries.div_ceil(SCORE_QUERIES);
+    let args = [b.q.arg(), b.keys, b.scores.arg(), h.into(), group.into(), hdu.into(), n.into(), ctx.into(), scale.into(), p0.into(), win.into(), r.into(), km.into(), kn.into()];
+    cmd.dispatch(&rk.scores, [kcount.div_ceil(GROUP * SCORE_KEYS).clamp(1, MAX_GROUPS) as u32, u32_of("score blocks", score_blocks)?, 1], &args)?;
+    cmd.dispatch(&rk.softmax, [(rows * nh).min(MAX_GROUPS) as u32, 1, 1], &[b.scores.arg(), b.inv.arg(), h.into(), ctx.into(), p0.into(), win.into(), r.into()])?;
+    let args = [b.scores.arg(), b.values, b.inv.arg(), b.out.arg(), h.into(), group.into(), hdu.into(), n.into(), ctx.into(), p0.into(), win.into(), r.into(), km.into(), kn.into()];
+    cmd.dispatch(&rk.values, groups(nkv * queries.div_ceil(VALUE_QUERIES) * hd / 4), &args)
 }
 
 impl Kernels {
@@ -125,16 +209,27 @@ impl Kernels {
         Self::attention(ops)
     }
 
-    /// Compiles only the attention kernels.
+    /// Compiles only the attention kernels, for an f32 cache.
     pub(crate) fn attention(ops: &Ops) -> Result<Self> {
+        Self::attention_with(ops, false)
+    }
+
+    /// Compiles only the attention kernels, for an f32 cache or (`bf16`) a bf16 cache (two values
+    /// a word, `Buffer<u32>`).
+    pub(crate) fn attention_with(ops: &Ops, bf16: bool) -> Result<Self> {
+        let (unroll, sg) = (format!("{DECODE_UNROLL}u"), format!("{DECODE_HEADS}u"));
         let compile = |name: &str, row: bool| {
-            let mut defines = vec![(name, "1"), ("WG", "64u")];
+            let mut defines = vec![(name, "1"), ("WG", "64u"), ("UNROLL", unroll.as_str()), ("SG", sg.as_str())];
             if row {
                 defines.push(("ROW_REDUCE", "1"));
             }
-            ops.device().compile(&source(DECODE), &format!("decode.comp ({name})"), &defines)
+            if bf16 {
+                defines.push(("KV_BF16", "1"));
+            }
+            let label = format!("decode.comp ({name}{})", if bf16 { ", KV_BF16" } else { "" });
+            ops.device().compile(&source(DECODE), &label, &defines)
         };
-        Ok(Self { store: compile("KV_STORE", false)?, scores: compile("ATTN_SCORES", false)?, softmax: compile("ATTN_SOFTMAX", true)?, values: compile("ATTN_VALUES", false)? })
+        Ok(Self { store: compile("KV_STORE", false)?, scores: compile("ATTN_SCORES", false)?, softmax: compile("ATTN_SOFTMAX", true)?, values: compile("ATTN_VALUES", false)?, bf16 })
     }
 }
 
@@ -492,8 +587,14 @@ impl<'m> GpuDecoder<'m> {
         m.embedding.row(token as usize, &mut self.embedding).map_err(|e| Error::Config(format!("GpuDecoder: token {token}: {e}")))?;
         self.s.x.copy_from_host(&self.embedding)?;
         let mut cmd = m.ops.device().commands()?;
+        let mut next_flush = FLUSH_FIRST;
         for (layer, cache) in m.layers.iter().zip(&self.cache) {
             self.record_layer(&mut cmd, layer, cache)?;
+            // start the GPU on the recorded layers while the host records the rest
+            if cmd.len() >= next_flush {
+                cmd.flush()?;
+                next_flush = cmd.len() + FLUSH_EVERY;
+            }
         }
         let (ops, s) = (m.ops, &self.s);
         if !logits {
@@ -501,7 +602,7 @@ impl<'m> GpuDecoder<'m> {
             self.len += 1;
             return Ok(None);
         }
-        ops.rms_norm(&mut cmd, &s.x, &m.norm, &s.h, &s.rstd, c.rms_norm_eps)?;
+        ops.rms_norm_inference(&mut cmd, &s.x, &m.norm, &s.h, &s.rstd, 1, c.rms_norm_eps)?;
         ops.q8_quantize(&mut cmd, &s.h, &s.xd)?;
         ops.q8_matvec(&mut cmd, &m.head, &s.xd, &s.logits)?;
         cmd.submit()?;
@@ -526,25 +627,25 @@ impl<'m> GpuDecoder<'m> {
         let (hd, nh, nkv) = (c.head_dim, c.num_heads, c.num_kv_heads);
         let pos = self.len;
         // attention
-        ops.rms_norm(cmd, &s.x, &l.input_norm, &s.h, &s.rstd, eps)?;
+        ops.rms_norm_inference(cmd, &s.x, &l.input_norm, &s.h, &s.rstd, 1, eps)?;
         ops.q8_quantize(cmd, &s.h, &s.xd)?;
         ops.q8_matvec(cmd, &l.q, &s.xd, &s.q)?;
         ops.q8_matvec(cmd, &l.k, &s.xd, &s.k)?;
         ops.q8_matvec(cmd, &l.v, &s.xd, &s.v)?;
         if let Some((qn, kn)) = &l.qk_norm {
-            ops.rms_norm(cmd, &s.q, qn, &s.q, &s.rstd_q, eps)?;
-            ops.rms_norm(cmd, &s.k, kn, &s.k, &s.rstd_k, eps)?;
+            ops.rms_norm_inference(cmd, &s.q, qn, &s.q, &s.rstd_q, nh, eps)?;
+            ops.rms_norm_inference(cmd, &s.k, kn, &s.k, &s.rstd_k, nkv, eps)?;
         }
         ops.rope(cmd, &s.q, &self.rope, [1, 1, nh, hd], pos, false)?;
         ops.rope(cmd, &s.k, &self.rope, [1, 1, nkv, hd], pos, false)?;
         let shape = AttentionShape { heads: nh, kv_heads: nkv, head_dim: hd, position: pos, context: self.context, scale: 1.0 / (hd as f32).sqrt(), window: None };
-        let bufs = AttentionBuffers { q: &s.q, k: &s.k, v: &s.v, keys, values, scores: &s.scores, inv: &s.inv, out: &s.attn };
+        let bufs = AttentionBuffers { q: &s.q, k: &s.k, v: &s.v, keys: keys.arg(), values: values.arg(), scores: &s.scores, inv: &s.inv, out: &s.attn };
         record_attention(cmd, &self.model.kernels, &bufs, shape)?;
         ops.q8_quantize(cmd, &s.attn, &s.xa)?;
         ops.q8_matvec(cmd, &l.o, &s.xa, &s.proj)?;
         ops.add_assign(cmd, &s.x, &s.proj)?;
         // feed-forward
-        ops.rms_norm(cmd, &s.x, &l.post_norm, &s.h, &s.rstd, eps)?;
+        ops.rms_norm_inference(cmd, &s.x, &l.post_norm, &s.h, &s.rstd, 1, eps)?;
         ops.q8_quantize(cmd, &s.h, &s.xd)?;
         ops.q8_matvec(cmd, &l.gate, &s.xd, &s.gate)?;
         ops.q8_matvec(cmd, &l.up, &s.xd, &s.up)?;
@@ -563,6 +664,13 @@ impl rust_llm::session::Model for GpuQwen3<'_> {
 
     fn engine(&self, context: usize) -> rust_llm::Result<Box<dyn rust_llm::session::Engine + '_>> {
         Ok(Box::new(GpuDecoder::new(self, context).map_err(to_llm)?))
+    }
+
+    fn set_kv_precision(&mut self, precision: rust_llm::qwen3::KvPrecision) -> rust_llm::Result<()> {
+        match precision {
+            rust_llm::qwen3::KvPrecision::F32 => Ok(()),
+            other => Err(rust_llm::Error::Config(format!("the GPU decoder keeps an f32 KV cache; a {other:?} cache runs on the graph engine (--engine graph)"))),
+        }
     }
 }
 

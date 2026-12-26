@@ -11,6 +11,16 @@ Gated DeltaNet ("linear_attention") or attention with an output gate ("full_atte
 RoPE turns only the first partial_rotary_factor of each head; RMSNorm weights are offsets
 from 1 except the gated norm inside DeltaNet. Text positions are equal in all three M-RoPE
 sections, so M-RoPE is plain RoPE here.
+Qwen3-MoE (model_type "qwen3_moe") and Mixtral ("mixtral"; Mistral's attention, no window by
+default): sparse layers route each token to the top num_experts_per_tok experts of a softmax over
+the router (mlp.gate / block_sparse_moe.gate; ties to the lower index), weights renormalised over
+the chosen (Mixtral always, Qwen3-MoE with norm_topk_prob), SwiGLU experts (gate_proj/up_proj/
+down_proj; w1/w3/w2). Qwen3-MoE layers in mlp_only_layers (or off the decoder_sparse_step) are dense.
+
+Phi-3 (model_type "phi3", written after transformers' modeling_phi3.py): Llama with q, k and v in
+one qkv_proj (rows of q, k, v) and gate and up in one gate_up_proj (gate rows first), an optional
+sliding window (config.json's sliding_window, none without it) and partial_rotary_factor.
+
 Gemma 3 (model_type "gemma3_text", or "gemma3" with "text_config" and tensors under
 "language_model.model."; written after transformers' modeling_gemma3.py): the embedding times
 sqrt(hidden_size), RMSNorm weights are offsets from 1, q_norm/k_norm, norms after attention and
@@ -47,6 +57,9 @@ class Reference:
         if self.qwen35 or multimodal_gemma:
             cfg = cfg["text_config"]
         self.gemma = cfg["model_type"] == "gemma3_text"
+        self.phi3 = cfg["model_type"] == "phi3"
+        self.mixtral = cfg["model_type"] == "mixtral"
+        self.qwen3_moe = cfg["model_type"] == "qwen3_moe"
         self.cfg = cfg
         self.prefix = "model.language_model." if self.qwen35 else "language_model.model." if multimodal_gemma else "model."
         tie = cfg.get("tie_word_embeddings", tie)
@@ -68,10 +81,20 @@ class Reference:
         self.NH, self.NKV, self.L = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["num_hidden_layers"]
         self.EPS = cfg["rms_norm_eps"]
         theta = cfg["rope_parameters"]["rope_theta"] if self.qwen35 else cfg["rope_theta"]
-        self.ROT = int(self.HD * cfg["rope_parameters"]["partial_rotary_factor"]) if self.qwen35 else self.HD
+        self.ROT = int(self.HD * cfg["rope_parameters"]["partial_rotary_factor"]) if self.qwen35 else int(self.HD * cfg.get("partial_rotary_factor", 1.0)) if self.phi3 else self.HD
         self.inv_freq = theta ** (-np.arange(0, self.ROT, 2, dtype=np.float64) / self.ROT)
-        self.qk_norm = cfg["model_type"] in ("qwen3", "qwen3_5_text", "gemma3_text")
-        self.window = cfg.get("sliding_window", 4096) if cfg["model_type"] in ("mistral", "gemma3_text") else None
+        self.qk_norm = cfg["model_type"] in ("qwen3", "qwen3_5_text", "gemma3_text", "qwen3_moe")
+        self.window = cfg.get("sliding_window", 4096) if cfg["model_type"] in ("mistral", "gemma3_text") else cfg.get("sliding_window") if self.phi3 or self.mixtral else None
+        # mixture of experts: per layer whether it is sparse, and the router settings
+        self.moe = None
+        if self.qwen3_moe:
+            step, dense = cfg.get("decoder_sparse_step", 1), cfg.get("mlp_only_layers", [])
+            self.moe = dict(block="mlp", names=("gate_proj", "up_proj", "down_proj"), k=cfg["num_experts_per_tok"],
+                            norm=cfg.get("norm_topk_prob", False), experts=cfg["num_experts"],
+                            sparse=[i not in dense and (i + 1) % step == 0 for i in range(cfg["num_hidden_layers"])])
+        elif self.mixtral:
+            self.moe = dict(block="block_sparse_moe", names=("w1", "w3", "w2"), k=cfg["num_experts_per_tok"], norm=True,
+                            experts=cfg["num_local_experts"], sparse=[True] * cfg["num_hidden_layers"])
         self.scale = 1 / np.sqrt(self.HD)
         L = self.L
         self.sliding = [self.window is not None] * L  # layers that use the window
@@ -124,14 +147,21 @@ class Reference:
     def attention(self, p, h, pos, mask, inv_freq):
         T, HD, NH, NKV = h.shape[0], self.HD, self.NH, self.NKV
         t = lambda n: self.tensor(p + n)  # noqa: E731
-        q = h @ t("self_attn.q_proj.weight").T
         gate = None
+        if self.phi3:  # one qkv_proj: the rows of q, then k, then v
+            qkv = h @ t("self_attn.qkv_proj.weight").T
+            q, kv = qkv[:, : NH * HD], qkv[:, NH * HD:]
+        else:
+            q = h @ t("self_attn.q_proj.weight").T
         if self.qwen35:  # per head: HD query values, then HD gate values
             q = q.reshape(T, NH, 2 * HD)
             q, gate = q[..., :HD], q[..., HD:].reshape(T, NH * HD)
         q = q.reshape(T, NH, HD)
-        k = (h @ t("self_attn.k_proj.weight").T).reshape(T, NKV, HD)
-        v = (h @ t("self_attn.v_proj.weight").T).reshape(T, NKV, HD)
+        if self.phi3:
+            k, v = kv[:, : NKV * HD].reshape(T, NKV, HD), kv[:, NKV * HD:].reshape(T, NKV, HD)
+        else:
+            k = (h @ t("self_attn.k_proj.weight").T).reshape(T, NKV, HD)
+            v = (h @ t("self_attn.v_proj.weight").T).reshape(T, NKV, HD)
         if self.qk_norm:
             q = self.rms(q, self.norm_weight(p[len(self.prefix):] + "self_attn.q_norm.weight"))
             k = self.rms(k, self.norm_weight(p[len(self.prefix):] + "self_attn.k_norm.weight"))
@@ -178,6 +208,23 @@ class Reference:
         out = self.rms(out, t("norm.weight")) * silu(z)  # gated RMSNorm: weight used as is
         return out.reshape(T, NV * DV) @ t("out_proj.weight").T
 
+    def mixture(self, p, h):
+        """Qwen3-MoE / Mixtral: softmax over the router's logits, the top k (ties: lower index),
+        weights renormalised over them if asked, and the chosen SwiGLU experts summed."""
+        m, t = self.moe, lambda n: self.tensor(p + n)  # noqa: E731
+        logits = h @ t(m["block"] + ".gate.weight").T
+        probs = np.exp(logits - logits.max(-1, keepdims=True))
+        probs /= probs.sum(-1, keepdims=True)
+        out = np.zeros_like(h)
+        for r in range(h.shape[0]):
+            chosen = sorted(np.argsort(-probs[r], kind="stable")[: m["k"]])
+            w = probs[r, chosen] / (probs[r, chosen].sum() if m["norm"] else 1.0)
+            for e, we in zip(chosen, w):
+                g_, u_, d_ = (t(f"{m['block']}.experts.{e}.{n}.weight") for n in m["names"])
+                g, u = h[r] @ g_.T, h[r] @ u_.T
+                out[r] += we * ((g / (1 + np.exp(-g)) * u) @ d_.T)
+        return out
+
     def logits(self, ids):
         """Logits of the last position."""
         T = len(ids)
@@ -204,7 +251,14 @@ class Reference:
                 x = x + self.attention(p, h, pos, windowed if self.sliding[i] else causal, self.inv_freq)
             pre = "pre_feedforward_layernorm" if self.gemma else "post_attention_layernorm"
             h = rms(x, n(f"layers.{i}.{pre}.weight"))
-            g, u = h @ t(p + "mlp.gate_proj.weight").T, h @ t(p + "mlp.up_proj.weight").T
+            if self.moe is not None and self.moe["sparse"][i]:
+                x = x + self.mixture(p, h)
+                continue
+            if self.phi3:  # one gate_up_proj: gate rows first (transformers' chunk(2))
+                gu = h @ t(p + "mlp.gate_up_proj.weight").T
+                g, u = gu[:, : gu.shape[1] // 2], gu[:, gu.shape[1] // 2:]
+            else:
+                g, u = h @ t(p + "mlp.gate_proj.weight").T, h @ t(p + "mlp.up_proj.weight").T
             if self.gemma:  # gelu(approximate="tanh")
                 act = 0.5 * g * (1 + np.tanh(np.sqrt(2 / np.pi) * (g + 0.044715 * g ** 3)))
                 down = (act * u) @ t(p + "mlp.down_proj.weight").T

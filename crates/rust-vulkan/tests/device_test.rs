@@ -245,6 +245,101 @@ fn batches_see_earlier_writes() {
     }
 }
 
+/// Barriers go only where a dispatch depends on an earlier one in the batch (it reads what
+/// was written, or writes what was read or written since the last barrier), by the kernels'
+/// `readonly`/`writeonly` qualifiers; independent dispatches share none, and the results are
+/// those of a fully ordered batch.
+#[test]
+fn barriers_only_between_dependent_dispatches() {
+    let Some(dev) = device() else { return };
+    let (Some(add), Some(affine)) = (compile(&dev, ADD, "add.comp", &[]), compile(&dev, AFFINE, "affine.comp", &[])) else { return };
+    let n = 300usize;
+    let a0: Vec<f32> = (0..n).map(|i| i as f32).collect();
+    let b0: Vec<f32> = (0..n).map(|i| 0.5 * i as f32).collect();
+    let (a, b) = (dev.upload(&a0).unwrap(), dev.upload(&b0).unwrap());
+    let (c1, c2, c3) = (dev.alloc::<f32>(n).unwrap(), dev.alloc::<f32>(n).unwrap(), dev.alloc::<f32>(n).unwrap());
+    let g = [(n as u32).div_ceil(64), 1, 1];
+    let nu = (n as u32).into();
+    let mut cmd = dev.commands().unwrap();
+    cmd.dispatch(&add, g, &[a.arg(), b.arg(), c1.arg(), nu]).unwrap(); // c1 = a + b
+    cmd.dispatch(&add, g, &[a.arg(), a.arg(), c2.arg(), nu]).unwrap(); // c2 = a + a: independent
+    assert_eq!(cmd.barriers(), 0, "two dispatches that only read a, b and write c1, c2");
+    cmd.dispatch(&add, g, &[c1.arg(), c2.arg(), c3.arg(), nu]).unwrap(); // reads c1, c2: barrier
+    assert_eq!(cmd.barriers(), 1);
+    cmd.dispatch(&add, g, &[a.arg(), b.arg(), c1.arg(), nu]).unwrap(); // writes c1, read since: barrier
+    assert_eq!(cmd.barriers(), 2);
+    cmd.dispatch(&affine, g, &[c2.arg(), nu, 2.0f32.into()]).unwrap(); // read-write c2 (read before the last barrier): none
+    assert_eq!(cmd.barriers(), 2);
+    cmd.dispatch(&affine, g, &[c2.arg(), nu, 1.0f32.into()]).unwrap(); // c2 again: barrier
+    assert_eq!(cmd.barriers(), 3);
+    cmd.submit().unwrap();
+    let (c1, c2, c3) = (c1.download().unwrap(), c2.download().unwrap(), c3.download().unwrap());
+    for i in 0..n {
+        let (x, y) = (a0[i], b0[i]);
+        assert_eq!(c1[i], x + y);
+        assert_eq!(c3[i], (x + y) + (x + x));
+        let once = (x + x) * 2.0 + 1.0;
+        assert!((c2[i] - (once + 1.0)).abs() <= 1e-4 * once.abs().max(1.0), "{} vs {}", c2[i], once + 1.0);
+    }
+    // a profiled batch puts a barrier between every two dispatches (each is timed alone)
+    if dev.set_profiling(true).is_ok() {
+        dev.take_profile();
+        let mut cmd = dev.commands().unwrap();
+        cmd.dispatch(&add, g, &[a.arg(), b.arg(), c1_again(&dev, n).arg(), nu]).unwrap();
+        cmd.dispatch(&add, g, &[a.arg(), a.arg(), c1_again(&dev, n).arg(), nu]).unwrap();
+        assert_eq!(cmd.barriers(), 1);
+        cmd.submit().unwrap();
+        dev.set_profiling(false).unwrap();
+        let p = dev.take_profile();
+        assert_eq!(p.len(), 2);
+        assert!(p.iter().all(|(name, _)| name == "add.comp"));
+        assert!(dev.take_profile().is_empty());
+    }
+}
+
+/// `Commands::flush` starts the recorded part early: later dispatches see its writes, host
+/// copies are refused until the submit, and a batch dropped after a flush waits for the device.
+#[test]
+fn flushed_batches_run_in_order_and_block_host_copies() {
+    let Some(dev) = device() else { return };
+    let Some(k) = compile(&dev, AFFINE, "affine.comp", &[]) else { return };
+    let n = 500usize;
+    let x0: Vec<f32> = (0..n).map(|i| i as f32 / 3.0).collect();
+    let x = dev.upload(&x0).unwrap();
+    let g = [(n as u32).div_ceil(64), 1, 1];
+    let mut cmd = dev.commands().unwrap();
+    for step in 0..12 {
+        cmd.dispatch(&k, g, &[x.arg(), (n as u32).into(), (0.5 + step as f32 * 0.0625).into()]).unwrap();
+        if step % 4 == 3 {
+            cmd.flush().unwrap();
+            assert!(matches!(x.download(), Err(Error::Config(_))), "a host copy while a flushed batch runs");
+        }
+    }
+    cmd.flush().unwrap(); // nothing new since the last flush: no change
+    cmd.submit().unwrap();
+    let mut want = x0.clone();
+    for step in 0..12 {
+        let s = 0.5 + step as f32 * 0.0625;
+        want.iter_mut().for_each(|v| *v = *v * s + 1.0);
+    }
+    for (g, w) in x.download().unwrap().iter().zip(&want) {
+        assert!((g - w).abs() <= 1e-4 * w.abs().max(1.0), "{g} vs {w}");
+    }
+    // dropped after a flush, never submitted: the drop waits, and the device stays usable
+    let mut cmd = dev.commands().unwrap();
+    cmd.dispatch(&k, g, &[x.arg(), (n as u32).into(), 1.0f32.into()]).unwrap();
+    cmd.flush().unwrap();
+    drop(cmd);
+    let after = x.download().unwrap();
+    for (a, w) in after.iter().zip(&want) {
+        assert!((a - (w + 1.0)).abs() <= 1e-4 * w.abs().max(1.0), "{a} vs {}", w + 1.0);
+    }
+}
+
+fn c1_again(dev: &Device, n: usize) -> rust_vulkan::Buffer<f32> {
+    dev.alloc::<f32>(n).unwrap()
+}
+
 #[test]
 fn another_devices_buffers_and_kernels_are_rejected() {
     let Some(dev) = device() else { return };

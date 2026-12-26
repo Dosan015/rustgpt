@@ -95,6 +95,23 @@ pub enum Op {
         /// Positions a query sees, itself included (sliding window); `None` = all.
         window: Option<usize>,
     },
+    /// A mixture of experts (Qwen3-MoE, Mixtral). Per row: one logit per expert from `router`
+    /// (`experts × width`, as [`Op::MatMul`]), their softmax (in `f64`), the `top_k` largest (ties:
+    /// the lower index) with weights `p` (divided by their sum when `normalize`), then
+    /// `Σ w · down(silu(gate · x) ⊙ up · x)` over the chosen experts, added in ascending expert
+    /// order. The rows an expert is chosen for go through its matrices together.
+    Moe {
+        /// Input.
+        x: ValueId,
+        /// The router (`experts × width`).
+        router: WeightId,
+        /// Each expert's gate, up and down matrices.
+        experts: Vec<[WeightId; 3]>,
+        /// Experts per row.
+        top_k: usize,
+        /// Whether the chosen weights are divided by their sum.
+        normalize: bool,
+    },
     /// `silu(gate) ⊙ up`.
     SiluMul {
         /// Gate.
@@ -186,6 +203,7 @@ impl Op {
             Op::Add { a, b } => vec![a, b],
             Op::SigmoidMul { x, gate } | Op::GatedRmsNorm { x, gate, .. } => vec![x, gate],
             Op::Attention { q, k, v, .. } => vec![q, k, v],
+            Op::Moe { x, .. } => vec![x],
             Op::DeltaRule { qkv, b, a, .. } => vec![qkv, b, a],
         }
     }
@@ -294,7 +312,7 @@ impl Graph {
     pub fn load(file: &Rglm, vocab: Option<&[u32]>) -> Result<Self> {
         let config = Qwen3Config::from_rglm(file)?;
         match config.architecture {
-            Architecture::Qwen3 | Architecture::Llama | Architecture::Qwen35 | Architecture::Mistral => decoder(file, &config, vocab),
+            Architecture::Qwen3 | Architecture::Llama | Architecture::Qwen35 | Architecture::Mistral | Architecture::Phi3 | Architecture::Qwen3Moe | Architecture::Mixtral => decoder(file, &config, vocab),
             Architecture::Gemma3 => gemma3(file, &config, vocab),
         }
     }
@@ -322,6 +340,40 @@ impl Graph {
         match &self.weights[w] {
             Weight::Matrix(m) => m,
             Weight::Vector(_) => unreachable!("built with a matrix"),
+        }
+    }
+
+    /// [`Op::Moe`] on `rows` rows of `input` into `out` (zeroed, `rows × width`).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_cpu(&self, input: &[f32], rows: usize, router: WeightId, experts: &[[WeightId; 3]], top_k: usize, normalize: bool, out: &mut [f32]) {
+        let (n, d) = (experts.len(), input.len() / rows.max(1));
+        let mut logits = vec![0.0f32; rows * n];
+        self.matrix(router).matmul(input, &mut logits);
+        // per row: the chosen experts (ascending) and their weights
+        let mut chosen: Vec<Vec<(usize, f32)>> = Vec::with_capacity(rows);
+        for l in logits.chunks_exact(n) {
+            let (picked, weights) = route(l, top_k, normalize);
+            chosen.push(picked.into_iter().zip(weights).collect());
+        }
+        for (e, [gate, up, down]) in experts.iter().enumerate() {
+            let members: Vec<(usize, f32)> = chosen.iter().enumerate().filter_map(|(r, c)| c.iter().find(|(x, _)| *x == e).map(|&(_, w)| (r, w))).collect();
+            if members.is_empty() {
+                continue;
+            }
+            let x: Vec<f32> = members.iter().flat_map(|&(r, _)| input[r * d..(r + 1) * d].iter().copied()).collect();
+            let (gm, um, dm) = (self.matrix(*gate), self.matrix(*up), self.matrix(*down));
+            let ff = gm.rows();
+            let (mut g, mut u) = (vec![0.0f32; members.len() * ff], vec![0.0f32; members.len() * ff]);
+            gm.matmul(&x, &mut g);
+            um.matmul(&x, &mut u);
+            let act: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+            let mut y = vec![0.0f32; members.len() * d];
+            dm.matmul(&act, &mut y);
+            for (&(r, wgt), yr) in members.iter().zip(y.chunks_exact(d)) {
+                for (o, &v) in out[r * d..(r + 1) * d].iter_mut().zip(yr) {
+                    *o += wgt * v;
+                }
+            }
         }
     }
 
@@ -394,6 +446,12 @@ impl Graph {
                     let mut attn = vec![0.0f32; t * w];
                     attend_f32(&values[*q].1, &state.keys[*cache], &state.values[*cache], &mut state.work, t, start, *heads, *kv_heads, *head_dim, *scale, *window, &mut attn);
                     (t, attn)
+                }
+                Op::Moe { x, router, experts, top_k, normalize } => {
+                    let (rows, input) = &values[*x];
+                    let mut out = vec![0.0f32; rows * w];
+                    self.moe_cpu(input, *rows, *router, experts, *top_k, *normalize, &mut out);
+                    (*rows, out)
                 }
                 Op::SiluMul { gate, up } => {
                     let (rows, g) = &values[*gate];
@@ -475,6 +533,23 @@ pub struct CpuState {
     saved: Vec<(usize, Vec<Vec<f32>>)>,
 }
 
+/// A router's choice for one row of `logits` (one per expert): the `top_k` largest softmax
+/// probabilities (computed in `f64`; ties go to the lower index), in ascending expert order, with
+/// their weights (`p`, or `p / Σ p` over the chosen when `normalize`) rounded to `f32`.
+pub fn route(logits: &[f32], top_k: usize, normalize: bool) -> (Vec<usize>, Vec<f32>) {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let exps: Vec<f64> = logits.iter().map(|&l| (l as f64 - max).exp()).collect();
+    let total: f64 = exps.iter().sum();
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    // stable: equal probabilities keep the lower index first
+    order.sort_by(|&a, &b| exps[b].total_cmp(&exps[a]));
+    let mut picked: Vec<usize> = order[..top_k.min(order.len())].to_vec();
+    picked.sort_unstable();
+    let chosen: f64 = picked.iter().map(|&e| exps[e]).sum();
+    let weights = picked.iter().map(|&e| (if normalize { exps[e] / chosen } else { exps[e] / total }) as f32).collect();
+    (picked, weights)
+}
+
 /// Recurrent states kept for truncation, as `KvCache` keeps them.
 const SAVED_STATES: usize = 2;
 
@@ -520,14 +595,18 @@ impl CpuState {
     }
 }
 
-/// Qwen3, Llama, Mistral and Qwen3.5: pre-norm blocks of a mixer (attention, with per-head q/k
-/// RMSNorm for Qwen3/Qwen3.5, an output gate for Qwen3.5 and a sliding window for Mistral; or
-/// Qwen3.5's Gated DeltaNet) and SwiGLU.
+/// Qwen3, Llama, Mistral, Phi-3 and Qwen3.5: pre-norm blocks of a mixer (attention, with per-head
+/// q/k RMSNorm for Qwen3/Qwen3.5, an output gate for Qwen3.5 and a sliding window for Mistral and
+/// Phi-3; or Qwen3.5's Gated DeltaNet) and SwiGLU. Phi-3's fused `qkv_proj` and `gate_up_proj`
+/// are split by rows into the same matrices (q, k, v; gate, up) when loaded.
 fn decoder(file: &Rglm, c: &Qwen3Config, vocab: Option<&[u32]>) -> Result<Graph> {
     let (d, hd, nh, nkv, ff, eps) = (c.hidden_size, c.head_dim, c.num_heads, c.num_kv_heads, c.intermediate_size, c.rms_norm_eps);
     let prefix = c.tensor_prefix();
     let qwen35 = c.architecture == Architecture::Qwen35;
+    let phi3 = c.architecture == Architecture::Phi3;
     let matrix = |name: &str, rows: usize, cols: usize| read_matrix(file, name, rows, cols);
+    // rows `first .. first + n` of a fused matrix as a matrix of its own
+    let rows_of = |m: &Matrix, first: usize, n: usize| m.select_rows(&(first..first + n).collect::<Vec<_>>());
     let plain = |name: &str, len: usize| read_vector(file, name, len);
     // Qwen3.5 stores RMSNorm weights as offsets from 1 (not DeltaNet's gated norm).
     let vector = |name: &str, len: usize| -> Result<Vec<f32>> {
@@ -569,15 +648,22 @@ fn decoder(file: &Rglm, c: &Qwen3Config, vocab: Option<&[u32]>) -> Result<Graph>
                 b.matmul(gated, matrix(&p("linear_attn.out_proj.weight"), d, vd)?)
             }
             _ => {
-                let (mut q, mut gates) = (b.matmul(h, matrix(&p("self_attn.q_proj.weight"), nh * hd * if qwen35 { 2 } else { 1 }, d)?), None);
+                // Phi-3: one qkv_proj holding the rows of q, then k, then v
+                let (wq, wk, wv) = if phi3 {
+                    let qkv = matrix(&p("self_attn.qkv_proj.weight"), (nh + 2 * nkv) * hd, d)?;
+                    (rows_of(&qkv, 0, nh * hd)?, rows_of(&qkv, nh * hd, nkv * hd)?, rows_of(&qkv, (nh + nkv) * hd, nkv * hd)?)
+                } else {
+                    (matrix(&p("self_attn.q_proj.weight"), nh * hd * if qwen35 { 2 } else { 1 }, d)?, matrix(&p("self_attn.k_proj.weight"), nkv * hd, d)?, matrix(&p("self_attn.v_proj.weight"), nkv * hd, d)?)
+                };
+                let (mut q, mut gates) = (b.matmul(h, wq), None);
                 if qwen35 {
                     // each head's query is followed by its output gate
                     gates = Some(b.node(Op::Deinterleave { x: q, chunk: hd, part: 1 }, nh * hd));
                     q = b.node(Op::Deinterleave { x: q, chunk: hd, part: 0 }, nh * hd);
                 }
-                let mut k = b.matmul(h, matrix(&p("self_attn.k_proj.weight"), nkv * hd, d)?);
-                let v = b.matmul(h, matrix(&p("self_attn.v_proj.weight"), nkv * hd, d)?);
-                if matches!(c.architecture, Architecture::Qwen3 | Architecture::Qwen35) {
+                let mut k = b.matmul(h, wk);
+                let v = b.matmul(h, wv);
+                if matches!(c.architecture, Architecture::Qwen3 | Architecture::Qwen35 | Architecture::Qwen3Moe) {
                     q = b.rms(q, vector(&p("self_attn.q_norm.weight"), hd)?, eps, hd);
                     k = b.rms(k, vector(&p("self_attn.k_norm.weight"), hd)?, eps, hd);
                 }
@@ -595,8 +681,35 @@ fn decoder(file: &Rglm, c: &Qwen3Config, vocab: Option<&[u32]>) -> Result<Graph>
         };
         x = b.node(Op::Add { a: x, b: o }, d);
         let h = b.rms(x, vector(&p("post_attention_layernorm.weight"), d)?, eps, d);
-        let gate = b.matmul(h, matrix(&p("mlp.gate_proj.weight"), ff, d)?);
-        let up = b.matmul(h, matrix(&p("mlp.up_proj.weight"), ff, d)?);
+        if let Some(moe) = c.moe.as_ref().filter(|m| m.sparse[i]) {
+            // Qwen3-MoE: mlp.gate (router), mlp.experts.N.{gate,up,down}_proj; Mixtral:
+            // block_sparse_moe.gate, block_sparse_moe.experts.N.{w1,w3,w2}
+            let mixtral = c.architecture == Architecture::Mixtral;
+            let (block, names) = if mixtral { ("block_sparse_moe", ["w1", "w3", "w2"]) } else { ("mlp", ["gate_proj", "up_proj", "down_proj"]) };
+            let router = b.weight(Weight::Matrix(matrix(&p(&format!("{block}.gate.weight")), moe.experts, d)?));
+            let mut experts = Vec::with_capacity(moe.experts);
+            for e in 0..moe.experts {
+                let name = |k: usize| p(&format!("{block}.experts.{e}.{}.weight", names[k]));
+                let es = moe.expert_size;
+                experts.push([
+                    b.weight(Weight::Matrix(matrix(&name(0), es, d)?)),
+                    b.weight(Weight::Matrix(matrix(&name(1), es, d)?)),
+                    b.weight(Weight::Matrix(matrix(&name(2), d, es)?)),
+                ]);
+            }
+            let mixed = b.node(Op::Moe { x: h, router, experts, top_k: moe.top_k, normalize: moe.normalize }, d);
+            x = b.node(Op::Add { a: x, b: mixed }, d);
+            continue;
+        }
+        // Phi-3: one gate_up_proj, gate rows first (transformers' chunk(2))
+        let (wg, wu) = if phi3 {
+            let gu = matrix(&p("mlp.gate_up_proj.weight"), 2 * ff, d)?;
+            (rows_of(&gu, 0, ff)?, rows_of(&gu, ff, ff)?)
+        } else {
+            (matrix(&p("mlp.gate_proj.weight"), ff, d)?, matrix(&p("mlp.up_proj.weight"), ff, d)?)
+        };
+        let gate = b.matmul(h, wg);
+        let up = b.matmul(h, wu);
         let act = b.node(Op::SiluMul { gate, up }, ff);
         let down = b.matmul(act, matrix(&p("mlp.down_proj.weight"), d, ff)?);
         x = b.node(Op::Add { a: x, b: down }, d);

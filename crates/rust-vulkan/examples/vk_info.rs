@@ -9,7 +9,7 @@ fn main() -> rust_vulkan::Result<()> {
         let (ma, mi, pa) = d.api_version;
         println!("#{} {} ({:?}, vendor {:#06x}, Vulkan {ma}.{mi}.{pa})", d.index, d.name, d.kind, d.vendor_id);
         println!(
-            "    subgroup {}, workgroup ≤ {} ({:?}), shared {} KB, push {} B, buffer ≤ {} MB, device memory {} MB{}, timestamp {} ns, float64 {}",
+            "    subgroup {}, workgroup ≤ {} ({:?}), shared {} KB, push {} B, buffer ≤ {} MB, device memory {} MB{}, timestamp {} ns, float64 {}, int8 dot {}",
             d.subgroup_size,
             d.max_workgroup_invocations,
             d.max_workgroup_size,
@@ -20,6 +20,11 @@ fn main() -> rust_vulkan::Result<()> {
             if d.unified_memory { " (unified)" } else { "" },
             d.timestamp_period_ns,
             d.float64,
+            match (d.integer_dot_product, d.integer_dot_accelerated) {
+                (false, _) => "no",
+                (true, false) => "yes (emulated)",
+                (true, true) => "yes (accelerated)",
+            },
         );
         if let Some(why) = &d.unsupported {
             println!("    unsupported: {why}");

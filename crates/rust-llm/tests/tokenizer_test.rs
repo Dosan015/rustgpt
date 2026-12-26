@@ -128,6 +128,26 @@ fn nfc_and_ignore_merges() {
     assert_eq!(spec.load().unwrap().encode("hello", AddedTokens::AsText), [258, byte('o')], "falls back to merges");
 }
 
+/// Hugging Face's `lstrip` / `rstrip`: a matched added token takes the white space in front of
+/// it / after it along (Phi-3's `<|user|>\n`).
+#[test]
+fn added_tokens_take_white_space_along() {
+    let mut spec = Spec::new();
+    spec.added = r#"[{"id":261,"content":"<x>","special":true,"rstrip":true},{"id":262,"content":"<y>","special":true,"lstrip":true}]"#.into();
+    let t = spec.load().unwrap();
+    let (a, b) = (byte('a'), byte('b'));
+    assert_eq!(t.encode("a<x> \n\t b", AddedTokens::Recognise), [a, 261, b]);
+    assert_eq!(t.encode("a \n <y> b", AddedTokens::Recognise), [a, 262, byte(' '), b]);
+    assert_eq!(t.encode("<x>   ", AddedTokens::Recognise), [261], "only white space after it");
+    assert_eq!(t.encode("  <y>", AddedTokens::Recognise), [262], "only white space before it");
+    // without the flags the white space stays text
+    let mut plain = Spec::new();
+    plain.added = r#"[{"id":261,"content":"<x>","special":true},{"id":262,"content":"<y>","special":true}]"#.into();
+    assert_ne!(plain.load().unwrap().encode("a<x> \n\t b", AddedTokens::Recognise), [a, 261, b]);
+    // as text, special tokens are not matched, so nothing is taken along
+    assert!(t.encode("a<x>  b", AddedTokens::AsText).len() > 3);
+}
+
 fn expect_err(spec: &Spec, config: bool, needle: &str) {
     match spec.load() {
         Err(Error::Config(m)) if config => assert!(m.contains(needle), "{m:?} should mention {needle:?}"),
@@ -151,7 +171,8 @@ fn unsupported_configurations() {
         (|s| s.model_extra = r#""unk_token":"<unk>""#.into(), "unk_token"),
         (|s| s.model_extra = r#""continuing_subword_prefix":"@@""#.into(), "continuing_subword_prefix"),
         (|s| s.model_extra = r#""byte_fallback":true"#.into(), "byte_fallback"),
-        (|s| s.added = r#"[{"id":261,"content":"<x>","lstrip":true},{"id":262,"content":"<y>"}]"#.into(), "lstrip"),
+        (|s| s.added = r#"[{"id":261,"content":"<x>","single_word":true},{"id":262,"content":"<y>"}]"#.into(), "single_word"),
+        (|s| s.added = r#"[{"id":261,"content":"<x>","rstrip":true,"normalized":true},{"id":262,"content":"<y>"}]"#.into(), "rstrip"),
     ];
     for (edit, needle) in cases {
         let mut spec = Spec::new();

@@ -1,11 +1,43 @@
 # rust-llm
 
-Ашық салмақты тіл модельдерін (Qwen3, Llama, Qwen3.5, Mistral, Gemma 3) **таза Rust-та, тек std-мен** іске қосу. Жоспары: [`SPEC.md` §5c](../../SPEC.md).
+Ашық салмақты тіл модельдерін (Qwen3, Llama, Qwen3.5, Mistral, Gemma 3, Phi-3, Qwen3-MoE, Mixtral) **таза Rust-та, тек std-мен** іске қосу. Жоспары: [`SPEC.md` §5c](../../SPEC.md).
 
 ## Бағалау жиынтықтары
 
 - `examples/kk_eval_test.jsonl`: 141 сұрақ (алғашқы 41-і `kk_eval.jsonl`), тек өлшеу үшін. `examples/kk_eval_dev.jsonl`: 48 сұрақ, оқыту үшін.
 - Qwen3-1.7B Q8 (телефон): test **51/141**; есеп 18/19, тіл 1/14, мәдениет 0/8; қазақша 122/122.
+
+## v0.32.0 — Эксперттер қоспасы: Qwen3-MoE мен Mixtral (SPEC §5i E4.4)
+
+`Architecture::Qwen3Moe` (`qwen3_moe`: Qwen3 attention-ы q/k нормасымен) және `Architecture::Mixtral` (`mixtral`: Mistral attention-ы, терезе әдепкіде жоқ), екеуі де тек граф қозғалтқышында. `Qwen3Config::moe` → `MoeConfig { experts, top_k, expert_size, normalize, sparse }`: Qwen3-MoE-де `mlp_only_layers` пен `decoder_sparse_step`-тен тыс қабаттар тығыз MLP-мен қалады, `norm_topk_prob` әдепкіде false; Mixtral-да бәрі сирек, салмақтар әрдайым нормаланады.
+
+**`Op::Moe`.** Әр жол үшін router логиттері (`mlp.gate` / `block_sparse_moe.gate`), олардың softmax-ы f64-те, ең үлкен `top_k` (тең болса — кіші индекс; `graph::route`), салмақтар `p` немесе `p / Σp`. Әр эксперт (`gate_proj/up_proj/down_proj` не `w1/w3/w2`) өзіне түскен жолдарды бірге өңдейді, шығыстары эксперт нөмірі өсу ретімен қосылады.
+
+**Тексеру.** `qwen3moe_tiny` (3 қабат, ортаңғысы тығыз, 4 эксперт, top-2, ені 24) мен `mixtral_tiny` (2 қабат, терезе 7, 4 эксперт). numpy эталоны (`qwen3_reference.py`) transformers 5.24.1-пен f64-те 1.9e-6, f32-де 6.7e-6 ішінде сәйкес; граф эталонмен 5e-5 ішінде (`families_test`: эталон, графтағы эксперттер, маршрут, config жағдайлары). Нақты модель (Qwen3-30B-A3B Q4 ≈ 17 GB) T4-ке сыймайды, ал L4 бос болмады (HTTP 503): әлі тексерілген жоқ.
+
+## v0.31.0 — Phi-3 (SPEC §5i E4.3)
+
+`Architecture::Phi3` (`model_type: "phi3"`, тек граф қозғалтқышы). Біріктірілген `qkv_proj` пен `gate_up_proj` жүктеу кезінде жолдары бойынша бөлінеді, сондықтан граф Llama мен Mistral-дағыдай болады: терезе (`sliding_window`), ішінара RoPE (`partial_rotary_factor`), `head_dim` жоқ болса D/NH. LongRoPE (Phi-3-128k, Phi-3.5, Phi-4-mini) әзірге қабылданбайды.
+
+**Токенизатор.** Llama 2 SentencePiece-і, BOS-сыз. Қосылған токендердің `lstrip`/`rstrip`-і HF-тегідей жұмыс істейді: сәйкестік өзінің алдындағы/кейінгі бос таңбаларды қоса алады, сондықтан `<|user|>\n` бір токенге айналады (`AddedToken::{lstrip, rstrip}`, `Tokenizer::added_token`).
+
+**Чат үлгісі.** `ChatTemplate::Phi3` (`tests/fixtures/phi3.jinja`, MIT), тоқтау токені `<|end|>`.
+
+**Тексеру.**
+- `phi3_tiny` фикстурасының numpy эталоны transformers-пен 4e-6 ішінде сәйкес, граф эталонмен 5e-5 ішінде (`families_test`).
+- Нақты Phi-3-mini-4k-instruct (bf16, CPU графы) f64 эталоннан 3.7e-5-ке ауытқиды, greedy жалғасы бірдей (`phi3_forward_test`, ignored).
+- Токенизатор мен чат Python эталонымен, ал ол HF `tokenizers`-пен бірдей (`phi3_tokenizer_test`, ignored).
+
+Colab T4: Q4 декоды 73 ток/с, Q8 50 ток/с. `kk_eval_test` 10/141, яғни қазақша фактілерде әлсіз.
+
+```sh
+rustllm convert --input microsoft/Phi-3-mini-4k-instruct --output phi3-q4.rglm --dtype q4
+rustllm-gpu chat --model phi3-q4.rglm        # Phi-3 графқа өзі барады
+```
+
+## v0.30.0 — `--kv-cache` барлық генерация командасында
+
+`generate`, `chat` және `eval` енді `--kv-cache f32|bf16` алады (бұрын тек `bench` пен `perplexity`): `GenerateArgs`/`ChatArgs`/`EvalArgs::kv`, жүктелген модельге `Model::set_kv_precision`. Әдепкі қозғалтқыш bf16-ны CPU-да жүргізеді. GPU-да bf16 тек `rustllm-vk --engine graph`-та бар (rust-vulkan v0.17.0), ал CPU графы мен GPU декодерлері f32 кэшін сақтайды және bf16-дан анық қатемен бас тартады. `GenerateArgs`-қа жаңа ашық өріс қосылғандықтан, құрылым литералдары оны да атауы керек.
 
 ## v0.29.0 — `Op::inputs` (SPEC §5i E5)
 

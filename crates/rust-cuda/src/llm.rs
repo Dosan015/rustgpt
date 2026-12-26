@@ -61,6 +61,8 @@ pub(crate) struct Kernels {
     pub(crate) scores_rows: Kernel,
     pub(crate) softmax_rows: Kernel,
     pub(crate) values_rows: Kernel,
+    pub(crate) gather_rows: Kernel,
+    pub(crate) scatter_add_rows: Kernel,
 }
 
 impl Kernels {
@@ -95,6 +97,8 @@ impl Kernels {
             scores_rows: m.kernel("llm_attn_scores_rows")?,
             softmax_rows: m.kernel("llm_attn_softmax_rows")?,
             values_rows: m.kernel("llm_attn_values_rows")?,
+            gather_rows: m.kernel("llm_gather_rows")?,
+            scatter_add_rows: m.kernel("llm_scatter_add_rows")?,
         })
     }
 }
@@ -705,7 +709,7 @@ impl Backend for Gpu {
 
 /// Help text of `rustllm-gpu` (the options are `rustllm`'s: `rustllm help`).
 pub const USAGE: &str = "\
-rustllm-gpu — runs Qwen3, Llama, Qwen3.5, Mistral and Gemma 3 models on an NVIDIA GPU (CUDA)
+rustllm-gpu — runs Qwen3, Llama, Qwen3.5, Mistral, Gemma 3, Phi-3, Qwen3-MoE and Mixtral models on an NVIDIA GPU (CUDA)
 
 USAGE:
   rustllm-gpu generate --model FILE.rglm --prompt TEXT [options]    options as `rustllm generate`
@@ -718,8 +722,8 @@ USAGE:
 --device N picks the GPU (default 0). --engine graph runs the model as a graph of operations
 (SPEC §5i; same kernels and bits as the default decoder for Qwen3 and Llama). The default decoder
 runs Qwen3 or Llama models whose layer matrices and output table are Q8 or Q4 (`rustllm convert
---dtype q8|q4`, mixed files too); Qwen3.5 needs --engine graph, and Mistral and Gemma 3 always
-run on the graph. LoRA adapters (--adapter) run only with `rustllm`. --vocab, --docs, --tools and
+--dtype q8|q4`, mixed files too); Qwen3.5 needs --engine graph, and Mistral, Gemma 3, Phi-3, Qwen3-MoE and
+Mixtral always run on the graph. LoRA adapters (--adapter) run only with `rustllm`. --vocab, --docs, --tools and
 --draft work as in `rustllm` (a --draft-model runs on the CPU). The embedding table stays on
 the host; everything else is read one tensor at a time and copied to the device.
 

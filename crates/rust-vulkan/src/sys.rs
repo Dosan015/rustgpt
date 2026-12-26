@@ -48,7 +48,10 @@ pub(crate) mod stype {
     pub(crate) const COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
     pub(crate) const COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
     pub(crate) const MEMORY_BARRIER: u32 = 46;
+    pub(crate) const PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
     pub(crate) const PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
+    pub(crate) const PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: u32 = 1_000_280_000;
+    pub(crate) const PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES: u32 = 1_000_280_001;
     pub(crate) const PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1_000_094_000;
 }
 
@@ -74,6 +77,10 @@ pub(crate) const ACCESS_HOST_READ: u32 = 0x2000;
 pub(crate) const QUERY_TYPE_TIMESTAMP: u32 = 2;
 pub(crate) const QUERY_RESULT_64_WAIT: u32 = 0x1 | 0x2;
 pub(crate) const PUSH_DESCRIPTOR_EXTENSION: &str = "VK_KHR_push_descriptor";
+pub(crate) const INTEGER_DOT_PRODUCT_EXTENSION: &str = "VK_KHR_shader_integer_dot_product";
+/// Index of `integerDotProduct4x8BitPackedSignedAccelerated` among the 30 `VkBool32`s of
+/// `VkPhysicalDeviceShaderIntegerDotProductProperties`.
+pub(crate) const DOT_4X8_PACKED_SIGNED_ACCELERATED: usize = 4;
 /// `VkPhysicalDeviceFeatures` is 55 `VkBool32`s; `robustBufferAccess` is the first.
 pub(crate) const FEATURE_COUNT: usize = 55;
 /// Index of `shaderFloat64` in `VkPhysicalDeviceFeatures`.
@@ -213,6 +220,30 @@ pub(crate) struct PhysicalDeviceProperties2 {
     pub(crate) s_type: u32,
     pub(crate) next: *mut c_void,
     pub(crate) properties: PhysicalDeviceProperties,
+}
+
+/// `VkPhysicalDeviceFeatures2`.
+#[repr(C)]
+pub(crate) struct PhysicalDeviceFeatures2 {
+    pub(crate) s_type: u32,
+    pub(crate) next: *mut c_void,
+    pub(crate) features: [u32; FEATURE_COUNT],
+}
+
+/// `VkPhysicalDeviceShaderIntegerDotProductFeatures` (`VK_KHR_shader_integer_dot_product`).
+#[repr(C)]
+pub(crate) struct PhysicalDeviceShaderIntegerDotProductFeatures {
+    pub(crate) s_type: u32,
+    pub(crate) next: *mut c_void,
+    pub(crate) shader_integer_dot_product: u32,
+}
+
+/// `VkPhysicalDeviceShaderIntegerDotProductProperties`: 30 `VkBool32`s, "accelerated" flags.
+#[repr(C)]
+pub(crate) struct PhysicalDeviceShaderIntegerDotProductProperties {
+    pub(crate) s_type: u32,
+    pub(crate) next: *mut c_void,
+    pub(crate) accelerated: [u32; 30],
 }
 
 #[repr(C)]
@@ -426,6 +457,9 @@ const _: () = {
     assert!(std::mem::offset_of!(PhysicalDeviceProperties, limits) == 296);
     assert!(size_of::<PhysicalDeviceProperties2>() == 840);
     assert!(size_of::<PhysicalDeviceSubgroupProperties>() == 32);
+    assert!(size_of::<PhysicalDeviceFeatures2>() == 240 && std::mem::offset_of!(PhysicalDeviceFeatures2, features) == 16);
+    assert!(size_of::<PhysicalDeviceShaderIntegerDotProductFeatures>() == 24 && std::mem::offset_of!(PhysicalDeviceShaderIntegerDotProductFeatures, shader_integer_dot_product) == 16);
+    assert!(size_of::<PhysicalDeviceShaderIntegerDotProductProperties>() == 136 && std::mem::offset_of!(PhysicalDeviceShaderIntegerDotProductProperties, accelerated) + 4 * DOT_4X8_PACKED_SIGNED_ACCELERATED == 32);
     assert!(size_of::<ExtensionProperties>() == 260);
     assert!(size_of::<BufferCreateInfo>() == 56);
     assert!(size_of::<MemoryRequirements>() == 24);
@@ -493,6 +527,7 @@ vulkan_functions! {
     get_queue_family_properties = "vkGetPhysicalDeviceQueueFamilyProperties": fn(Dispatchable, *mut u32, *mut QueueFamilyProperties);
     get_memory_properties = "vkGetPhysicalDeviceMemoryProperties": fn(Dispatchable, *mut MemoryProperties);
     get_features = "vkGetPhysicalDeviceFeatures": fn(Dispatchable, *mut [u32; FEATURE_COUNT]);
+    get_features2 = "vkGetPhysicalDeviceFeatures2": fn(Dispatchable, *mut PhysicalDeviceFeatures2);
     enumerate_device_extensions = "vkEnumerateDeviceExtensionProperties": fn(Dispatchable, *const c_char, *mut u32, *mut ExtensionProperties) -> VkResult;
     create_device = "vkCreateDevice": fn(Dispatchable, *const DeviceCreateInfo, Alloc, *mut Dispatchable) -> VkResult;
     get_device_proc_addr = "vkGetDeviceProcAddr": fn(Dispatchable, *const c_char) -> *mut c_void;

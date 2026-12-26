@@ -98,7 +98,8 @@ fn kernels_compile_on_first_use() {
     // a fresh `Ops` of its own: other tests share none
     let ops = Ops::new(&Device::best().unwrap()).unwrap();
     let (none, total) = ops.compiled();
-    assert_eq!((none, total), (0, 29), "nothing is compiled by Ops::new");
+    // 32, and the integer dot product kernel where the device has them
+    assert_eq!((none, total), (0, 32 + usize::from(ops.device().info().integer_dot_product)), "nothing is compiled by Ops::new");
     let (x, y) = (up(&ops, &[1.0, 2.0]), up(&ops, &[3.0, 4.0]));
     let out = ops.device().alloc::<f32>(2).unwrap();
     run(&ops, |cmd| ops.add(cmd, &x, &y, &out));

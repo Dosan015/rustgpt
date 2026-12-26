@@ -201,12 +201,12 @@ footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--border
   <h1>RustGPT-ты қалай оқыту керек — және неге дәл солай</h1>
   <p>Деректен бастап мәтін генерациялауға дейін: әр қадам, әр параметр және оның артындағы себеп.</p>
   <div class="meta">
-    <span class="chip">rust-gpt v0.9.0</span>
-    <span class="chip">rust-math v0.21.0</span>
-    <span class="chip">rust-cuda v0.9.0</span>
-    <span class="chip">rust-vulkan v0.5.0</span>
+    <span class="chip">rust-gpt v0.23.0</span>
+    <span class="chip">rust-math v0.25.2</span>
+    <span class="chip">rust-cuda v0.28.0</span>
+    <span class="chip">rust-vulkan v0.19.0</span>
     <span class="chip">Termux (Android), Fedora және NVIDIA GPU</span>
-    <span class="chip">2026-12-15</span>
+    <span class="chip">2026-12-26</span>
   </div>
 </header>
 
@@ -621,6 +621,24 @@ cargo run -p rust-gpt --release --bin rustgpt -- generate --model models/vk-test
 <tr><td>2048 × 512 × 2048</td><td class="num">521</td><td class="num">491</td><td class="num">152</td></tr>
 </table></div>
 <div class="note why"><strong>Неге «жалғыз» және «кезектесіп» әртүрлі?</strong> Кіріктірілген GPU процессормен бір қуат шегін (12–28 Вт) бөліседі. CPU қызып жұмыс істеген соң GPU-дың жиілігі түседі. Сондықтан нақты оқытуда күтетін жылдамдық — «кезектесіп» бағаны. Ал оқыту қадамының тек 65%-ы көбейту болғандықтан, тек GEMM-ді көшіру ең көбі ≈ 1.8 есе береді.</div>
+
+<h3>Ашық модельдер ноутбук GPU-ында: <code>rustllm-vk</code></h3>
+<p><code>rustllm-vk</code> ашық модельдерді (Qwen3, Llama, Qwen3.5, Mistral, Gemma 3, Phi-3, Qwen3-MoE, Mixtral) <code>rustllm</code>-нің флагтарымен іске қосады: <code>generate</code>, <code>chat</code>, <code>eval</code>, <code>bench</code>. Әдепкі қозғалтқыш тек Qwen3/Llama Q8 файлдарын алады. <code>--engine graph</code> кез келген отбасы мен түрді (Q8, Q4, bf16, f32) жүргізеді және сұрақты 32 токендік бөліктермен бірден оқиды. Мұның нәтижесі токендеп бергендегімен бит-бітімен бірдей.</p>
+<ul>
+<li><code>--int-dot on|off</code>: сұрақты оқығанда картаның 8-биттік көбейту командасы. Әдепкіде карта оны «accelerated» деп хабарласа қосылады (<code>rustllm-vk devices</code> көрсетеді; Intel UHD-де бар, телефонның Adreno-сында жоқ). Нәтиже командамен де, онсыз да бит-бітімен бірдей.</li>
+<li><code>--kv-cache bf16</code> (тек <code>--engine graph</code>): модельдің «жадын» 16 битпен сақтайды. Жады екі есе аз, ұзын әңгімеде шамалы жылдам, ал жауаптар аздап басқаша шығады (сапасы сол). <code>rustllm</code> CPU-да да осы флагты алады.</li>
+</ul>
+<div class="code"><pre>target/release/rustllm-vk devices
+target/release/rustllm-vk chat --model models/qwen3.5-4b-q4cal.rglm --engine graph
+target/release/rustllm-vk generate --model models/qwen3-1.7b-q8.rglm --engine graph --kv-cache bf16 --prompt "Қазақстан туралы айтып бер"
+target/release/rustllm-vk bench --model models/qwen3-1.7b-q8.rglm --engine graph --prompts 16,128,512 --contexts 0,1024,2048
+target/release/rustllm-vk eval --model models/qwen3.5-4b-q4cal.rglm --engine graph --file crates/rust-llm/examples/kk_eval_test.jsonl</pre></div>
+<div class="table-wrap"><table>
+<tr><th>Intel UHD, <code>--engine graph</code> (2026-12-26), токен/с</th><th class="num">сұрақ 128 токен</th><th class="num">сұрақ 512</th><th class="num">жауап, контекст 0</th><th class="num">жауап, контекст 2048</th></tr>
+<tr><td>Qwen3-1.7B Q8</td><td class="num">202</td><td class="num">184</td><td class="num">19.2</td><td class="num">14.3</td></tr>
+<tr><td>Qwen3-1.7B Q4</td><td class="num">245</td><td class="num">221</td><td class="num">≈ 22</td><td class="num">—</td></tr>
+<tr><td>Qwen3.5-4B-Kazakh Q4cal</td><td class="num">89</td><td class="num">83</td><td class="num">10.3</td><td class="num">9.6 (контекст 1024)</td></tr>
+</table></div>
 
 <h3>Телефонда ұзақ оқыту</h3>
 <ul>

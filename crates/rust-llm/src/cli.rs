@@ -42,17 +42,19 @@ USAGE:
   rustllm tokenize --tokenizer PATH (--text TEXT | --file FILE) [--chat] [--plain] [--ids]
   rustllm generate --model FILE.rglm --prompt TEXT [--chat] [--think] [--tokens N]
                    [--temperature F] [--top-k N] [--top-p F] [--seed N] [--threads N] [--draft N]
-                   [--draft-model FILE.rglm]
+                   [--draft-model FILE.rglm] [--kv-cache f32|bf16]
   rustllm chat --model FILE.rglm [--system TEXT] [--think] [--template qwen3|farabi|llama3|qwen3.5|mistral|gemma3]
                [--tokens N] [--context N] [--temperature F] [--top-k N] [--top-p F]
                [--repeat-penalty F] [--repeat-window N] [--presence-penalty F] [--seed N] [--threads N]
                [--draft N] [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N] [--title-boost F]] [--tools calc]
+               [--kv-cache f32|bf16]
   rustllm perplexity --model FILE.rglm --file TEXT [--context N] [--max-tokens N] [--documents] [--threads N]
                      [--kv-cache f32|bf16]
   rustllm eval --model FILE.rglm --file QUESTIONS.jsonl [--system TEXT] [--template qwen3|farabi|llama3|qwen3.5|mistral|gemma3]
                [--tokens N] [--repeat-penalty F] [--presence-penalty F] [--temperature F]
                [--top-k N] [--top-p F] [--seed N] [--threads N] [--verbose] [--draft N]
                [--draft-model FILE.rglm] [--docs FILE.bm25 [--docs-top N] [--title-boost F]] [--tools calc]
+               [--kv-cache f32|bf16]
   rustllm finetune --model FILE.rglm --data FILE.json --out ADAPTER [--steps N] [--batch N]
                    [--rank N] [--alpha F] [--targets LIST] [--lr F] [--warmup N] [--valid N]
                    [--max-len N] [--micro-tokens N] [--eval-interval N] [--save-interval N]
@@ -158,8 +160,9 @@ bench    measures speed and memory: prefill rows run --prompts LIST
          LIST (default 1,4) in turn. Prompt tokens come from --text FILE (default: a built-in
          Kazakh text, repeated). Prints one tab-separated row per measurement with the peak
          memory, temperature and CPU clocks, then the medians.
---kv-cache bf16 (bench, perplexity; CPU only): keys and values are stored as bf16, rounded
-         once: half the cache memory, slightly different results (f32 is the default).
+--kv-cache bf16 (generate, chat, eval, bench, perplexity): keys and values are stored as bf16,
+         rounded once: half the cache memory, slightly different results (f32 is the default). The
+         default engine runs it on the CPU; on a GPU only rustllm-vk --engine graph has it.
 index    builds a BM25 index for --docs: every document is cut at sentence ends into passages
          of at most --passage-chars characters (default 500), each with the document's title;
          a term is a lower-cased word cut to its first --prefix N characters (default 5, a
@@ -408,6 +411,8 @@ pub struct EvalArgs {
     pub tools: Vec<Tool>,
     /// The index's title boost, if not the default ([`crate::retrieve::Index::set_title_boost`]).
     pub title_boost: Option<f64>,
+    /// How the KV cache stores keys and values (`--kv-cache`).
+    pub kv: KvPrecision,
 }
 
 impl EvalArgs {
@@ -433,6 +438,7 @@ impl EvalArgs {
             docs_top: 3,
             tools: Vec::new(),
             title_boost: None,
+            kv: KvPrecision::F32,
         }
     }
 }
@@ -495,6 +501,8 @@ pub struct GenerateArgs {
     pub draft: usize,
     /// A smaller model with the same tokenizer that makes the drafts (else the context).
     pub draft_model: Option<PathBuf>,
+    /// How the KV cache stores keys and values (`--kv-cache`).
+    pub kv: KvPrecision,
 }
 
 /// Options of `chat`. `None` takes the model's `generation_config.json`, or else a default.
@@ -544,6 +552,8 @@ pub struct ChatArgs {
     pub tools: Vec<Tool>,
     /// The index's title boost, if not the default ([`crate::retrieve::Index::set_title_boost`]).
     pub title_boost: Option<f64>,
+    /// How the KV cache stores keys and values (`--kv-cache`).
+    pub kv: KvPrecision,
 }
 
 impl ChatArgs {
@@ -572,6 +582,7 @@ impl ChatArgs {
             docs_top: 3,
             tools: Vec::new(),
             title_boost: None,
+            kv: KvPrecision::F32,
         }
     }
 
@@ -802,6 +813,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                 vocab: None,
                 draft: 0,
                 draft_model: None,
+                kv: KvPrecision::F32,
             };
             let (mut model, mut prompt) = (None, None);
             let mut it = rest.iter();
@@ -823,6 +835,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--vocab" => a.vocab = Some(PathBuf::from(value()?)),
                     "--draft" => a.draft = count(value()?)?,
                     "--draft-model" => a.draft_model = Some(PathBuf::from(value()?)),
+                    "--kv-cache" => a.kv = kv_precision(&value()?)?,
                     "--seed" => a.seed = value()?.parse().map_err(|_| Error::Config(format!("{flag} needs a whole number")))?,
                     other => return Err(Error::Config(format!("unknown flag {other:?} for generate"))),
                 }
@@ -917,6 +930,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--vocab" => a.vocab = Some(PathBuf::from(value()?)),
                     "--draft" => a.draft = count(value()?)?,
                     "--draft-model" => a.draft_model = Some(PathBuf::from(value()?)),
+                    "--kv-cache" => a.kv = kv_precision(&value()?)?,
                     "--docs" => a.docs = Some(PathBuf::from(value()?)),
                     "--docs-top" => a.docs_top = count(value()?)?,
                     "--tools" => a.tools = parse_tools(&value()?)?,
@@ -1039,6 +1053,7 @@ pub fn parse(args: &[String]) -> Result<Command> {
                     "--verbose" => a.verbose = true,
                     "--draft" => a.draft = count(value()?)?,
                     "--draft-model" => a.draft_model = Some(PathBuf::from(value()?)),
+                    "--kv-cache" => a.kv = kv_precision(&value()?)?,
                     "--docs" => a.docs = Some(PathBuf::from(value()?)),
                     "--docs-top" => a.docs_top = count(value()?)?,
                     "--tools" => a.tools = parse_tools(&value()?)?,
@@ -1441,7 +1456,8 @@ fn generate(a: &GenerateArgs, out: &mut dyn Write, backend: &dyn Backend) -> Res
     let file = Rglm::open(&a.model)?;
     let tok = Tokenizer::from_model_path(&a.model)?;
     // a GPU backend copies the weights to the device here
-    let model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
+    let mut model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
+    model.set_kv_precision(a.kv)?;
     tok.check_embeddings(model.config().vocab_size)?;
     let loaded = start.elapsed();
     let ids = if a.chat {
@@ -1754,7 +1770,8 @@ pub fn eval_with(a: &EvalArgs, out: &mut dyn Write, backend: &dyn Backend) -> Re
     };
     let tok = Tokenizer::from_model_path(&a.model)?;
     let docs = open_docs(a.docs.as_deref(), a.title_boost)?;
-    let model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
+    let mut model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
+    model.set_kv_precision(a.kv)?;
     let room = EVAL_PROMPT_ROOM + if docs.is_some() { DOCS_ROOM * a.docs_top } else { 0 };
     // every tool round adds a reply and a short result to the prompt
     let rounds = if a.tools.is_empty() { 0 } else { crate::session::MAX_TOOL_ROUNDS };
@@ -1890,7 +1907,8 @@ pub fn chat_with(a: &ChatArgs, input: &mut dyn BufRead, out: &mut dyn Write, bac
     let config = generation_config(&file)?;
     let tok = Tokenizer::from_model_path(&a.model)?;
     let docs = open_docs(a.docs.as_deref(), a.title_boost)?;
-    let model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
+    let mut model = backend.load(&file, a.adapter.as_deref(), a.vocab.as_deref())?;
+    model.set_kv_precision(a.kv)?;
     let (sampler, repetition_penalty) = a.sampling(&config);
     let options = ChatOptions {
         template,

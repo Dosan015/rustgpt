@@ -1,7 +1,8 @@
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 use crate::error::{Error, Result};
-use crate::kernel::{Commands, Kernel, KernelArg};
+use crate::kernel::{Commands, Kernel, KernelArg, Scalar};
+use crate::DeviceCopy;
 use crate::{Buffer, Device};
 
 const COMMON: &str = include_str!("kernels/common.glsl");
@@ -18,6 +19,17 @@ const Q8_GROUP: usize = 64;
 const Q8_ROWS: usize = 4;
 /// Most workgroups of one [`Ops::q8_matvec`] (they stride over the rows).
 const Q8_MAX_GROUPS: usize = 256;
+/// Tokens one pass of [`Ops::q8_matmul`] keeps per invocation (it loops over larger counts).
+const Q8_TOKENS: usize = 4;
+/// [`Q8_TOKENS`] of the integer dot product kernel.
+const Q8_INT_TOKENS: usize = 8;
+/// Invocations per row of the inference engines' RMSNorm on rows of at least [`RMS_WIDE_FROM`].
+const RMS_WIDE: usize = 256;
+/// The narrowest row that takes [`RMS_WIDE`] invocations.
+const RMS_WIDE_FROM: usize = 512;
+/// Blocks of the x tile the integer dot product kernel keeps in shared memory (a multiple of 4).
+const Q8_X_CHUNK: usize = 24;
+const _: () = assert!(Q8_X_CHUNK.is_multiple_of(4), "each lane takes blocks k ≡ l (mod 4)");
 
 /// Rows and columns of C that one workgroup of the GEMM kernels computes.
 pub const GEMM_TILE: usize = 64;
@@ -436,6 +448,8 @@ pub struct Ops {
     embedding: Lazy,
     embedding_backward: Lazy,
     rms_norm: Lazy,
+    /// RMSNorm with [`RMS_WIDE`] invocations per row, for the inference engines' wide rows.
+    rms_norm_wide: Lazy,
     rms_norm_backward: Lazy,
     rms_norm_weight_partial: Lazy,
     rms_norm_weight: Lazy,
@@ -451,6 +465,14 @@ pub struct Ops {
     sum_squares: Lazy,
     q8_matvec: Lazy,
     q8_quantize: Lazy,
+    /// [`Ops::q8_quantize_floats`].
+    q8_quantize_floats: Lazy,
+    /// [`Ops::q8_matmul`].
+    q8_matmul: Lazy,
+    /// [`Ops::q8_matmul`] on packed quants with integer dot products (devices that have them).
+    q8_matmul_int: Lazy,
+    /// Whether prompt products use integer dot products ([`Ops::set_integer_dot_product`]).
+    integer_dot: Cell<bool>,
 }
 
 /// A kernel compiled on its first dispatch. Compiling all of [`Ops`]'s kernels took 4.6 s
@@ -498,6 +520,16 @@ fn row_groups(rows: usize) -> [u32; 3] {
     [rows.clamp(1, MAX_GROUPS) as u32, 1, 1]
 }
 
+/// Checks that every buffer holds at least `n` elements.
+fn at_least(op: &str, bufs: &[(&str, usize)], n: usize) -> Result<()> {
+    for (name, len) in bufs {
+        if *len < n {
+            return Err(Error::Config(format!("{op}: {name} has {len} elements, needs {n}")));
+        }
+    }
+    Ok(())
+}
+
 fn same_len(op: &str, bufs: &[(&str, usize)], n: usize) -> Result<()> {
     for (name, len) in bufs {
         if *len != n {
@@ -535,6 +567,7 @@ impl Ops {
             embedding: op("EMBEDDING"),
             embedding_backward: op("EMBEDDING_BACKWARD"),
             rms_norm: row("RMS_NORM", "32"),
+            rms_norm_wide: Lazy::new(OPS, "ops.comp (RMS_NORM, wide)", &[("RMS_NORM", "1"), ("ROW_REDUCE", "1"), ("WG", &format!("{RMS_WIDE}u"))]),
             rms_norm_backward: row("RMS_NORM_BACKWARD", "64"),
             rms_norm_weight_partial: op("RMS_NORM_WEIGHT_PARTIAL"),
             rms_norm_weight: op("RMS_NORM_WEIGHT"),
@@ -547,6 +580,10 @@ impl Ops {
             sum_squares: Lazy::new(OPS, "ops.comp (SUM_SQUARES)", &[("SUM_SQUARES", "1"), ("ROW_REDUCE", "1")]),
             q8_matvec: Lazy::new(Q8, "q8.comp", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_ROWS", &format!("{Q8_ROWS}u"))]),
             q8_quantize: Lazy::new(Q8, "q8.comp (Q8_QUANTIZE)", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_QUANTIZE", "1")]),
+            q8_quantize_floats: Lazy::new(Q8, "q8.comp (Q8_QUANTIZE, FLOAT_QUANTS)", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_QUANTIZE", "1"), ("FLOAT_QUANTS", "1")]),
+            q8_matmul: Lazy::new(Q8, "q8.comp (Q8_MATMUL)", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_ROWS", &format!("{Q8_ROWS}u")), ("Q8_MATMUL", "1"), ("Q8_TOKENS", &format!("{Q8_TOKENS}u"))]),
+            q8_matmul_int: Lazy::new(Q8, "q8.comp (Q8_MATMUL, INT_DOT)", &[("WG", &format!("{Q8_GROUP}u")), ("Q8_ROWS", &format!("{Q8_ROWS}u")), ("Q8_MATMUL", "1"), ("Q8_TOKENS", &format!("{Q8_INT_TOKENS}u")), ("INT_DOT", "1"), ("XCHUNK", &format!("{Q8_X_CHUNK}u"))]),
+            integer_dot: Cell::new(device.info().integer_dot_accelerated),
         })
     }
 
@@ -554,10 +591,35 @@ impl Ops {
         let mut all: Vec<&Lazy> = self.gemm.iter().chain(&self.gemm_any).collect();
         all.extend([
             &self.axpy, &self.dropout, &self.add, &self.scale, &self.silu_mul, &self.silu_mul_backward, &self.embedding, &self.embedding_backward,
-            &self.rms_norm, &self.rms_norm_backward, &self.rms_norm_weight_partial, &self.rms_norm_weight, &self.rope, &self.permute_heads,
+            &self.rms_norm, &self.rms_norm_wide, &self.rms_norm_backward, &self.rms_norm_weight_partial, &self.rms_norm_weight, &self.rope, &self.permute_heads,
             &self.causal_softmax, &self.softmax_backward, &self.cross_entropy, &self.adamw, &self.sum_squares, &self.q8_matvec, &self.q8_quantize,
+            &self.q8_quantize_floats, &self.q8_matmul,
         ]);
+        if self.device.info().integer_dot_product {
+            all.push(&self.q8_matmul_int);
+        }
         all
+    }
+
+    /// Whether prompt products ([`crate::VkGraphEngine::forward_all`]) use integer dot products
+    /// (`dotPacked4x8EXT` on packed 8-bit quants). By default they do where the device reports
+    /// them accelerated ([`crate::DeviceInfo::integer_dot_accelerated`]). The results are the
+    /// same bits either way: block sums are exact integers.
+    pub fn integer_dot_product(&self) -> bool {
+        self.integer_dot.get()
+    }
+
+    /// Turns integer dot products for prompt products on or off. A graph reads the setting when
+    /// it is built ([`crate::VkGraph::new`]).
+    ///
+    /// # Errors
+    /// [`Error::Config`] when turning them on for a device without them.
+    pub fn set_integer_dot_product(&self, on: bool) -> Result<()> {
+        if on && !self.device.info().integer_dot_product {
+            return Err(Error::Config(format!("{} has no integer dot products (VK_KHR_shader_integer_dot_product)", self.device.info().name)));
+        }
+        self.integer_dot.set(on);
+        Ok(())
     }
 
     /// Compiles every kernel that is not compiled yet (otherwise each is compiled on its first
@@ -575,7 +637,7 @@ impl Ops {
     /// Compiles the kernels [`crate::GpuDecoder`] dispatches, so that loading a model pays for
     /// them rather than its first token.
     pub(crate) fn compile_decoder(&self) -> Result<()> {
-        for k in [&self.axpy, &self.rms_norm, &self.rope, &self.silu_mul, &self.q8_matvec, &self.q8_quantize] {
+        for k in [&self.axpy, &self.rms_norm, &self.rms_norm_wide, &self.rope, &self.silu_mul, &self.q8_matvec, &self.q8_quantize] {
             k.get(&self.device)?;
         }
         Ok(())
@@ -583,7 +645,9 @@ impl Ops {
 
     /// Compiles the kernels the graph executor ([`crate::VkGraph`]) dispatches from here.
     pub(crate) fn compile_graph(&self) -> Result<()> {
-        for k in [&self.add, &self.rms_norm, &self.silu_mul, &self.q8_matvec, &self.q8_quantize] {
+        // prompt products: packed quants (`q8_quantize`) and integer dot products, or exact float quants
+        let prompt: [&Lazy; 2] = if self.integer_dot.get() { [&self.q8_quantize, &self.q8_matmul_int] } else { [&self.q8_quantize_floats, &self.q8_matmul] };
+        for k in [&self.add, &self.rms_norm, &self.rms_norm_wide, &self.silu_mul, &self.q8_matvec, &self.q8_quantize].into_iter().chain(prompt) {
             k.get(&self.device)?;
         }
         Ok(())
@@ -645,6 +709,12 @@ impl Ops {
     pub fn add(&self, cmd: &mut Commands, a: &Buffer<f32>, b: &Buffer<f32>, y: &Buffer<f32>) -> Result<()> {
         let n = y.len();
         same_len("add", &[("a", a.len()), ("b", b.len())], n)?;
+        self.add_n(cmd, a, b, y, n)
+    }
+
+    /// [`Ops::add`] on the first `n` elements of each buffer.
+    pub(crate) fn add_n(&self, cmd: &mut Commands, a: &Buffer<f32>, b: &Buffer<f32>, y: &Buffer<f32>, n: usize) -> Result<()> {
+        at_least("add", &[("a", a.len()), ("b", b.len()), ("y", y.len())], n)?;
         cmd.dispatch(self.add.get(&self.device)?, groups(n), &[a.arg(), b.arg(), y.arg(), u32_of("add", n)?.into()])
     }
 
@@ -699,6 +769,12 @@ impl Ops {
     pub fn silu_mul(&self, cmd: &mut Commands, g: &Buffer<f32>, u: &Buffer<f32>, h: &Buffer<f32>) -> Result<()> {
         let n = h.len();
         same_len("silu_mul", &[("g", g.len()), ("u", u.len())], n)?;
+        self.silu_mul_n(cmd, g, u, h, n)
+    }
+
+    /// [`Ops::silu_mul`] on the first `n` elements of each buffer.
+    pub(crate) fn silu_mul_n(&self, cmd: &mut Commands, g: &Buffer<f32>, u: &Buffer<f32>, h: &Buffer<f32>, n: usize) -> Result<()> {
+        at_least("silu_mul", &[("g", g.len()), ("u", u.len()), ("h", h.len())], n)?;
         cmd.dispatch(self.silu_mul.get(&self.device)?, groups(n), &[g.arg(), u.arg(), h.arg(), u32_of("silu_mul", n)?.into()])
     }
 
@@ -852,6 +928,33 @@ impl Ops {
         let rows = Self::rows("rms_norm", x.len(), d)?;
         same_len("rms_norm", &[("y", y.len())], x.len())?;
         same_len("rms_norm", &[("rstd", rstd.len())], rows)?;
+        self.rms_norm_rows(cmd, x, w, y, rstd, rows, eps)
+    }
+
+    /// [`Ops::rms_norm_rows`] for the inference engines (`GpuDecoder`, the graph): rows of at
+    /// least [`RMS_WIDE_FROM`] values (a model's hidden width) take [`RMS_WIDE`] invocations each
+    /// instead of 32 (a single row on 32 invocations left the GPU almost idle: 40–57 µs for 2048
+    /// values on an Intel UHD). The sum's order depends only on the row width, so a row gets the
+    /// same bits alone and among others; training keeps [`Ops::rms_norm`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rms_norm_inference(&self, cmd: &mut Commands, x: &Buffer<f32>, w: &Buffer<f32>, y: &Buffer<f32>, rstd: &Buffer<f32>, rows: usize, eps: f32) -> Result<()> {
+        let d = w.len();
+        if d < RMS_WIDE_FROM {
+            return self.rms_norm_rows(cmd, x, w, y, rstd, rows, eps);
+        }
+        let n = rows.checked_mul(d).ok_or_else(|| Error::Config("rms_norm: too many rows".into()))?;
+        at_least("rms_norm", &[("x", x.len()), ("y", y.len())], n.max(1))?;
+        at_least("rms_norm", &[("rstd", rstd.len())], rows.max(1))?;
+        cmd.dispatch(self.rms_norm_wide.get(&self.device)?, row_groups(rows), &[x.arg(), w.arg(), y.arg(), rstd.arg(), u32_of("rms_norm", rows)?.into(), u32_of("rms_norm", d)?.into(), eps.into()])
+    }
+
+    /// [`Ops::rms_norm`] on the first `rows` rows of `x`, `y` and `rstd`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rms_norm_rows(&self, cmd: &mut Commands, x: &Buffer<f32>, w: &Buffer<f32>, y: &Buffer<f32>, rstd: &Buffer<f32>, rows: usize, eps: f32) -> Result<()> {
+        let d = w.len();
+        let n = rows.checked_mul(d).ok_or_else(|| Error::Config("rms_norm: too many rows".into()))?;
+        at_least("rms_norm", &[("x", x.len()), ("y", y.len())], n.max(1))?;
+        at_least("rms_norm", &[("rstd", rstd.len())], rows.max(1))?;
         cmd.dispatch(self.rms_norm.get(&self.device)?, row_groups(rows), &[x.arg(), w.arg(), y.arg(), rstd.arg(), u32_of("rms_norm", rows)?.into(), u32_of("rms_norm", d)?.into(), eps.into()])
     }
 
@@ -1126,6 +1229,12 @@ impl Ops {
         if x.len() != out.cols {
             return Err(Error::Config(format!("q8_quantize: {} values into a vector of {}", x.len(), out.cols)));
         }
+        self.q8_quantize_prefix(cmd, x, out)
+    }
+
+    /// [`Ops::q8_quantize`] of the first `out.cols()` values of `x`.
+    pub(crate) fn q8_quantize_prefix(&self, cmd: &mut Commands, x: &Buffer<f32>, out: &Q8Vector) -> Result<()> {
+        at_least("q8_quantize", &[("x", x.len())], out.cols)?;
         let blocks = out.cols / Q8_BLOCK;
         let groups = [blocks.div_ceil(Q8_GROUP).min(MAX_GROUPS) as u32, 1, 1];
         cmd.dispatch(self.q8_quantize.get(&self.device)?, groups, &[x.arg(), out.quants.arg(), out.scales.arg(), u32_of("q8 blocks", blocks)?.into()])
@@ -1141,7 +1250,15 @@ impl Ops {
     /// [`Error::Config`] if `x` is not `w.cols()` long, `out` not `w.rows()`, or a buffer
     /// belongs to another device.
     pub fn q8_matvec(&self, cmd: &mut Commands, w: &Q8Weights, x: &Q8Vector, out: &Buffer<f32>) -> Result<()> {
-        if x.cols != w.cols || out.len() != w.rows {
+        if out.len() != w.rows {
+            return Err(Error::Config(format!("q8_matvec: {} × {} matrix, vector of {}, output of {}", w.rows, w.cols, x.cols, out.len())));
+        }
+        self.q8_matvec_prefix(cmd, w, x, out)
+    }
+
+    /// [`Ops::q8_matvec`] into the first `w.rows()` elements of `out`.
+    pub(crate) fn q8_matvec_prefix(&self, cmd: &mut Commands, w: &Q8Weights, x: &Q8Vector, out: &Buffer<f32>) -> Result<()> {
+        if x.cols != w.cols || out.len() < w.rows {
             return Err(Error::Config(format!("q8_matvec: {} × {} matrix, vector of {}, output of {}", w.rows, w.cols, x.cols, out.len())));
         }
         let blocks = u32_of("q8 blocks", w.cols / Q8_BLOCK)?;
@@ -1149,6 +1266,74 @@ impl Ops {
             let groups = [p.rows.div_ceil(Q8_GROUP / 4 * Q8_ROWS).min(Q8_MAX_GROUPS) as u32, 1, 1];
             let args = [p.quants.arg(), p.scales.arg(), x.quants.arg(), x.scales.arg(), out.arg(), u32_of("q8 rows", p.rows)?.into(), blocks.into(), u32_of("q8 first row", p.first)?.into()];
             cmd.dispatch(self.q8_matvec.get(&self.device)?, groups, &args)?;
+        }
+        Ok(())
+    }
+
+    /// Records [`Ops::q8_quantize`] of the first `n` values of `x` (whole rows of a width that is
+    /// a multiple of [`Q8_BLOCK`], so blocks never straddle rows), each quant stored as an exact
+    /// `f32` in `quants` and one scale per block in `scales`: the quants and scales of
+    /// `q8_quantize`, row by row, for [`Ops::q8_matmul`].
+    ///
+    /// # Errors
+    /// [`Error::Config`] unless `n` is a positive multiple of [`Q8_BLOCK`] that fits the buffers,
+    /// or if a buffer belongs to another device.
+    pub(crate) fn q8_quantize_floats(&self, cmd: &mut Commands, x: &Buffer<f32>, quants: &Buffer<f32>, scales: &Buffer<f32>, n: usize) -> Result<()> {
+        if n == 0 || !n.is_multiple_of(Q8_BLOCK) {
+            return Err(Error::Config(format!("q8_quantize_floats: {n} values are not a positive multiple of {Q8_BLOCK}")));
+        }
+        at_least("q8_quantize_floats", &[("x", x.len()), ("quants", quants.len())], n)?;
+        at_least("q8_quantize_floats", &[("scales", scales.len())], n / Q8_BLOCK)?;
+        let blocks = n / Q8_BLOCK;
+        let groups = [blocks.div_ceil(Q8_GROUP).min(MAX_GROUPS) as u32, 1, 1];
+        cmd.dispatch(self.q8_quantize_floats.get(&self.device)?, groups, &[x.arg(), quants.arg(), scales.arg(), u32_of("q8 blocks", blocks)?.into()])
+    }
+
+    /// [`Ops::q8_quantize`] of the first `n` values of `x` (whole rows) into raw buffers: packed
+    /// quants (8 words per block) and scales, row by row, for [`Ops::q8_matmul`] with integer dot
+    /// products.
+    pub(crate) fn q8_quantize_packed(&self, cmd: &mut Commands, x: &Buffer<f32>, quants: &Buffer<u32>, scales: &Buffer<f32>, n: usize) -> Result<()> {
+        if n == 0 || !n.is_multiple_of(Q8_BLOCK) {
+            return Err(Error::Config(format!("q8_quantize: {n} values are not a positive multiple of {Q8_BLOCK}")));
+        }
+        at_least("q8_quantize", &[("x", x.len())], n)?;
+        at_least("q8_quantize", &[("quants", quants.len())], n / 4)?;
+        at_least("q8_quantize", &[("scales", scales.len())], n / Q8_BLOCK)?;
+        let blocks = n / Q8_BLOCK;
+        let groups = [blocks.div_ceil(Q8_GROUP).min(MAX_GROUPS) as u32, 1, 1];
+        cmd.dispatch(self.q8_quantize.get(&self.device)?, groups, &[x.arg(), quants.arg(), scales.arg(), u32_of("q8 blocks", blocks)?.into()])
+    }
+
+    /// Records `out[t · ld + i] = W row i · x_t` for `tokens` quantised rows `x_t`, either exact
+    /// `f32` quants ([`Ops::q8_quantize_floats`]) or packed `u32` quants
+    /// ([`Ops::q8_quantize_packed`], summed with integer dot products), `w.cols()` values each.
+    /// Each result has the bits
+    /// of [`Ops::q8_matvec`] on that row's [`Q8Vector`]: the same exact block sums, the same
+    /// four lane chains in increasing block order and the same final sum; the weights are read
+    /// once per [`Q8_TOKENS`] tokens instead of once per token.
+    ///
+    /// # Errors
+    /// [`Error::Config`] if `tokens` is 0, `ld < w.rows()`, a buffer is too short, or a buffer
+    /// belongs to another device.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn q8_matmul<T: DeviceCopy>(&self, cmd: &mut Commands, w: &Q8Weights, quants: &Buffer<T>, scales: &Buffer<f32>, out: &Buffer<f32>, tokens: usize, ld: usize) -> Result<()> {
+        let (kernel, per_word) = match T::SCALAR {
+            Scalar::F32 => (&self.q8_matmul, 1),
+            Scalar::U32 => (&self.q8_matmul_int, 4),
+            s => return Err(Error::Config(format!("q8_matmul: quants of {s:?}"))),
+        };
+        if tokens == 0 || ld < w.rows {
+            return Err(Error::Config(format!("q8_matmul: {tokens} tokens, output rows of {ld} for {} weight rows", w.rows)));
+        }
+        let blocks = w.cols / Q8_BLOCK;
+        at_least("q8_matmul", &[("quants", quants.len())], tokens * w.cols / per_word)?;
+        at_least("q8_matmul", &[("scales", scales.len())], tokens * blocks)?;
+        at_least("q8_matmul", &[("out", out.len())], (tokens - 1) * ld + w.rows)?;
+        let (blocks, t, ldu) = (u32_of("q8 blocks", blocks)?, u32_of("q8 tokens", tokens)?, u32_of("q8 output rows", ld)?);
+        for p in &w.parts {
+            let groups = [p.rows.div_ceil(Q8_GROUP / 4 * Q8_ROWS).min(Q8_MAX_GROUPS) as u32, 1, 1];
+            let args = [p.quants.arg(), p.scales.arg(), quants.arg(), scales.arg(), out.arg(), u32_of("q8 rows", p.rows)?.into(), blocks.into(), u32_of("q8 first row", p.first)?.into(), t.into(), ldu.into()];
+            cmd.dispatch(kernel.get(&self.device)?, groups, &args)?;
         }
         Ok(())
     }

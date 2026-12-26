@@ -58,13 +58,21 @@ pub enum Architecture {
     /// √hidden_size, norms after attention and around the MLP, GELU (tanh) gating, sliding and
     /// global layers with their own RoPE bases ([`GemmaConfig`]); graph engine only.
     Gemma3,
+    /// `phi3`: Llama with q, k, v in one `qkv_proj` and gate, up in one `gate_up_proj` (split
+    /// by rows when loaded), an optional sliding window and partial RoPE; graph engine only.
+    Phi3,
+    /// `qwen3_moe`: Qwen3 attention and mixture-of-experts feed-forward layers ([`MoeConfig`]);
+    /// graph engine only.
+    Qwen3Moe,
+    /// `mixtral`: Mistral attention and mixture-of-experts feed-forward layers; graph engine only.
+    Mixtral,
 }
 
 impl Architecture {
     /// Whether only the graph engine ([`crate::graph`]) runs this family: [`Qwen3::load`] and the
     /// GPU decoders refuse it.
     pub fn graph_only(self) -> bool {
-        matches!(self, Architecture::Mistral | Architecture::Gemma3)
+        matches!(self, Architecture::Mistral | Architecture::Gemma3 | Architecture::Phi3 | Architecture::Qwen3Moe | Architecture::Mixtral)
     }
 }
 
@@ -102,6 +110,26 @@ impl DeltaNetConfig {
     pub fn state_len(&self) -> usize {
         self.value_heads * self.key_dim * self.value_dim
     }
+}
+
+/// The mixture-of-experts feed-forward layers of Qwen3-MoE and Mixtral: a router picks the
+/// `top_k` most likely of `experts` SwiGLU experts per token (softmax over all experts; ties go
+/// to the lower index), whose outputs are added with their probabilities as weights (divided by
+/// their sum when `normalize`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoeConfig {
+    /// Experts per layer.
+    pub experts: usize,
+    /// Experts per token.
+    pub top_k: usize,
+    /// Width of one expert's feed-forward layer.
+    pub expert_size: usize,
+    /// Whether the chosen experts' weights are divided by their sum (Mixtral always; Qwen3-MoE's
+    /// `norm_topk_prob`).
+    pub normalize: bool,
+    /// Per layer: experts, or a dense feed-forward layer of `intermediate_size` (Qwen3-MoE's
+    /// `mlp_only_layers` and `decoder_sparse_step`).
+    pub sparse: Vec<bool>,
 }
 
 /// Gemma 3's settings beyond the common ones.
@@ -201,6 +229,8 @@ pub struct Qwen3Config {
     pub windows: Vec<Option<usize>>,
     /// Gemma 3's own settings.
     pub gemma: Option<GemmaConfig>,
+    /// The mixture-of-experts layers (Qwen3-MoE, Mixtral).
+    pub moe: Option<MoeConfig>,
 }
 
 impl Qwen3Config {
@@ -239,7 +269,10 @@ impl Qwen3Config {
             Some("qwen3_5_text") => Architecture::Qwen35,
             Some("mistral") => Architecture::Mistral,
             Some("gemma3_text") => Architecture::Gemma3,
-            other => return Err(unsupported(format!("model_type {other:?} (expected \"qwen3\", \"llama\", \"qwen3_5\", \"mistral\" or \"gemma3\")"))),
+            Some("phi3") => Architecture::Phi3,
+            Some("qwen3_moe") => Architecture::Qwen3Moe,
+            Some("mixtral") => Architecture::Mixtral,
+            other => return Err(unsupported(format!("model_type {other:?} (expected \"qwen3\", \"llama\", \"qwen3_5\", \"mistral\", \"gemma3\", \"phi3\", \"qwen3_moe\" or \"mixtral\")"))),
         };
         let is_gemma = architecture == Architecture::Gemma3;
         let activation = if is_gemma { "gelu_pytorch_tanh" } else { "silu" };
@@ -306,8 +339,8 @@ impl Qwen3Config {
             return Err(Error::Config(format!("{num_heads} attention heads are not a multiple of {num_kv_heads} key/value heads")));
         }
         let hidden_size = usize_field("hidden_size")?;
-        // Llama and Mistral may leave head_dim out: it is then hidden_size / num_attention_heads.
-        let optional_head_dim = matches!(architecture, Architecture::Llama | Architecture::Mistral);
+        // Llama, Mistral and Phi-3 may leave head_dim out: it is then hidden_size / num_attention_heads.
+        let optional_head_dim = matches!(architecture, Architecture::Llama | Architecture::Mistral | Architecture::Phi3 | Architecture::Mixtral);
         let head_dim = match (optional_head_dim, root.get("head_dim")) {
             (true, None | Some(Json::Null)) if hidden_size.is_multiple_of(num_heads) => hidden_size / num_heads,
             (true, None | Some(Json::Null)) => {
@@ -343,12 +376,54 @@ impl Qwen3Config {
             (Architecture::Mistral, None) => Some(4096),
             (Architecture::Mistral, Some(Json::Null)) => None,
             (Architecture::Mistral, Some(w)) => Some(w.as_usize().filter(|&w| w > 0).ok_or_else(|| Error::Format(format!("config.json: sliding_window must be a positive integer or null, not {w}")))?),
+            // Phi-3 and Mixtral: transformers' default is no window
+            (Architecture::Phi3 | Architecture::Mixtral, None | Some(Json::Null)) => None,
+            (Architecture::Phi3 | Architecture::Mixtral, Some(w)) => Some(w.as_usize().filter(|&w| w > 0).ok_or_else(|| Error::Format(format!("config.json: sliding_window must be a positive integer or null, not {w}")))?),
             _ => None,
         };
         let (gemma, windows) = match gemma {
             Some((g, windows)) => (Some(g), windows),
             None => (None, vec![window; num_layers]),
         };
+        let moe = match architecture {
+            Architecture::Qwen3Moe => {
+                let step = match root.get("decoder_sparse_step") {
+                    None | Some(Json::Null) => 1,
+                    Some(_) => usize_field("decoder_sparse_step")?,
+                };
+                let dense: Vec<usize> = match root.get("mlp_only_layers") {
+                    None | Some(Json::Null) => Vec::new(),
+                    Some(Json::Array(ids)) => ids.iter().map(|v| v.as_usize().ok_or_else(|| Error::Format(format!("config.json: mlp_only_layers holds {v}")))).collect::<Result<_>>()?,
+                    Some(v) => return Err(Error::Format(format!("config.json: mlp_only_layers must be a list, not {v}"))),
+                };
+                let normalize = match root.get("norm_topk_prob") {
+                    None | Some(Json::Null) => false, // transformers' default
+                    Some(Json::Bool(b)) => *b,
+                    Some(v) => return Err(Error::Format(format!("config.json: norm_topk_prob must be true or false, not {v}"))),
+                };
+                let experts = usize_field("num_experts")?;
+                Some(MoeConfig {
+                    experts,
+                    top_k: usize_field("num_experts_per_tok")?,
+                    expert_size: usize_field("moe_intermediate_size")?,
+                    normalize,
+                    sparse: (0..num_layers).map(|i| !dense.contains(&i) && (i + 1).is_multiple_of(step)).collect(),
+                })
+            }
+            Architecture::Mixtral => Some(MoeConfig {
+                experts: usize_field("num_local_experts")?,
+                top_k: usize_field("num_experts_per_tok")?,
+                expert_size: usize_field("intermediate_size")?,
+                normalize: true,
+                sparse: vec![true; num_layers],
+            }),
+            _ => None,
+        };
+        if let Some(m) = &moe {
+            if m.top_k > m.experts {
+                return Err(Error::Config(format!("{} experts per token but only {} experts", m.top_k, m.experts)));
+            }
+        }
         Ok(Self {
             architecture,
             layer_kinds,
@@ -368,6 +443,7 @@ impl Qwen3Config {
             max_position_embeddings: usize_field("max_position_embeddings")?,
             windows,
             gemma,
+            moe,
         })
     }
 
@@ -1554,7 +1630,7 @@ impl Qwen3 {
                     _ => Mixer::Attention(Attention {
                         qk_norm: match c.architecture {
                             Architecture::Qwen3 | Architecture::Qwen35 => Some((norm(&p("self_attn.q_norm.weight"), hd)?, norm(&p("self_attn.k_norm.weight"), hd)?)),
-                            Architecture::Llama | Architecture::Mistral | Architecture::Gemma3 => None,
+                            Architecture::Llama | Architecture::Mistral | Architecture::Gemma3 | Architecture::Phi3 | Architecture::Qwen3Moe | Architecture::Mixtral => None,
                         },
                         q: matrix(&p("self_attn.q_proj.weight"), c.num_heads * hd * if qwen35 { 2 } else { 1 }, d)?,
                         k: matrix(&p("self_attn.k_proj.weight"), c.num_kv_heads * hd, d)?,

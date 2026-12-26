@@ -13,7 +13,9 @@
 //! 4. each piece's UTF-8 bytes become byte-level symbols ([`byte_level`]) and are merged
 //!    by BPE in rank order.
 //!
-//! Both cuts take the leftmost match, and the longest one at that position.
+//! Both cuts take the leftmost match, and the longest one at that position. A raw-matched token
+//! with `lstrip` / `rstrip` takes the white space in front of / after it along (Phi-3's
+//! `<|user|>`, `<|end|>`, … swallow the newline the chat template writes after them).
 //!
 //! SentencePiece files differ in steps 2–4: the normaliser writes every space as `▁` and
 //! puts one `▁` in front of each piece, there is no pre-tokenizer (the whole piece is one
@@ -28,7 +30,7 @@
 //! Gemma 3's normaliser only replaces spaces (no `▁` in front, its `Split(" ")` pre-tokenizer
 //! then finds no space), and its decoder strips nothing.
 //!
-//! Only the configurations Qwen2/Qwen3, Llama 3, Qwen3.5, Llama 2, Mistral v0.3 and Gemma 3 use are accepted; anything
+//! Only the configurations Qwen2/Qwen3, Llama 3, Qwen3.5, Llama 2, Mistral v0.3, Gemma 3 and Phi-3 use are accepted; anything
 //! else (a different pre-tokenizer pattern, byte fallback without the SentencePiece
 //! normaliser, a post-processor that does more than put one token first, …) is rejected
 //! with [`Error::Config`] instead of being tokenized differently.
@@ -63,6 +65,11 @@ pub struct AddedToken {
     /// Whether it is matched on normalised text: an ordinary word added to the vocabulary,
     /// not a control token.
     pub normalized: bool,
+    /// Whether a match takes the whitespace in front of it along (Hugging Face's `lstrip`).
+    pub lstrip: bool,
+    /// Whether a match takes the whitespace after it along (Hugging Face's `rstrip`: Phi-3's
+    /// `<|user|>`, `<|end|>`, … swallow the newline that follows them).
+    pub rstrip: bool,
 }
 
 /// Whether [`Tokenizer::encode`] recognises control tokens in the text.
@@ -335,11 +342,11 @@ impl Tokenizer {
             if content.is_empty() {
                 return Err(malformed(format!("added token {id} is empty")));
             }
-            for flag in ["single_word", "lstrip", "rstrip"] {
-                if matches!(item.get(flag), Some(Json::Bool(true))) {
-                    return Err(unsupported(format!("added token {content:?} with {flag} = true")));
-                }
+            if matches!(item.get("single_word"), Some(Json::Bool(true))) {
+                return Err(unsupported(format!("added token {content:?} with single_word = true")));
             }
+            let lstrip = matches!(item.get("lstrip"), Some(Json::Bool(true)));
+            let rstrip = matches!(item.get("rstrip"), Some(Json::Bool(true)));
             match by_id.get(&id) {
                 Some(existing) if *existing != content => {
                     return Err(malformed(format!("id {id} is both {existing:?} and added token {content:?}")));
@@ -354,11 +361,14 @@ impl Tokenizer {
             }
             let special = matches!(item.get("special"), Some(Json::Bool(true)));
             let normalized = matches!(item.get("normalized"), Some(Json::Bool(true)));
+            if normalized && (lstrip || rstrip) {
+                return Err(unsupported(format!("added token {content:?} matched on normalised text with lstrip or rstrip")));
+            }
             // Hugging Face matches these on normalised text, so it normalises them too.
             if normalized && nfc && crate::unicode::nfc(content) != content {
                 return Err(unsupported(format!("added token {content:?} is not in NFC")));
             }
-            added.push(AddedToken { id, content: content.to_string(), special, normalized });
+            added.push(AddedToken { id, content: content.to_string(), special, normalized, lstrip, rstrip });
         }
         let len = by_id.len();
         if (0..len as u32).any(|id| !by_id.contains_key(&id)) {
@@ -467,6 +477,11 @@ impl Tokenizer {
         self.added.iter().find(|a| a.content == content).map(|a| a.id)
     }
 
+    /// The added token whose content is `content`.
+    pub fn added_token(&self, content: &str) -> Option<&AddedToken> {
+        self.added.iter().find(|a| a.content == content)
+    }
+
     /// The bytes token `id` stands for (not necessarily valid UTF-8 on its own).
     pub fn token_bytes(&self, id: u32) -> Option<&[u8]> {
         self.bytes.get(id as usize).map(Vec::as_slice)
@@ -509,9 +524,16 @@ impl Tokenizer {
         let allow = |i: usize| added == AddedTokens::Recognise || self.vocabulary_word[i];
         let any = added == AddedTokens::Recognise || self.vocabulary_word.contains(&true);
         while let Some((pos, len, index)) = self.raw_trie.find(rest, allow).filter(|_| any) {
-            self.encode_piece(&rest[..pos], added, first && pos > 0, &mut ids);
-            ids.push(self.added[index].id);
-            rest = &rest[pos + len..];
+            let token = &self.added[index];
+            // lstrip / rstrip: the match takes the whitespace before / after it along
+            let start = if token.lstrip { rest[..pos].trim_end_matches(char::is_whitespace).len() } else { pos };
+            let mut end = pos + len;
+            if token.rstrip {
+                end = rest.len() - rest[end..].trim_start_matches(char::is_whitespace).len();
+            }
+            self.encode_piece(&rest[..start], added, first && start > 0, &mut ids);
+            ids.push(token.id);
+            rest = &rest[end..];
             first = false;
         }
         self.encode_piece(rest, added, first, &mut ids);

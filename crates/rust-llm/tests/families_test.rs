@@ -198,3 +198,123 @@ fn gemma3_configuration_cases() {
     assert!(parse(&llama).is_ok());
     assert!(matches!(parse(&llama.replacen('{', "{\"hidden_activation\": \"gelu_pytorch_tanh\", ", 1)), Err(Error::Config(m)) if m.contains("hidden_activation")));
 }
+
+const PHI3: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/phi3_tiny");
+
+#[test]
+fn phi3_matches_the_reference() {
+    matches_reference(PHI3, "phi3", 5e-5);
+}
+
+/// Phi-3's fused qkv_proj and gate_up_proj become the usual q, k, v, gate and up products; it has
+/// a window, partial RoPE, no per-head norms, and runs only on the graph.
+#[test]
+fn phi3_splits_its_fused_matrices() {
+    let dir = TempDir::new("phi3-config");
+    let file = Rglm::open(convert_fixture(&dir, PHI3, Target::Q8)).unwrap();
+    let c = Qwen3Config::from_rglm(&file).unwrap();
+    assert_eq!((c.architecture, c.head_dim, c.rotary_dim, c.windows.clone(), c.tie_word_embeddings), (Architecture::Phi3, 16, 12, vec![Some(7); 2], false));
+    assert!(c.architecture.graph_only());
+    let g = Graph::load(&file, None).unwrap();
+    // per layer q, k, v, o, gate, up, down, then the head
+    let widths: Vec<usize> = g.nodes.iter().filter_map(|n| matches!(n.op, Op::MatMul { .. }).then_some(n.width)).collect();
+    let layer = [64, 32, 32, 32, 40, 40, 32];
+    assert_eq!(widths, [layer, layer].concat().into_iter().chain([264]).collect::<Vec<_>>());
+    assert!(g.nodes.iter().any(|n| matches!(n.op, Op::Rope { rotary: 12, head_dim: 16, .. })));
+    assert!(!g.nodes.iter().any(|n| matches!(n.op, Op::RmsNorm { group: 16, .. })), "no per-head norms");
+    assert!(matches!(Qwen3::load(&file), Err(Error::Config(m)) if m.contains("graph engine")));
+    let model = Cpu.load(&file, None, None).unwrap();
+    let prompt: Vec<u32> = (0..20).map(|i| (i * 13 + 1) % 264).collect();
+    let bits = |v: Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(model.engine(64).unwrap().forward(&prompt).unwrap()), bits(g.run_cpu(&prompt, &mut g.new_state()).unwrap()));
+}
+
+#[test]
+fn phi3_configuration_cases() {
+    let base = std::fs::read_to_string(format!("{PHI3}/config.json")).unwrap();
+    let parse = |s: &str| Qwen3Config::from_json(s);
+    // transformers' Phi-3 has no window unless config.json gives one
+    assert_eq!(parse(&base.replace("\"sliding_window\": 7,", "")).unwrap().windows, vec![None; 2]);
+    assert_eq!(parse(&base.replace("\"sliding_window\": 7", "\"sliding_window\": null")).unwrap().windows, vec![None; 2]);
+    // no head_dim: hidden / heads; no partial factor: the whole head turns
+    assert_eq!(parse(&base.replace("\"head_dim\": 16,", "")).unwrap().head_dim, 8);
+    assert_eq!(parse(&base.replace("\"partial_rotary_factor\": 0.75,", "")).unwrap().rotary_dim, 16);
+    // LongRoPE (Phi-3-128k, Phi-3.5, Phi-4-mini) is not supported yet
+    let longrope = base.replace("\"rope_scaling\": null", "\"rope_scaling\": {\"type\": \"longrope\", \"short_factor\": [1.0], \"long_factor\": [1.0]}");
+    assert!(matches!(parse(&longrope), Err(Error::Config(m)) if m.contains("rope_scaling")));
+}
+
+const QWEN3MOE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen3moe_tiny");
+const MIXTRAL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mixtral_tiny");
+
+#[test]
+fn qwen3moe_matches_the_reference() {
+    matches_reference(QWEN3MOE, "qwen3_moe", 5e-5);
+}
+
+#[test]
+fn mixtral_matches_the_reference() {
+    matches_reference(MIXTRAL, "mixtral", 5e-5);
+}
+
+/// Sparse layers become one `Op::Moe` each (Qwen3-MoE's `mlp_only_layers` stay dense); both
+/// families run only on the graph, and the CPU backend takes them there with the graph's bits.
+#[test]
+fn moe_graphs_have_their_experts() {
+    for (src, arch, sparse, normalize) in [(QWEN3MOE, Architecture::Qwen3Moe, vec![true, false, true], false), (MIXTRAL, Architecture::Mixtral, vec![true, true], true)] {
+        let dir = TempDir::new("moe-graph");
+        let file = Rglm::open(convert_fixture(&dir, src, Target::Q8)).unwrap();
+        let c = Qwen3Config::from_rglm(&file).unwrap();
+        let moe = c.moe.clone().unwrap();
+        assert_eq!((c.architecture, moe.experts, moe.top_k, moe.sparse.clone(), moe.normalize), (arch, 4, 2, sparse.clone(), normalize));
+        assert!(c.architecture.graph_only());
+        let g = Graph::load(&file, None).unwrap();
+        let moes: Vec<_> = g.nodes.iter().filter_map(|n| if let Op::Moe { experts, top_k, normalize, .. } = &n.op { Some((experts.len(), *top_k, *normalize)) } else { None }).collect();
+        assert_eq!(moes, vec![(4, 2, normalize); sparse.iter().filter(|&&s| s).count()]);
+        assert!(matches!(Qwen3::load(&file), Err(Error::Config(m)) if m.contains("graph engine")));
+        let model = Cpu.load(&file, None, None).unwrap();
+        let prompt: Vec<u32> = (0..20).map(|i| (i * 13 + 1) % 264).collect();
+        let bits = |v: Vec<f32>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(model.engine(64).unwrap().forward(&prompt).unwrap()), bits(g.run_cpu(&prompt, &mut g.new_state()).unwrap()));
+    }
+    // Mixtral has its window, Qwen3-MoE its per-head norms
+    let dir = TempDir::new("moe-graph-extra");
+    let c = Qwen3Config::from_rglm(&Rglm::open(convert_fixture(&dir, MIXTRAL, Target::Keep)).unwrap()).unwrap();
+    assert_eq!((c.windows.clone(), c.head_dim), (vec![Some(7); 2], 8));
+}
+
+/// The router: softmax, the top k with ties to the lower index, weights over all or the chosen.
+#[test]
+fn routing_picks_the_most_likely_experts() {
+    use rust_llm::graph::route;
+    let logits = [0.5f32, 2.0, -1.0, 2.0, 1.0];
+    let (picked, w) = route(&logits, 2, false);
+    assert_eq!(picked, vec![1, 3], "ties keep the lower index first");
+    let e: Vec<f64> = logits.iter().map(|&l| f64::from(l).exp()).collect();
+    let total: f64 = e.iter().sum();
+    assert_eq!(w, vec![(e[1] / total) as f32, (e[3] / total) as f32]);
+    let (picked, w) = route(&logits, 3, true);
+    assert_eq!(picked, vec![1, 3, 4], "ascending expert order");
+    let chosen = e[1] + e[3] + e[4];
+    assert_eq!(w, vec![(e[1] / chosen) as f32, (e[3] / chosen) as f32, (e[4] / chosen) as f32]);
+    assert_eq!(route(&[1.0, 1.0, 1.0], 2, true).0, vec![0, 1]);
+}
+
+#[test]
+fn moe_configuration_cases() {
+    let parse = |s: &str| Qwen3Config::from_json(s);
+    let q = std::fs::read_to_string(format!("{QWEN3MOE}/config.json")).unwrap();
+    // transformers' defaults: every layer sparse, weights over all experts
+    let bare = q.replace("\"norm_topk_prob\": false,", "").replace("\"decoder_sparse_step\": 1,", "").replace("\"mlp_only_layers\": [\n  1\n ],", "");
+    let moe = parse(&bare).unwrap().moe.unwrap();
+    assert_eq!((moe.sparse, moe.normalize), (vec![true; 3], false));
+    assert_eq!(parse(&q.replace("\"decoder_sparse_step\": 1", "\"decoder_sparse_step\": 2")).unwrap().moe.unwrap().sparse, vec![false, false, false]);
+    assert!(parse(&q.replace("\"norm_topk_prob\": false", "\"norm_topk_prob\": true")).unwrap().moe.unwrap().normalize);
+    assert!(matches!(parse(&q.replace("\"num_experts_per_tok\": 2", "\"num_experts_per_tok\": 5")), Err(Error::Config(m)) if m.contains("experts per token")));
+    let m = std::fs::read_to_string(format!("{MIXTRAL}/config.json")).unwrap();
+    assert_eq!(parse(&m.replace("\"sliding_window\": 7,", "")).unwrap().windows, vec![None; 2], "Mixtral has no default window");
+    assert!(matches!(parse(&m.replace("\"num_local_experts\": 4,", "")), Err(Error::Format(e)) if e.contains("num_local_experts")));
+    // the dense families have no experts
+    let qwen3 = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/qwen3_tiny/config.json")).unwrap();
+    assert!(parse(&qwen3).unwrap().moe.is_none());
+}

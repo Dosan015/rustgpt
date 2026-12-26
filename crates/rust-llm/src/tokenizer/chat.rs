@@ -135,10 +135,12 @@ pub enum ChatTemplate {
     /// Gemma 3 (instruction-tuned): `<start_of_turn>user|model`, the system message in front of
     /// the first turn, messages trimmed.
     Gemma3,
+    /// Phi-3 Instruct: `<|user|>\n … <|end|>\n`, system and assistant turns alike, no reasoning.
+    Phi3,
 }
 
 /// FNV-1a of the known Jinja templates, trailing white space removed.
-const KNOWN_TEMPLATES: [(u64, ChatTemplate); 6] = [
+const KNOWN_TEMPLATES: [(u64, ChatTemplate); 7] = [
     (0x959a_4551_391a_6549, ChatTemplate::Qwen3),
     (0x0f41_84e5_f9ef_ec32, ChatTemplate::Farabi),
     (0x368f_4c34_b855_4414, ChatTemplate::Llama3),
@@ -147,16 +149,19 @@ const KNOWN_TEMPLATES: [(u64, ChatTemplate); 6] = [
     // Gemma 3 1B/4B instruct (google/gemma-3-*-it and the unsloth mirrors); under the Gemma Terms
     // of Use, so not in the repository
     (0xd19b_6ff3_a49d_eea5, ChatTemplate::Gemma3),
+    // microsoft/Phi-3-mini-4k-instruct (`tests/fixtures/phi3.jinja`, MIT)
+    (0xeceb_db26_677c_663d, ChatTemplate::Phi3),
 ];
 
 /// FNV-1a of Mistral-7B-Instruct-v0.3's template (`tests/fixtures/mistral.jinja`).
 const MISTRAL_HASH: u64 = 0x2487_e6e7_9d63_45cf;
 
 /// The names [`ChatTemplate::from_name`] accepts, for messages.
-const NAMES: &str = "qwen3|farabi|llama3|qwen3.5|mistral|gemma3";
+const NAMES: &str = "qwen3|farabi|llama3|qwen3.5|mistral|gemma3|phi3";
 
 impl ChatTemplate {
-    /// Parses a template name (`qwen3`, `farabi`, `llama3`, `qwen3.5`, `mistral` or `gemma3`).
+    /// Parses a template name (`qwen3`, `farabi`, `llama3`, `qwen3.5`, `mistral`, `gemma3` or
+    /// `phi3`).
     ///
     /// # Errors
     /// [`Error::Config`] for any other name.
@@ -168,18 +173,20 @@ impl ChatTemplate {
             "qwen3.5" => Ok(Self::Qwen35),
             "mistral" => Ok(Self::Mistral),
             "gemma3" => Ok(Self::Gemma3),
+            "phi3" => Ok(Self::Phi3),
             other => Err(Error::Config(format!("the chat template must be one of {NAMES}, not {other:?}"))),
         }
     }
 
     /// The token that ends a turn: `<|im_end|>`, `<|eot_id|>` for Llama 3, `</s>` for Mistral,
-    /// `<end_of_turn>` for Gemma 3.
+    /// `<end_of_turn>` for Gemma 3, `<|end|>` for Phi-3.
     pub const fn end_of_turn(self) -> &'static str {
         match self {
             Self::Qwen3 | Self::Farabi | Self::Qwen35 => "<|im_end|>",
             Self::Llama3 => "<|eot_id|>",
             Self::Mistral => "</s>",
             Self::Gemma3 => "<end_of_turn>",
+            Self::Phi3 => "<|end|>",
         }
     }
 
@@ -299,14 +306,24 @@ impl ChatTemplate {
             let more = if ids.is_empty() { tok.encode(text, AddedTokens::AsText) } else { tok.encode_continued(text, AddedTokens::AsText) };
             ids.extend(more);
         };
+        // a control token with rstrip (Phi-3's `<|user|>`, `<|end|>`, …) takes the white space after
+        // it along, one with lstrip that in front of it, as Hugging Face tokenizes the rendered text
+        let mut strip_next = false;
         for part in p.0 {
-            match part.control.then(|| tok.added_token_id(&part.text)).flatten() {
-                Some(id) => {
-                    encode(&mut ids, &pending);
+            match part.control.then(|| tok.added_token(&part.text)).flatten() {
+                Some(token) => {
+                    let text = if token.lstrip { pending.trim_end_matches(char::is_whitespace) } else { &pending };
+                    encode(&mut ids, text);
                     pending.clear();
-                    ids.push(id);
+                    ids.push(token.id);
+                    strip_next = token.rstrip;
                 }
                 // neighbouring text is encoded together: merges may cross the boundary
+                None if strip_next => {
+                    let text = part.text.trim_start_matches(char::is_whitespace);
+                    strip_next = text.is_empty();
+                    pending.push_str(text);
+                }
                 None => pending.push_str(&part.text),
             }
         }
@@ -322,6 +339,7 @@ impl ChatTemplate {
             Self::Qwen35 => return write_qwen35(messages, add_generation_prompt, enable_thinking, out),
             Self::Mistral => return write_mistral(messages, out),
             Self::Gemma3 => return write_gemma3(messages, add_generation_prompt, out),
+            Self::Phi3 => return write_phi3(messages, add_generation_prompt, out),
             Self::Qwen3 | Self::Farabi => {}
         }
         // With tools the first system message goes into the tools turn.
@@ -374,7 +392,7 @@ impl ChatTemplate {
                     let last = i + 1 == messages.len();
                     let keep = match self {
                         Self::Qwen3 => i > last_query && (last || !reasoning.is_empty()),
-                        Self::Farabi | Self::Llama3 | Self::Qwen35 | Self::Mistral | Self::Gemma3 => !reasoning.is_empty(),
+                        Self::Farabi | Self::Llama3 | Self::Qwen35 | Self::Mistral | Self::Gemma3 | Self::Phi3 => !reasoning.is_empty(),
                     };
                     out.control("<|im_start|>");
                     out.text("assistant\n");
@@ -590,6 +608,29 @@ fn write_gemma3(messages: &[Message], add_generation_prompt: bool, out: &mut Par
     if add_generation_prompt {
         out.control("<start_of_turn>");
         out.text("model\n");
+    }
+}
+
+/// Phi-3 Instruct's template: each system, user and assistant message as `<|role|>\n{content}<|end|>\n`
+/// (others are left out, as the template does), then `<|assistant|>\n` or the end-of-text token.
+fn write_phi3(messages: &[Message], add_generation_prompt: bool, out: &mut Parts) {
+    for m in messages {
+        let role = match m.role {
+            Role::System => "<|system|>",
+            Role::User => "<|user|>",
+            Role::Assistant => "<|assistant|>",
+            Role::Tool => continue,
+        };
+        out.control(role);
+        out.text(&format!("\n{}", m.content));
+        out.control("<|end|>");
+        out.text("\n");
+    }
+    if add_generation_prompt {
+        out.control("<|assistant|>");
+        out.text("\n");
+    } else {
+        out.control("<|endoftext|>");
     }
 }
 

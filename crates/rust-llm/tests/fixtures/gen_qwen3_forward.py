@@ -7,6 +7,7 @@ prompt: the top 20, 100 probe ids, the log-sum-exp, and 6 greedy continuation to
     python3 gen_qwen3_forward.py /path/to/Llama-3.2-1B-Instruct llama3_forward_prompt.json llama3_1b_logits.json
     python3 gen_qwen3_forward.py /path/to/TinyMistral-248M tinymistral_forward_prompt.json tinymistral_logits.json
     python3 gen_qwen3_forward.py /path/to/gemma-3-1b-it gemma3_forward_prompt.json gemma3_1b_logits.json
+    python3 gen_qwen3_forward.py /path/to/Phi-3-mini-4k-instruct phi3_forward_prompt.json phi3_mini_logits.json
 """
 import json
 import os
@@ -24,6 +25,7 @@ logits_for = ref.logits
 # (Qwen3: thinking off; Llama 3: dated 05 Dec 2026), as encoded by its tokenizer; TinyMistral:
 # BOS and 63 tokens of English text (past its sliding window of 32); Gemma 3: 46 numbered notes
 # and a question in its chat format, 703 tokens (past its window of 512), encoded by `tokenizers`.
+# Phi-3: the question in its chat format (no BOS), encoded by `tokenizers`.
 prompt_file, out_file = (sys.argv[2], sys.argv[3]) if len(sys.argv) > 3 else ("qwen3_forward_prompt.json", "qwen3_0.6b_logits.json")
 prompt = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), prompt_file)))
 logits = logits_for(prompt)
