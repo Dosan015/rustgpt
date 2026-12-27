@@ -26,7 +26,7 @@ use rust_llm::session::{Engine, Model};
 use crate::decode::{record_attention, record_attention_rows, to_llm, AttentionBuffers, AttentionShape, Kernels as AttentionKernels, RowKernels};
 use crate::kernel::{Commands, Kernel, KernelArg};
 use crate::ops::{source, Ops, Q8Vector, Q8Weights, Q8_BLOCK};
-use crate::{Buffer, Error, Result};
+use crate::{Buffer, DeviceInfo, Error, Result};
 
 const GRAPH: &str = include_str!("kernels/graph.comp");
 
@@ -58,11 +58,16 @@ const FLUSH_ROWS: usize = 1024;
 const INT_DOT_TOKENS: &str = "8u";
 /// Blocks of the x tile `Q4_MATMUL` with integer dot products keeps in shared memory (a multiple of 4).
 const INT_DOT_X_CHUNK: &str = "24u";
-/// Rows per group of four lane invocations in `Q4_MATVEC` (4 was fastest on Adreno 512: 2 and 8
-/// slower, examples/vk_q4_gemv).
-const Q4_MATVEC_ROWS: usize = 4;
-/// [`Q4_MATVEC_ROWS`] as the kernel's define (keep the two equal).
-const Q4_MATVEC_ROWS_STR: &str = "4u";
+/// Intel's PCI vendor id.
+const VENDOR_INTEL: u32 = 0x8086;
+
+/// Rows per group of four lane invocations in `Q4_MATVEC` on a device, with the kernel's define
+/// (examples/vk_q4_gemv, one Qwen3-1.7B token's layer products): Intel UHD (TGL GT2, 2026-12-27)
+/// 2 rows 26.8 ms, 1 row 31.0, 4 rows 33.9 (k/v with 1024 rows fill too few workgroups); Adreno 512
+/// 4 rows fastest (2 and 8 slower). Other devices are unmeasured and get 4. Same bits for any value.
+fn q4_matvec_rows(info: &DeviceInfo) -> (usize, &'static str) {
+    if info.vendor_id == VENDOR_INTEL { (2, "2u") } else { (4, "4u") }
+}
 /// Rows of one `Q4_MATMUL` workgroup (`Q4_ROWS` rows per group of four invocations).
 const Q4_MATMUL_ROWS: usize = MATVEC_WG / 4 * 4;
 
@@ -168,6 +173,8 @@ pub struct VkGraph<'o> {
     /// Whether prompt products sum 8-bit quants with integer dot products
     /// ([`Ops::integer_dot_product`] when the graph was built).
     integer_dot: bool,
+    /// Rows per group of four invocations of `Q4_MATVEC` (`q4_matvec_rows`).
+    q4_rows: usize,
 }
 
 impl std::fmt::Debug for VkGraph<'_> {
@@ -205,7 +212,7 @@ type KernelSpec = (&'static str, &'static [(&'static str, &'static str)], &'stat
 const KERNELS: [KernelSpec; 15] = [
     ("MOE_GATHER", &[], "256u"),
     ("MOE_SCATTER", &[], "256u"),
-    ("Q4_MATVEC", &[("Q4_ROWS", Q4_MATVEC_ROWS_STR)], "64u"),
+    ("Q4_MATVEC", &[], "64u"),
     ("Q4_MATMUL", &[("Q4_TOKENS", MATMUL_TOKENS), ("Q4_ROWS", "4u")], "64u"),
     ("FLOAT_MATVEC", &[], "64u"),
     ("FLOAT_MATMUL", &[("FLOAT_TOKENS", MATMUL_TOKENS)], "64u"),
@@ -325,6 +332,7 @@ impl<'o> VkGraph<'o> {
         }
         ops.compile_graph()?;
         let integer_dot = ops.integer_dot_product();
+        let q4_rows = q4_matvec_rows(ops.device().info());
         let mut kernels = HashMap::new();
         needed.sort_unstable();
         needed.dedup();
@@ -340,13 +348,16 @@ impl<'o> VkGraph<'o> {
             };
             defines.push((body, "1"));
             defines.push(("WG", wg));
+            if name == "Q4_MATVEC" {
+                defines.push(("Q4_ROWS", q4_rows.1));
+            }
             if integer_dot && name == "Q4_MATMUL" {
                 defines.retain(|d| d.0 != "Q4_TOKENS");
                 defines.extend([("INT_DOT", "1"), ("Q4_TOKENS", INT_DOT_TOKENS), ("XCHUNK", INT_DOT_X_CHUNK)]);
             }
             kernels.insert(name, ops.device().compile(&source(GRAPH), &format!("graph.comp ({name})"), &defines)?);
         }
-        Ok(Self { attention: AttentionKernels::attention(ops)?, rows: RowKernels::new(ops)?, kv: KvPrecision::F32, attention16: None, ops, config, graph, matrices, vectors, tables, widths, kernels, integer_dot })
+        Ok(Self { attention: AttentionKernels::attention(ops)?, rows: RowKernels::new(ops)?, kv: KvPrecision::F32, attention16: None, ops, config, graph, matrices, vectors, tables, widths, kernels, integer_dot, q4_rows: q4_rows.0 })
     }
 
     /// The model's configuration.
@@ -783,7 +794,7 @@ impl<'g> VkGraphEngine<'g> {
                 let blocks = u32_of("blocks", q.cols() / Q8_BLOCK)?;
                 for p in parts {
                     let args = [p.data.arg(), p.scales.as_ref().expect("Q4 scales").arg(), quants.arg(), scales.arg(), out.arg(), u32_of("rows", p.rows)?.into(), blocks.into(), u32_of("row", p.first)?.into()];
-                    cmd.dispatch(g.kernel("Q4_MATVEC"), matvec_groups(p.rows, MATVEC_WG / 4 * Q4_MATVEC_ROWS), &args)?;
+                    cmd.dispatch(g.kernel("Q4_MATVEC"), matvec_groups(p.rows, MATVEC_WG / 4 * g.q4_rows), &args)?;
                 }
                 Ok(())
             }

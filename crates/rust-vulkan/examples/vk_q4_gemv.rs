@@ -12,7 +12,8 @@
 //!   2^24) on `x` quants stored as floats, else 32-bit integer products on packed `x` bytes.
 //!
 //! `1i` is the graph's `Q4_MATVEC` up to v0.20.1, `4fh` the one since v0.20.2 (Adreno 512,
-//! 2026-12-27: Qwen3-1.7B layers 644 → 365 ms a token). Times are the best of 7 rounds of
+//! 2026-12-27: Qwen3-1.7B layers 644 → 365 ms a token), `2fh` on Intel since v0.20.4 (Intel UHD,
+//! 2026-12-27: 31.0 → 26.8 ms; `4fh` 33.9). Times are the best of 7 rounds of
 //! batches of [`REPEAT`] products (the GPU only clocks up under sustained work).
 //!
 //! `cargo run -p rust-vulkan --release --example vk_q4_gemv [-- [--gpu-only] [--threads T] ROWS COLS ...]`

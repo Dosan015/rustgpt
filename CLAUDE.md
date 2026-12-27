@@ -610,13 +610,17 @@ v0.1.0 deliberately had no arithmetic.
   The new flush interval is not yet measured on the Intel UHD.
   `rust-vulkan` v0.20.2 (SPEC §5h P1-5, 2026-12-27, phone): Adreno Q4 decode was bound by loads, not unpacking (`examples/vk_q4_gemv`: float sums, tiled weights,
   exponent-bit conversion and even a no-unpack diagnostic were no faster). `Q4_MATVEC` now loads each x block once as two uvec4, unpacks it to floats once and
-  reuses it for `Q4_MATVEC_ROWS` = 4 rows (2: slower, 8: spills, tiled: slower); same bits. 1.7B Q4 decode 1.10 → 1.74–1.77 tok/s (Q8 1.56–1.57): Q4 is now
+  reuses it for 4 rows (`q4_matvec_rows`, 2 on Intel since v0.20.4) (2: slower, 8: spills, tiled: slower); same bits. 1.7B Q4 decode 1.10 → 1.74–1.77 tok/s (Q8 1.56–1.57): Q4 is now
   faster than Q8 on Adreno; the Q8 output head is ≈ 27% of a Q4 token (next target). Not yet measured on the Intel UHD.
   `rust-vulkan` v0.20.3 (same day, phone): in the tiled Q8 order a row group's next block is `groups · 64` bytes away (≈ 2.4 MB in the 151 936-row head), so every
   read hits another page. `Q8_PART_BYTES` = 16 MiB caps `Ops::q8_weights` parts (layers stay one part, the head becomes 19); same bits. `vk_q8_gemv` (`Ops 16M`
   column) 75 968 × 2048 64.6 → 48.9 ms; real 1.7B head 146 → 98 ms, decode Q4 1.78 → 1.98, Q8 1.63 → 1.78 (graph and `GpuDecoder`). Intel UHD not measured.
   Phone GPU work paused (user, 2026-12-27: «телефондағы GPU жұмысын осы жерде тоқтатайық, жақсы идея келсе тағы жасаймыз»): Adreno 1.7B ≈ 2 tok/s vs CPU
   4–5.5. Do not start more Adreno tuning unless the user brings a new idea. Left open: Q4 layers ≈ 385 ms/token (≈ 2 GB/s of 10–12), Q8 layers ≈ 3.7 GB/s.
+  `rust-vulkan` v0.20.4 (2026-12-27, Fedora): v0.20.1–v0.20.3 checked on the Intel UHD (80 + 80 with lavapipe). v0.20.0 vs v0.20.3 interleaved, 1.7B graph:
+  Q8 decode +2%, prefill ≤ 0.6% slower (short prompt flushes; kept for Adreno), but Q4 decode 24.5 → 22.8 tok/s: 4 rows per group starve the 1024-row k/v of
+  workgroups (`vk_q4_gemv` 28 layers: 1 row 31.0, 2 rows 26.8, 4 rows 33.9 ms; a fixed-bound row loop did not help). `q4_matvec_rows(DeviceInfo)` picks 2 rows
+  on Intel (vendor 0x8086), 4 elsewhere; same bits. 1.7B Q4 decode 25.3–25.6 (v0.20.0 +4.6%), Qwen3.5-4B Q4 10.2 → 10.6 tok/s. Tune per device, measure both.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
