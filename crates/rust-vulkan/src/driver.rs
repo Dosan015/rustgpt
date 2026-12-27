@@ -33,6 +33,21 @@ fn check(call: &'static str, code: VkResult) -> Result<()> {
     if code == SUCCESS { Ok(()) } else { Err(Error::Vulkan { call, code, message: sys::result_name(code).into() }) }
 }
 
+/// Checks a `vkGetQueryPoolResults` call made after the batch's fence signalled. The results
+/// must be available then; `VK_NOT_READY` means the driver skipped part of the batch, and results
+/// computed by it cannot be trusted, so the device is treated as lost. Seen on Adreno 512
+/// (2026-12-27): with batches of 128 dispatches of 25+ prompt rows the fence signalled but the
+/// first command buffer's timestamp never became available (`VK_QUERY_RESULT_WAIT_BIT` waited
+/// forever); presumably the driver stops a command buffer that runs too long (≈ 2 s) and goes
+/// on with the next ones.
+fn stamps_written(ctx: &Context, code: VkResult) -> Result<()> {
+    if code == sys::NOT_READY {
+        ctx.lost.set(true);
+        return Err(Error::Vulkan { call: "vkGetQueryPoolResults", code, message: "the device skipped part of a finished batch (the driver may have stopped a long submission)".into() });
+    }
+    check("vkGetQueryPoolResults", code)
+}
+
 mod sealed {
     pub trait Sealed {}
 }
@@ -321,6 +336,12 @@ pub(crate) struct Context {
 /// Timestamps a profiled batch can hold (its start and one after each dispatch); dispatches
 /// beyond the last go unmeasured.
 pub(crate) const PROFILE_QUERIES: u32 = 8192;
+
+/// How long [`Recorder::submit`] waits for a batch before it reports `VK_TIMEOUT` and treats
+/// the device as lost, so a driver that never finishes a batch gives an error instead of a
+/// process that waits forever. (The Adreno 512 hang of 2026-12-27 was not this: there the fence
+/// signalled and the timestamps were missing, see `stamps_written`.)
+pub(crate) const FENCE_TIMEOUT_NS: u64 = 120_000_000_000;
 
 impl Drop for Context {
     fn drop(&mut self) {
@@ -782,11 +803,17 @@ struct Flushed {
 impl Drop for Recorder {
     fn drop(&mut self) {
         if !self.flushed.is_empty() {
-            // never submitted to the end (an error): wait for the flushed batches first
-            // SAFETY: the device is live; waiting has no other precondition.
-            let code = unsafe { (self.ctx.fns.device_wait_idle)(self.ctx.device) };
-            if code != SUCCESS {
-                self.ctx.lost.set(true);
+            // never submitted to the end (an error): wait for the flushed batches first, unless
+            // the submission already timed out or the device was lost (waiting could then
+            // hang): everything stays pending and is leaked below
+            if !self.pending && !self.ctx.lost.get() {
+                // SAFETY: the device is live; waiting has no other precondition.
+                let code = unsafe { (self.ctx.fns.device_wait_idle)(self.ctx.device) };
+                if code != SUCCESS {
+                    self.ctx.lost.set(true);
+                }
+            }
+            if self.ctx.lost.get() {
                 self.pending = true;
             }
             self.ctx.in_flight.set(self.ctx.in_flight.get() - self.flushed.len());
@@ -1017,10 +1044,17 @@ impl Recorder {
         check("vkQueueSubmit", unsafe { (f.queue_submit)(ctx.queue, 1, &submit, ctx.fence) })?;
         self.pending = true;
         // SAFETY: waits for the fence just submitted.
-        let code = unsafe { (f.wait_for_fences)(ctx.device, 1, &ctx.fence, 1, u64::MAX) };
+        let code = unsafe { (f.wait_for_fences)(ctx.device, 1, &ctx.fence, 1, FENCE_TIMEOUT_NS) };
         if code != SUCCESS {
+            // also on VK_TIMEOUT: the batch may still run, so it stays pending and the device
+            // is treated as lost (nothing touches its memory again, `Drop` waits for nothing)
             ctx.lost.set(true);
-            return Err(Error::Vulkan { call: "vkWaitForFences", code, message: sys::result_name(code).into() });
+            let message = if code == sys::TIMEOUT {
+                format!("the device did not finish a batch in {} s (the driver may have stopped a long submission)", FENCE_TIMEOUT_NS / 1_000_000_000)
+            } else {
+                sys::result_name(code).into()
+            };
+            return Err(Error::Vulkan { call: "vkWaitForFences", code, message });
         }
         self.pending = false;
         // the fence covers the flushed batches too (earlier submissions to the queue)
@@ -1037,8 +1071,8 @@ impl Recorder {
             let mut stamps = vec![0u64; n];
             // SAFETY: `n` ≤ PROFILE_QUERIES 64-bit results into `stamps` (8·n bytes, stride 8);
             // the finished command buffer wrote queries 0 .. n.
-            check("vkGetQueryPoolResults", unsafe {
-                (f.get_query_pool_results)(ctx.device, ctx.profile_pool.get(), 0, n as u32, 8 * n, stamps.as_mut_ptr().cast(), 8, QUERY_RESULT_64_WAIT)
+            stamps_written(&ctx, unsafe {
+                (f.get_query_pool_results)(ctx.device, ctx.profile_pool.get(), 0, n as u32, 8 * n, stamps.as_mut_ptr().cast(), 8, QUERY_RESULT_64)
             })?;
             let mut profile = ctx.profile.borrow_mut();
             for (k, label) in self.labels.iter().enumerate() {
@@ -1052,8 +1086,8 @@ impl Recorder {
         let mut stamps = [0u64; 2];
         // SAFETY: two 64-bit results into `stamps` (16 bytes, stride 8); the queries were
         // written by the finished command buffer.
-        check("vkGetQueryPoolResults", unsafe {
-            (f.get_query_pool_results)(ctx.device, ctx.queries, 0, 2, 16, stamps.as_mut_ptr().cast(), 8, QUERY_RESULT_64_WAIT)
+        stamps_written(&ctx, unsafe {
+            (f.get_query_pool_results)(ctx.device, ctx.queries, 0, 2, 16, stamps.as_mut_ptr().cast(), 8, QUERY_RESULT_64)
         })?;
         let ticks = stamps[1].wrapping_sub(stamps[0]) & ctx.timestamp_mask;
         Ok(Duration::from_nanos((ticks as f64 * ctx.timestamp_period as f64) as u64))

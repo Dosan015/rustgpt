@@ -7,51 +7,66 @@ layout(local_size_x = WG) in;
 
 #if defined(Q4_MATVEC)
 // out[row0 + r] = Q4_0 row r · Q8_0 x with rust_math::quant::row_dot's bits: each block's integer
-// sum Σ (n_i − 8) · x_i is exact, its term sum · (s_w · s_x) is added (no FMA) to lane k mod 4 in
-// increasing block k, and the row is (l0 + l1) + (l2 + l3). A block is 16 bytes (4 words): byte i
-// holds value i in its low nibble and value i + 16 in its high one, each stored + 8. Four
-// invocations per row (one lane each), WG / 4 rows per workgroup, a fixed grid strides over rows.
-layout(std430, binding = 0) readonly buffer Bw { uint w[]; };    // rows × blocks × 4 words
+// sum Σ (n_i − 8) · x_i is exact (float products of small integers, |sum| ≤ 32 · 8 · 127 < 2^24),
+// its term sum · (s_w · s_x) is added (no FMA) to lane k mod 4 in increasing block k, and the row
+// is (l0 + l1) + (l2 + l3). A block is 16 bytes (one uvec4): byte i holds value i in its low
+// nibble and value i + 16 in its high one, each stored + 8. Four invocations per group of
+// Q4_ROWS rows (one lane each), WG / 4 · Q4_ROWS rows per workgroup, a fixed grid strides over
+// rows. Each block of x is loaded (two uvec4) and unpacked to floats once for the Q4_ROWS rows:
+// on Adreno 512 the old kernel (one row, x read per row as eight words) was bound by its loads
+// (examples/vk_q4_gemv, 2026-12-27: Qwen3-1.7B layers 644 → 365 ms a token; tiled weights and
+// 8 rows were slower).
+layout(std430, binding = 0) readonly buffer Bw { uvec4 w[]; };   // rows × blocks
 layout(std430, binding = 1) readonly buffer Bs { float s[]; };   // rows × blocks
-layout(std430, binding = 2) readonly buffer Bx { uint x[]; };    // blocks × 8 words of 4 quants
+layout(std430, binding = 2) readonly buffer Bx { uvec4 x[]; };   // blocks × 2 uvec4 of 16 quants
 layout(std430, binding = 3) readonly buffer Bt { float xs[]; };
 layout(std430, binding = 4) writeonly buffer Bo { float o[]; };
 layout(push_constant) uniform P { uint rows; uint blocks; uint row0; } p;
-shared float lanes[WG];
+const uint RPW = WG / 4u * Q4_ROWS;
+shared float lanes[WG * Q4_ROWS];
 
-int sbyte(uint word, uint j) {
-    return int(word << (24u - 8u * j)) >> 24;
+vec4 bytes4f(uint a) {
+    return vec4(ivec4(int(a << 24), int(a << 16), int(a << 8), int(a)) >> 24);
 }
 
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint l = t % 4u;
-    const uint RPW = WG / 4u;
     for (uint r0 = gl_WorkGroupID.x * RPW; r0 < p.rows; r0 += gl_NumWorkGroups.x * RPW) {
-        uint row = r0 + t / 4u;
-        precise float acc = 0.0;
-        if (row < p.rows) {
+        uint first = r0 + t / 4u * Q4_ROWS;
+        precise float acc[Q4_ROWS];
+        for (uint r = 0u; r < Q4_ROWS; r++) acc[r] = 0.0;
+        if (first < p.rows) {
+            uint n = min(Q4_ROWS, p.rows - first);
             for (uint k = l; k < p.blocks; k += 4u) {
-                uint wb = (row * p.blocks + k) * 4u, xb = 8u * k;
-                int sum = 0;
+                vec4 xv[8];
+                uvec4 x0 = x[2u * k], x1 = x[2u * k + 1u];
                 for (uint j = 0u; j < 4u; j++) {
-                    uint pw = w[wb + j];
-                    uint lo = x[xb + j], hi = x[xb + 4u + j];
-                    for (uint b = 0u; b < 4u; b++) {
-                        int nl = int((pw >> (8u * b)) & 15u) - 8, nh = int((pw >> (8u * b + 4u)) & 15u) - 8;
-                        sum += nl * sbyte(lo, b) + nh * sbyte(hi, b);
-                    }
+                    xv[j] = bytes4f(x0[j]);
+                    xv[4u + j] = bytes4f(x1[j]);
                 }
-                precise float scale = s[row * p.blocks + k] * xs[k];
-                precise float term = float(sum) * scale;
-                acc = acc + term;
+                float sx = xs[k];
+                for (uint r = 0u; r < n; r++) {
+                    uint b = (first + r) * p.blocks + k;
+                    uvec4 q = w[b];
+                    float sum = 0.0;
+                    for (uint j = 0u; j < 4u; j++) {
+                        uint pw = q[j];
+                        vec4 nl = vec4(uvec4(pw, pw >> 8u, pw >> 16u, pw >> 24u) & 15u) - 8.0;
+                        vec4 nh = vec4(uvec4(pw >> 4u, pw >> 12u, pw >> 20u, pw >> 28u) & 15u) - 8.0;
+                        sum += dot(nl, xv[j]) + dot(nh, xv[4u + j]);
+                    }
+                    precise float scale = s[b] * sx;
+                    precise float term = sum * scale;
+                    acc[r] = acc[r] + term;
+                }
             }
         }
-        lanes[t] = acc;
+        for (uint r = 0u; r < Q4_ROWS; r++) lanes[(t / 4u * Q4_ROWS + r) * 4u + l] = acc[r];
         barrier();
-        if (l == 0u && row < p.rows) {
-            precise float res = (lanes[t] + lanes[t + 1u]) + (lanes[t + 2u] + lanes[t + 3u]);
-            o[p.row0 + row] = res;
+        for (uint i = t; i < RPW && r0 + i < p.rows; i += WG) {
+            precise float res = (lanes[4u * i] + lanes[4u * i + 1u]) + (lanes[4u * i + 2u] + lanes[4u * i + 3u]);
+            o[p.row0 + r0 + i] = res;
         }
         barrier();
     }

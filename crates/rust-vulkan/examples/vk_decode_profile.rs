@@ -58,7 +58,7 @@ fn profile(dev: &Device, e: &mut dyn Step, tokens: usize, vocab: u32) -> rust_vu
     }
     let gpu: Duration = times.iter().map(|t| t.1).sum();
     let mut rows: Vec<_> = by_kernel.into_iter().collect();
-    rows.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1 .1));
     println!("{:<44} {:>12} {:>12} {:>10} {:>7}", "kernel", "dispatches", "ms/token", "µs/disp.", "share");
     for (name, (n, d)) in &rows {
         println!(

@@ -602,6 +602,21 @@ v0.1.0 deliberately had no arithmetic.
   cover earlier submissions); while a flushed batch runs, host copies of any buffer are `Error::Config` (context counter), a recorder dropped after a flush
   waits for the device, profiling makes it a no-op. Graph and decoder flush after 32, then every 128 dispatches: recording (≈ 2 ms/token, mostly Mesa,
   ≈ 3 µs a dispatch) now overlaps the GPU; 1.7B Q8 decode 18.7 → 19.2 (graph), 19.0 → 19.5 (decoder). The recorder keeps pipelines/buffers in maps.
+  `rust-vulkan` v0.20.1 (2026-12-27, phone): Adreno 512 and lavapipe run all 80 tests (v0.15–v0.20 first time there), but real 1.7B Q8 graph prompts of 25+ tokens hung
+  forever (24 fine): the fence signals, the first command buffer's timestamp never becomes available, `vkGetQueryPoolResults` with `WAIT_BIT` spins in the driver
+  (gdb; presumably it drops a command buffer running ≳ 2 s and goes on with the next). Prompt passes now flush every `FLUSH_ROWS` (1024) / rows dispatches
+  (one token still 128); timestamps are read without `WAIT` after the fence, `VK_NOT_READY` → device lost + `Error::Vulkan`; fence wait capped (`FENCE_TIMEOUT_NS`
+  120 s). A dropped *middle* batch is not detected: keep batches short. Adreno prefill decoder → graph 2.1 → 2.7 tok/s (no int8 dot), decode ≈ 1.6 unchanged.
+  The new flush interval is not yet measured on the Intel UHD.
+  `rust-vulkan` v0.20.2 (SPEC §5h P1-5, 2026-12-27, phone): Adreno Q4 decode was bound by loads, not unpacking (`examples/vk_q4_gemv`: float sums, tiled weights,
+  exponent-bit conversion and even a no-unpack diagnostic were no faster). `Q4_MATVEC` now loads each x block once as two uvec4, unpacks it to floats once and
+  reuses it for `Q4_MATVEC_ROWS` = 4 rows (2: slower, 8: spills, tiled: slower); same bits. 1.7B Q4 decode 1.10 → 1.74–1.77 tok/s (Q8 1.56–1.57): Q4 is now
+  faster than Q8 on Adreno; the Q8 output head is ≈ 27% of a Q4 token (next target). Not yet measured on the Intel UHD.
+  `rust-vulkan` v0.20.3 (same day, phone): in the tiled Q8 order a row group's next block is `groups · 64` bytes away (≈ 2.4 MB in the 151 936-row head), so every
+  read hits another page. `Q8_PART_BYTES` = 16 MiB caps `Ops::q8_weights` parts (layers stay one part, the head becomes 19); same bits. `vk_q8_gemv` (`Ops 16M`
+  column) 75 968 × 2048 64.6 → 48.9 ms; real 1.7B head 146 → 98 ms, decode Q4 1.78 → 1.98, Q8 1.63 → 1.78 (graph and `GpuDecoder`). Intel UHD not measured.
+  Phone GPU work paused (user, 2026-12-27: «телефондағы GPU жұмысын осы жерде тоқтатайық, жақсы идея келсе тағы жасаймыз»): Adreno 1.7B ≈ 2 tok/s vs CPU
+  4–5.5. Do not start more Adreno tuning unless the user brings a new idea. Left open: Q4 layers ≈ 385 ms/token (≈ 2 GB/s of 10–12), Q8 layers ≈ 3.7 GB/s.
 - **Direction chosen (2026-12-03): `crates/rust-llm`, SPEC §5c.** Run open-weight models
   (Qwen3-0.6B → farabi-1.7b → issai/Qwen3.5-4B-Kazakh, running since v0.12.0) with a pure-Rust, std-only engine,
   later LoRA fine-tuning in Rust. The user rejects PyTorch for the future and does not
@@ -688,7 +703,8 @@ cp.async and FP8 run there (not on T4). It costs more CU per hour but may cost l
 - Watch `nvidia-smi` (`status`): GPU utilisation under 50% → raise the batch, else the expensive GPU is wasted.
 - Try a small model first; only the best variant trains long, and only after asking the user.
 - L4 on 2026-12-25 (day, phone): `colab new --gpu L4` gave HTTP 503 three times (after the Terms were accepted), while T4 and CPU
-  sessions were allocated at once (balance 97.07 CU): capacity, not the account. The user retries L4 in the evening; the L4 path is untested.
+  sessions were allocated at once (balance 97.07 CU): capacity, not the account. Again 503 on 2026-12-26 and 2026-12-27 (`t4.sh up` printed nothing for 3 min; `colab new --gpu L4` shows the 503). The L4 path is untested.
+TPU (2026-12-27): `colab new --tpu V5E1|V6E1` only (no other TPU). V6E1 hung twice with no reply (killed after 4 and 7 min, no session left), V5E1 gave HTTP 503. Our code cannot use the TPU chip (no CUDA/Vulkan; only XLA): the interest is the host CPU/RAM, not yet seen.
 
 Verified commands (all from the repo root):
 - `scripts/t4.sh up` (≈ 14 s) → `push` (tar of tracked + untracked non-ignored files, uncommitted changes included; only changed files are

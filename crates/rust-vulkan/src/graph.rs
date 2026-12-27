@@ -48,10 +48,21 @@ const MATMUL_TOKENS: &str = "4u";
 /// while the host records the rest), and between later flushes.
 const FLUSH_FIRST: usize = 32;
 const FLUSH_EVERY: usize = 128;
+/// Dispatches × rows of one flushed batch in a prompt pass: with `rows` tokens a batch holds
+/// `FLUSH_ROWS / rows` dispatches (at most [`FLUSH_EVERY`]). On Adreno 512 Qwen3-1.7B Q8 passes
+/// of 25+ rows with 128 dispatches a batch lost part of their work (24 rows, ≈ 1.6 s a batch, did
+/// not; presumably the driver stops a command buffer that runs too long); 1024 keeps such a
+/// batch ≈ 3× shorter.
+const FLUSH_ROWS: usize = 1024;
 /// Tokens per invocation of `Q4_MATMUL` with integer dot products.
 const INT_DOT_TOKENS: &str = "8u";
 /// Blocks of the x tile `Q4_MATMUL` with integer dot products keeps in shared memory (a multiple of 4).
 const INT_DOT_X_CHUNK: &str = "24u";
+/// Rows per group of four lane invocations in `Q4_MATVEC` (4 was fastest on Adreno 512: 2 and 8
+/// slower, examples/vk_q4_gemv).
+const Q4_MATVEC_ROWS: usize = 4;
+/// [`Q4_MATVEC_ROWS`] as the kernel's define (keep the two equal).
+const Q4_MATVEC_ROWS_STR: &str = "4u";
 /// Rows of one `Q4_MATMUL` workgroup (`Q4_ROWS` rows per group of four invocations).
 const Q4_MATMUL_ROWS: usize = MATVEC_WG / 4 * 4;
 
@@ -194,7 +205,7 @@ type KernelSpec = (&'static str, &'static [(&'static str, &'static str)], &'stat
 const KERNELS: [KernelSpec; 15] = [
     ("MOE_GATHER", &[], "256u"),
     ("MOE_SCATTER", &[], "256u"),
-    ("Q4_MATVEC", &[], "64u"),
+    ("Q4_MATVEC", &[("Q4_ROWS", Q4_MATVEC_ROWS_STR)], "64u"),
     ("Q4_MATMUL", &[("Q4_TOKENS", MATMUL_TOKENS), ("Q4_ROWS", "4u")], "64u"),
     ("FLOAT_MATVEC", &[], "64u"),
     ("FLOAT_MATMUL", &[("FLOAT_TOKENS", MATMUL_TOKENS)], "64u"),
@@ -772,7 +783,7 @@ impl<'g> VkGraphEngine<'g> {
                 let blocks = u32_of("blocks", q.cols() / Q8_BLOCK)?;
                 for p in parts {
                     let args = [p.data.arg(), p.scales.as_ref().expect("Q4 scales").arg(), quants.arg(), scales.arg(), out.arg(), u32_of("rows", p.rows)?.into(), blocks.into(), u32_of("row", p.first)?.into()];
-                    cmd.dispatch(g.kernel("Q4_MATVEC"), matvec_groups(p.rows, MATVEC_WG / 4), &args)?;
+                    cmd.dispatch(g.kernel("Q4_MATVEC"), matvec_groups(p.rows, MATVEC_WG / 4 * Q4_MATVEC_ROWS), &args)?;
                 }
                 Ok(())
             }
@@ -935,12 +946,14 @@ impl<'g> VkGraphEngine<'g> {
         let mut cmd = ops.device().commands()?;
         let mut holder = vec![usize::MAX; self.quantised.len()];
         let mut holder_rows = vec![usize::MAX; self.quantised.len()];
-        let mut next_flush = FLUSH_FIRST;
+        let every = (FLUSH_ROWS / rows).clamp(1, FLUSH_EVERY);
+        let mut next_flush = FLUSH_FIRST.min(every);
         for (i, node) in graph.nodes.iter().enumerate() {
-            // start the GPU on what is recorded while the host records the rest
+            // start the GPU on what is recorded while the host records the rest, and keep each
+            // batch short enough for drivers that stop long submissions
             if cmd.len() >= next_flush {
                 cmd.flush()?;
-                next_flush = cmd.len() + FLUSH_EVERY;
+                next_flush = cmd.len() + every;
             }
             let rr = if self.multi[i] { rows } else { 1 };
             let (w, out) = (node.width, self.buf(i));
@@ -981,7 +994,7 @@ impl<'g> VkGraphEngine<'g> {
                 Op::GeluMul { gate, up } => cmd.dispatch(g.kernel("GELU_MUL"), groups(nn), &[self.buf(*gate).arg(), self.buf(*up).arg(), out.arg(), n.into()])?,
                 Op::Moe { x, router, experts, top_k, normalize } => {
                     self.record_moe(&mut cmd, i, *x, *router, experts, *top_k, *normalize, rr)?;
-                    next_flush = cmd.len() + FLUSH_FIRST;
+                    next_flush = cmd.len() + FLUSH_FIRST.min(every);
                 }
                 Op::SiluMul { gate, up } => ops.silu_mul_n(&mut cmd, self.buf(*gate), self.buf(*up), out, nn)?,
                 Op::Add { a, b } => ops.add_n(&mut cmd, self.buf(*a), self.buf(*b), out, nn)?,

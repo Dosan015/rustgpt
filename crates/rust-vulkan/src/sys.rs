@@ -22,6 +22,10 @@ pub(crate) type Handle = u64;
 type Alloc = *const c_void; // `const VkAllocationCallbacks*`, always null
 
 pub(crate) const SUCCESS: VkResult = 0;
+/// `VK_TIMEOUT`: a wait ran out of time.
+pub(crate) const TIMEOUT: VkResult = 2;
+/// `VK_NOT_READY`: query results are not yet available.
+pub(crate) const NOT_READY: VkResult = 1;
 pub(crate) const INCOMPLETE: VkResult = 5;
 
 /// The Vulkan version this crate asks for: 1.1 (SPIR-V 1.3), the newest the phone's Adreno 512 driver offers.
@@ -75,7 +79,7 @@ pub(crate) const ACCESS_SHADER_READ: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_WRITE: u32 = 0x40;
 pub(crate) const ACCESS_HOST_READ: u32 = 0x2000;
 pub(crate) const QUERY_TYPE_TIMESTAMP: u32 = 2;
-pub(crate) const QUERY_RESULT_64_WAIT: u32 = 0x1 | 0x2;
+pub(crate) const QUERY_RESULT_64: u32 = 0x1;
 pub(crate) const PUSH_DESCRIPTOR_EXTENSION: &str = "VK_KHR_push_descriptor";
 pub(crate) const INTEGER_DOT_PRODUCT_EXTENSION: &str = "VK_KHR_shader_integer_dot_product";
 /// Index of `integerDotProduct4x8BitPackedSignedAccelerated` among the 30 `VkBool32`s of

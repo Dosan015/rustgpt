@@ -21,6 +21,12 @@ const Q8_ROWS: usize = 4;
 const Q8_MAX_GROUPS: usize = 256;
 /// Tokens one pass of [`Ops::q8_matmul`] keeps per invocation (it loops over larger counts).
 const Q8_TOKENS: usize = 4;
+/// Most quant bytes of one part of [`Q8Weights`]. In the tiled order a row group's consecutive
+/// blocks lie `groups · 64` bytes apart, so in a large part (a 151 936-row output head: ≈ 2.4 MB)
+/// every read lands on another page: on Adreno 512 a 75 968 × 2048 product took 64.6 ms in one
+/// part and 48.9 ms in 16 MiB parts (4 MiB: 48.2), the 6144 × 2048 layer matrices (14 MB, one
+/// part) are unchanged (examples/vk_q8_gemv, 2026-12-27).
+pub const Q8_PART_BYTES: u64 = 16 << 20;
 /// [`Q8_TOKENS`] of the integer dot product kernel.
 const Q8_INT_TOKENS: usize = 8;
 /// Invocations per row of the inference engines' RMSNorm on rows of at least [`RMS_WIDE_FROM`].
@@ -1152,17 +1158,17 @@ impl Ops {
     /// scales, as rust-math's `quantize_q8` and `Q8Matrix` hold them) to the device, in the
     /// order [`Ops::q8_matvec`] reads (groups of 4 rows, blocks interleaved by `k mod 4`).
     ///
-    /// A matrix larger than the device's largest storage buffer
-    /// ([`DeviceInfo::max_buffer_bytes`](crate::DeviceInfo::max_buffer_bytes), 128 MiB on
-    /// lavapipe and Adreno) is split into parts of consecutive rows; the results have the same
-    /// bits (each row is computed on its own).
+    /// The matrix is split into parts of consecutive rows of at most [`Q8_PART_BYTES`] (and the
+    /// device's largest storage buffer,
+    /// [`DeviceInfo::max_buffer_bytes`](crate::DeviceInfo::max_buffer_bytes)); the results have
+    /// the same bits (each row is computed on its own).
     ///
     /// # Errors
     /// [`Error::Config`] if `rows` is 0, `cols` is not a positive multiple of [`Q8_BLOCK`], a
     /// length is wrong, a scale is negative or not finite, or one group of 4 rows does not fit
     /// into a buffer; [`Error::Vulkan`] if the device runs out of memory.
     pub fn q8_weights(&self, quants: &[i8], scales: &[f32], rows: usize, cols: usize) -> Result<Q8Weights> {
-        self.q8_weights_with_limit(quants, scales, rows, cols, self.device.info().max_buffer_bytes)
+        self.q8_weights_with_limit(quants, scales, rows, cols, Q8_PART_BYTES)
     }
 
     /// [`Ops::q8_weights`] with parts of at most `limit` bytes (also capped by the device's
@@ -1180,7 +1186,7 @@ impl Ops {
     pub(crate) fn q8_weights_from_bytes(&self, quants: &[u8], scales: &[f32], rows: usize, cols: usize) -> Result<Q8Weights> {
         check_q8("q8 weights", quants.len(), scales, rows, cols)?;
         let pack = |first: usize, n: usize| quants[first * cols..(first + n) * cols].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        self.upload_q8(&pack, scales, rows, cols, self.device.info().max_buffer_bytes)
+        self.upload_q8(&pack, scales, rows, cols, Q8_PART_BYTES)
     }
 
     /// Tiles and uploads checked `Q8_0` parts; `words(first, n)` gives rows `first .. first + n`
