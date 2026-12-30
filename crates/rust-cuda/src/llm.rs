@@ -724,7 +724,7 @@ USAGE:
 runs Qwen3 or Llama models whose layer matrices and output table are Q8 or Q4 (`rustllm convert
 --dtype q8|q4`, mixed files too); Qwen3.5 needs --engine graph, and Mistral, Gemma 3, Phi-3, Qwen3-MoE and
 Mixtral always run on the graph. LoRA adapters (--adapter) run only with `rustllm`. --vocab, --docs, --tools and
---draft work as in `rustllm` (a --draft-model runs on the CPU). The embedding table stays on
+--draft work as in `rustllm` (a --draft-model runs on the CPU). --load works only in `rustllm`. The embedding table stays on
 the host; everything else is read one tensor at a time and copied to the device.
 
 Tokens go through one by one with the 8-bit products `rustllm` uses for generated tokens:

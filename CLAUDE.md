@@ -26,7 +26,7 @@ v0.1.0 deliberately had no arithmetic.
 
 ## Current status
 
-- `rust-math` v0.25.1 is done (v0.25.1: NEON `simd::rows_dot_quant_multi`; v0.25.0: `Q8Matrix`/`Q4Matrix::matvec_rows_multi`, AVX2 `simd::rows_dot_quant_multi`, bits of `matvec_rows` per vector; v0.24.1: AVX2 `simd::row_product_bf16`; v0.24.0: `bf16` module and `blas::row_product_bf16`, NEON kernel, bits of `row_product` on the widened matrix; v0.23.0: NEON `simd::row_product` and `blas::row_product`, one-row products split into column blocks across threads, same bits; v0.22.1: row bands of ≥ 64 rows (`parallel::MIN_BAND_ROWS`), same bits; v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
+- `rust-math` v0.27.0 is done (v0.27.0: `blas::gemm_acc_parallel`; v0.26.0: `store`; v0.25.1: NEON `simd::rows_dot_quant_multi`; v0.25.0: `Q8Matrix`/`Q4Matrix::matvec_rows_multi`, AVX2 `simd::rows_dot_quant_multi`, bits of `matvec_rows` per vector; v0.24.1: AVX2 `simd::row_product_bf16`; v0.24.0: `bf16` module and `blas::row_product_bf16`, NEON kernel, bits of `row_product` on the widened matrix; v0.23.0: NEON `simd::row_product` and `blas::row_product`, one-row products split into column blocks across threads, same bits; v0.22.1: row bands of ≥ 64 rows (`parallel::MIN_BAND_ROWS`), same bits; v0.22.0: `Q8Matrix::quants`/`scales`; v0.21.0: `DEFAULT_THREADS` = 2; v0.20.2: automatic mode measures the MAC rate; v0.20.1: transpose tile 16; v0.20.0: `select_rows`; v0.19.0: `quant::quantize_q4_weighted`; v0.18.0: the AVX2 Q8/Q4 kernel; v0.16.0: a persistent spin/park worker pool for matmul; v0.15.0: `Rng::state`; v0.14.0: shared-matrix products, `matmul_tn_sum`; v0.13.0: `vmath::exp_slice`; v0.12.0: ragged columns on SIMD tiles; v0.11.0: the x86_64 AVX2+FMA kernel, detected at run time; v0.9.0: 1×16 NEON GEMV tiles and allocation-free `Shape`
   helpers; v0.10.0: `blas::gemm_acc` on slices) (v0.5.0: the `parallel` module, single-threaded by default;
   v0.6.0: the register-blocked gemm; v0.7.0: transpose-free `matmul_nt`/`matmul_tn`
   through strided `View`s; v0.8.0: the NEON FMA `f32` micro-kernel in `simd.rs`): the data model, element-wise ops with broadcasting,
@@ -309,6 +309,9 @@ v0.1.0 deliberately had no arithmetic.
   the CPU one-token bits (`__dp4a` block sums, the 4-lane chains); logits within 3e-7 of the CPU on tiny Q8/Q4 models. T4, Qwen3-1.7B Q8: decode
   ≈ 92 tok/s (ctx 0), 68 (1024), prompt ≈ 100 tok/s token by token. `Error::Llm`. When `qwen3.rs` maths changes, change `llm.cu` too.
   41 questions (`kk_eval.jsonl`, Q8, greedy): no docs 19, `--docs --title-boost 0` 22 (answer in passages 18), default boost 26 (24); 6.8 min.
+- `rust-cuda` v0.30.0 (2026-12-28, phone): `rustgpt-gpu eval` (`rust_gpt::cli::run_eval` with `eval::GpuScorer`: `GpuModel::logits` on padded batches,
+  lengths rounded up to 64 (≤ block), log-softmax on the host in f64; Llama only, one GPU; `--weights`/`--kv-cache`/fp8 refused). `tests/eval_test.rs`
+  (f32 vs CPU `GptScorer` 1e-4, bf16 5e-2, CLI nats/char vs CPU): Colab T4 2/2 (f32 only; the bf16 case skips below sm_80, untested).
 - Kernels can be compile-checked without a GPU, also on the phone: `scripts/nvrtc_check.py` with libnvrtc from NVIDIA's pip wheel
   (instructions in the script). Run it on every `.cu` change before going to the GPU machine (ptxas registers/spills too).
 - `rust-vulkan` v0.1.0 (V1, SPEC §5g, 2026-12-15): Vulkan compute for GPUs without CUDA, first the Fedora laptop's Intel UHD (TGL GT2,
@@ -508,6 +511,11 @@ v0.1.0 deliberately had no arithmetic.
   (`delta_net_bits_do_not_depend_on_threads`). The recurrence was 17% of a 64-token Qwen3.5-4B Q4 prefill on the phone (2.6 of 15.3 s); Colab CPU
   (8 cores) prompt 64 tokens ≈ +10%, 256 tokens and decode within noise. The chunked WY form was not done (changes bits, ≤ 17% on the CPU);
   revisit when Qwen3.5 moves to the GPU. Qwen3.5-4B Q4 does not fit the phone's free memory (it swaps): measure it on a Colab CPU session.
+- `rust-llm` v0.33.0 / `rust-math` v0.26.0 (SPEC §5h P2-5, 2026-12-28, phone): `--load mmap|read` (default read; `cli::split_load`, `rglm::set_mapping`,
+  `Rglm::open_mapped`, `Rglm::mapped` verifies the checksum). `read_matrix` builds `rust_math::store::Store` views of the mapping (Q8/Q4/bf16/f32;
+  `Matrix::Bf16/F32` `data` is a `Store`, `Matrix: PartialEq`, `is_shared`). Same bits (`tests/mmap_test.rs`). Phone, 4 threads: 1.7B mixed load 7.8 → 5.5 s,
+  anonymous memory 1.7 GB → 88 MB, decode unchanged; Qwen3.5-4B Q4cal 24.3 → 14.5 s, 3.40 GB → 179 MB, 2.7 tok/s both. On kernel 4.4 `/proc/PID/status` has no
+  RssAnon: use `statm` (resident − shared). Only `rustllm` takes `--load`.
 - **Graph engine (SPEC §5i, user 2026-12-25: «кез келген модельге жарайтын GPU қозғалтқышы керек»).** `rust-llm` v0.25.0 (E1, phone + Colab CPU): `graph`
   module (`Op` nodes on `t × width` f32 values, `Weight`s, `Graph::load` for Qwen3/Llama, `run_cpu` + `CpuState`, `GraphModel`/`GraphEngine`/`GraphCpu`),
   `rustllm --engine graph` (`cli::split_engine`/`run_on`). The CPU executor calls `qwen3.rs`'s own functions (`rms_norm`, `rope`, `silu`, `Matrix::matmul`,
@@ -707,8 +715,8 @@ cp.async and FP8 run there (not on T4). It costs more CU per hour but may cost l
 - Watch `nvidia-smi` (`status`): GPU utilisation under 50% → raise the batch, else the expensive GPU is wasted.
 - Try a small model first; only the best variant trains long, and only after asking the user.
 - L4 on 2026-12-25 (day, phone): `colab new --gpu L4` gave HTTP 503 three times (after the Terms were accepted), while T4 and CPU
-  sessions were allocated at once (balance 97.07 CU): capacity, not the account. Again 503 on 2026-12-26 and 2026-12-27 (`t4.sh up` printed nothing for 3 min; `colab new --gpu L4` shows the 503). The L4 path is untested.
-TPU (2026-12-27): `colab new --tpu V5E1|V6E1` only (no other TPU). V6E1 hung twice with no reply (killed after 4 and 7 min, no session left), V5E1 gave HTTP 503. Our code cannot use the TPU chip (no CUDA/Vulkan; only XLA): the interest is the host CPU/RAM, not yet seen.
+  sessions were allocated at once (balance 97.07 CU): capacity, not the account. Again 503 on 2026-12-26, 2026-12-27 and 2026-12-28 (`t4.sh up` printed nothing for 3 min; `colab new --gpu L4` shows the 503). The L4 path is untested.
+TPU (2026-12-27): `colab new --tpu V5E1|V6E1` only (no other TPU). V6E1 hung twice with no reply (killed after 4 and 7 min, no session left), V5E1 gave HTTP 503. 2026-12-28: V5E1 no reply in 3 min, V6E1 connection aborted (no session left). Our code cannot use the TPU chip (no CUDA/Vulkan; only XLA): the interest is the host CPU/RAM, not yet seen.
 
 Verified commands (all from the repo root):
 - `scripts/t4.sh up` (≈ 14 s) → `push` (tar of tracked + untracked non-ignored files, uncommitted changes included; only changed files are
@@ -770,13 +778,66 @@ the speed allows; at this speed it is unusable ("жарамсыз"): keep models
 model took 54 s; `convert` keep/q8/q4 of 3.8B ≈ 2 min; a script uploaded with `colab upload` and run by `bg NAME 'bash /content/x.sh'` worked end to end.
 Untested: quota limits (two sessions ≈ 1.5 h of GPU on 2026-12-23 were allowed), `halt --kill`.
 
+## ASR clean room (SPEC §5j, user 2026-12-28: path (б))
+
+TinyASR (`~/ext/tinyasr`, GPL-3.0) is rebuilt without reading its maths. **Never open** its `src/` model code (`model.rs`, `zapformer.rs`,
+`kernels.rs`, `fbank.rs`, `context.rs`, `text.rs`, `tinypar.rs`, `vad.rs`, `onnx.rs`, `lid/`) or the HF repo's `train/`. Allowed: the checkpoint
+(`config.json`, tensor names/shapes/values, `tokens.json`, tokenizer files), running their binary as a black box (`examples/transcribe.rs`, ours),
+their README, and open-licence work (icefall Zipformer2 Apache-2.0, TDT paper/NeMo Apache-2.0, papers). Record each architecture guess and how it
+was confirmed in SPEC §5j.
+`crates/rust-asr` (v0.1.0, S3, 2026-12-28, phone): `wav`, `fft`, `resample`, `fbank` (Kaldi; dev-dependency rust-gpt for JSON only). Fixtures:
+torchaudio (`gen_fbank_fixtures.py`, run on a Colab CPU VM; ≤ 8.1e-5, its own f32 steps) and an independent numpy f64 (`gen_fbank_f64.py`,
+equal to f32 rounding). The model input is 80 bins (`encoder_embed.out` width 2432 = 128·19); its other fbank settings are not known yet.
+v0.2.0 (S5, 2026-12-29, phone): `weights`, `nn`, `embed`, `encoder`, `model` (`Model::encode`, segments ≤ 30 s) equal the numpy port to 4e-6 on every
+module (`tests/model_test.rs`; tiny random model in the repo, the real one with `RUST_ASR_MODEL`/`RUST_ASR_FIXTURE`, `--ignored`). The formula is fixed
+(RESEARCH 3.15: full context, decoder `post_mixed/ab/wavenet/out/sos_dw`, joiner × 1, durations 0..4) and close to the binary, not proven (5.2% greedy text
+difference on dev-50); do not tune it on test-20 (8.1% vs the binary's 7.5%, measured once). When the numpy port changes, regenerate the fixtures.
+v0.3.0 (S5 done, 2026-12-30, phone): `decoder`, `joiner`, `search` (greedy, beam; the rules of `research/gap.py`), `vocabulary`, `Model::transcribe`,
+`examples/transcribe`. Dev-50: token ids equal numpy 50/50 for greedy and beam 4 (check again after any change: `transcribe MODEL kk 0,4 FILES` →
+`research/dev50_ref.py report TSV`); WER 8.49% / 7.95% (binary 7.95% / 6.74%). 4 threads: RTF 0.70 (encoder 403 of 491 s; binary 0.22): S6 is next.
+Extra final `"` (29 of 50, beam 4; RESEARCH 3.17): the binary never writes characters outside `config.json`'s `lang.N.own`. Dropping such tokens from the
+finished text gives 33/50 texts identical to the binary (12 before), WER unchanged; forbidding them inside the search is no better, and it does not explain
+the 1.2-point beam gap. v0.3.1 (same day): `Model::decode` does this (`ModelConfig::characters`, `Vocabulary::text_within`; checked on dev-50 in Rust);
+`Transcript::tokens` keeps the search's ids, so compare ids, not texts, with unfiltered numpy output (`dev50_ref.py report` filters its side).
+v0.4.0 / `rust-math` v0.27.0 (S6 started, 2026-12-30, phone; RESEARCH 3.18): the encoder had run on one thread whatever `RUST_ASR_THREADS` said (`blas::gemm_acc`
+is serial by design: use `blas::gemm_acc_parallel`, or `gemm_acc` inside a task). Now products, heads, embed frames and element-wise loops are threaded, same bits
+for any thread count (`encoder_bits_do_not_depend_on_threads`); vectorised `exp`. Dev-50, 4 threads: encoder 403 → 150.5 s, RTF greedy 0.59 → 0.225, beam 4
+0.69 → 0.339, ids 50/50. Binary on the same two files: greedy 0.22 (ours 0.21), beam 4 0.25 (ours 0.32). Profile with `examples/encoder_profile` (feed-forwards ≈ 51%,
+attention 25% at 4 threads).
+v0.4.1 (same day; RESEARCH 3.19): the hypotheses of a beam round go through the joiner together, its 512×3104 matrix in contiguous 16-column panels (since v0.4.2 every `nn::Linear`; a
+row's bits do not depend on the batch or the threads: keep `states_go_through_the_joiner_together`). Before, every hypothesis read the 6.4 MB again (80% of the search).
+Dev-50 beam 4: search 87 → 25.6 s, RTF 0.254, ids 50/50; same two files as the binary, interleaved: greedy 0.204 / 0.216, beam 4 0.227 / 0.253. The encoder is ≈ 85% of
+the time. Speed check (RESEARCH 3.20, `rust-math` example `quant_layers`, its layer shapes, 14 s, 4 threads): f32 1628 ms, f32 in panels 1036 (same bits), Q8 826, Q4 801:
+Q8 gains only ≈ 20% over panels (and ≈ 4× less memory) and needs a WER check.
+v0.4.2 (same day; RESEARCH 3.21): every `nn::Linear` is stored in panels (few rows: tasks of panels, ≥ 32 rows: tasks of 16 rows); encoder bits unchanged, ids 50/50, encoder
+1.2–1.4× faster in interleaved runs. Hours of measuring throttled the phone (cpu7 `scaling_max_freq` 2208 → 1402 → 1114 MHz; the unchanged binary
+ran 1.5–2.2× slower too). Log that file with every timing and compare only interleaved. Cool phone, dev-50 (3.22): encoder 116.2 s, RTF greedy 0.172, beam 4 0.196.
+v0.5.0 / `rust-llm` v0.34.0 (same day): `cli` + bin `rustasr` (`--model DIR [--lang] [--beam N|--greedy] [--threads] [--times] FILE.wav...`); `rustllm asr …` runs the `rustasr` next to it
+(rust-asr depends on rust-llm, so it cannot be linked in: build both). `segment::split` cuts audio > 30 s at the quietest 0.3 s between 15 and 30 s after the last cut (no VAD). 10 dev sentences
+joined (139.5 s): 15/148 word errors, separately 13/148. 
+v0.6.0 (same day; RESEARCH 3.23): `Model::load_with(dir, q8)` / `nn::Linear::quantized`: the encoder's linear layers in Q8 (embed, decoder, joiner stay f32; opt-in, `RUST_ASR_Q8=1`
+in `examples/transcribe`; `rustllm asr`: v0.7.0). Dev-50, f32 → Q8: WER greedy 8.49 → 8.22%, beam 4 7.95 → 7.82% (1–2 words: no loss, not a gain), encoder 109 → 97 s, peak
+memory 365 → 198 MB. f32 stays the numpy-exact reference.
+v0.7.0 (same day; RESEARCH 3.24): `rustllm asr`/`rustasr --weights q8|f32`, default **q8** (user's choice); `Model::load` is still f32. Dev-50 through the command: texts equal
+the Q8 and f32 runs of 3.23 50/50, peak memory 194 / 357 MB.
+v0.8.0 (same day; RESEARCH 3.25; user: no ffmpeg, decode it ourselves): `audio::read` (by content) opens WAV and Ogg/Opus (`ogg`, `opus::{range, silk, tables}`), so `rustllm asr` takes Telegram
+`.ogg` and WhatsApp `.opus`. Only SILK is decoded, straight at 16 kHz mono (hybrid's CELT starts at 8 kHz, above what the model hears); CELT-only packets are errors. Samples equal libopus 1.5.2 bit for
+bit (keep `opus_test`: hashes of libopus's output), except ≈ 7 ms at bandwidth switches and ≈ 0.5 s after DTX gaps (ours: silence). `silk.rs`/`tables.rs` derive from libopus (BSD, `LICENSE-opus`; this is
+not TinyASR code, so outside the clean room). 30.6 s of audio in ≈ 75 ms. The user's voice messages are in `data/audio/` (git-ignored, private: never quote them in docs).
+Real voice messages (84 words, references by the user in `data/audio/*.txt`; RESEARCH 3.26): 14 word errors (Q8 = f32, beam 4), 12 of them in the 17 Russian/English words and names, 2 in
+67 Kazakh words; the TinyASR binary fails on the same words (the model's limit, not ours). A user word list for the beam search was offered and declined (user, 2026-12-30: not needed). Open: CELT.
+S4 research log: `crates/rust-asr/RESEARCH.md` (user, 2026-12-28: keep every finding there), numpy scripts in `crates/rust-asr/research/`
+(`ASR_MODEL`, `ASR_FLEURS` env). Judge encoder hypotheses only by `eqmatch.py`'s length-controlled z (CTC, shuffle gaps are fooled).
+
 ## `unsafe` policy
 
 - `unsafe` is allowed **only** in `crates/rust-math/src/simd.rs` (the user approved it on
   2026-12-02) and in the `pool` module of `crates/rust-math/src/parallel.rs` (approved
   2026-12-03, one block that erases a job's lifetime) and in the CUDA FFI layer of `crates/rust-cuda`
   (approved 2026-12-09: the `extern "C"` declarations and one safe wrapper module; SPEC §5d) and in the Vulkan FFI layer of
-  `crates/rust-vulkan` (approved 2026-12-15: `sys.rs` and `driver.rs`; SPEC §5g). Every `unsafe` block carries a
+  `crates/rust-vulkan` (approved 2026-12-15: `sys.rs` and `driver.rs`; SPEC §5g) and in `crates/rust-llm/src/mmap.rs` (approved
+  2026-12-28, SPEC §5h P2-5: `mmap`/`munmap`/`madvise` and typed views of the mapped file; the crate root has `#![deny(unsafe_code)]`;
+  rust-math's `store::Store` stays safe). Every `unsafe` block carries a
   `// SAFETY:` comment, and all bounds are checked with `assert!` in safe code before
   entering it. Diagnostic tools that need `unsafe` (e.g. a counting `GlobalAlloc`) live
   outside the repository.

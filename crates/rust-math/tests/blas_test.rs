@@ -22,6 +22,25 @@ fn gemm_acc_matches_matrix_matmul_and_accumulates() {
 }
 
 #[test]
+fn gemm_acc_parallel_gives_the_bits_of_gemm_acc() {
+    // rows below, at and above the bands' and tiles' limits; ragged columns; one row; no rows or columns
+    for (m, k, n) in [(1, 300, 700), (7, 200, 150), (64, 64, 64), (201, 96, 133), (350, 48, 65), (0, 3, 2), (3, 2, 0), (2, 0, 3)] {
+        let x = |len: usize, s: u64| (0..len as u64).map(|i| ((i * 7919 + s) % 1009) as f32 / 504.0 - 1.0).collect::<Vec<_>>();
+        let (a, b, start) = (x(m * k, 1), x(k * n, 5), x(m * n, 9));
+        let mut want = start.clone();
+        blas::gemm_acc(&a, &b, &mut want, m, k, n).unwrap();
+        for threads in [1, 2, 4, 7] {
+            rust_math::parallel::set_num_threads(threads);
+            let mut got = start.clone();
+            blas::gemm_acc_parallel(&a, &b, &mut got, m, k, n).unwrap();
+            assert_eq!(got, want, "{m}×{k}×{n}, {threads} threads");
+        }
+    }
+    rust_math::parallel::set_num_threads(rust_math::parallel::DEFAULT_THREADS);
+    assert!(blas::gemm_acc_parallel(&[0.0; 3], &[0.0; 4], &mut [0.0; 4], 2, 2, 2).is_err());
+}
+
+#[test]
 fn gemm_acc_checks_lengths() {
     let mut out = vec![0.0f32; 4];
     let err = |e: usize, f: usize| Err(MathError::DimensionMismatch { expected: e, found: f });

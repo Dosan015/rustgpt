@@ -6,6 +6,7 @@
 //! result does not depend on how the integer part is computed (portable or SIMD).
 
 use crate::{MathError, Result};
+use crate::store::Store;
 
 /// Values per block.
 pub const BLOCK: usize = 32;
@@ -131,19 +132,21 @@ fn check_multi(rows: usize, cols: usize, first: usize, xs: &[i8], xs_scales: &[f
 /// A row-major matrix of `Q8_0` rows (`cols` a multiple of [`BLOCK`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Q8Matrix {
-    quants: Vec<i8>,
-    scales: Vec<f32>,
+    quants: Store<i8>,
+    scales: Store<f32>,
     rows: usize,
     cols: usize,
 }
 
 impl Q8Matrix {
-    /// Builds a matrix from its parts: `rows · cols` quants and `rows · cols / BLOCK` scales.
+    /// Builds a matrix from its parts: `rows · cols` quants and `rows · cols / BLOCK` scales,
+    /// owned (`Vec`) or shared ([`Store::Shared`], e.g. a memory-mapped file).
     ///
     /// # Errors
     /// [`MathError::InvalidArgument`] if `cols` is 0 or not a multiple of [`BLOCK`], or a
     /// scale is negative or not finite; [`MathError::DimensionMismatch`] if a length is wrong.
-    pub fn from_parts(quants: Vec<i8>, scales: Vec<f32>, rows: usize, cols: usize) -> Result<Self> {
+    pub fn from_parts(quants: impl Into<Store<i8>>, scales: impl Into<Store<f32>>, rows: usize, cols: usize) -> Result<Self> {
+        let (quants, scales) = (quants.into(), scales.into());
         if cols == 0 || !cols.is_multiple_of(BLOCK) {
             return Err(MathError::InvalidArgument { reason: format!("{cols} columns are not a positive multiple of {BLOCK}") });
         }
@@ -181,6 +184,11 @@ impl Q8Matrix {
     /// Columns.
     pub fn cols(&self) -> usize {
         self.cols
+    }
+
+    /// Whether the quants and scales are shared ([`Store::Shared`], e.g. a memory map).
+    pub fn is_shared(&self) -> bool {
+        self.quants.is_shared() && self.scales.is_shared()
     }
 
     /// The quants, row-major (`rows · cols`).
@@ -243,7 +251,7 @@ impl Q8Matrix {
             quants.extend_from_slice(self.row_quants(r));
             scales.extend_from_slice(self.row_scales(r));
         }
-        Ok(Self { quants, scales, rows: rows.len(), cols: self.cols })
+        Ok(Self { quants: quants.into(), scales: scales.into(), rows: rows.len(), cols: self.cols })
     }
 
     /// Rows `first .. first + out.len()` times a quantised vector `x` (`cols` quants and
@@ -413,8 +421,8 @@ fn unpack_q4(block: &[u8]) -> [i8; BLOCK] {
 /// A row-major matrix of `Q4_0` rows (`cols` a multiple of [`BLOCK`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Q4Matrix {
-    packed: Vec<u8>,
-    scales: Vec<f32>,
+    packed: Store<u8>,
+    scales: Store<f32>,
     rows: usize,
     cols: usize,
 }
@@ -423,10 +431,13 @@ impl Q4Matrix {
     /// Builds a matrix from its parts: `rows · cols / 2` packed bytes and
     /// `rows · cols / BLOCK` scales.
     ///
+    /// Like [`Q8Matrix::from_parts`], the parts may be owned or shared.
+    ///
     /// # Errors
     /// [`MathError::InvalidArgument`] if `cols` is 0 or not a multiple of [`BLOCK`], or a
     /// scale is not finite; [`MathError::DimensionMismatch`] if a length is wrong.
-    pub fn from_parts(packed: Vec<u8>, scales: Vec<f32>, rows: usize, cols: usize) -> Result<Self> {
+    pub fn from_parts(packed: impl Into<Store<u8>>, scales: impl Into<Store<f32>>, rows: usize, cols: usize) -> Result<Self> {
+        let (packed, scales) = (packed.into(), scales.into());
         if cols == 0 || !cols.is_multiple_of(BLOCK) {
             return Err(MathError::InvalidArgument { reason: format!("{cols} columns are not a positive multiple of {BLOCK}") });
         }
@@ -469,6 +480,11 @@ impl Q4Matrix {
     /// Memory held by the packed values and scales, in bytes.
     pub fn bytes(&self) -> usize {
         self.packed.len() + 4 * self.scales.len()
+    }
+
+    /// Whether the packed values and scales are shared ([`Store::Shared`], e.g. a memory map).
+    pub fn is_shared(&self) -> bool {
+        self.packed.is_shared() && self.scales.is_shared()
     }
 
     /// The packed 4-bit values: 16 bytes per block of 32, row by row; byte `i` of a block
@@ -530,7 +546,7 @@ impl Q4Matrix {
             packed.extend_from_slice(p);
             scales.extend_from_slice(s);
         }
-        Ok(Self { packed, scales, rows: rows.len(), cols: self.cols })
+        Ok(Self { packed: packed.into(), scales: scales.into(), rows: rows.len(), cols: self.cols })
     }
 
     /// Rows `first .. first + out.len()` times an 8-bit quantised vector `x` (see

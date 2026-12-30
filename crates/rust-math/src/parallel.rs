@@ -251,7 +251,8 @@ impl<'a, T: Copy> Operands<'a, T> {
 }
 
 /// Computes `out[i] = op(A[pairs[i].0]) · op(B[pairs[i].1])` for a list of block pairs,
-/// where `out` is zero-initialised and holds `pairs.len()` blocks of `m×n`.
+/// where `out` is zero-initialised and holds `pairs.len()` blocks of `m×n` (the products are
+/// added to what it holds).
 pub(crate) fn batched_gemm<T: Numeric>(ops: Operands<'_, T>, out: &mut [T], pairs: &[(usize, usize)]) {
     let (m, k, n) = (ops.m, ops.k, ops.n);
     debug_assert_eq!(out.len(), pairs.len() * m * n);

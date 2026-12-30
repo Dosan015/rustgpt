@@ -83,6 +83,7 @@ mod parallel;
 mod sys;
 pub mod train;
 pub mod cli;
+pub mod eval;
 pub mod llm;
 pub mod graph;
 

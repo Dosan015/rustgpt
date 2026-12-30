@@ -59,6 +59,7 @@ USAGE:
                    [--rank N] [--alpha F] [--targets LIST] [--lr F] [--warmup N] [--valid N]
                    [--max-len N] [--micro-tokens N] [--eval-interval N] [--save-interval N]
                    [--template qwen3|farabi|llama3|qwen3.5] [--seed N] [--threads N]
+  rustllm asr --model DIR FILE...            (speech to text: runs rustasr, see rustllm asr --help)
   rustllm finetune --resume ADAPTER --model FILE.rglm --data FILE.json [--threads N] …
   rustllm bench --model FILE.rglm [--prompts LIST] [--contexts LIST] [--tokens N] [--repeat N]
                 [--threads LIST] [--text FILE] [--temperature F] [--top-k N] [--top-p F] [--vocab FILE]
@@ -70,6 +71,11 @@ USAGE:
 
 Any command that runs a model takes --engine graph: the model then runs as a graph of operations
 (SPEC §5i; Qwen3 and Llama, the same logits bit for bit, no --adapter).
+
+Any rustllm command takes --load mmap|read (default read; rustllm-gpu and rustllm-vk do not take it): mmap maps .rglm files into memory instead of
+copying their tensors (SPEC §5h P2-5). The weights then live in the page cache, which the system
+can free and reread under memory pressure instead of swapping. The same results bit for bit.
+Do not change or replace a model file while a command that mapped it runs.
 
 convert  reads a Hugging Face checkpoint (a .safetensors file, or a directory with
          model.safetensors or model.safetensors.index.json) and writes one .rglm file.
@@ -1159,24 +1165,44 @@ pub enum EngineChoice {
 /// # Errors
 /// [`Error::Config`] for another value, a missing value, or the flag given twice.
 pub fn split_engine(args: &[String]) -> Result<(Vec<String>, EngineChoice)> {
+    let (rest, choice) = split_flag(args, "--engine", &[("default", EngineChoice::Default), ("graph", EngineChoice::Graph)])?;
+    Ok((rest, choice.unwrap_or_default()))
+}
+
+/// Takes `flag VALUE` out of the arguments (anywhere): the other arguments in order, and the
+/// value of `choices` that `VALUE` names (`None` when the flag is absent). Shared by the
+/// process-wide flags ([`split_engine`], [`split_load`]).
+///
+/// # Errors
+/// [`Error::Config`] for a missing or unknown value, or the flag given twice.
+fn split_flag<T: Copy>(args: &[String], flag: &str, choices: &[(&str, T)]) -> Result<(Vec<String>, Option<T>)> {
+    let names = choices.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" or ");
     let (mut rest, mut choice) = (Vec::with_capacity(args.len()), None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        if a != "--engine" {
+        if a != flag {
             rest.push(a.clone());
             continue;
         }
-        let v = it.next().ok_or_else(|| Error::Config("--engine needs a value: default or graph".into()))?;
-        let c = match v.as_str() {
-            "default" => EngineChoice::Default,
-            "graph" => EngineChoice::Graph,
-            other => return Err(Error::Config(format!("--engine must be default or graph, not {other:?}"))),
+        let v = it.next().ok_or_else(|| Error::Config(format!("{flag} needs a value: {names}")))?;
+        let Some(&(_, c)) = choices.iter().find(|(n, _)| n == v) else {
+            return Err(Error::Config(format!("{flag} must be {names}, not {v:?}")));
         };
         if choice.replace(c).is_some() {
-            return Err(Error::Config("--engine given twice".into()));
+            return Err(Error::Config(format!("{flag} given twice")));
         }
     }
-    Ok((rest, choice.unwrap_or_default()))
+    Ok((rest, choice))
+}
+
+/// Takes `--load mmap|read` out of the arguments (anywhere), for the program's `main`:
+/// `true` for `mmap` (pass it to [`crate::rglm::set_mapping`]).
+///
+/// # Errors
+/// [`Error::Config`] for a missing or unknown value, or the flag given twice.
+pub fn split_load(args: &[String]) -> Result<(Vec<String>, bool)> {
+    let (rest, choice) = split_flag(args, "--load", &[("mmap", true), ("read", false)])?;
+    Ok((rest, choice.unwrap_or(false)))
 }
 
 /// [`run`] on the chosen engine.

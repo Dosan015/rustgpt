@@ -132,10 +132,10 @@ fn frozen_products_of_every_weight_type() {
     let (rows, cols, t) = (300, 64, 130); // several blocks of rows and of tokens
     let w: Vec<f32> = random([rows, cols], 1).iter().map(|&v| v as f32).collect();
     let g: Vec<f32> = random([t, rows], 2).iter().map(|&v| v as f32).collect();
-    let bits = w.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    let bits = w.iter().map(|v| (v.to_bits() >> 16) as u16).collect::<Vec<u16>>();
     let matrices = [
-        Matrix::F32 { data: w.clone(), rows, cols },
-        Matrix::Bf16 { data: bits, rows, cols },
+        Matrix::F32 { data: w.clone().into(), rows, cols },
+        Matrix::Bf16 { data: bits.into(), rows, cols },
         Matrix::Q8(Q8Matrix::quantize(&w, rows, cols).unwrap()),
         Matrix::Q4(Q4Matrix::quantize(&w, rows, cols).unwrap()),
     ];

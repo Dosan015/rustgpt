@@ -433,7 +433,7 @@ fn parses_the_command_line() {
     let mut help = Vec::new();
     cli::run(cli::parse(&args("help")).unwrap(), &mut help).unwrap();
     let help = String::from_utf8(help).unwrap();
-    assert!(help.contains("rustgpt-gpu train") && help.contains("rustgpt-gpu sft") && help.contains("--grad-accum") && help.contains("--precision") && help.contains("--grad-exchange"));
+    assert!(help.contains("rustgpt-gpu train") && help.contains("rustgpt-gpu sft") && help.contains("rustgpt-gpu eval") && help.contains("--grad-accum") && help.contains("--precision") && help.contains("--grad-exchange"));
     // chat fine-tuning: sft with the GPU options; its --grad-accum is shared like train's
     let inv = cli::parse(&args("sft --model m --data c.jsonl --device 0,1 --grad-accum 2 --precision f32 --replay base.txt")).unwrap();
     assert_eq!((inv.devices, inv.bf16), (vec![0, 1], Some(false)));
@@ -443,6 +443,16 @@ fn parses_the_command_line() {
     assert!(matches!(cli::parse(&args("sft --resume m --data c.jsonl --device 0,1")).unwrap().command, Command::Sft(_)));
     assert!(config_error("sft --model m --data c.jsonl --device 0,1"));
     assert!(config_error("chat --model m"));
+    // evaluation on one GPU
+    let inv = cli::parse(&args("eval --model m --text t.txt --device 1 --precision f32")).unwrap();
+    assert_eq!((inv.devices, inv.bf16), (vec![1], Some(false)));
+    assert!(matches!(inv.command, Command::Eval(_)));
+    assert!(config_error("eval --model m --text t.txt --device 0,1"));
+    assert!(config_error("eval --model m --text t.txt --precision fp8"));
+    assert!(config_error("eval --model m --text t.txt --grad-exchange f32"));
+    assert!(config_error("eval --model m --text t.txt --weights bf16"));
+    assert!(config_error("eval --model m --text t.txt --kv-cache f32"));
+    assert!(config_error("eval --model m"));
 }
 
 fn temp_dir(name: &str) -> PathBuf {

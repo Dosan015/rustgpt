@@ -1,5 +1,5 @@
-//! The `rustgpt-gpu` command line (stage G4; several GPUs since G6): `rustgpt train` and `rustgpt sft` on GPUs. Options and
-//! checkpoint files are those of `rustgpt` (`rust_gpt::cli`); generation and tokenization
+//! The `rustgpt-gpu` command line (stage G4; several GPUs since G6): `rustgpt train`, `rustgpt sft` and `rustgpt eval` on GPUs.
+//! Options and checkpoint files are those of `rustgpt` (`rust_gpt::cli`); generation and tokenization
 //! stay with `rustgpt`.
 
 use std::io::Write;
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use rust_gpt::checkpoint::{self, DataFingerprint};
-use rust_gpt::cli::{fingerprint, prepare_sft, Command, ResumeArgs, SftArgs, SftRun, TrainArgs};
+use rust_gpt::cli::{fingerprint, prepare_sft, Command, EvalArgs, ResumeArgs, SftArgs, SftRun, TrainArgs};
 use rust_gpt::dataset::TokenDataset;
 use rust_gpt::model::{Architecture, Gpt, GptConfig, NormPosition};
 use rust_gpt::tokenizer::{AnyTokenizer, Tokenizer};
@@ -26,6 +26,8 @@ USAGE:
   rustgpt-gpu train --resume DIR --data FILE [--key --save-interval --log --cache]
   rustgpt-gpu sft --model DIR --data FILE.jsonl [options]  fine-tune for chat, as `rustgpt sft`
   rustgpt-gpu sft --resume DIR --data FILE.jsonl [--save-interval --log --replay …]
+  rustgpt-gpu eval --model DIR [--text FILE] [--belebele FILE] [--sib200 FILE] [--limit N]
+                                                         as `rustgpt eval`, on one GPU
   rustgpt-gpu help
 
 Only the Llama architecture (--arch llama, pre-norm) runs on the GPU. --device N picks the
@@ -36,7 +38,8 @@ step). --precision bf16|f32|fp8: matrix products on the bf16 tensor cores with f
 attention (default where the GPU has them, compute capability 8.0+), or in f32 (matches the
 CPU to rounding), or bf16 with the blocks' forward and input-gradient products on the FP8
 tensor cores (compute capability 8.9+; e4m3 with a scale per 64 values). Weights, gradients and optimiser state are f32 either way; a run resumes
-bit for bit with the same precision. --grad-exchange bf16|f32 (several GPUs): send the
+bit for bit with the same precision; eval takes --device N and --precision bf16|f32 (not
+--weights or --kv-cache). --grad-exchange bf16|f32 (several GPUs): send the
 gradients between GPUs as bf16 (half the bytes, each GPU rounds its own too) or f32
 (default, exact sums); resume with the same choice to stay bit for bit. Generate and tokenize with `rustgpt`: the checkpoint files are the same, and
 `rustgpt train --resume` can continue a GPU run (and the other way round).
@@ -51,7 +54,7 @@ pub const STOP_FILE: &str = "STOP";
 /// A parsed `rustgpt-gpu` command line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Invocation {
-    /// `Command::Train`, `Command::Resume`, `Command::Sft` or `Command::Help`.
+    /// `Command::Train`, `Command::Resume`, `Command::Sft`, `Command::Eval` or `Command::Help`.
     pub command: Command,
     /// GPU ordinals (one or more, no repeats).
     pub devices: Vec<usize>,
@@ -68,7 +71,8 @@ pub struct Invocation {
 ///
 /// # Errors
 /// `Error::Gpt(rust_gpt::Error::Config)` for anything `rust_gpt::cli::parse` rejects, a bad
-/// `--device` (also a repeated ordinal), `--precision` or `--grad-exchange`, a command other than `train`, `sft` and `help`, a training
+/// `--device` (also a repeated ordinal), `--precision` or `--grad-exchange`, a command other than `train`, `sft`, `eval` and `help`,
+/// `eval` with several devices, `--precision fp8`, `--grad-exchange`, `--weights` or `--kv-cache`, a training
 /// architecture other than pre-norm Llama, or a `--grad-accum` that is not a multiple of the number of devices.
 pub fn parse(args: &[String]) -> Result<Invocation> {
     let config = |msg: String| Error::Gpt(rust_gpt::Error::Config(msg));
@@ -141,9 +145,20 @@ pub fn parse(args: &[String]) -> Result<Invocation> {
             )));
         }
         Command::Train(_) | Command::Resume(_) | Command::Sft(_) => {}
+        Command::Eval(a) => {
+            if devices.len() > 1 {
+                return Err(config("eval runs on one GPU: give --device N".into()));
+            }
+            if fp8 || exchange.is_some() {
+                return Err(config("eval takes --precision bf16|f32 only (no fp8, no --grad-exchange)".into()));
+            }
+            if a.bf16 || a.kv_cache.is_some() {
+                return Err(config("eval on the GPU has no --weights or --kv-cache: use rustgpt eval for those".into()));
+            }
+        }
         Command::Help if !explicit && bf16.is_none() && exchange.is_none() => {}
         Command::Help => return Err(config("--device, --precision and --grad-exchange need a command".into())),
-        _ => return Err(config("rustgpt-gpu only trains (train, sft); use rustgpt to generate, chat, tokenize or benchmark".into())),
+        _ => return Err(config("rustgpt-gpu trains (train, sft) and evaluates (eval); use rustgpt to generate, chat, tokenize or benchmark".into())),
     }
     Ok(Invocation { command, devices, bf16, fp8, bf16_gradients: exchange.unwrap_or(false) })
 }
@@ -157,6 +172,7 @@ pub fn run(invocation: Invocation, out: &mut dyn Write) -> Result<()> {
         Command::Train(a) => run_train(a, &invocation, out),
         Command::Resume(a) => run_resume(a, &invocation, out),
         Command::Sft(a) => run_sft(a, &invocation, out),
+        Command::Eval(a) => run_eval(&a, &invocation, out),
         _ => {
             writeln!(out, "{USAGE}\n\nOPTIONS (as rustgpt):\n{}", rust_gpt::cli::USAGE)?;
             Ok(())
@@ -230,6 +246,29 @@ fn run_sft(a: SftArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()> {
     writeln!(out, "GPU: {label}")?;
     let job = TrainJob { gpt, tokenizer, data, config, dir: a.out, log_interval: a.log_interval };
     job.run(&devices, inv, state, out)
+}
+
+fn run_eval(a: &EvalArgs, inv: &Invocation, out: &mut dyn Write) -> Result<()> {
+    let (devices, _) = open(&inv.devices)?;
+    let device = &devices[0];
+    let (gpt, tokenizer) = checkpoint::load::<f32>(&a.model)?;
+    if gpt.config().arch != Architecture::Llama {
+        return Err(Error::Gpt(rust_gpt::Error::Config(format!("{} is not a Llama model: evaluate it with rustgpt eval", a.model.display()))));
+    }
+    let mut model = GpuModel::new(device, &gpt)?;
+    drop(gpt);
+    model.set_bf16(inv.bf16.unwrap_or(device.info().compute_capability.0 >= 8))?;
+    writeln!(
+        out,
+        "device: {} ({}), precision: {}, GEMM: {}, attention: {}",
+        device.info().name,
+        device.info().sm(),
+        if model.bf16() { "bf16" } else { "f32" },
+        model.gemm_kernel(),
+        model.attention_kernel()
+    )?;
+    rust_gpt::cli::run_eval(a, &tokenizer, &mut crate::eval::GpuScorer::new(&mut model), out)?;
+    Ok(())
 }
 
 /// A training run, fresh or resumed. `gpt` is the host copy used for checkpoints.

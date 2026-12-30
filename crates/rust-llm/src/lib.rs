@@ -51,6 +51,7 @@
 //! `inspect`, `tokenize`, `generate`, `chat`, `perplexity`, `finetune` and `eval` ([`cli`]).
 
 #![warn(missing_docs)]
+#![deny(unsafe_code)]
 
 pub mod bench;
 pub mod calibrate;
@@ -65,6 +66,8 @@ pub mod generation;
 pub mod graph;
 mod hash;
 pub mod mix;
+#[allow(unsafe_code)]
+pub mod mmap;
 pub mod rglm;
 pub mod qwen3;
 pub mod retrieve;

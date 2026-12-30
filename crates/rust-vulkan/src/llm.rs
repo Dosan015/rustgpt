@@ -33,7 +33,7 @@ discrete GPU before an integrated one before a CPU implementation). By default t
 be a Qwen3 or Llama model whose layer matrices and output head are Q8 (`rustllm convert --dtype
 q8`). --engine graph runs the model as a graph of operations instead: Qwen3, Llama, Qwen3.5,
 Mistral, Gemma 3, Phi-3, Qwen3-MoE and Mixtral, with Q8, Q4, bf16, f32 or mixed matrices; Mistral, Gemma 3,
-Phi-3, Qwen3-MoE and Mixtral always run on the graph. LoRA adapters (--adapter) run only with `rustllm`. --vocab works. The weights are read one tensor at a time and copied to the device; the
+Phi-3, Qwen3-MoE and Mixtral always run on the graph. LoRA adapters (--adapter) run only with `rustllm`, and so does --load. --vocab works. The weights are read one tensor at a time and copied to the device; the
 host keeps only the embedding table (one row is read per token), so memory is about the
 file's size on the device plus the embedding table on the host.
 

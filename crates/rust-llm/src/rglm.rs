@@ -21,11 +21,14 @@
 
 use std::collections::HashSet;
 use std::fs::File;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::dtype::bf16_to_f32;
 use crate::hash::fnv;
+use crate::mmap::Mapping;
 use crate::{Error, Result};
 
 /// File signature.
@@ -125,12 +128,28 @@ impl RglmTensor {
     }
 }
 
-/// An opened `.rglm` file: its validated header, with data read on demand.
+/// Whether [`Rglm::open`] maps files ([`set_mapping`]).
+static MAPPING: AtomicBool = AtomicBool::new(false);
+
+/// Makes every later [`Rglm::open`] map the file ([`Rglm::open_mapped`]) when `on`, or read
+/// tensors with `read` calls (the default). The CLI's `--load mmap|read`.
+pub fn set_mapping(on: bool) {
+    MAPPING.store(on, Ordering::Relaxed);
+}
+
+/// The setting of [`set_mapping`].
+pub fn mapping() -> bool {
+    MAPPING.load(Ordering::Relaxed)
+}
+
+/// An opened `.rglm` file: its validated header, with data read on demand, from the file or
+/// from a memory map of it ([`Rglm::open_mapped`]).
 #[derive(Debug, Clone)]
 pub struct Rglm {
     path: PathBuf,
     metadata: Vec<(String, String)>,
     tensors: Vec<RglmTensor>,
+    map: Option<Arc<Mapping>>,
 }
 
 impl Rglm {
@@ -143,6 +162,49 @@ impl Rglm {
     ///   dtype, a rank above 8, a shape that overflows or does not match the length, an
     ///   unaligned or out-of-file offset, overlapping tensors, or a repeated name.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if mapping() { Self::open_mapped(path) } else { Self::open_read(path) }
+    }
+
+    /// [`Rglm::open`], then maps the whole file read-only: matrices loaded from it
+    /// (`qwen3::read_matrix`) share its pages instead of copying them. The file must not be
+    /// changed while anything loaded from it lives (see [`crate::mmap`]).
+    ///
+    /// # Errors
+    /// As [`Rglm::open`]; [`Error::Io`] if the file cannot be mapped.
+    pub fn open_mapped(path: impl AsRef<Path>) -> Result<Self> {
+        let mut r = Self::open_read(path)?;
+        let file = File::open(&r.path)?;
+        let map = Mapping::new(&file)?;
+        let len = r.tensors.iter().map(|t| t.offset + t.len).max().unwrap_or(0);
+        if (map.len() as u64) < len {
+            return Err(Error::Format(format!("{}: the file changed while it was opened", r.path.display())));
+        }
+        r.map = Some(Arc::new(map));
+        Ok(r)
+    }
+
+    /// Whether the file is memory-mapped.
+    pub fn is_mapped(&self) -> bool {
+        self.map.is_some()
+    }
+
+    /// The mapping and the byte range of tensor `name` in it, after verifying its checksum;
+    /// `None` if the file is not mapped.
+    ///
+    /// # Errors
+    /// As [`Rglm::read_bytes`].
+    pub fn mapped(&self, name: &str) -> Result<Option<(&Arc<Mapping>, usize, usize)>> {
+        let Some(map) = &self.map else { return Ok(None) };
+        let t = self.get(name).ok_or_else(|| Error::Config(format!("no tensor {name:?} in {}", self.path.display())))?;
+        // the end was checked against the mapping's length in `open_mapped`
+        let (offset, len) = (t.offset as usize, t.len as usize);
+        if fnv(&map.bytes()[offset..offset + len]) != t.checksum {
+            return Err(Error::Format(format!("{}: tensor {name:?} is corrupt (checksum mismatch)", self.path.display())));
+        }
+        Ok(Some((map, offset, len)))
+    }
+
+    fn open_read(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let bad = |msg: String| Error::Format(format!("{}: {msg}", path.display()));
         let mut file = File::open(&path)?;
@@ -170,7 +232,7 @@ impl Rglm {
             return Err(bad("header checksum mismatch (the file is corrupt)".into()));
         }
         let (metadata, tensors) = decode_header(&header, data_start(header_len), file_len).map_err(bad)?;
-        Ok(Self { path, metadata, tensors })
+        Ok(Self { path, metadata, tensors, map: None })
     }
 
     /// The file's path.
@@ -210,6 +272,9 @@ impl Rglm {
     /// * [`Error::Io`] if the file cannot be read.
     /// * [`Error::Format`] if the data does not match its checksum.
     pub fn read_bytes(&self, name: &str) -> Result<Vec<u8>> {
+        if let Some((map, offset, len)) = self.mapped(name)? {
+            return Ok(map.bytes()[offset..offset + len].to_vec());
+        }
         let t = self.get(name).ok_or_else(|| Error::Config(format!("no tensor {name:?} in {}", self.path.display())))?;
         let len = usize::try_from(t.len).map_err(|_| Error::Config(format!("tensor {name:?} does not fit in memory")))?;
         let mut bytes = vec![0u8; len];
@@ -234,7 +299,7 @@ impl Rglm {
             let cols = *t.shape.last().expect("Q4 tensors have a last axis");
             let rows = t.numel() / cols;
             let (packed, scales) = bytes.split_at(t.numel() / 2);
-            let scales = scales.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])).collect();
+            let scales = scales.chunks_exact(4).map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]])).collect::<Vec<f32>>();
             let m = rust_math::quant::Q4Matrix::from_parts(packed.to_vec(), scales, rows, cols)
                 .map_err(|e| Error::Format(format!("tensor {name:?}: {e}")))?;
             let mut out = vec![0.0; t.numel()];

@@ -38,7 +38,8 @@ use crate::calibrate::{ActivationStats, MatrixInput};
 use crate::rglm::{Rglm, StoredDType};
 use rust_math::blas::gemm_acc;
 use rust_math::parallel::for_each_chunk;
-use rust_math::quant::{quantize_q8, Q4Matrix, Q8Matrix};
+use rust_math::quant::{quantize_q8, Q4Matrix, Q8Matrix, BLOCK};
+use rust_math::store::Store;
 use crate::{Error, Result};
 use rust_gpt::dataset::json::{self, Json};
 
@@ -588,12 +589,12 @@ fn hybrid_layers(root: &Json, num_layers: usize, usize_field: &dyn Fn(&str) -> R
 }
 
 /// A weight matrix `[rows, cols]`, row-major, in its stored type.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Matrix {
     /// bfloat16 bits.
     Bf16 {
-        /// Row-major bits.
-        data: Vec<u16>,
+        /// Row-major bits (owned, or shared with a memory-mapped file).
+        data: Store<u16>,
         /// Rows.
         rows: usize,
         /// Columns.
@@ -605,8 +606,8 @@ pub enum Matrix {
     Q4(Q4Matrix),
     /// 32-bit floats.
     F32 {
-        /// Row-major values.
-        data: Vec<f32>,
+        /// Row-major values (owned, or shared with a memory-mapped file).
+        data: Store<f32>,
         /// Rows.
         rows: usize,
         /// Columns.
@@ -615,6 +616,17 @@ pub enum Matrix {
 }
 
 impl Matrix {
+    /// Whether the elements are shared with a memory-mapped file (`Rglm::open_mapped`)
+    /// instead of owned.
+    pub fn is_shared(&self) -> bool {
+        match self {
+            Self::Bf16 { data, .. } => data.is_shared(),
+            Self::F32 { data, .. } => data.is_shared(),
+            Self::Q8(m) => m.is_shared(),
+            Self::Q4(m) => m.is_shared(),
+        }
+    }
+
     /// Rows.
     pub fn rows(&self) -> usize {
         match self {
@@ -818,8 +830,8 @@ impl Matrix {
         }
         let pick = |data_cols: usize| -> Vec<usize> { rows.iter().flat_map(|&r| r * data_cols..(r + 1) * data_cols).collect() };
         Ok(match self {
-            Self::Bf16 { data, cols, .. } => Self::Bf16 { data: pick(*cols).into_iter().map(|i| data[i]).collect(), rows: rows.len(), cols: *cols },
-            Self::F32 { data, cols, .. } => Self::F32 { data: pick(*cols).into_iter().map(|i| data[i]).collect(), rows: rows.len(), cols: *cols },
+            Self::Bf16 { data, cols, .. } => Self::Bf16 { data: pick(*cols).into_iter().map(|i| data[i]).collect::<Vec<_>>().into(), rows: rows.len(), cols: *cols },
+            Self::F32 { data, cols, .. } => Self::F32 { data: pick(*cols).into_iter().map(|i| data[i]).collect::<Vec<_>>().into(), rows: rows.len(), cols: *cols },
             Self::Q8(m) => Self::Q8(m.select_rows(rows).expect("rows checked")),
             Self::Q4(m) => Self::Q4(m.select_rows(rows).expect("rows checked")),
         })
@@ -1546,20 +1558,34 @@ pub fn read_matrix(file: &Rglm, name: &str, rows: usize, cols: usize) -> Result<
     if t.shape != [rows, cols] {
         return Err(Error::Format(format!("tensor {name} has shape {:?}, expected [{rows}, {cols}]", t.shape)));
     }
+    let bad = |e: rust_math::MathError| Error::Format(format!("tensor {name}: {e}"));
+    if let Some((map, offset, len)) = file.mapped(name)? {
+        // the shape and dtype fix `len` (checked when the file was opened)
+        fn view<T: crate::mmap::Plain>(map: &std::sync::Arc<crate::mmap::Mapping>, o: usize, n: usize, name: &str) -> Result<Store<T>> {
+            crate::mmap::store(map, o, n).ok_or_else(|| Error::Format(format!("tensor {name} is not aligned for a memory map")))
+        }
+        let n = rows * cols;
+        return Ok(match t.dtype {
+            StoredDType::BF16 => Matrix::Bf16 { data: view(map, offset, len / 2, name)?, rows, cols },
+            StoredDType::F32 => Matrix::F32 { data: view(map, offset, len / 4, name)?, rows, cols },
+            StoredDType::Q8 => Matrix::Q8(Q8Matrix::from_parts(view(map, offset, n, name)?, view(map, offset + n, n / BLOCK, name)?, rows, cols).map_err(bad)?),
+            StoredDType::Q4 => Matrix::Q4(Q4Matrix::from_parts(view(map, offset, n / 2, name)?, view(map, offset + n / 2, n / BLOCK, name)?, rows, cols).map_err(bad)?),
+        });
+    }
     let bytes = file.read_bytes(name)?;
     Ok(match t.dtype {
-        StoredDType::BF16 => Matrix::Bf16 { data: bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect(), rows, cols },
-        StoredDType::F32 => Matrix::F32 { data: bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(), rows, cols },
+        StoredDType::BF16 => Matrix::Bf16 { data: bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>().into(), rows, cols },
+        StoredDType::F32 => Matrix::F32 { data: bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>().into(), rows, cols },
         StoredDType::Q8 => {
             let (q, s) = bytes.split_at(rows * cols);
-            let quants = q.iter().map(|&b| b as i8).collect();
-            let scales = s.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-            Matrix::Q8(Q8Matrix::from_parts(quants, scales, rows, cols).map_err(|e| Error::Format(format!("tensor {name}: {e}")))?)
+            let quants = q.iter().map(|&b| b as i8).collect::<Vec<i8>>();
+            let scales = s.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<f32>>();
+            Matrix::Q8(Q8Matrix::from_parts(quants, scales, rows, cols).map_err(bad)?)
         }
         StoredDType::Q4 => {
             let (p, s) = bytes.split_at(rows * cols / 2);
-            let scales = s.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-            Matrix::Q4(Q4Matrix::from_parts(p.to_vec(), scales, rows, cols).map_err(|e| Error::Format(format!("tensor {name}: {e}")))?)
+            let scales = s.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<f32>>();
+            Matrix::Q4(Q4Matrix::from_parts(p.to_vec(), scales, rows, cols).map_err(bad)?)
         }
     })
 }

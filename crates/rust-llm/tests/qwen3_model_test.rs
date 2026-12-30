@@ -196,8 +196,8 @@ fn load_errors() {
 fn matrix_and_dot() {
     // bf16 bits of 1, 2, 3, 4, 5, 6 and the same as f32: [2, 3] times two vectors
     let bits = [0x3F80, 0x4000, 0x4040, 0x4080, 0x40A0, 0x40C0];
-    let bf = Matrix::Bf16 { data: bits.to_vec(), rows: 2, cols: 3 };
-    let f = Matrix::F32 { data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], rows: 2, cols: 3 };
+    let bf = Matrix::Bf16 { data: bits.to_vec().into(), rows: 2, cols: 3 };
+    let f = Matrix::F32 { data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0].into(), rows: 2, cols: 3 };
     for m in [bf, f] {
         assert_eq!((m.rows(), m.cols()), (2, 3));
         let mut out = vec![0.0; 4];
@@ -377,8 +377,8 @@ fn stacked_products_keep_each_matrix_bits() {
     let parts = [
         Matrix::Q4(Q4Matrix::quantize(&values(23, 1), 23, cols).unwrap()),
         Matrix::Q8(Q8Matrix::quantize(&values(5, 2), 5, cols).unwrap()),
-        Matrix::F32 { data: values(40, 3), rows: 40, cols },
-        Matrix::Bf16 { data: bf16(values(9, 4)), rows: 9, cols },
+        Matrix::F32 { data: values(40, 3).into(), rows: 40, cols },
+        Matrix::Bf16 { data: bf16(values(9, 4)).into(), rows: 9, cols },
         Matrix::Q8(Q8Matrix::quantize(&values(48, 5), 48, cols).unwrap()),
     ];
     let refs: Vec<&Matrix> = parts.iter().collect();

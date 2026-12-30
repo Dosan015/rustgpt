@@ -60,6 +60,14 @@ RustGPT модельдерін NVIDIA GPU-да оқыту, **тек std-мен**
 - Жаңа машинада бәрін бір командамен тексеруге болады: `RUST_CUDA_REQUIRED=1 cargo test -p rust-cuda --release`.
 - Генерация үшін керек `rustgpt` бинарына CUDA мүлдем қажет емес.
 
+## v0.30.0 — `rustgpt-gpu eval`
+
+`rustgpt eval` енді GPU-да да жүреді: `rustgpt-gpu eval --model DIR [--text FILE] [--belebele FILE] [--sib200 FILE] [--limit N] [--device N] [--precision bf16|f32]`. Есеп `rustgpt eval`-дікімен бірдей (`rust_gpt::cli::run_eval`).
+
+- `eval::GpuScorer`: `rust_gpt::eval::Scorer` `GpuModel::logits` арқылы. Бір шақырудың сұраулары бір толтырылған (padded) батч болып жүреді, ұзындық 64-ке еселі етіп дөңгелектенеді (ең көбі блок өлшемі), log-softmax хостта f64-те.
+- Тек Llama моделі, бір GPU. `--weights bf16`, `--kv-cache`, `--precision fp8`, `--grad-exchange` бас тартылады (`rustgpt eval` қолдан).
+- Тесттер: `tests/eval_test.rs` (GPU log-ықтималдықтары CPU `GptScorer`-мен: f32 1e-4, bf16 5e-2; CLI нәтижесі CPU nats/char-мен). Colab T4-те 2/2 өтті (2026-12-28, тек f32: bf16 жағдайы sm_80-нен төмен өткізіледі, әлі тексерілмеген).
+
 ## v0.21.0 — Colab T4 (sm_75)
 
 T4-те (compute capability 7.5) `rustgpt-gpu train` f32 режимінде жұмыс істеуі керек. Ядроларға тиіспедік, тек хост жағы өзгерді.

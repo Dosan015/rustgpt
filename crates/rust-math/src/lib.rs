@@ -82,6 +82,7 @@ pub mod random;
 pub mod scalar;
 pub mod shape;
 pub mod simd;
+pub mod store;
 pub mod tensor;
 pub mod vector;
 pub mod vmath;

@@ -1,0 +1,1 @@
+{"lnorm": "rms", "stack_residual": false, "embed_act": "silu", "convnext_act": "silu", "ff_act": "silu", "conv_act": "swooshL", "vg_order": "gvs", "q_scale": false, "back": "T", "combine": "last", "norm_eps_inside": false, "conv_glu_swap": true, "proj_norm": "none"}
