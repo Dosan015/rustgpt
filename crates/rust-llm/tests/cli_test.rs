@@ -808,16 +808,22 @@ fn parses_retrieval() {
         parse(&args("index --data w.txt --output w.bm25 --prefix 0 --passage-chars 300 --title-weight 4 --key body --title-key name")).unwrap(),
         Command::Index { data: "w.txt".into(), output: "w.bm25".into(), prefix: 0, passage_chars: 300, title_weight: 4, key: "body".into(), title_key: "name".into() }
     );
-    assert_eq!(parse(&args("search --docs w.bm25 --query сұрақ")).unwrap(), Command::Search { docs: "w.bm25".into(), query: Some("сұрақ".into()), file: None, top: 3, title_boost: None });
-    assert_eq!(parse(&args("search --docs w.bm25 --file q.jsonl --top 5")).unwrap(), Command::Search { docs: "w.bm25".into(), query: None, file: Some("q.jsonl".into()), top: 5, title_boost: None });
+    assert_eq!(parse(&args("search --docs w.bm25 --query сұрақ")).unwrap(), Command::Search { docs: "w.bm25".into(), query: Some("сұрақ".into()), file: None, top: 3, title_boost: None, docs_min: None });
+    assert_eq!(parse(&args("search --docs w.bm25 --file q.jsonl --top 5")).unwrap(), Command::Search { docs: "w.bm25".into(), query: None, file: Some("q.jsonl".into()), top: 5, title_boost: None, docs_min: None });
     assert_eq!(
         parse(&args("search --docs w.bm25 --query q --title-boost 0.5")).unwrap(),
-        Command::Search { docs: "w.bm25".into(), query: Some("q".into()), file: None, top: 3, title_boost: Some(0.5) }
+        Command::Search { docs: "w.bm25".into(), query: Some("q".into()), file: None, top: 3, title_boost: Some(0.5), docs_min: None }
     );
     let Command::Chat(a) = parse(&args("chat --model m --docs w.bm25 --docs-top 2")).unwrap() else { panic!() };
     assert_eq!(a, ChatArgs { docs: Some("w.bm25".into()), docs_top: 2, ..ChatArgs::new("m") });
     let Command::Chat(a) = parse(&args("chat --model m --docs w.bm25 --title-boost 0")).unwrap() else { panic!() };
     assert_eq!(a, ChatArgs { docs: Some("w.bm25".into()), title_boost: Some(0.0), ..ChatArgs::new("m") });
+    assert_eq!(
+        parse(&args("search --docs w.bm25 --query q --docs-min 0.4")).unwrap(),
+        Command::Search { docs: "w.bm25".into(), query: Some("q".into()), file: None, top: 3, title_boost: None, docs_min: Some(0.4) }
+    );
+    let Command::Chat(a) = parse(&args("chat --model m --docs w.bm25 --docs-min 1")).unwrap() else { panic!() };
+    assert_eq!(a, ChatArgs { docs: Some("w.bm25".into()), docs_min: Some(1.0), ..ChatArgs::new("m") });
     let Command::Eval(a) = parse(&args("eval --model m --file q --docs w.bm25")).unwrap() else { panic!() };
     assert_eq!(a, EvalArgs { docs: Some("w.bm25".into()), ..EvalArgs::new("m", "q") });
     for (cmd, needle) in [
@@ -839,6 +845,10 @@ fn parses_retrieval() {
         ("search --docs w.bm25 --query q --title-boost -1", "≥ 0"),
         ("search --docs w.bm25 --query q --title-boost inf", "≥ 0"),
         ("chat --model m --docs-top 2", "needs --docs"),
+        ("eval --model m --file q --docs-min 0.5", "needs --docs"),
+        ("eval --model m --file q --docs w --docs-min 1.5", "from 0 to 1"),
+        ("chat --model m --docs w --docs-min nan", "from 0 to 1"),
+        ("search --docs w.bm25 --query q --docs-min x", "needs a number"),
         ("chat --model m --docs w --docs-top 0", "at least 1"),
         ("eval --model m --file q --docs-top 2", "needs --docs"),
     ] {
@@ -888,9 +898,12 @@ fn index_and_search_end_to_end() {
     )
     .unwrap();
     let report = generate(&format!("search --docs {} --file {} --top 1", docs.display(), questions.display())).unwrap();
-    assert!(report.contains("+ Жапонияның астанасы қай қала? | Жапония\n"), "{report}");
+    assert!(report.contains("+ Жапонияның астанасы қай қала? | Жапония 0."), "{report}");
     assert!(report.contains("- Ресейдің астанасы? | "), "{report}");
-    assert!(report.contains("г: 1/2\nanswer in the top 1 passages: 1 of 2 questions (2 passages, prefix 5, title weight 1, title boost 2;"), "{report}");
+    assert!(report.contains("г: 1/2\nanswer in the top 1 passages: 1 of 2 questions (2 passages, prefix 5, title weight 1, title boost 2, lowest match 0;"), "{report}");
+    // «астанасы» alone is a small share of the second question: nothing is left for it
+    let strict = generate(&format!("search --docs {} --file {} --top 1 --docs-min 0.15", docs.display(), questions.display())).unwrap();
+    assert!(strict.contains("| Жапония 0.") && strict.contains("- Ресейдің астанасы? | \n") && strict.contains("lowest match 0.15;"), "{strict}");
     // .txt documents: title on the first line
     let txt = dir.join("w.txt");
     std::fs::write(&txt, "Алма\nАлма — жеміс.\n\nТокио\nЖапонияның астанасы.\n").unwrap();

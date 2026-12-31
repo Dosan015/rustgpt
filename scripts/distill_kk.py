@@ -11,17 +11,30 @@ question of the test files, nor the same fact asked in other words."""
 import argparse, collections, json, random, re
 
 WORD = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*|\d+(?:[.,]\d+)*")
-ASK = """Төмендегі мәтін бойынша қазақша 3 сұрақ пен жауап жаз.
+ASK = """Төмендегі мәтін бойынша қазақша дәл 3 сұрақ пен 3 жауап жаз.
 Ережелер:
-1. Сұрақ мәтінді көрмеген адамға түсінікті болсын: кім не не туралы екенін атымен айт. «Мәтінде», «бұл», «ол» деме.
-2. Сұрақ ең маңызды, көпшілік білетін нәрсе туралы болсын.
-3. Жауап бір толық сөйлем болсын және тек мәтіндегі дерекке сүйенсін.
+1. Әр сұрақ бір ғана нәрсені сұрасын. Екі сұрақты «және» деп біріктірме.
+2. Сұрақ мәтінді көрмеген адамға түсінікті болсын: кім не не туралы екенін атымен айт. «Мәтінде», «бұл», «ол» деме.
+3. Ең негізгі, көпшілік білетін фактіні сұра: бұл не, кім, қайда, неге керек. Ұсақ күндер мен сирек атауларды сұрама.
+4. Жауап бір толық сөйлем болсын, сұралған нәрсенің атын айтсын және тек мәтіндегі дерекке сүйенсін.
 Пішімі дәл осындай:
 С: сұрақ
 Ж: жауап
+С: сұрақ
+Ж: жауап
+С: сұрақ
+Ж: жауап
 Мәтін: """
-VAGUE = re.compile(r"\b(мәтін\w*|үзінді\w*|мақала\w*|жоғарыда\w*|бұл|осы|ол|оның|оны|оған|аталған)\b", re.I)
-STOP = set("қай қандай қанша неше кім кімнің не нені неден қашан қайда қайдан неліктен қалай болып болған болады табылады деп үшін және мен бен пен жылы туралы бар".split())
+VAGUE = re.compile(r"\b(мәтін\w*|үзінді\w*|мақала\w*|жоғарыда\w*|бұл|осы|аталған)\b", re.I)
+PRONOUN = re.compile(r"\b(ол|оның|оны|оған|онда|одан)\b", re.I)
+ASKS = re.compile(r"\b(қай|қайсы|қандай|қанша|неше|кім\w*|не|нені|неден|неге|неліктен|қашан|қайда|қайдан|қалай)\b", re.I)
+# what the first sentence must call the subject: plain vocabulary and abstract nouns make poor questions
+KIND = re.compile(r"\b(мемлекет|ел|республика|қала|астана|аста|құрлық|материк|арал|түбек|өзен|көл|теңіз|мұхит|тау|шөл|дала|облыс|планета|жұлдыз|серік|галактика|"
+                  r"элемент|металл|газ|зат|қосылыс|минерал|жануар|құс|балық|өсімдік|ағаш|жеміс|дақыл|сүтқоректі|жәндік|ауру|мүше|ағза|жасуша|дәрумен|"
+                  r"ғылым|сала|тіл|халық|ұлт|дін|мереке|аспап|құрал|құрылғы|ойын|спорт|тағам|сусын|ақын|жазушы|ғалым|хан|батыр|композитор|әнші|суретші|"
+                  r"философ|физик|химик|математик|қайраткер|патша|император|президент|қолбасшы|шешен|жырау|күйші|ұйым|компания|соғыс|шайқас|"
+                  r"хандық|империя|роман|эпос|дастан|шығарма|трагедия|поэма|өлшем|бірлік|заң|құбылыс|күш|энергия)\w{0,4}\b", re.I)
+STOP = set("құрайды адам қандай қанша неше кім кімнің не нені неден қашан қайда қайдан неліктен қалай болып болған болады табылады деп үшін және мен бен пен жылы туралы бар".split())
 
 # common words that are also titles
 SKIP = set("""туралы бір бұл алып үлкен бас қатар пайда берді жатыр тәрізді тән орта ұзақ жас аға әсер тұңғыш жете қабыл шығыс батыс солтүстік оңтүстік
@@ -30,6 +43,26 @@ SKIP = set("""туралы бір бұл алып үлкен бас қатар �
 
 def stems(text):
     return {w.lower()[:5] for w in WORD.findall(text)} - {w[:5] for w in STOP}
+
+
+def plain(text):
+    """One spelling for the abbreviations and Latin letters that passages use."""
+    for a, b in ((r"\bмлн\b\.?", "миллион"), (r"\bмлрд\b\.?", "миллиард"), (r"\bғ\.", "ғасыр"), ("i", "і"),
+                 (r"\bшаршы (км|шақырым)\b|\bкм²|\bкм2\b", "шаршы километр"), (r"\bкм\b\.?|\bшақырым", "километр")):
+        text = re.sub(a, b, text)
+    return text
+
+
+def names(text, title):
+    """Whether the text uses the title, also inflected (Су: судың, Жер: жердегі)."""
+    if stems(text) & stems(title):
+        return True
+    low = [t.lower() for t in WORD.findall(title)]
+    return any(w.lower().startswith(t) for w in WORD.findall(text) for t in low if len(t) < 5)
+
+
+def support(text):
+    return {w.lower()[:4] for w in WORD.findall(plain(text))} - {w[:4] for w in STOP}
 
 
 def lead(text, limit=700):
@@ -68,6 +101,8 @@ def select(a):
             continue
         # the text must introduce its subject, and not be a list of meanings
         if title.lower()[:5] not in first or re.search(r"мынадай мағына|мағыналары|мағынасы болуы|мына(лар|дай)", first):
+            continue
+        if not KIND.search(re.sub(re.escape(title), "", passage[:220], flags=re.I)):
             continue
         t = title.lower()
         if len(t) < 3 and t not in ("су", "ай", "от") or t in SKIP:
@@ -121,16 +156,23 @@ def fault(q, a, d, tests):
     """Why a pair is not used, or None."""
     if not q.endswith("?") or len(q) > 200 or len(a) > 300 or len(a.split()) < 3:
         return "form"
-    if VAGUE.search(q):
+    pronoun = PRONOUN.search(q)  # clear only after the subject's name
+    if re.search(r"ауылдық округ|\bауданы\w* .{0,60}\bауыл|атаулар?ы?\b.{0,30}ауыл", d["text"][:300]):
+        return "a village"
+    if VAGUE.search(q) or pronoun and not names(q[: pronoun.start()], d["title"]):
         return "vague question"
-    if not stems(q) & stems(d["title"]):
+    if not names(q, d["title"]):
         return "subject not named"
-    source = stems(d["text"]) | stems(d["title"])
+    if len(ASKS.findall(q)) > 1:
+        return "two questions"
+    source = support(d["text"]) | support(d["title"])
     numbers = set(re.findall(r"\d+", a)) - set(re.findall(r"\d+", d["text"] + q))
     if numbers:
         return "number not in the text"
-    new = stems(a) - source - stems(q)
-    if len(new) > 0.2 * len(stems(a)):
+    if re.search(r"\bҚара тең", a) and not re.search(r"\bҚара (?:\w+ )?тең|\bҚара,", d["text"]):
+        return "Kara Sea taken for the Black Sea"
+    new = support(a) - source - support(q)
+    if len(new) > 0.2 * len(support(a)):
         return "not supported by the text"
     if not stems(a) - stems(q):
         return "says nothing new"

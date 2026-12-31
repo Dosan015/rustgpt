@@ -313,8 +313,52 @@ fn version_1_files_open_without_titles() {
 #[test]
 fn passages_go_in_front_of_the_question() {
     assert_eq!(with_passages("Сұрақ?", &[]), "Сұрақ?");
-    let hits = [Hit { passage: 3, score: 1.0, title: "А".into(), text: "бір".into() }, Hit { passage: 1, score: 0.5, title: "Б".into(), text: "екі".into() }];
+    let hits = [Hit { passage: 3, score: 1.0, matched: 1.0, title: "А".into(), text: "бір".into() }, Hit { passage: 1, score: 0.5, matched: 0.5, title: "Б".into(), text: "екі".into() }];
     let m = with_passages("Сұрақ?", &hits);
     assert!(m.contains("\n\n[1] А: бір\n\n[2] Б: екі\n\nСұрақ: Сұрақ?"), "{m}");
     assert!(m.starts_with("Төмендегі мәтіндер"), "{m}");
+}
+
+#[test]
+fn weak_matches_are_left_out() {
+    let dir = TempDir::new("retrieve-match");
+    let path = dir.join("i.bm25");
+    build(titled_docs(), &path, 5, 60, 1).unwrap();
+    let mut index = Index::open(&path).unwrap();
+    let texts: Vec<String> = titled_docs().iter().flat_map(|(t, x)| passages(t, x, 60)).collect();
+    let n = texts.len() as f64;
+    let holds = |text: &str, term: &str| terms(text, 5).iter().any(|w| w == term);
+    // one word that no passage has: it counts, with df = 0
+    let q = "Францияның астанасы қай қала, зымыран?";
+    let weights: Vec<(String, f64)> = terms(q, 5)
+        .into_iter()
+        .map(|t| {
+            let df = texts.iter().filter(|x| holds(x, &t)).count() as f64;
+            (t, (1.0 + (n - df + 0.5) / (df + 0.5)).ln())
+        })
+        .collect();
+    let whole: f64 = weights.iter().map(|w| w.1).sum();
+    assert_eq!(index.min_match(), rust_llm::retrieve::MIN_MATCH);
+    index.set_min_match(0.0).unwrap();
+    let all = index.search(q, 100).unwrap();
+    for h in &all {
+        let held: f64 = weights.iter().filter(|(t, _)| holds(&texts[h.passage as usize], t)).map(|w| w.1).sum();
+        assert!((h.matched - held / whole).abs() < 1e-12, "{}: {} vs {}", h.title, h.matched, held / whole);
+        assert!(h.matched < 1.0);
+    }
+    // a limit keeps exactly the passages at or above it, in the same order, and does not refill
+    let limit = all[1].matched;
+    index.set_min_match(limit).unwrap();
+    for top in [1, 3, 100] {
+        let kept: Vec<_> = all.iter().take(top).filter(|h| h.matched >= limit).cloned().collect();
+        assert_eq!(index.search(q, top).unwrap(), kept);
+    }
+    assert!(all.iter().any(|h| h.matched < limit), "the limit must drop something");
+    // every term held gives exactly 1, a word repeated in the question counts once
+    index.set_min_match(1.0).unwrap();
+    assert!(!index.search("Франция Франция", 5).unwrap().is_empty());
+    assert!(index.search(q, 100).unwrap().is_empty());
+    for bad in [-0.1, 1.1, f64::NAN] {
+        assert!(matches!(index.set_min_match(bad), Err(Error::Config(_))), "{bad}");
+    }
 }

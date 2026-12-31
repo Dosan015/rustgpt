@@ -499,7 +499,11 @@ v0.1.0 deliberately had no arithmetic.
   `rust-llm` v0.24.0 (same day): `.bm25` v2 stores each document's passage range and whole lower-case title words (v1 opens, no boost); a document
   is named when each title word begins a query word, and its passages get `TITLE_BOOST` (2, chosen on dev) × the title terms' idf sum
   (`Index::set_title_boost`, `search --title-boost F`). Answer in top 3: test 78 → 81, dev 21 → 27 (5-char prefix matching instead gave test 74:
-  «астанасы» named «Астана», «қалай» «Қалайы»; keep whole words). `data/kk/rag/kkwiki.bm25` rebuilt as v2. Not yet measured with a model.
+  «астанасы» named «Астана», «қалай» «Қалайы»; keep whole words). `data/kk/rag/kkwiki.bm25` rebuilt as v2. On all 141 questions (2026-12-31, T4,
+  `rustllm-gpu eval --engine graph --docs`, greedy, `~/colab-runs/rag141b/out/`): Qwen3-1.7B Q8 51 → **86** (42 fixed, 7 broken), Qwen3.5-4B-Kazakh Q4 127 → 132 (12 / 7, maybe noise); 3–4× slower. The
+  answer is in the passages for 81; most broken answers come from irrelevant passages. `rust-llm` v0.35.0 (same day): `Hit::matched` (idf share of the question's terms a passage holds) and
+  `--docs-min F` (`Index::set_min_match`, dropped passages are not refilled) did not fix that: on `kk_eval_dev` (48) no docs / 0 / 0.3 / 0.4 / 0.5 / 0.6 / 0.7 gave 1.7B 17/23/23/23/20/21/19, 4B
+  41/45/45/45/43/42/42 (`~/colab-runs/minsweep/out/`). Default 0; not run on the 141 questions. Lexical match does not measure relevance (translation questions match unrelated passages at 0.82).
 - `rust-llm` v0.23.0 (SPEC §5h P2-8, 2026-12-25, phone): `tools` (Hermes tool calls: `Tool::Calculator`, `calculate` on exact `i128` fractions,
   `≈` f64 only for irrational/overflow; `parse_tool_calls` as vLLM's Hermes parser; `py_json` = `json.dumps`), `Message::tool_calls`,
   `ChatTemplate::{render,encode}_with_tools` (Qwen3/farabi only; checked against jinja2, `tests/fixtures/gen_qwen3_tool_fixtures.py` with
@@ -516,6 +520,12 @@ v0.1.0 deliberately had no arithmetic.
   `Matrix::Bf16/F32` `data` is a `Store`, `Matrix: PartialEq`, `is_shared`). Same bits (`tests/mmap_test.rs`). Phone, 4 threads: 1.7B mixed load 7.8 → 5.5 s,
   anonymous memory 1.7 GB → 88 MB, decode unchanged; Qwen3.5-4B Q4cal 24.3 → 14.5 s, 3.40 GB → 179 MB, 2.7 tok/s both. On kernel 4.4 `/proc/PID/status` has no
   RssAnon: use `statm` (resident − shared). Only `rustllm` takes `--load`.
+- P2-6 distillation (2026-12-30…31, closed: no gain): `scripts/distill_kk.py select|prompts|parse`; teacher Qwen3.5-4B-Kazakh Q4 on a T4 (`rustllm-gpu chat --engine graph`, greedy, 480 passages in
+  30 min; the phone took 43 min for 12) → `data/kk/distill/pairs.jsonl` (978 of 1509 pairs; `{"instruction","output","title"}`; questions close to `kk_eval_test`/`_dev` removed). 40 pairs read
+  against their passages: 3 inaccurate, ≈ 6 of little use. LoRA (`rustllm finetune`, CPU only) of Qwen3-1.7B Q8, defaults (q,v, r8, lr 2e-4), 114 steps × 8 = one
+  pass, one seed (`~/colab-runs/kd2/out/`): held-out pairs' loss 2.243 → 1.191, Kazakh PPL 11.03 → 8.32, but `kk_eval_test` 51 → **41/141** (16 answers broken, 6 fixed; Paris → Berlin). As with
+  `kk-1.7b`, LoRA teaches style and fluency and breaks facts: a falling loss or PPL says nothing about facts, always run the 141 questions.
+  On the phone `cargo test` of rust-cuda can fail with `LLVM ERROR: out of memory`: test crate by crate with `-j1`, rust-cuda on the T4 (2026-12-30: 135 passed, bf16/FP8 cases skip there).
 - **Graph engine (SPEC §5i, user 2026-12-25: «кез келген модельге жарайтын GPU қозғалтқышы керек»).** `rust-llm` v0.25.0 (E1, phone + Colab CPU): `graph`
   module (`Op` nodes on `t × width` f32 values, `Weight`s, `Graph::load` for Qwen3/Llama, `run_cpu` + `CpuState`, `GraphModel`/`GraphEngine`/`GraphCpu`),
   `rustllm --engine graph` (`cli::split_engine`/`run_on`). The CPU executor calls `qwen3.rs`'s own functions (`rms_norm`, `rope`, `silu`, `Matrix::matmul`,
@@ -776,6 +786,12 @@ Again 2026-12-25 evening (T4): a 32 MB presigned PUT from the VM did not finish 
 the speed allows; at this speed it is unusable ("жарамсыз"): keep models on the VM (regenerate them), let `bg` save only small runs. HF downloads on the VM: python `huggingface_hub.snapshot_download` works.
 2026-12-26 (T4, E4.3): the VM has torch 2.14.1 and transformers 5.24.1 preinstalled (reference checks run there); HF `snapshot_download` of a 7.2 GB
 model took 54 s; `convert` keep/q8/q4 of 3.8B ≈ 2 min; a script uploaded with `colab upload` and run by `bg NAME 'bash /content/x.sh'` worked end to end.
+2026-12-31: `colab new -s cpu8 --high-mem` gives a bigger CPU VM (8 threads, 4 cores, EPYC 7B12, 50 GB RAM): 1.7B LoRA step (≈ 735 tokens) 57 s vs 196 s on the standard CPU VM
+(1 core); 4 and 8 threads equal; `eval` 141 questions 7.4 vs 34 min. `t4.sh bg` once said "session absent" for an open one: check that a run really started.
+A `push` can also time out silently in a chained command (a whole run was wasted): check `ls target/release/rustllm-gpu` on the VM before `bg`.
+Same day, `cargo test -p …` there: rust-gpt 168, rust-llm 221 (21 ignored), rust-asr 42 (2 ignored) passed in under 2 min. rust-vulkan on lavapipe (`apt install mesa-vulkan-drivers`): Ubuntu
+24.04's `libshaderc1` (2023.8) lacks `GL_EXT_integer_dot_product` (21 tests fail to compile a kernel), so build shaderc v2025.4 from source (≈ 2 min) and put it first in `LD_LIBRARY_PATH`:
+79/80. The last, `fused_fma_is_measured_and_remembered`, expected every lavapipe to fuse `fma`; Mesa 25.2.8 on this AMD CPU never does (`vk_float_probe`), so the test now accepts either there. GEMM tests follow the measured value and pass.
 Untested: quota limits (two sessions ≈ 1.5 h of GPU on 2026-12-23 were allowed), `halt --kill`.
 
 ## ASR clean room (SPEC §5j, user 2026-12-28: path (б))

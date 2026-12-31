@@ -24,6 +24,11 @@
 //! words' term idf to every one of its passages ([`Index::set_title_boost`]). BM25 alone ranks
 //! passages full of the question's common words («қай», «қала», «астана») above the named article.
 //!
+//! **Match.** [`Hit::matched`] is the share of the query's idf sum whose terms the passage holds (0 to 1;
+//! a term the collection does not have counts with the idf of df = 0, so no passage matches it).
+//! Unlike the score it compares between queries. [`Index::set_min_match`] leaves out the best
+//! passages below a limit: an unrelated passage can turn a right answer into a wrong one.
+//!
 //! **File** (`.bm25`, little-endian, version 1): `RBM25\0\0\0`, u32 version, u32 prefix, u32 title
 //! weight, u64
 //! passages N, u64 terms T, u64 total passage length (terms); the term table, sorted by bytes: per
@@ -64,6 +69,8 @@ pub const TITLE_WEIGHT: usize = 1;
 /// `kk_eval_dev.jsonl` (answer in the top 3 passages of the Kazakh Wikipedia index, 0 / 0.5 / 1 /
 /// 2 / 4: 21 / 23 / 25 / 27 / 24 of 48); on `kk_eval_test.jsonl` 2 gives 81 of 141 (0: 78).
 pub const TITLE_BOOST: f64 = 2.0;
+/// Default lowest [`Hit::matched`] of a passage: 0 keeps all.
+pub const MIN_MATCH: f64 = 0.0;
 
 /// The terms of `text` (see the module documentation).
 pub fn terms(text: &str, prefix: usize) -> Vec<String> {
@@ -282,6 +289,8 @@ pub struct Hit {
     pub passage: u32,
     /// BM25 score.
     pub score: f64,
+    /// Share of the query's idf sum whose terms the passage holds (0 to 1).
+    pub matched: f64,
     /// The document's title.
     pub title: String,
     /// The passage without its title line.
@@ -310,6 +319,7 @@ pub struct Index {
     /// A title word's term (its prefix) → (document, the whole word) for every title holding it.
     titled: HashMap<String, Vec<(u32, String)>>,
     title_boost: f64,
+    min_match: f64,
 }
 
 impl std::fmt::Debug for Index {
@@ -467,6 +477,7 @@ impl Index {
             documents,
             titled,
             title_boost: TITLE_BOOST,
+            min_match: MIN_MATCH,
         })
     }
 
@@ -489,6 +500,23 @@ impl Index {
             return Err(Error::Config(format!("the title boost must be ≥ 0, not {boost}")));
         }
         self.title_boost = boost;
+        Ok(())
+    }
+
+    /// The lowest [`Hit::matched`] a passage may have ([`MIN_MATCH`] by default; 0 = keep all).
+    pub fn min_match(&self) -> f64 {
+        self.min_match
+    }
+
+    /// Sets the lowest match: [`Index::search`] leaves out those of its `top` passages that are below it.
+    ///
+    /// # Errors
+    /// [`Error::Config`] unless `0 ≤ min ≤ 1`.
+    pub fn set_min_match(&mut self, min: f64) -> Result<()> {
+        if !(0.0..=1.0).contains(&min) {
+            return Err(Error::Config(format!("the lowest match must be from 0 to 1, not {min}")));
+        }
+        self.min_match = min;
         Ok(())
     }
 
@@ -535,15 +563,18 @@ impl Index {
         String::from_utf8(self.read_at(self.text_at + start, end - start)?).map_err(|_| Error::Format(format!("passage {p} is not UTF-8")))
     }
 
-    /// The `top` best passages for `query`, best first (fewer if fewer contain a query term).
+    /// The `top` best passages for `query`, best first (fewer if fewer contain a
+    /// query term or some are below [`Index::min_match`]; none take their place).
     ///
     /// # Errors
     /// [`Error::Io`] while reading; [`Error::Format`] for a posting that names a passage out of range.
     pub fn search(&self, query: &str, top: usize) -> Result<Vec<Hit>> {
         let mut seen = std::collections::HashSet::new();
         let n = self.lengths.len() as f64;
-        let idf_of = |t: &Term| (1.0 + (n - f64::from(t.df) + 0.5) / (f64::from(t.df) + 0.5)).ln();
-        let mut scores: HashMap<u32, f64> = HashMap::new();
+        let idf = |df: u32| (1.0 + (n - f64::from(df) + 0.5) / (f64::from(df) + 0.5)).ln();
+        // passage → (score, idf sum of the query terms it holds)
+        let mut scores: HashMap<u32, (f64, f64)> = HashMap::new();
+        let mut whole = 0.0;
         // (document, title word) pairs that some query word begins with, with the word's term idf
         let mut named: HashMap<u32, (u16, f64)> = HashMap::new();
         if self.title_boost > 0.0 {
@@ -556,7 +587,7 @@ impl Index {
                     if word.starts_with(w.as_str()) && matched.insert((*d, w.as_str())) {
                         let e = named.entry(*d).or_insert((0, 0.0));
                         e.0 += 1;
-                        e.1 += idf_of(t);
+                        e.1 += idf(t.df);
                     }
                 }
             }
@@ -565,14 +596,20 @@ impl Index {
             if !seen.insert(term.clone()) {
                 continue;
             }
-            let Some(t) = self.terms.get(&term) else { continue };
-            let idf = idf_of(t);
+            let Some(t) = self.terms.get(&term) else {
+                whole += idf(0);
+                continue;
+            };
+            let idf = idf(t.df);
+            whole += idf;
             let raw = self.read_at(self.postings_at + POSTING_BYTES * t.first, POSTING_BYTES * u64::from(t.df))?;
             for e in raw.chunks_exact(POSTING_BYTES as usize) {
                 let (p, f) = (u32_at(e, 0), f64::from(u16_at(e, 4)));
                 let len = *self.lengths.get(p as usize).ok_or_else(|| Error::Format(format!("posting names passage {p} of {}", self.lengths.len())))?;
                 let norm = K1 * (1.0 - B + B * f64::from(len) / self.average);
-                *scores.entry(p).or_insert(0.0) += idf * f * (K1 + 1.0) / (f + norm);
+                let e = scores.entry(p).or_insert((0.0, 0.0));
+                e.0 += idf * f * (K1 + 1.0) / (f + norm);
+                e.1 += idf;
             }
         }
         // documents whose every title word the query names, in document order (sums are then
@@ -582,18 +619,21 @@ impl Index {
         for (d, idf_sum) in named {
             let (first, count, _) = self.documents[d as usize];
             for p in first..first + count {
-                *scores.entry(p).or_insert(0.0) += self.title_boost * idf_sum;
+                scores.entry(p).or_insert((0.0, 0.0)).0 += self.title_boost * idf_sum;
             }
         }
-        let mut ranked: Vec<(u32, f64)> = scores.into_iter().collect();
-        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut ranked: Vec<(u32, (f64, f64))> = scores.into_iter().collect();
+        ranked.sort_unstable_by(|a, b| b.1.0.total_cmp(&a.1.0).then(a.0.cmp(&b.0)));
         ranked
             .into_iter()
             .take(top)
-            .map(|(passage, score)| {
+            // every term's sum in the same order, so a passage with all terms gives exactly 1
+            .map(|(passage, (score, held))| (passage, score, held / whole))
+            .filter(|&(_, _, matched)| matched >= self.min_match)
+            .map(|(passage, score, matched)| {
                 let full = self.passage(passage)?;
                 let (title, text) = full.split_once('\n').unwrap_or(("", full.as_str()));
-                Ok(Hit { passage, score, title: title.to_string(), text: text.to_string() })
+                Ok(Hit { passage, score, matched, title: title.to_string(), text: text.to_string() })
             })
             .collect()
     }
