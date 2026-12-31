@@ -255,6 +255,32 @@ The starting loss is at the random-guess level: 8.37 ≈ ln 4096 = 8.32. The lin
 :::why What nats/char means
 Loss is computed per *token*, and each tokenizer's tokens have different lengths. For a fair comparison we divide the total error by the number of *characters*: this is **nats/char** (`rustgpt eval --text`). Nano: 1.55 (a version trained for 7 times more steps: 1.25). Our 46-million-parameter model (trained on a GPU): ≈ 0.83. The best ready-made Kazakh model, Qwen3.5-4B-Kazakh: 0.595. (They were tested on different texts, so this is only a rough comparison.)
 
+### How big should the model be?
+
+A bigger model (more parameters) learns language better, but it also needs more text. Our Kazakh text is limited, so we tested this: on one corpus (12.3M tokens) we trained five model sizes (from 0.4 to 19.5 million parameters), and trained two of them on the same text 2 and 4 times (epochs). All in the same way, on Colab's T4 graphics card, in about 2.5 hours.
+
+| Model (parameters, without embeddings) | 1 epoch | 2 epochs | 4 epochs |
+| --- | --- | --- | --- |
+| S1 (0.4M) | 1.272 | | |
+| S2 (1.8M) | 1.207 | 1.132 | 1.063 |
+| S3 (4.8M) | 1.167 | | |
+| S4 (9.9M) | 1.133 | 1.036 | **0.990** |
+| S5 (19.5M) | 1.127 | | |
+
+The numbers are the error on unseen Wikipedia text, nats/char (lower is better). What they show:
+
+- **If the text is seen only once, a bigger model gains little.** S5 is twice the size of S4 but only 0.006 better. The model ran out of text to learn from.
+- **Repetition helps.** The small S2 trained four times on the text (1.063) beat S5, ten times bigger, trained once (1.127), with less computation.
+- **Best of all: a medium model and repetition.** S4 at 4 epochs gave 0.990: the lowest error we have seen on these texts (the earlier Nano run: 1.251).
+
+@@chart:scaling@@
+
+Such a relation is called a **scaling law**: the error falls along a smooth, predictable curve as the model and the text grow. A curve fits our measurements well (deviation 0.0075), but it counts repeated text as if it were new, so we do not yet trust it beyond 4 epochs. In S4 the gain from repetition has started to shrink: 0.097 from 1 to 2 epochs, 0.046 from 2 to 4. The next experiment showed what happens further.
+
+**The limit of repetition, and dropout.** We went on to 8 and 16 epochs. The small S2 kept improving up to 16 epochs (1.019), while S4 got slightly worse at 8 epochs (0.997): it started to memorise the text. A bigger model memorises more readily. A simple brake is **dropout**: during training 10% of the neurons are switched off at random, so the model cannot memorise single sentences and has to learn the general patterns. With dropout S4 reached **0.957** at 8 epochs (web 1.018): today's best result.
+
+**A new base and chat.** We trained this model further on chat dialogues for 10,000 steps (mixing in 25% of the base text so that it does not forget). On unseen dialogues the error of the reply was 0.804 nats/char; our best chat model before (twice the size) had 0.995. It forgot little of the base text (0.957 → 0.981). It answers a greeting with a greeting and a poem request with a poem, but it knows no facts ("the capital of Kazakhstan is China") and sometimes repeats one word over and over. A "repetition penalty" reduces that: when the model would pick again a word it already used in the reply, its score is lowered a little (`rustgpt chat --presence-penalty`, default 1). On 100 unseen questions the repeated word triples fell from 9.4% to 1.8%.
+
 ## Transformer: tokens "pay attention" to each other {#transformer}
 
 All modern language models are built on the **transformer** (2017). The T in GPT stands for it: Generative Pre-trained Transformer. Nano uses its **Llama** variant (`--arch llama`): the improvements used in Meta's models (RoPE, RMSNorm, SwiGLU). RustGPT also has the older GPT-2 variant. On the same small model the Llama variant came out better (val 5.171 vs 5.531).
@@ -801,6 +827,8 @@ The project started in early December 2026 with a matrix library. Two weeks late
 
 | Date | What was done | Result |
 | --- | --- | --- |
+| 2026-12-31 | Added a repetition penalty to chat (`--presence-penalty`, `--repeat-penalty`): the model is less inclined to pick again a word it already used in the reply | On 100 unseen questions the repeated word triples within a reply fell from 9.4% to 1.8% (default presence 1). Too strong a penalty (repeat 1.3) also "penalised" word endings and produced odd words. Facts are as made up as before |
+| 2026-12-31 | Measured a scaling law: five model sizes (0.4–19.5M parameters) on one Kazakh corpus (12.3M tokens), some repeating the text 2–16 times, with dropout and chat training, ≈ 7 hours on a Colab T4 | A bigger model that sees the text once gains little (19.5M only 0.006 better than 9.9M). Repetition pays far more: the 9.9M model at 4 epochs reached 0.990 nats/char, the best on these texts (Nano 1.251). At equal compute, training a small model repeatedly beats a bigger one. At 8 epochs it began to memorise; dropout 0.1 stopped that and gave 0.957. The chat model made from it (12.5M) beats our earlier 23M chat model on unseen dialogues: 0.804 vs 0.995 nats/char, but it knows no facts |
 | 2026-12-31 | We added a limit to the search: a passage that matches the question poorly is not given to the model (`--docs-min`). We tried six values on a separate set of 48 questions with both models | It did not help. Low limits left the number of correct answers unchanged (23 for the smaller model, 45 for the strong one) and high limits lowered it: a text sharing the question's words does not always answer it, and a useful one sometimes shares few. The limit is off by default. Search itself helped on these questions too: without it the scores were 17 and 41 |
 | 2026-12-31 | We asked two models the 141 questions twice: from their own knowledge, and after reading three passages found in Wikipedia. The models were not trained again | The smaller model (1.7 billion parameters) went from 51 to 86 correct answers. The strong one (4 billion) went from 127 to 132, but so small a difference may be chance. An unhelpful passage sometimes misleads a model: one gave the last month of the year from the Muslim calendar. Answering with search takes 3–4 times longer |
 | 2026-12-31 | We trained the smaller model (1.7 billion parameters) on the questions and answers written by the strong model: one pass over 914 pairs. The model itself does not change; a small add-on (LoRA) is trained beside it. Training took about 1 hour 40 minutes on a rented computer's processor | It did not help. The model now predicts Kazakh text better (the error measure fell from 11.0 to 8.3) and has learnt to answer briefly, but it answered only 41 of the 141 test questions correctly instead of 51. For example, it now says the capital of France is Berlin. We stopped this direction |

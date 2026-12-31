@@ -1,6 +1,6 @@
 use rust_gpt::inference::{generate, generate_with};
 use rust_gpt::model::{Gpt, GptConfig};
-use rust_gpt::sampling::Sampler;
+use rust_gpt::sampling::{Penalties, Sampler};
 use rust_gpt::Error;
 use rust_math::Rng;
 
@@ -218,4 +218,42 @@ fn probabilities_and_draws_equal_the_reference() {
             }
         }
     }
+}
+
+/// Values worked out by hand: repetition divides positive and multiplies other logits of the
+/// distinct tokens in its window, presence subtracts once per distinct token, −∞ stays −∞,
+/// ids outside the logits are ignored; repetition comes first.
+#[test]
+fn penalties_follow_the_rules() {
+    let inf = f64::NEG_INFINITY;
+    let logits = [2.0, -1.0, 0.5, inf, 3.0];
+    let generated = [0, 1, 1, 3, 9];
+    let run = |p: Penalties| {
+        let mut l = logits;
+        p.apply(&mut l, &generated);
+        l
+    };
+    assert_eq!(run(Penalties::NONE), logits);
+    assert!(Penalties::NONE.is_none() && Penalties::default() == Penalties::NONE);
+    assert_eq!(run(Penalties { repetition: 2.0, ..Penalties::NONE }), [1.0, -2.0, 0.5, inf, 3.0]);
+    // a window of 2 holds only ids 3 and 9
+    assert_eq!(run(Penalties { repetition: 2.0, window: 2, ..Penalties::NONE }), logits);
+    assert_eq!(run(Penalties { presence: 0.5, ..Penalties::NONE }), [1.5, -1.5, 0.5, inf, 3.0]);
+    assert_eq!(run(Penalties { repetition: 2.0, window: 256, presence: 0.5 }), [0.5, -2.5, 0.5, inf, 3.0]);
+    // f32 follows the same rule in f32
+    let mut l32 = [2.0f32, -1.0, 0.5];
+    Penalties { repetition: 1.5, window: 8, presence: 0.25 }.apply(&mut l32, &[0, 1]);
+    assert_eq!(l32, [2.0f32 / 1.5 - 0.25, -1.5f32 - 0.25, 0.5]);
+    for bad in [
+        Penalties { repetition: 0.0, ..Penalties::NONE },
+        Penalties { repetition: -1.0, ..Penalties::NONE },
+        Penalties { repetition: f64::NAN, ..Penalties::NONE },
+        Penalties { repetition: f64::INFINITY, ..Penalties::NONE },
+        Penalties { window: 0, ..Penalties::NONE },
+        Penalties { presence: f64::NAN, ..Penalties::NONE },
+        Penalties { presence: f64::NEG_INFINITY, ..Penalties::NONE },
+    ] {
+        assert!(matches!(bad.validate(), Err(Error::Config(_))), "{bad:?}");
+    }
+    assert!(Penalties { repetition: 1.3, window: 1, presence: -0.5 }.validate().is_ok());
 }

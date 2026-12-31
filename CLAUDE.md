@@ -438,6 +438,17 @@ v0.1.0 deliberately had no arithmetic.
 - `models/wiki25-30m` (2026-12-23, Colab T4, SPEC «23M v3 Уикиде»): kk-25m's shape on `data/kk/v3/wiki/wiki-clean.jsonl`, 6000 steps. Held-out sets both
   models never saw are in `data/kk/eval/` (`wiki-unseen-v3`, `wiki-tail-v3`, `web-unseen-v3`; 13-word filter): use them to compare v3-trained models with older ones.
   nats/char kk-25m / wiki25-30m: 1.2445 / 1.2540, 1.0866 / 1.0180, 1.1308 / 1.3080. Same 6000 steps on Fedora: iGPU ≈ 2.5 h, CPU (2 threads, 8 s/step) ≈ 13.4 h.
+- Scaling study (2026-12-31, Colab T4 f32, SPEC §5f «Масштаб заңы»): `scripts/scaling.sh` (stages `trial|lr|n|d|nd`, rows in `results.tsv`) and
+  `scripts/scaling_fit.py`; Llama T256 B16 on `train-40m.txt` (12.28M tokens, unigram 4096 words), scored on `data/kk/val.txt` / `web/val.txt`. One epoch, non-embedding
+  0.4/1.8/4.8/9.9/19.5M: wiki 1.272/1.207/1.167/1.133/1.127 (seed spread ≤ 0.0034). Repetition wins at equal compute: 1.8M 4 epochs 1.063, 9.9M 2/4 epochs 1.036/**0.990**
+  (web 1.051). Best lr: 1.8M 2e-3, 9.9M 1e-3, 19.5M 5e-4…1e-3. 1.8M 8/16 epochs 1.031/1.019; 9.9M 8 epochs 0.997 (memorises), with **dropout 0.1
+  0.957 / 1.018** (4 epochs: 0.9905, no change): use dropout when repeating data. Results in `~/colab-runs/{scaling,dropout}/out/` (phone).
+  New base `~/colab-runs/dropout/out/do-S4-e8-p0.1` (12.5M, T256). Chat: `scripts/base_chat.sh` (`rustgpt-gpu sft --replay` 0.25, B16, lr 5e-4 → 5e-5) →
+  `~/colab-runs/basechat/out/chat-10000`: `chat_gain --all chat-val.jsonl 400` 0.821 ± 0.035 nats/token, own reply 0.804 nats/char (kk-25m replay 0.995),
+  base wiki/web 0.981/1.027. Fitting replies, wrong facts. Plan for model growth: SPEC §5f (not started).
+- `rust-gpt` v0.24.0 (2026-12-31, phone): `sampling::Penalties` (rust-llm's repetition/presence rules), `chat::reply_penalized` (`reply_with` = `Penalties::NONE`, same bits),
+  `rustgpt chat --repeat-penalty F --repeat-window N --presence-penalty F`, default presence 1 (`cli::CHAT_PRESENCE`, user's choice). `examples/reply_repetition.rs` (100 questions of
+  `chat-val.jsonl`, `chat-10000`): repeated word 3-grams 0.094 → 0.018 (presence 1); repeat 1.3 reaches 0 but breaks words (suffix tokens get penalised).
 - `crates/rust-gpt/examples/chat_gain.rs` (2026-12-19): reply loss after the own vs another question on 400 held-out conversations; use it to judge chat models. `nano-mix-chat` gain
   0.130, `-v2` 0.317 nats/token (a different selection from the earlier 0.083/0.209: do not mix them).
 - **Audit plan (2026-12-22): SPEC §5h** (work list P0–P3, user: "Spec ішіне сақтап қой істелген жұмысты белгілеп отырасың"). Start an item only when the user says so; when one starts, finishes or is dropped, update its row in §5h (status, date, machine: phone / Fedora / Brev, measured result). On a new machine read §5h first to see where the work stands.

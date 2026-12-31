@@ -220,6 +220,88 @@ impl Sampler {
     }
 }
 
+/// Penalties against repeating tokens of the text generated so far, applied to the logits
+/// before the [`Sampler`] (the rules of `rust-llm`'s `generation` module):
+///
+/// * `repetition` (CTRL's and transformers' rule; 1 = none): every distinct token among the
+///   last `window` generated tokens has a positive logit divided by it, any other multiplied;
+/// * `presence` (OpenAI's and vLLM's; 0 = none, negative favours repeats): subtracted from the
+///   logit of every distinct generated token.
+///
+/// Each token is penalised once however often it occurs; ids outside the logits are ignored
+/// and a logit of −∞ stays −∞.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Penalties {
+    /// Repetition penalty, `> 0` (1 = none).
+    pub repetition: f64,
+    /// How many of the latest generated tokens the repetition penalty looks at, `≥ 1`.
+    pub window: usize,
+    /// Presence penalty, finite (0 = none).
+    pub presence: f64,
+}
+
+impl Default for Penalties {
+    /// No penalty (repetition 1 over 256 tokens, presence 0).
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl Penalties {
+    /// No penalty.
+    pub const NONE: Penalties = Penalties { repetition: 1.0, window: 256, presence: 0.0 };
+
+    /// Whether the penalties leave every logit unchanged.
+    pub fn is_none(&self) -> bool {
+        self.repetition == 1.0 && self.presence == 0.0
+    }
+
+    /// Checks the parameters.
+    ///
+    /// # Errors
+    /// [`Error::Config`] unless `repetition > 0` (finite), `window ≥ 1` and `presence` is finite.
+    pub fn validate(&self) -> Result<()> {
+        if !(self.repetition.is_finite() && self.repetition > 0.0) {
+            return Err(Error::Config(format!("repetition penalty must be > 0, got {}", self.repetition)));
+        }
+        if self.window == 0 {
+            return Err(Error::Config("repetition window must be >= 1".into()));
+        }
+        if !self.presence.is_finite() {
+            return Err(Error::Config(format!("presence penalty must be finite, got {}", self.presence)));
+        }
+        Ok(())
+    }
+
+    /// Applies the penalties to `logits` for the tokens `generated` so far (oldest first).
+    pub fn apply<T: Float>(&self, logits: &mut [T], generated: &[usize]) {
+        if self.repetition != 1.0 {
+            let p = T::from_f64(self.repetition);
+            for id in distinct(&generated[generated.len().saturating_sub(self.window)..]) {
+                if let Some(l) = logits.get_mut(id) {
+                    *l = if *l > T::ZERO { *l / p } else { *l * p };
+                }
+            }
+        }
+        if self.presence != 0.0 {
+            let p = T::from_f64(self.presence);
+            for id in distinct(generated) {
+                if let Some(l) = logits.get_mut(id) {
+                    *l = *l - p;
+                }
+            }
+        }
+    }
+}
+
+/// The distinct ids of `ids`, ascending.
+fn distinct(ids: &[usize]) -> Vec<usize> {
+    let mut v = ids.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 
 /// Sorts `ids` by descending `x(id)` (`f64::total_cmp`), ties by ascending id: the order of
 /// the reference. When every value has zero in the low 29 bits of its `f64` bits (always for

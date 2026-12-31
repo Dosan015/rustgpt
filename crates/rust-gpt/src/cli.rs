@@ -14,7 +14,7 @@ use crate::checkpoint::DataFingerprint;
 use crate::dataset::{load_corpus, load_documents, load_special_corpus, TokenDataset};
 use crate::inference::{generate_naive, generate_with, generate_until, Decoder};
 use crate::model::{Architecture, Gpt, GptConfig, MoeConfig, NormPosition};
-use crate::sampling::Sampler;
+use crate::sampling::{Penalties, Sampler};
 use crate::tokenizer::{AnyTokenizer, BpeTokenizer, ByteBpeTokenizer, Case, CharTokenizer, Pretokenizer, Tokenizer, UnigramTokenizer, Utf8Stream};
 use crate::trainer::{train_resumable, OptimizerKind, TrainConfig, TrainState};
 use crate::{checkpoint, token_cache, Error, Result};
@@ -76,6 +76,9 @@ SFT:       --data FILE.jsonl: one conversation per line, {'messages': [{'role': 
            training windows comes from a plain corpus (e.g. the base model's), so the model keeps
            its base knowledge; validation stays on the conversations; give it again with --resume
 CHAT:      --tokens N (reply limit, 200) --temperature F (0.7) --top-k N --top-p F (0.9) --seed N;
+           --repeat-penalty F (1 = none) over the last --repeat-window N (256) reply tokens, positive
+           logits divided by F, others multiplied; --presence-penalty F (default 1, 0 = none)
+           subtracted from the logit of every token already in the reply; each token once.
            type a message per line, /clear forgets the conversation, /exit (or end of input) quits
 GENERATE:  --tokens N (200) --temperature F (0.8, 0 = greedy) --top-k N --top-p F --seed N
 WEIGHTS:   --weights f32|bf16 (generate, chat, eval; default f32): bf16 keeps the linear layers'
@@ -296,6 +299,8 @@ pub struct ChatArgs {
     pub tokens: usize,
     /// Decoding strategy.
     pub sampler: Sampler,
+    /// Penalties against repeating the reply's tokens (`--repeat-penalty`, `--repeat-window`, `--presence-penalty`).
+    pub penalties: Penalties,
     /// Sampling seed.
     pub seed: u64,
     /// Linear weights as `bf16` (`--weights bf16`).
@@ -303,6 +308,11 @@ pub struct ChatArgs {
     /// Attention keys/values cached as `bf16` (`--kv-cache bf16`).
     pub kv_bf16: bool,
 }
+
+/// `rustgpt chat`'s default `--presence-penalty`: on 100 held-out questions (the 12.5M chat model of
+/// SPEC §5f, temperature 0.7, top-p 0.9) it cut repeated word 3-grams from 0.094 to 0.018 without the
+/// broken words a repetition penalty of 1.3 gave (`examples/reply_repetition.rs`).
+pub const CHAT_PRESENCE: f64 = 1.0;
 
 /// A parsed command line: the command and the `--threads` setting (`None` = not given).
 #[derive(Debug, Clone, PartialEq)]
@@ -642,11 +652,22 @@ pub fn parse(args: &[String]) -> Result<Command> {
             }
         }
         "chat" => {
-            let f = Flags::parse("chat", rest, &[&["model", "tokens", "temperature", "top-k", "top-p", "seed", "weights", "kv-cache"]])?;
+            let f = Flags::parse(
+                "chat",
+                rest,
+                &[&["model", "tokens", "temperature", "top-k", "top-p", "seed", "weights", "kv-cache", "repeat-penalty", "repeat-window", "presence-penalty"]],
+            )?;
             let sampler = Sampler { temperature: f.get("temperature", 0.7)?, top_k: f.opt("top-k")?, top_p: Some(f.get("top-p", 0.9)?) };
             sampler.validate()?;
+            let n = Penalties::NONE;
+            let penalties = Penalties {
+                repetition: f.get("repeat-penalty", n.repetition)?,
+                window: f.get("repeat-window", n.window)?,
+                presence: f.get("presence-penalty", CHAT_PRESENCE)?,
+            };
+            penalties.validate()?;
             let (tokens, seed, bf16, kv_bf16) = (f.get("tokens", 200)?, f.get("seed", 42)?, f.bf16()?, f.kv_cache()?.unwrap_or(false));
-            Ok(Command::Chat(ChatArgs { model: f.required("model")?.into(), tokens, sampler, seed, bf16, kv_bf16 }))
+            Ok(Command::Chat(ChatArgs { model: f.required("model")?.into(), tokens, sampler, penalties, seed, bf16, kv_bf16 }))
         }
         "generate" => {
             let f = Flags::parse("generate", rest, &[&["model", "prompt", "tokens", "temperature", "top-k", "top-p", "seed", "weights", "kv-cache"]])?;
@@ -1087,7 +1108,7 @@ fn run_sft(a: SftArgs, out: &mut dyn Write) -> Result<()> {
 /// # Errors
 /// Loading errors, a model without chat tokens, I/O and model errors.
 pub fn run_chat(a: ChatArgs, input: &mut dyn std::io::BufRead, out: &mut dyn Write) -> Result<()> {
-    use crate::chat::{chat_ids, reply_prompt, reply_with, Message};
+    use crate::chat::{chat_ids, reply_penalized, reply_prompt, Message};
     let (gpt, tokenizer) = checkpoint::load::<f32>(&a.model)?;
     let mut decoder = decoder(&gpt, a.bf16, a.kv_bf16);
     let ids = chat_ids(&tokenizer)?;
@@ -1126,7 +1147,7 @@ pub fn run_chat(a: ChatArgs, input: &mut dyn std::io::BufRead, out: &mut dyn Wri
         let mut stream = Utf8Stream::new();
         let whole = needs_whole_decoding(&tokenizer);
         let mut write_err = None;
-        let tokens = reply_with(&mut decoder, ids, &prompt, a.tokens, &a.sampler, &mut rng, |id| {
+        let tokens = reply_penalized(&mut decoder, ids, &prompt, a.tokens, &a.sampler, &a.penalties, &mut rng, |id| {
             if !whole {
                 let text = stream.push(&tokenizer.decode_bytes(&[id]).unwrap_or_default());
                 if let Err(e) = write!(out, "{text}").and_then(|()| out.flush()) {

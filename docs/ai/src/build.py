@@ -37,6 +37,11 @@ LANG = {
                    "math": ["Матрицалар мен оларды көбейту — барлық есептеудің негізі",
                             "телефон (NEON) мен компьютер (AVX2) процессорларына жылдам ядролар, бірнеше ағын"],
                    "cap": "RustGPT крейттері: 6 бөлік, 4 қабат."},
+        "scaling": {"title": "Бірдей есептеуде кіші модельді қайталап оқыту үлкен модельден жақсы",
+                    "sub": "Бейтаныс Уики мәтініндегі қате (nats/char), 12.3 млн токендік бір корпус. Төмен болса — жақсы.",
+                    "x": "оқыту есептеуі (амал саны, 6 × параметр × токен)", "sizes": "1 эпоха, модель үлкейеді",
+                    "s2": "1.8M модель, эпоха", "s4": "9.9M модель, эпоха",
+                    "cap": "<code>scripts/scaling.sh</code>, Colab T4, 2026-12-31: 23 жүгіріс (lr іздеуі қоса), бір seed (екі өлшемде екі seed: айырма ≤ 0.003). S1–S5 — модель өлшемдері, 2×, 4× — эпоха саны."},
         "compare": {"title": "Қоспа моделі екі мәтінде де жақсы, ал таза модельдер тек өз мәтінінде",
                     "sub": "Бейтаныс мәтінді болжау қатесі, nats/char. Нүкте солға қарай болса — жақсы.",
                     "models": ["Уики моделі", "Веб моделі", "Қоспа моделі"], "tests": ["Уики мәтіні", "Веб мәтіні"],
@@ -66,6 +71,11 @@ LANG = {
                    "math": ["Matrices and their multiplication: the basis of all computation",
                             "fast kernels for phone (NEON) and PC (AVX2) processors, several threads"],
                    "cap": "RustGPT's crates: 6 parts, 4 layers."},
+        "scaling": {"title": "At equal compute, a small model trained repeatedly beats a big one",
+                    "sub": "Error on unseen Wikipedia text (nats/char), one 12.3M-token corpus. Lower is better.",
+                    "x": "training compute (operations, 6 × parameters × tokens)", "sizes": "1 epoch, model grows",
+                    "s2": "1.8M model, epochs", "s4": "9.9M model, epochs",
+                    "cap": "<code>scripts/scaling.sh</code>, Colab T4, 2026-12-31: 23 runs (with the lr search), one seed (two seeds for two sizes: difference ≤ 0.003). S1–S5 are model sizes, 2×, 4× the number of epochs."},
         "compare": {"title": "The mix model does well on both texts; pure models only on their own",
                     "sub": "Error predicting unseen text, nats/char. Further left is better.",
                     "models": ["Wiki model", "Web model", "Mix model"], "tests": ["Wikipedia text", "Web text"],
@@ -147,6 +157,45 @@ def crates_svg(C):
     box(Rx, r2, W, "rust-llm", C["llm"])
     box(Lx, r3, FW, "rust-grad", C["grad"])
     box(Lx, r4, FW, "rust-math", C["math"], True)
+    out.append("</svg>")
+    return "\n".join(out)
+
+# scaling study (scripts/scaling.sh, 2026-12-31, T4): (label, total params, embd, tokens, wiki nats/char)
+SCALE_N = [("S1", 1450624, 128, 12279808, 1.2715), ("S2", 3344064, 192, 12279808, 1.2070), ("S3", 6917376, 256, 12279808, 1.1668),
+           ("S4", 12539200, 320, 12279808, 1.1329), ("S5", 23174592, 448, 12279808, 1.1265)]
+SCALE_S2 = [(0.125, 1536000, 1.5302), (0.25, 3072000, 1.4017), (0.5, 6139904, 1.2980), (1, 12279808, 1.2070),
+            (2, 24559616, 1.1324), (4, 49119232, 1.0632)]
+SCALE_S4 = [(1, 12279808, 1.1329), (2, 24559616, 1.0361), (4, 49119232, 0.9903)]
+
+
+def scaling_svg(P):
+    x0, x1, y0, y1 = 72, 600, 96, 300
+    X = lambda c: x0 + (math.log10(c) - 13) / 3 * (x1 - x0)
+    Y = lambda v: y1 - (v - 0.95) / 0.6 * (y1 - y0)
+    flops = lambda total, embd, d: 6 * (total - 2 * 4096 * embd) * d
+    out = [f'<svg class="chart" viewBox="0 0 760 360" role="img" aria-label="{esc(P["title"])}">',
+           t(24, 30, P["title"], size=15, weight=600), t(24, 50, P["sub"], "quiet", 11.5)]
+    for v in (1.0, 1.1, 1.2, 1.3, 1.4, 1.5):
+        out.append(f'<line x1="{x0}" x2="{x1}" y1="{Y(v):.1f}" y2="{Y(v):.1f}" class="gridl"/>')
+        out.append(t(x0 - 10, Y(v) + 4, f"{v:.1f}", "quiet", 11.5, "end"))
+    for e, lab in ((13, "10¹³"), (14, "10¹⁴"), (15, "10¹⁵"), (16, "10¹⁶")):
+        out.append(t(X(10 ** e), y1 + 20, lab, "quiet", 11.5, "middle"))
+    out.append(t((x0 + x1) / 2, y1 + 42, P["x"], "quiet", 11.5, "middle"))
+    s2 = [(flops(3344064, 192, d), v, f"{e:g}") for e, d, v in SCALE_S2]
+    s4 = [(flops(12539200, 320, d), v, f"{e:g}") for e, d, v in SCALE_S4]
+    sz = [(flops(p, w, d), v, n) for n, p, w, d, v in SCALE_N]
+    series = [(sz, "refl", "mut1", P["sizes"]), (s2, "accl", "accf", P["s2"]), (s4, "inks", "ink", P["s4"])]
+    for k, (pts, line, fill, name) in enumerate(series):
+        d = "".join(f'{"M" if i == 0 else "L"}{X(c):.1f} {Y(v):.1f}' for i, (c, v, _) in enumerate(pts))
+        out.append(f'<path d="{d}" class="{line}" fill="none" stroke-width="2"/>')
+        for c, v, lab in pts:
+            out.append(f'<circle cx="{X(c):.1f}" cy="{Y(v):.1f}" r="4" class="{fill}"><title>{esc(name)} {lab}: {v}</title></circle>')
+            dy = -10 if k != 1 else 18
+            out.append(t(X(c), Y(v) + dy, lab if k == 0 else f"{lab}×", "quiet", 10.5, "middle"))
+        lx = 32 + k * 240
+        out.append(f'<line x1="{lx - 10}" x2="{lx + 10}" y1="72" y2="72" class="{line}" stroke-width="2"/>')
+        out.append(f'<circle cx="{lx}" cy="72" r="4" class="{fill}"/>')
+        out.append(t(lx + 18, 76, name, "ink", 12))
     out.append("</svg>")
     return "\n".join(out)
 
@@ -293,7 +342,8 @@ def page(lang, css):
         md = f.read()
     charts = {"loss": (loss_svg(S["loss"]), S["loss"]["cap"]),
               "crates": (crates_svg(S["crates"]), S["crates"]["cap"]),
-              "compare": (compare_svg(S["compare"]), S["compare"]["cap"])}
+              "compare": (compare_svg(S["compare"]), S["compare"]["cap"]),
+              "scaling": (scaling_svg(S["scaling"]), S["scaling"]["cap"])}
     body, toc = convert(md, charts)
     chips = "\n".join(f'    <span class="chip">{esc(c)}</span>' for c in S["chips"])
     return f"""<!doctype html>

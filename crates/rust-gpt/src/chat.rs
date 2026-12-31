@@ -19,7 +19,7 @@ use crate::dataset::json::{self, Json};
 use crate::dataset::{load_txt, TokenDataset};
 use crate::inference::Decoder;
 use crate::model::Gpt;
-use crate::sampling::Sampler;
+use crate::sampling::{Penalties, Sampler};
 use crate::tokenizer::{AnyTokenizer, ChatIds, Tokenizer};
 use crate::{Error, Result};
 
@@ -195,18 +195,47 @@ pub fn reply_with<T: Float>(
     max_tokens: usize,
     sampler: &Sampler,
     rng: &mut Rng,
+    on_token: impl FnMut(usize),
+) -> Result<Vec<usize>> {
+    reply_penalized(decoder, ids, prompt, max_tokens, sampler, &Penalties::NONE, rng, on_token)
+}
+
+/// [`reply_with`] whose logits get `penalties` for the reply's tokens so far before each draw
+/// (the prompt is not penalised). With [`Penalties::NONE`] the reply is [`reply_with`]'s, bit
+/// for bit.
+///
+/// # Errors
+/// As [`reply`]; [`Error::Config`] for invalid penalties.
+#[allow(clippy::too_many_arguments)]
+pub fn reply_penalized<T: Float>(
+    decoder: &mut Decoder<'_, T>,
+    ids: ChatIds,
+    prompt: &[usize],
+    max_tokens: usize,
+    sampler: &Sampler,
+    penalties: &Penalties,
+    rng: &mut Rng,
     mut on_token: impl FnMut(usize),
 ) -> Result<Vec<usize>> {
     if prompt.is_empty() {
         return Err(Error::Config("prompt must contain at least one token".into()));
     }
     sampler.validate()?;
+    penalties.validate()?;
     let block = decoder.block_size();
     decoder.reset();
     decoder.feed_all(&prompt[prompt.len().saturating_sub(block - 1).min(prompt.len() - 1)..])?;
     let mut out = Vec::new();
+    let mut logits = Vec::new();
     while out.len() < max_tokens {
-        let next = sampler.sample(decoder.logits(), rng)?;
+        let next = if penalties.is_none() {
+            sampler.sample(decoder.logits(), rng)?
+        } else {
+            logits.clear();
+            logits.extend_from_slice(decoder.logits());
+            penalties.apply(&mut logits, &out);
+            sampler.sample(&logits, rng)?
+        };
         if next == ids.end || ids.opening.is_some_and(|o| next == o[0]) {
             break;
         }

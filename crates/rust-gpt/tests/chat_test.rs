@@ -1,11 +1,12 @@
 use std::io::Cursor;
 
-use rust_gpt::chat::{chat_dataset, encode_conversation, parse_conversations, reply, reply_prompt, Message, Role};
+use rust_gpt::chat::{chat_dataset, encode_conversation, parse_conversations, reply, reply_penalized, reply_prompt, Message, Role};
 use rust_gpt::checkpoint::DataFingerprint;
 use rust_gpt::cli::{fingerprint, parse, run, run_chat, ChatArgs, Command, ReplayArgs, SftStart};
 use rust_gpt::dataset::{TokenDataset, IGNORE};
 use rust_gpt::model::{Architecture, Gpt, GptConfig};
-use rust_gpt::sampling::Sampler;
+use rust_gpt::inference::Decoder;
+use rust_gpt::sampling::{Penalties, Sampler};
 use rust_gpt::tokenizer::{AnyTokenizer, CharTokenizer, Tokenizer, CHAT_TOKENS};
 use rust_gpt::Error;
 use rust_grad::nn::Module;
@@ -185,6 +186,31 @@ fn replies_stop_at_the_end_token() {
     assert!(matches!(reply(&gpt, ids, &[], 3, &Sampler::greedy(), &mut Rng::new(1), |_| {}), Err(Error::Config(_))));
 }
 
+/// Without penalties the reply is `reply`'s; a large presence penalty forbids repeats.
+#[test]
+fn penalized_replies_follow_the_penalties() {
+    let t = chat_tokenizer();
+    let ids = t.chat_ids().unwrap();
+    let gpt = Gpt::<f32>::new(GptConfig { arch: Architecture::Llama, ..GptConfig::tiny(t.vocab_size(), 32) }).unwrap();
+    let prompt = reply_prompt(&t, &[Message::user("ab")]).unwrap();
+    let sampler = Sampler::temperature(1.0);
+    for seed in 0..8 {
+        let plain = reply(&gpt, ids, &prompt, 12, &sampler, &mut Rng::new(seed), |_| {}).unwrap();
+        let mut d = Decoder::new(&gpt);
+        let none = reply_penalized(&mut d, ids, &prompt, 12, &sampler, &Penalties::NONE, &mut Rng::new(seed), |_| {}).unwrap();
+        assert_eq!(plain, none, "seed {seed}");
+        // fewer tokens than the vocabulary: a huge presence penalty leaves only unused ones
+        let strict = Penalties { presence: 1e6, ..Penalties::NONE };
+        let out = reply_penalized(&mut d, ids, &prompt, 4, &Sampler::greedy(), &strict, &mut Rng::new(seed), |_| {}).unwrap();
+        let mut distinct = out.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), out.len(), "seed {seed}: {out:?}");
+    }
+    let bad = Penalties { repetition: 0.0, ..Penalties::NONE };
+    assert!(matches!(reply_penalized(&mut Decoder::new(&gpt), ids, &prompt, 3, &sampler, &bad, &mut Rng::new(1), |_| {}), Err(Error::Config(_))));
+}
+
 #[test]
 fn parse_sft_and_chat() {
     let args = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
@@ -202,7 +228,12 @@ fn parse_sft_and_chat() {
         assert!(matches!(parse(&args(bad)), Err(Error::Config(_))), "{bad}");
     }
     let Command::Chat(c) = parse(&args("chat --model m")).unwrap() else { panic!() };
-    assert_eq!(c, ChatArgs { model: "m".into(), tokens: 200, sampler: Sampler { temperature: 0.7, top_k: None, top_p: Some(0.9) }, seed: 42, bf16: false, kv_bf16: false });
+    assert_eq!(c, ChatArgs { model: "m".into(), tokens: 200, sampler: Sampler { temperature: 0.7, top_k: None, top_p: Some(0.9) }, penalties: Penalties { presence: 1.0, ..Penalties::NONE }, seed: 42, bf16: false, kv_bf16: false });
+    let Command::Chat(c) = parse(&args("chat --model m --repeat-penalty 1.3 --repeat-window 64 --presence-penalty 0.5")).unwrap() else { panic!() };
+    assert_eq!(c.penalties, Penalties { repetition: 1.3, window: 64, presence: 0.5 });
+    for bad in ["--repeat-penalty 0", "--repeat-penalty -1", "--repeat-penalty x", "--repeat-window 0", "--presence-penalty NaN", "--presence-penalty inf"] {
+        assert!(matches!(parse(&args(&format!("chat --model m {bad}"))), Err(Error::Config(_))), "{bad}");
+    }
     let Command::Chat(c) = parse(&args("chat --model m --tokens 5 --temperature 0 --top-k 3 --top-p 1 --seed 1")).unwrap() else { panic!() };
     assert_eq!((c.tokens, c.sampler.temperature, c.sampler.top_k, c.seed), (5, 0.0, Some(3), 1));
     assert!(matches!(parse(&args("chat")), Err(Error::Config(_))));
@@ -246,7 +277,7 @@ fn train_sft_chat_end_to_end() {
     let log = String::from_utf8(out).unwrap();
     assert!(log.contains("60 conversations →") && log.contains("saved to"), "{log}");
 
-    let args = ChatArgs { model: chat_model.clone(), tokens: 6, sampler: Sampler::greedy(), seed: 1, bf16: false, kv_bf16: false };
+    let args = ChatArgs { model: chat_model.clone(), tokens: 6, sampler: Sampler::greedy(), penalties: Penalties::NONE, seed: 1, bf16: false, kv_bf16: false };
     for bf16 in [false, true] {
         let mut out = Vec::new();
         run_chat(ChatArgs { bf16, kv_bf16: bf16, ..args.clone() }, &mut Cursor::new("ab\n/clear\nxy\n/exit\nignored\n"), &mut out).unwrap();

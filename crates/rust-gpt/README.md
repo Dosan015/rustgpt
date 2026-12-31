@@ -2,6 +2,13 @@
 
 GPT нөлден жазылған. Ол `rust-math` пен `rust-grad` үстіне құрылған және **тек Rust Standard Library** қолданады.
 
+## v0.24.0 — `rustgpt chat`-та қайталау айыбы
+
+`sampling::Penalties` (rust-llm-нің ережелері): `--repeat-penalty F` (1 = жоқ; жауаптың соңғы `--repeat-window N` (256) токеніндегі әр токеннің оң logit-і F-ке бөлінеді,
+қалғаны көбейтіледі) және `--presence-penalty F` (**әдепкі 1**, 0 = жоқ; жауапта бар әр токеннің logit-інен бір рет шегеріледі). `chat::reply_penalized`;
+`reply_with` = `Penalties::NONE`, биттері бұрынғыдай. `examples/reply_repetition.rs`: 12.5M чат моделі (SPEC §5f), 100 бейтаныс сұрақ, T 0.7, top-p 0.9 —
+қайталанған сөз 3-грамы penalty-сіз 0.094, presence 0.5 / 1.0 / 1.5 0.028 / 0.018 / 0.002, repeat 1.1 / 1.3 0.013 / 0.000 (1.3-те оғаш сөздер шығады).
+
 ## v0.23.0 — деректер тазалығы: `rustgpt clean` (SPEC §5h P1-7)
 
 `rustgpt clean --data FILE --out FILE [--threshold 0.8] [--exclude FILE,…] [--ngram 13] [--val FILE [--val-fraction 0.02]]` (`dataset::hygiene`):
