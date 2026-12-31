@@ -529,7 +529,7 @@ v0.1.0 deliberately had no arithmetic.
 - `rust-llm` v0.33.0 / `rust-math` v0.26.0 (SPEC §5h P2-5, 2026-12-28, phone): `--load mmap|read` (default read; `cli::split_load`, `rglm::set_mapping`,
   `Rglm::open_mapped`, `Rglm::mapped` verifies the checksum). `read_matrix` builds `rust_math::store::Store` views of the mapping (Q8/Q4/bf16/f32;
   `Matrix::Bf16/F32` `data` is a `Store`, `Matrix: PartialEq`, `is_shared`). Same bits (`tests/mmap_test.rs`). Phone, 4 threads: 1.7B mixed load 7.8 → 5.5 s,
-  anonymous memory 1.7 GB → 88 MB, decode unchanged; Qwen3.5-4B Q4cal 24.3 → 14.5 s, 3.40 GB → 179 MB, 2.7 tok/s both. On kernel 4.4 `/proc/PID/status` has no
+  anonymous memory 1.7 GB → 88 MB, decode unchanged; Qwen3.5-4B Q4cal 24.3 → 14.5 s, 3.40 GB → 179 MB, 2.7 tok/s both. Fedora (2026-12-31, 2 threads): 1.7B Q8 load 7.0 → 5.0 s, anonymous 2.0 GB → 108 MB; 4B Q4cal 3.4–3.6 GB → 216 MB, but load with a warm cache read 5.9 vs mmap 8.4 s; decode within noise. On kernel 4.4 `/proc/PID/status` has no
   RssAnon: use `statm` (resident − shared). Only `rustllm` takes `--load`.
 - P2-6 distillation (2026-12-30…31, closed: no gain): `scripts/distill_kk.py select|prompts|parse`; teacher Qwen3.5-4B-Kazakh Q4 on a T4 (`rustllm-gpu chat --engine graph`, greedy, 480 passages in
   30 min; the phone took 43 min for 12) → `data/kk/distill/pairs.jsonl` (978 of 1509 pairs; `{"instruction","output","title"}`; questions close to `kk_eval_test`/`_dev` removed). 40 pairs read
@@ -831,6 +831,8 @@ is serial by design: use `blas::gemm_acc_parallel`, or `gemm_acc` inside a task)
 for any thread count (`encoder_bits_do_not_depend_on_threads`); vectorised `exp`. Dev-50, 4 threads: encoder 403 → 150.5 s, RTF greedy 0.59 → 0.225, beam 4
 0.69 → 0.339, ids 50/50. Binary on the same two files: greedy 0.22 (ours 0.21), beam 4 0.25 (ours 0.32). Profile with `examples/encoder_profile` (feed-forwards ≈ 51%,
 attention 25% at 4 threads).
+Fedora (2026-12-31, RESEARCH 3.27, checkpoint in `models/asr/tinyasr-kk`, dev-50 in `data/asr/fleurs-kk-dev`): WER equal to the phone's, RTF f32 greedy 0.036 / beam 4 0.042
+(≈ 4.7× the phone), but **Q8 is 1.25–1.4× slower than f32 on x86** (AVX2 f32 panels win; on the phone Q8 is faster): Q8 there only saves memory (365 → 198 MB).
 v0.4.1 (same day; RESEARCH 3.19): the hypotheses of a beam round go through the joiner together, its 512×3104 matrix in contiguous 16-column panels (since v0.4.2 every `nn::Linear`; a
 row's bits do not depend on the batch or the threads: keep `states_go_through_the_joiner_together`). Before, every hypothesis read the 6.4 MB again (80% of the search).
 Dev-50 beam 4: search 87 → 25.6 s, RTF 0.254, ids 50/50; same two files as the binary, interleaved: greedy 0.204 / 0.216, beam 4 0.227 / 0.253. The encoder is ≈ 85% of

@@ -419,8 +419,8 @@ impl Channel {
         let first = r.symbol(&book.first_table[(x.signal >> 1) * 32..]);
         x.nlsf[0] = first as i8;
         let (tables, _) = book.unpack(first);
-        for i in 0..book.order {
-            let mut v = r.symbol(&book.tables[tables[i]..]) as i32;
+        for (i, &table) in tables[..book.order].iter().enumerate() {
+            let mut v = r.symbol(&book.tables[table..]) as i32;
             if v == 0 {
                 v -= r.symbol(&t::NLSF_EXT_ICDF) as i32;
             } else if v == 8 {
